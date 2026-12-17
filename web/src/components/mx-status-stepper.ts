@@ -1,0 +1,154 @@
+import { LitElement, css, html } from 'lit';
+import { customElement, property } from 'lit/decorators.js';
+
+interface StepNode {
+  key: string;
+  label: string;
+}
+
+const PHASES: StepNode[] = [
+  { key: 'draft', label: '需求草稿' },
+  { key: 'developing', label: 'AI 编码' },
+  { key: 'testing', label: '自动门禁' },
+  { key: 'reviewing', label: '人工验收' },
+  { key: 'accepted', label: '已通过' },
+  { key: 'deployed', label: '发布上线' },
+];
+
+function phaseIndexForStatus(status: string): { index: number; failed: boolean } {
+  switch (status) {
+    case 'draft':
+    case 'planning':
+    case 'plan_review':
+      return { index: 0, failed: false };
+    case 'developing':
+      return { index: 1, failed: false };
+    case 'testing':
+      return { index: 2, failed: false };
+    case 'failed':
+      return { index: 2, failed: true };
+    case 'reviewing':
+      return { index: 3, failed: false };
+    case 'cancelled':
+      return { index: 3, failed: true };
+    case 'accepted':
+    case 'deploying':
+      return { index: 4, failed: false };
+    case 'deployed':
+      return { index: 5, failed: false };
+    default:
+      return { index: 0, failed: false };
+  }
+}
+
+/**
+ * 需求生命周期水平步骤条组件（支持 11 状态映射）。
+ */
+@customElement('mx-status-stepper')
+export class MxStatusStepper extends LitElement {
+  @property({ type: String }) status = 'draft';
+
+  static override styles = css`
+    .stepper {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      padding: 14px 18px;
+      background: var(--mx-surface);
+      border: 1px solid var(--mx-border);
+      border-radius: var(--mx-radius-lg);
+      overflow-x: auto;
+    }
+
+    .step {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex: 1;
+      min-width: 112px;
+    }
+
+    .dot {
+      width: 24px;
+      height: 24px;
+      border-radius: 9999px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 11.5px;
+      font-weight: 600;
+      border: 1.5px solid var(--mx-border-strong);
+      color: var(--mx-text-muted);
+      background: var(--mx-surface);
+      flex-shrink: 0;
+    }
+
+    .step.done .dot {
+      background: var(--mx-success);
+      border-color: var(--mx-success);
+      color: #ffffff;
+    }
+
+    .step.current .dot {
+      background: var(--mx-primary);
+      border-color: var(--mx-primary);
+      color: #ffffff;
+      box-shadow: 0 0 0 3px rgba(79, 70, 229, 0.16);
+    }
+
+    .step.failed .dot {
+      background: var(--mx-danger);
+      border-color: var(--mx-danger);
+      color: #ffffff;
+    }
+
+    .label {
+      font-size: 12.5px;
+      font-weight: 500;
+      color: var(--mx-text-muted);
+      white-space: nowrap;
+    }
+
+    .step.done .label,
+    .step.current .label {
+      color: var(--mx-text);
+      font-weight: 600;
+    }
+
+    .step.failed .label {
+      color: var(--mx-danger);
+      font-weight: 600;
+    }
+
+    .line {
+      flex: 1;
+      height: 2px;
+      background: var(--mx-border);
+      min-width: 14px;
+    }
+
+    .step.done .line {
+      background: var(--mx-success);
+    }
+  `;
+
+  override render() {
+    const { index, failed } = phaseIndexForStatus(this.status);
+    return html`
+      <div class="stepper">
+        ${PHASES.map((p, i) => {
+          const isDone = i < index || (i === 5 && this.status === 'deployed');
+          const isCurrent = i === index && !isDone;
+          const cls = failed && i === index ? 'failed' : isDone ? 'done' : isCurrent ? 'current' : '';
+          return html`
+            <div class="step ${cls}">
+              <span class="dot">${isDone ? '✓' : failed && i === index ? '!' : i + 1}</span>
+              <span class="label">${p.label}</span>
+              ${i < PHASES.length - 1 ? html`<div class="line"></div>` : null}
+            </div>
+          `;
+        })}
+      </div>
+    `;
+  }
+}

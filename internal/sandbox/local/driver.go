@@ -1,0 +1,262 @@
+// Package local 实现开发期本机隔离目录沙箱驱动，支持在无 Docker 的环境下执行命令、文件读写与动态端口预览。
+package local
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"io/fs"
+	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync"
+	"time"
+
+	"matrix/internal/sandbox"
+)
+
+type localInstance struct {
+	meta    sandbox.Instance
+	appCmd  *exec.Cmd
+	appPort int
+}
+
+// Driver 实现基于本机独立工作目录与动态端口的开发期沙箱。
+type Driver struct {
+	rootDir   string
+	mu        sync.Mutex
+	instances map[string]*localInstance
+}
+
+// NewDriver 创建本机沙箱驱动。
+func NewDriver(rootDir string) *Driver {
+	return &Driver{
+		rootDir:   rootDir,
+		instances: make(map[string]*localInstance),
+	}
+}
+
+// Name 返回驱动标识。
+func (d *Driver) Name() string { return "local" }
+
+// Create 为目标需求创建独立工作目录。
+func (d *Driver) Create(_ context.Context, spec sandbox.CreateSpec) (*sandbox.Instance, error) {
+	workDir := filepath.Join(d.rootDir, spec.SandboxID)
+	if err := os.MkdirAll(workDir, 0o755); err != nil {
+		return nil, fmt.Errorf("创建本机沙箱目录失败: %w", err)
+	}
+	inst := sandbox.Instance{
+		ID:         spec.SandboxID,
+		Driver:     d.Name(),
+		ExternalID: spec.SandboxID,
+		WorkDir:    workDir,
+		Status:     "running",
+		StartedAt:  time.Now(),
+	}
+	d.mu.Lock()
+	d.instances[spec.SandboxID] = &localInstance{meta: inst}
+	d.mu.Unlock()
+	return &inst, nil
+}
+
+// Exec 在沙箱工作目录内执行命令并实时回调输出。
+func (d *Driver) Exec(ctx context.Context, id string, cmdSpec sandbox.ExecCmd, onOutput func(stream, chunk string)) (*sandbox.ExecResult, error) {
+	inst, err := d.get(id)
+	if err != nil {
+		return nil, err
+	}
+	timeout := cmdSpec.Timeout
+	if timeout <= 0 {
+		timeout = 5 * time.Minute
+	}
+	runCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	var cmd *exec.Cmd
+	if runtime.GOOS == "windows" {
+		cmd = exec.CommandContext(runCtx, "powershell", "-NoProfile", "-Command", cmdSpec.Command)
+	} else {
+		cmd = exec.CommandContext(runCtx, "sh", "-c", cmdSpec.Command)
+	}
+	cmd.Dir = inst.meta.WorkDir
+	if cmdSpec.WorkDir != "" {
+		cmd.Dir = filepath.Join(inst.meta.WorkDir, cmdSpec.WorkDir)
+	}
+	env := os.Environ()
+	for k, v := range cmdSpec.Env {
+		env = append(env, k+"="+v)
+	}
+	cmd.Env = env
+
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+
+	start := time.Now()
+	runErr := cmd.Run()
+	dur := time.Since(start)
+
+	if onOutput != nil {
+		if stdout.Len() > 0 {
+			onOutput("stdout", stdout.String())
+		}
+		if stderr.Len() > 0 {
+			onOutput("stderr", stderr.String())
+		}
+	}
+
+	exitCode := 0
+	if runErr != nil {
+		if exitErr, ok := runErr.(*exec.ExitError); ok {
+			exitCode = exitErr.ExitCode()
+		} else {
+			exitCode = -1
+		}
+	}
+	return &sandbox.ExecResult{
+		ExitCode: exitCode,
+		Stdout:   stdout.String(),
+		Stderr:   stderr.String(),
+		Duration: dur,
+	}, nil
+}
+
+// ReadFile 读取沙箱内指定相对路径的文件内容。
+func (d *Driver) ReadFile(_ context.Context, id, relPath string) ([]byte, error) {
+	inst, err := d.get(id)
+	if err != nil {
+		return nil, err
+	}
+	safe, err := sandbox.SafeRelPath(strings.TrimPrefix(filepath.ToSlash(relPath), "/"))
+	if err != nil {
+		return nil, err
+	}
+	return os.ReadFile(filepath.Join(inst.meta.WorkDir, filepath.FromSlash(safe)))
+}
+
+// WriteFile 将内容写入沙箱内指定相对路径。
+func (d *Driver) WriteFile(_ context.Context, id, relPath string, data []byte) error {
+	inst, err := d.get(id)
+	if err != nil {
+		return err
+	}
+	safe, err := sandbox.SafeRelPath(strings.TrimPrefix(filepath.ToSlash(relPath), "/"))
+	if err != nil {
+		return err
+	}
+	target := filepath.Join(inst.meta.WorkDir, filepath.FromSlash(safe))
+	if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+		return err
+	}
+	return os.WriteFile(target, data, 0o644)
+}
+
+// ListFiles 列出沙箱工作目录内的文件清单。
+func (d *Driver) ListFiles(_ context.Context, id, relDir string) ([]sandbox.FileEntry, error) {
+	inst, err := d.get(id)
+	if err != nil {
+		return nil, err
+	}
+	safe, err := sandbox.SafeRelPath(strings.TrimPrefix(filepath.ToSlash(relDir), "/"))
+	if err != nil {
+		return nil, err
+	}
+	root := filepath.Join(inst.meta.WorkDir, filepath.FromSlash(safe))
+	var entries []sandbox.FileEntry
+	err = filepath.WalkDir(root, func(p string, de fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if de.IsDir() && (de.Name() == ".git" || de.Name() == "node_modules") {
+			return filepath.SkipDir
+		}
+		rel, _ := filepath.Rel(inst.meta.WorkDir, p)
+		rel = filepath.ToSlash(rel)
+		if rel == "." {
+			return nil
+		}
+		var size int64
+		if info, err := de.Info(); err == nil {
+			size = info.Size()
+		}
+		entries = append(entries, sandbox.FileEntry{Path: rel, IsDir: de.IsDir(), Size: size})
+		return nil
+	})
+	return entries, err
+}
+
+// StartApp 分配本机空闲端口并启动目标预览服务。
+func (d *Driver) StartApp(ctx context.Context, id string, spec sandbox.StartAppSpec) (string, error) {
+	inst, err := d.get(id)
+	if err != nil {
+		return "", err
+	}
+	port, err := pickFreePort()
+	if err != nil {
+		return "", err
+	}
+
+	var cmd *exec.Cmd
+	if runtime.GOOS == "windows" {
+		cmd = exec.CommandContext(ctx, "powershell", "-NoProfile", "-Command", spec.StartCmd)
+	} else {
+		cmd = exec.CommandContext(ctx, "sh", "-c", spec.StartCmd)
+	}
+	cmd.Dir = inst.meta.WorkDir
+	env := append(os.Environ(), fmt.Sprintf("PORT=%d", port))
+	for k, v := range spec.Env {
+		env = append(env, k+"="+v)
+	}
+	cmd.Env = env
+
+	if err := cmd.Start(); err != nil {
+		return "", fmt.Errorf("启动预览应用失败: %w", err)
+	}
+
+	endpoint := fmt.Sprintf("http://127.0.0.1:%d", port)
+	d.mu.Lock()
+	inst.appCmd = cmd
+	inst.appPort = port
+	inst.meta.InternalEndpoint = endpoint
+	d.mu.Unlock()
+	return endpoint, nil
+}
+
+// Destroy 停止预览进程并清理本机沙箱目录。
+func (d *Driver) Destroy(_ context.Context, id string) error {
+	d.mu.Lock()
+	inst, ok := d.instances[id]
+	if ok {
+		delete(d.instances, id)
+	}
+	d.mu.Unlock()
+	if !ok {
+		return nil
+	}
+	if inst.appCmd != nil && inst.appCmd.Process != nil {
+		_ = inst.appCmd.Process.Kill()
+	}
+	return os.RemoveAll(inst.meta.WorkDir)
+}
+
+func (d *Driver) get(id string) (*localInstance, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	inst, ok := d.instances[id]
+	if !ok {
+		return nil, fmt.Errorf("沙箱实例不存在: %s", id)
+	}
+	return inst, nil
+}
+
+func pickFreePort() (int, error) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return 0, err
+	}
+	defer ln.Close()
+	return ln.Addr().(*net.TCPAddr).Port, nil
+}

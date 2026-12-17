@@ -1,0 +1,46 @@
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: matrix
+      POSTGRES_PASSWORD: matrix_dev_password
+      POSTGRES_DB: matrix
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U matrix"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  matrix:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      MATRIX_LISTEN_ADDR: ":8080"
+      MATRIX_DATABASE_URL: "postgres://matrix:matrix_dev_password@postgres:5432/matrix?sslmode=disable"
+      MATRIX_MASTER_KEY: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+      MATRIX_PREVIEW_BASE_DOMAIN: "lvh.me"
+      MATRIX_DEPLOYER_URL: "http://deployer:8091"
+    ports:
+      - "8080:8080"
+
+  deployer:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.deployer
+    environment:
+      MATRIX_DEPLOYER_MODE: "docker"
+      MATRIX_DEPLOYER_PUBLIC_ADDR: ":8090"
+      MATRIX_DEPLOYER_CONTROL_ADDR: ":8091"
+    ports:
+      - "8090:8090"
+
+volumes:
+  pgdata:

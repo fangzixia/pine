@@ -1,0 +1,143 @@
+// Package queue 实现基于 PostgreSQL FOR UPDATE SKIP LOCKED 与 LISTEN/NOTIFY 的可靠异步任务队列。
+package queue
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"log/slog"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"matrix/internal/db"
+)
+
+// JobRecord 表示数据库中的一条队列任务记录。
+type JobRecord struct {
+	ID             string          `json:"id"`
+	OrganizationID string          `json:"organization_id"`
+	ProjectID      string          `json:"project_id,omitempty"`
+	RequirementID  string          `json:"requirement_id,omitempty"`
+	QueueName      string          `json:"queue_name"`
+	Kind           string          `json:"kind"`
+	Title          string          `json:"title"`
+	Payload        json.RawMessage `json:"payload"`
+	Status         string          `json:"status"`
+	Progress       int             `json:"progress"`
+	Attempts       int             `json:"attempts"`
+	MaxAttempts    int             `json:"max_attempts"`
+}
+
+// PGQueue 封装 PostgreSQL 队列入队、抢占与日志追加操作。
+type PGQueue struct {
+	pool   *pgxpool.Pool
+	logger *slog.Logger
+}
+
+// NewPGQueue 创建 PostgreSQL 任务队列实例。
+func NewPGQueue(pool *pgxpool.Pool, logger *slog.Logger) *PGQueue {
+	return &PGQueue{pool: pool, logger: logger}
+}
+
+// Enqueue 将新任务写入 PostgreSQL 并广播 NOTIFY 唤醒空闲 Worker。
+func (q *PGQueue) Enqueue(ctx context.Context, job JobRecord) (string, error) {
+	if job.ID == "" {
+		job.ID = db.NewUUIDv7()
+	}
+	if job.QueueName == "" {
+		job.QueueName = "default"
+	}
+	if job.MaxAttempts <= 0 {
+		job.MaxAttempts = 3
+	}
+	if len(job.Payload) == 0 {
+		job.Payload = json.RawMessage(`{}`)
+	}
+
+	_, err := q.pool.Exec(ctx, `
+		INSERT INTO jobs (id, organization_id, project_id, requirement_id, queue_name, kind, title, payload, status, max_attempts)
+		VALUES ($1, $2, NULLIF($3, '')::uuid, NULLIF($4, '')::uuid, $5, $6, $7, $8, 'queued', $9)
+	`, job.ID, job.OrganizationID, job.ProjectID, job.RequirementID, job.QueueName, job.Kind, job.Title, job.Payload, job.MaxAttempts)
+	if err != nil {
+		return "", fmt.Errorf("入队任务失败: %w", err)
+	}
+
+	if _, err := q.pool.Exec(ctx, `SELECT pg_notify('matrix_jobs', $1)`, job.QueueName); err != nil {
+		q.logger.WarnContext(ctx, "发送任务队列通知失败", "error", err)
+	}
+	return job.ID, nil
+}
+
+// ClaimNext 使用 FOR UPDATE SKIP LOCKED 原子抢占一条到期可执行任务并设置租约。
+func (q *PGQueue) ClaimNext(ctx context.Context, workerID, queueName string, lease time.Duration) (*JobRecord, error) {
+	if queueName == "" {
+		queueName = "default"
+	}
+	row := q.pool.QueryRow(ctx, `
+		WITH next_job AS (
+			SELECT id
+			FROM jobs
+			WHERE queue_name = $1
+			  AND status = 'queued'
+			  AND run_after <= NOW()
+			ORDER BY created_at ASC
+			FOR UPDATE SKIP LOCKED
+			LIMIT 1
+		)
+		UPDATE jobs j
+		SET status = 'running',
+		    locked_by = $2,
+		    attempts = j.attempts + 1,
+		    lease_expires_at = NOW() + $3::interval,
+		    started_at = COALESCE(j.started_at, NOW()),
+		    updated_at = NOW()
+		FROM next_job
+		WHERE j.id = next_job.id
+		RETURNING j.id::text, j.organization_id::text, COALESCE(j.project_id::text, ''), COALESCE(j.requirement_id::text, ''),
+		          j.queue_name, j.kind, j.title, j.payload, j.status, j.progress, j.attempts, j.max_attempts
+	`, queueName, workerID, fmt.Sprintf("%d seconds", int(lease.Seconds())))
+
+	var rec JobRecord
+	err := row.Scan(
+		&rec.ID, &rec.OrganizationID, &rec.ProjectID, &rec.RequirementID,
+		&rec.QueueName, &rec.Kind, &rec.Title, &rec.Payload,
+		&rec.Status, &rec.Progress, &rec.Attempts, &rec.MaxAttempts,
+	)
+	if err != nil {
+		if err == pgx.ErrNoRows {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("抢占任务失败: %w", err)
+	}
+	return &rec, nil
+}
+
+// Complete 标记任务完成。
+func (q *PGQueue) Complete(ctx context.Context, jobID string) error {
+	_, err := q.pool.Exec(ctx, `
+		UPDATE jobs SET status = 'succeeded', progress = 100, finished_at = NOW(), updated_at = NOW()
+		WHERE id = $1::uuid
+	`, jobID)
+	if err != nil {
+		return fmt.Errorf("更新任务完成状态失败: %w", err)
+	}
+	return nil
+}
+
+// Fail 根据重试次数标记任务重试或进入死信状态。
+func (q *PGQueue) Fail(ctx context.Context, jobID string, errMsg string, retryDelay time.Duration) error {
+	_, err := q.pool.Exec(ctx, `
+		UPDATE jobs
+		SET status = CASE WHEN attempts >= max_attempts THEN 'dead' ELSE 'queued' END,
+		    last_error = $2,
+		    run_after = NOW() + $3::interval,
+		    locked_by = '',
+		    updated_at = NOW()
+		WHERE id = $1::uuid
+	`, jobID, errMsg, fmt.Sprintf("%d seconds", int(retryDelay.Seconds())))
+	if err != nil {
+		return fmt.Errorf("更新任务失败状态失败: %w", err)
+	}
+	return nil
+}

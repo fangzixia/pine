@@ -1,0 +1,819 @@
+import { LitElement, css, html } from 'lit';
+import { customElement, property, state } from 'lit/decorators.js';
+import { api, type Project } from '../api/client';
+import { appState, formatCredits } from '../state/app-state';
+import { mxBadgeStyles, mxBaseStyles, mxButtonStyles, mxCardStyles } from '../styles/primitives';
+import { mxIcon } from './mx-icons';
+import './mx-command-menu';
+
+const AVATAR_CLASSES = ['av-indigo', 'av-emerald', 'av-amber', 'av-sky', 'av-zinc'] as const;
+
+export function projectAvatarClass(p: Project | undefined, idx = 0): string {
+  const c = p?.avatar_color;
+  if (c === 'emerald') return 'av-emerald';
+  if (c === 'amber') return 'av-amber';
+  if (c === 'sky') return 'av-sky';
+  if (c === 'zinc') return 'av-zinc';
+  if (c === 'indigo') return 'av-indigo';
+  return AVATAR_CLASSES[idx % AVATAR_CLASSES.length] ?? 'av-indigo';
+}
+
+/**
+ * 1:1 对齐 design/assets/layout.js 的双模应用外壳：
+ * 240px 侧边栏（全局/项目双模式 + 项目切换器 + AI 引擎进度卡 + 用户页脚）、
+ * 56px 毛玻璃顶栏（面包屑 + Ctrl K 搜索 + 问 AI + 通知铃铛 + 明暗切换）、
+ * 顶部双径向渐变点阵 Hero 背景、右下角悬浮 AI 助手 FAB 与真实 LLM 抽屉。
+ */
+@customElement('mx-app-shell')
+export class MxAppShell extends LitElement {
+  @property({ type: String }) pageTitle = '';
+  @property({ type: String }) projectId = '';
+
+  @state() private switcherOpen = false;
+  @state() private aiPrompt = '';
+  @state() private aiBusy = false;
+  @state() private aiMessages: Array<{ role: 'user' | 'assistant'; content: string }> = [
+    {
+      role: 'assistant',
+      content: '你好！我是 Matrix AI 研发助手。你可以让我协助拆解需求验收标准、排查测试失败原因，或生成蓝绿发布检查清单。',
+    },
+  ];
+
+  static override styles = [
+    mxBaseStyles,
+    mxCardStyles,
+    mxButtonStyles,
+    mxBadgeStyles,
+    css`
+      :host {
+        display: block;
+        min-height: 100vh;
+        background: var(--mx-bg);
+        color: var(--mx-text);
+      }
+
+      .shell {
+        display: flex;
+        min-height: 100vh;
+      }
+
+      .sidebar {
+        width: var(--mx-sidebar-w);
+        flex-shrink: 0;
+        background: var(--mx-sidebar-bg);
+        border-right: 1px solid var(--mx-border);
+        display: flex;
+        flex-direction: column;
+        position: sticky;
+        top: 0;
+        height: 100vh;
+        z-index: 20;
+      }
+
+      .brand {
+        height: 56px;
+        padding: 0 16px;
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        cursor: pointer;
+      }
+
+      .brand-mark {
+        width: 32px;
+        height: 32px;
+        border-radius: 8px;
+        display: grid;
+        place-items: center;
+        color: #ffffff;
+        background: linear-gradient(135deg, #6366f1, #7c3aed);
+        box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.25), 0 2px 6px -1px rgba(79, 70, 229, 0.45);
+      }
+
+      .nav-scroll {
+        flex: 1;
+        overflow-y: auto;
+        padding: 12px;
+      }
+
+      .nav-group-label {
+        font-size: 11px;
+        font-weight: 600;
+        color: var(--mx-text-faint);
+        text-transform: uppercase;
+        letter-spacing: 0.05em;
+        padding: 0 10px;
+        margin: 0 0 6px;
+      }
+
+      .nav-item {
+        position: relative;
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        width: 100%;
+        height: 34px;
+        padding: 0 10px;
+        border: none;
+        background: transparent;
+        border-radius: 8px;
+        color: var(--mx-text-secondary);
+        font-family: var(--mx-font-sans);
+        font-size: 13px;
+        font-weight: 500;
+        cursor: pointer;
+        text-align: left;
+        transition: background-color 150ms ease-out;
+        margin-bottom: 2px;
+      }
+
+      .nav-item:hover {
+        background: var(--mx-surface-muted);
+        color: var(--mx-text);
+      }
+
+      .nav-item.active {
+        background: var(--mx-surface);
+        color: #4338ca;
+        box-shadow: 0 1px 2px rgba(16, 24, 40, 0.06), 0 0 0 1px var(--mx-border);
+      }
+
+      .nav-count {
+        margin-left: auto;
+        border-radius: 9999px;
+        background: var(--mx-surface-muted);
+        padding: 1px 6px;
+        font-size: 11px;
+        font-weight: 600;
+        color: var(--mx-text-muted);
+      }
+
+      .proj-switcher {
+        position: relative;
+        margin-bottom: 18px;
+      }
+
+      .proj-switcher-btn {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        width: 100%;
+        padding: 8px 10px;
+        border-radius: 8px;
+        border: 1px solid var(--mx-border);
+        background: var(--mx-surface);
+        box-shadow: var(--mx-shadow-xs);
+        cursor: pointer;
+        text-align: left;
+      }
+
+      .proj-switcher-menu {
+        position: absolute;
+        top: calc(100% + 6px);
+        left: 0;
+        right: 0;
+        z-index: 40;
+        background: var(--mx-surface);
+        border: 1px solid var(--mx-border);
+        border-radius: 10px;
+        box-shadow: var(--mx-shadow-lg);
+        padding: 6px;
+      }
+
+      .engine-card {
+        margin: 0 12px 12px;
+        padding: 12px;
+        border-radius: 10px;
+        border: 1px solid var(--mx-border);
+        background: var(--mx-surface);
+        box-shadow: var(--mx-shadow-xs);
+      }
+
+      .sidebar-foot {
+        padding: 12px;
+        border-top: 1px solid var(--mx-border);
+      }
+
+      .main-col {
+        flex: 1;
+        min-width: 0;
+        display: flex;
+        flex-direction: column;
+        position: relative;
+      }
+
+      .topbar {
+        height: 56px;
+        position: sticky;
+        top: 0;
+        z-index: 25;
+        background: color-mix(in srgb, var(--mx-surface) 74%, transparent);
+        backdrop-filter: blur(12px);
+        border-bottom: 1px solid color-mix(in srgb, var(--mx-border) 75%, transparent);
+        padding: 0 24px;
+        display: flex;
+        align-items: center;
+        gap: 16px;
+      }
+
+      .crumb {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        font-size: 13px;
+        color: var(--mx-text-muted);
+      }
+
+      .crumb strong {
+        color: var(--mx-text);
+        font-weight: 500;
+      }
+
+      .top-actions {
+        margin-left: auto;
+        display: flex;
+        align-items: center;
+        gap: 8px;
+      }
+
+      .cmd-trigger {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        height: 32px;
+        width: 240px;
+        padding: 0 10px;
+        border-radius: 8px;
+        border: 1px solid var(--mx-border);
+        background: var(--mx-surface);
+        color: var(--mx-text-faint);
+        font-size: 13px;
+        box-shadow: var(--mx-shadow-xs);
+        cursor: pointer;
+      }
+
+      .cmd-trigger:hover {
+        border-color: var(--mx-border-strong);
+      }
+
+      .ask-ai-btn {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        height: 32px;
+        padding: 0 10px;
+        border-radius: 8px;
+        border: 1px solid #ddd6fe;
+        background: #f5f3ff;
+        color: #6d28d9;
+        font-size: 13px;
+        font-weight: 500;
+        cursor: pointer;
+      }
+
+      .ask-ai-btn:hover {
+        background: #ede9fe;
+      }
+
+      .icon-btn {
+        position: relative;
+        width: 32px;
+        height: 32px;
+        border: none;
+        border-radius: 8px;
+        background: transparent;
+        color: var(--mx-text-secondary);
+        display: grid;
+        place-items: center;
+        cursor: pointer;
+      }
+
+      .icon-btn:hover {
+        background: var(--mx-surface-muted);
+        color: var(--mx-text);
+      }
+
+      .bell-dot {
+        position: absolute;
+        right: 6px;
+        top: 6px;
+        width: 8px;
+        height: 8px;
+        border-radius: 9999px;
+        background: #ef4444;
+        border: 2px solid var(--mx-surface);
+      }
+
+      /* 1:1 base.css .hero-bg 柔和双径向紫蓝光晕 + 18px 点阵 */
+      .hero-bg {
+        position: absolute;
+        inset: 56px 0 auto 0;
+        height: 240px;
+        pointer-events: none;
+        background:
+          radial-gradient(60% 120% at 12% 0%, rgba(99, 102, 241, 0.08), transparent 60%),
+          radial-gradient(50% 100% at 88% 0%, rgba(139, 92, 246, 0.06), transparent 60%);
+      }
+
+      .hero-bg::after {
+        content: '';
+        position: absolute;
+        inset: 0;
+        background-image: radial-gradient(rgba(99, 102, 241, 0.12) 1px, transparent 1px);
+        background-size: 18px 18px;
+        -webkit-mask-image: linear-gradient(to bottom, #000 0%, transparent 100%);
+        mask-image: linear-gradient(to bottom, #000 0%, transparent 100%);
+      }
+
+      .content {
+        position: relative;
+        z-index: 1;
+        padding: 32px 32px 64px;
+        max-width: 1340px;
+        width: 100%;
+        margin: 0 auto;
+      }
+
+      /* 1:1 右下角悬浮 AI 助手 FAB */
+      .ai-fab {
+        position: fixed;
+        right: 24px;
+        bottom: 24px;
+        z-index: 30;
+        height: 46px;
+        padding: 0 20px 0 16px;
+        border-radius: 9999px;
+        border: none;
+        color: #ffffff;
+        font-family: var(--mx-font-sans);
+        font-size: 13.5px;
+        font-weight: 500;
+        display: inline-flex;
+        align-items: center;
+        gap: 8px;
+        cursor: pointer;
+        background: linear-gradient(180deg, #6366f1, #4f46e5);
+        box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.2), 0 0 0 1px #4338ca,
+          0 10px 24px -6px rgba(79, 70, 229, 0.55);
+      }
+
+      .ai-fab:hover {
+        filter: brightness(1.06);
+      }
+
+      .toast-stack {
+        position: fixed;
+        right: 20px;
+        bottom: 84px;
+        z-index: 90;
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+      }
+
+      .toast {
+        padding: 10px 14px;
+        border-radius: 10px;
+        background: var(--mx-surface);
+        border: 1px solid var(--mx-border-strong);
+        box-shadow: var(--mx-shadow-lg);
+        font-size: 13px;
+        font-weight: 500;
+        min-width: 240px;
+      }
+
+      .toast-success { border-left: 4px solid var(--mx-success); }
+      .toast-danger { border-left: 4px solid var(--mx-danger); }
+      .toast-warning { border-left: 4px solid var(--mx-warning); }
+      .toast-info { border-left: 4px solid var(--mx-primary); }
+
+      .ai-drawer {
+        position: fixed;
+        top: 56px;
+        right: 0;
+        bottom: 0;
+        width: 390px;
+        max-width: 100vw;
+        z-index: 50;
+        background: var(--mx-surface);
+        border-left: 1px solid var(--mx-border);
+        box-shadow: var(--mx-shadow-lg);
+        display: flex;
+        flex-direction: column;
+      }
+
+      .ai-drawer-head {
+        padding: 14px 16px;
+        border-bottom: 1px solid var(--mx-border);
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        font-weight: 600;
+      }
+
+      .ai-drawer-body {
+        flex: 1;
+        overflow-y: auto;
+        padding: 14px;
+        display: flex;
+        flex-direction: column;
+        gap: 10px;
+      }
+
+      .ai-bubble {
+        padding: 10px 12px;
+        border-radius: 10px;
+        font-size: 13px;
+        line-height: 1.55;
+        white-space: pre-wrap;
+      }
+
+      .ai-bubble.assistant {
+        background: var(--mx-ai-soft);
+        border: 1px solid var(--mx-ai-border);
+      }
+
+      .ai-bubble.user {
+        background: var(--mx-primary-soft);
+        border: 1px solid var(--mx-primary-border);
+        align-self: flex-end;
+      }
+
+      .ai-drawer-foot {
+        padding: 12px;
+        border-top: 1px solid var(--mx-border);
+        display: flex;
+        gap: 8px;
+      }
+
+      @media (max-width: 900px) {
+        .sidebar { display: none; }
+        .cmd-trigger { width: 140px; }
+      }
+    `,
+  ];
+
+  override connectedCallback(): void {
+    super.connectedCallback();
+    void this.ensureShellData();
+  }
+
+  private async ensureShellData(): Promise<void> {
+    try {
+      if (appState.projects.length === 0) {
+        const projects = await api.listProjects();
+        appState.projects = projects ?? [];
+        this.requestUpdate();
+      }
+      if (appState.creditsMicros === 0) {
+        const ledger = await api.listLedger();
+        appState.creditsMicros = ledger.balance_micros;
+        this.requestUpdate();
+      }
+    } catch {
+      // 未登录或网络异常时忽略，由路由守卫处理
+    }
+  }
+
+  private async sendAiMessage(): Promise<void> {
+    const msg = this.aiPrompt.trim();
+    if (!msg || this.aiBusy) return;
+    const history = this.aiMessages.slice(-8);
+    this.aiMessages = [...this.aiMessages, { role: 'user', content: msg }];
+    this.aiPrompt = '';
+    this.aiBusy = true;
+    try {
+      const res = await api.aiAssist({
+        prompt: msg,
+        project_id: this.projectId || undefined,
+        history,
+      });
+      this.aiMessages = [...this.aiMessages, { role: 'assistant', content: res.reply }];
+    } catch (err) {
+      const errMsg = err instanceof Error ? err.message : '请求大模型失败';
+      this.aiMessages = [...this.aiMessages, { role: 'assistant', content: `调用失败：${errMsg}` }];
+    } finally {
+      this.aiBusy = false;
+    }
+  }
+
+  override render() {
+    const route = appState.route;
+    const activeProj = appState.projects.find((p) => p.id === this.projectId);
+    const inProject = Boolean(this.projectId);
+    const showFab = route.view === 'dashboard' || route.view === 'projects' || route.view === 'project-overview' || route.view === 'project-requirements';
+
+    return html`
+      <div class="shell">
+        <aside class="sidebar">
+          <div class="brand" @click=${() => appState.navigate('/dashboard')}>
+            <span class="brand-mark">${mxIcon('hexagon', 16)}</span>
+            <div style="line-height:1.2;">
+              <div style="font-size:15px;font-weight:600;letter-spacing:-0.02em;">Matrix</div>
+              <div style="font-size:11px;color:var(--mx-text-faint);">AI 研发平台</div>
+            </div>
+          </div>
+
+          <div class="nav-scroll">
+            ${inProject
+              ? html`
+                  <button
+                    class="nav-item"
+                    style="margin-bottom:8px;color:var(--mx-text-muted);"
+                    @click=${() => appState.navigate('/projects')}
+                  >
+                    ${mxIcon('arrow-left', 15)}<span>全部项目</span>
+                  </button>
+
+                  <div class="proj-switcher">
+                    <button
+                      class="proj-switcher-btn"
+                      @click=${() => {
+                        this.switcherOpen = !this.switcherOpen;
+                      }}
+                    >
+                      <span
+                        class="avatar ${projectAvatarClass(activeProj)}"
+                        style="width:32px;height:32px;border-radius:8px;font-size:12px;"
+                      >
+                        ${(activeProj?.name ?? '项').slice(0, 1)}
+                      </span>
+                      <span style="min-width:0;flex:1;">
+                        <span style="display:block;font-size:13px;font-weight:600;" class="truncate">
+                          ${activeProj?.name ?? '当前项目'}
+                        </span>
+                        <span
+                          style="display:block;font-size:11px;color:var(--mx-text-muted);"
+                          class="mono truncate"
+                        >
+                          ${activeProj?.slug ?? this.projectId.slice(0, 8)}
+                        </span>
+                      </span>
+                      <span style="color:var(--mx-text-faint);">${mxIcon('chevrons-up-down', 15)}</span>
+                    </button>
+
+                    ${this.switcherOpen
+                      ? html`
+                          <div class="proj-switcher-menu">
+                            ${appState.projects.map(
+                              (p, idx) => html`
+                                <button
+                                  class="nav-item ${p.id === this.projectId ? 'active' : ''}"
+                                  @click=${() => {
+                                    this.switcherOpen = false;
+                                    appState.navigate(`/projects/${p.id}/overview`);
+                                  }}
+                                >
+                                  <span
+                                    class="avatar ${projectAvatarClass(p, idx)}"
+                                    style="width:20px;height:20px;border-radius:6px;font-size:10px;"
+                                  >
+                                    ${p.name.slice(0, 1)}
+                                  </span>
+                                  <span class="truncate">${p.name}</span>
+                                </button>
+                              `
+                            )}
+                          </div>
+                        `
+                      : null}
+                  </div>
+
+                  <div class="nav-group-label">项目空间</div>
+                  <button
+                    class="nav-item ${route.view === 'project-overview' ? 'active' : ''}"
+                    @click=${() => appState.navigate(`/projects/${this.projectId}/overview`)}
+                  >
+                    ${mxIcon('dashboard', 16)}<span>概览</span>
+                  </button>
+                  <button
+                    class="nav-item ${route.view === 'project-requirements' ||
+                    route.view === 'project-requirement-detail'
+                      ? 'active'
+                      : ''}"
+                    @click=${() => appState.navigate(`/projects/${this.projectId}/requirements`)}
+                  >
+                    ${mxIcon('list', 16)}<span>需求</span>
+                  </button>
+                  <button
+                    class="nav-item ${route.view === 'project-repository' ? 'active' : ''}"
+                    @click=${() => appState.navigate(`/projects/${this.projectId}/repository`)}
+                  >
+                    ${mxIcon('git', 16)}<span>仓库与构建</span>
+                  </button>
+                  <button
+                    class="nav-item ${route.view === 'project-resources' ? 'active' : ''}"
+                    @click=${() => appState.navigate(`/projects/${this.projectId}/resources`)}
+                  >
+                    ${mxIcon('layers', 16)}<span>资源配置</span>
+                  </button>
+                  <button
+                    class="nav-item ${route.view === 'project-deployments' ? 'active' : ''}"
+                    @click=${() => appState.navigate(`/projects/${this.projectId}/deployments`)}
+                  >
+                    ${mxIcon('rocket', 16)}<span>部署</span>
+                  </button>
+                `
+              : html`
+                  <div class="nav-group-label">导航</div>
+                  <button
+                    class="nav-item ${route.view === 'dashboard' ? 'active' : ''}"
+                    @click=${() => appState.navigate('/dashboard')}
+                  >
+                    ${mxIcon('dashboard', 16)}<span>工作台</span>
+                  </button>
+                  <button
+                    class="nav-item ${route.view === 'projects' || route.view === 'new-project' ? 'active' : ''}"
+                    @click=${() => appState.navigate('/projects')}
+                  >
+                    ${mxIcon('projects', 16)}<span>项目</span>
+                    ${appState.projects.length > 0
+                      ? html`<span class="nav-count">${appState.projects.length}</span>`
+                      : null}
+                  </button>
+                  <button
+                    class="nav-item ${route.view === 'jobs' ? 'active' : ''}"
+                    @click=${() => appState.navigate('/jobs')}
+                  >
+                    ${mxIcon('jobs', 16)}<span>任务中心</span>
+                  </button>
+
+                  ${appState.projects.length > 0
+                    ? html`
+                        <div class="nav-group-label" style="margin-top:22px;">最近项目</div>
+                        ${appState.projects.slice(0, 5).map(
+                          (p, idx) => html`
+                            <button
+                              class="nav-item"
+                              @click=${() => appState.navigate(`/projects/${p.id}/overview`)}
+                            >
+                              <span
+                                class="avatar ${projectAvatarClass(p, idx)}"
+                                style="width:20px;height:20px;border-radius:6px;font-size:10px;"
+                              >
+                                ${p.name.slice(0, 1)}
+                              </span>
+                              <span class="truncate" style="flex:1;">${p.name}</span>
+                              ${idx === 0 ? html`<span class="dot pulse" style="color:#8b5cf6;"></span>` : null}
+                            </button>
+                          `
+                        )}
+                      `
+                    : null}
+                `}
+          </div>
+
+          <div class="engine-card">
+            <div style="display:flex;align-items:center;gap:8px;font-size:12px;font-weight:500;">
+              <span class="tile tile-violet tile-sm">${mxIcon('cpu', 14)}</span>
+              <span class="truncate">AI 引擎 · Responses API</span>
+            </div>
+            <div style="margin-top:10px;display:flex;justify-content:space-between;font-size:11px;color:var(--mx-text-muted);">
+              <span>可用余额</span>
+              <span class="mono" style="color:var(--mx-text);font-weight:500;">${formatCredits(appState.creditsMicros)}</span>
+            </div>
+            <div style="margin-top:6px;height:6px;border-radius:9999px;background:var(--mx-surface-muted);overflow:hidden;">
+              <div style="height:100%;width:68%;border-radius:9999px;background:linear-gradient(90deg,#6366f1,#8b5cf6);"></div>
+            </div>
+          </div>
+
+          <div class="sidebar-foot">
+            <button
+              class="nav-item ${route.view === 'settings' ? 'active' : ''}"
+              @click=${() => appState.navigate('/settings')}
+            >
+              ${mxIcon('settings', 16)}<span>设置</span>
+            </button>
+            <div
+              style="display:flex;align-items:center;gap:10px;padding:8px 10px 2px;cursor:pointer;"
+              @click=${() => appState.navigate('/auth')}
+            >
+              <span
+                class="avatar av-zinc"
+                style="width:28px;height:28px;border-radius:9999px;font-size:12px;"
+              >
+                ${(appState.user?.display_name ?? 'Y').slice(0, 1).toUpperCase()}
+              </span>
+              <div style="min-width:0;flex:1;">
+                <div style="font-size:13px;font-weight:500;" class="truncate">
+                  ${appState.user?.display_name ?? 'yaoji'}
+                </div>
+                <div style="font-size:11px;color:var(--mx-text-muted);" class="truncate">
+                  ${appState.user?.org_name ?? '本地工作区'}
+                </div>
+              </div>
+            </div>
+          </div>
+        </aside>
+
+        <div class="main-col">
+          <header class="topbar">
+            <div class="crumb">
+              ${activeProj
+                ? html`
+                    <span style="cursor:pointer;" @click=${() => appState.navigate('/projects')}>项目</span>
+                    ${mxIcon('chevron-right', 14)}
+                    <span
+                      style="cursor:pointer;"
+                      @click=${() => appState.navigate(`/projects/${activeProj.id}/overview`)}
+                    >
+                      ${activeProj.name}
+                    </span>
+                    ${mxIcon('chevron-right', 14)}
+                  `
+                : null}
+              <strong>${this.pageTitle || '工作台'}</strong>
+            </div>
+
+            <div class="top-actions">
+              <button class="cmd-trigger" @click=${() => appState.setCommandMenuOpen(true)}>
+                ${mxIcon('search', 15)}
+                <span style="flex:1;text-align:left;" class="truncate">搜索项目、需求…</span>
+                <span class="kbd">Ctrl K</span>
+              </button>
+
+              <button
+                class="ask-ai-btn"
+                @click=${() => appState.setAiDrawerOpen(!appState.aiDrawerOpen)}
+              >
+                ${mxIcon('sparkles', 15)} 问 AI
+              </button>
+
+              <span style="width:1px;height:20px;background:var(--mx-border);margin:0 4px;"></span>
+
+              <button class="icon-btn" @click=${() => appState.navigate('/jobs')} title="任务通知">
+                ${mxIcon('bell', 16)}
+                <span class="bell-dot"></span>
+              </button>
+
+              <button
+                class="icon-btn"
+                @click=${() => appState.toggleTheme()}
+                title="切换明暗主题"
+              >
+                ${appState.theme === 'light' ? mxIcon('sun', 16) : mxIcon('moon', 16)}
+              </button>
+            </div>
+          </header>
+
+          <div class="hero-bg"></div>
+
+          <main class="content">
+            <slot></slot>
+          </main>
+        </div>
+      </div>
+
+      ${showFab && !appState.aiDrawerOpen
+        ? html`
+            <button class="ai-fab" @click=${() => appState.setAiDrawerOpen(true)}>
+              ${mxIcon('sparkles', 16)} AI 助手
+            </button>
+          `
+        : null}
+
+      ${appState.aiDrawerOpen
+        ? html`
+            <aside class="ai-drawer">
+              <div class="ai-drawer-head">
+                <span style="display:inline-flex;align-items:center;gap:8px;">
+                  <span class="tile tile-violet tile-sm">${mxIcon('sparkles', 14)}</span>
+                  Matrix AI 研发助手
+                </span>
+                <button class="btn btn-ghost btn-sm" @click=${() => appState.setAiDrawerOpen(false)}>
+                  关闭
+                </button>
+              </div>
+              <div class="ai-drawer-body">
+                ${this.aiMessages.map(
+                  (m) => html`<div class="ai-bubble ${m.role}">${m.content}</div>`
+                )}
+              </div>
+              <div class="ai-drawer-foot">
+                <input
+                  style="flex:1;height:36px;border:1px solid var(--mx-border);border-radius:8px;padding:0 10px;background:var(--mx-surface);color:var(--mx-text);"
+                  placeholder="输入研发问题、需求拆解或报错排查..."
+                  .value=${this.aiPrompt}
+                  @input=${(e: Event) => {
+                    this.aiPrompt = (e.target as HTMLInputElement).value;
+                  }}
+                  @keydown=${(e: KeyboardEvent) => {
+                    if (e.key === 'Enter') void this.sendAiMessage();
+                  }}
+                />
+                <button class="btn btn-primary btn-sm" ?disabled=${this.aiBusy} @click=${this.sendAiMessage}>
+                  ${this.aiBusy ? '思考中' : '发送'}
+                </button>
+              </div>
+            </aside>
+          `
+        : null}
+
+      <div class="toast-stack">
+        ${appState.toasts.map((t) => html`<div class="toast toast-${t.tone}">${t.message}</div>`)}
+      </div>
+
+      <mx-command-menu ?open=${appState.commandMenuOpen}></mx-command-menu>
+    `;
+  }
+}
