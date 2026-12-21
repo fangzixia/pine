@@ -130,7 +130,7 @@ func TestFullPostgreSQLE2EFlow(t *testing.T) {
 		"is_secret": false,
 	}, http.StatusCreated)
 	doJSON(t, client, http.MethodPut, base+"/api/v1/projects/"+projID+"/deploy-target", map[string]any{
-		"provider": "deployer_bluegreen",
+		"provider": "docker_local",
 	}, http.StatusOK)
 
 	// 7. 创建需求并立即启动 Worker 真实异步研发 + 测试闭环

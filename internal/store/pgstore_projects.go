@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"maps"
 	"strings"
 	"time"
 
@@ -17,22 +16,24 @@ import (
 func (p *PGStore) ListProjects(ctx context.Context, orgID string) ([]domain.Project, error) {
 	rows, err := p.pool.Query(ctx, `
 		SELECT id::text, organization_id::text, slug, name, description, avatar_color, tech_stack,
-		       repo_provider, repo_url, default_branch, branch_prefix, repo_auth_type, COALESCE(git_secret_id::text, ''),
+		       repo_provider, default_branch, branch_prefix, repo_auth_type, COALESCE(git_secret_id::text, ''),
 		       last_commit_sha, last_synced_at, runtime_image, install_cmd, build_cmd, test_cmd, e2e_cmd, start_cmd,
-		       app_port, health_path, dockerfile_mode, coding_guidelines, agent_mode, agent_cli_driver,
-		       COALESCE(llm_provider_id::text, ''), llm_model_override, created_at, updated_at
+		       app_port, health_path, dockerfile_mode, coding_guidelines, managed_mode, template_id, detected_summary,
+		       agent_mode, agent_cli_driver, COALESCE(llm_provider_id::text, ''), llm_model_override, created_at, updated_at
 		FROM projects WHERE organization_id = $1::uuid AND deleted_at IS NULL ORDER BY updated_at DESC
 	`, orgID)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
+	repoMap, _ := p.listRepositoriesByOrg(ctx, orgID)
 	var out []domain.Project
 	for rows.Next() {
 		proj, err := scanProject(rows)
 		if err != nil {
 			return nil, err
 		}
+		proj.Repositories = repoMap[proj.ID]
 		out = append(out, proj)
 	}
 	return out, rows.Err()
@@ -43,10 +44,10 @@ func scanProject(row pgx.Row) (domain.Project, error) {
 	var stackRaw []byte
 	err := row.Scan(
 		&proj.ID, &proj.OrganizationID, &proj.Slug, &proj.Name, &proj.Description, &proj.AvatarColor, &stackRaw,
-		&proj.RepoProvider, &proj.RepoURL, &proj.DefaultBranch, &proj.BranchPrefix, &proj.RepoAuthType, &proj.GitSecretID,
+		&proj.RepoProvider, &proj.DefaultBranch, &proj.BranchPrefix, &proj.RepoAuthType, &proj.GitSecretID,
 		&proj.LastCommitSHA, &proj.LastSyncedAt, &proj.RuntimeImage, &proj.InstallCmd, &proj.BuildCmd, &proj.TestCmd, &proj.E2ECmd, &proj.StartCmd,
-		&proj.AppPort, &proj.HealthPath, &proj.DockerfileMode, &proj.CodingGuidelines, &proj.AgentMode, &proj.AgentCLIDriver,
-		&proj.LLMProviderID, &proj.LLMModelOverride, &proj.CreatedAt, &proj.UpdatedAt,
+		&proj.AppPort, &proj.HealthPath, &proj.DockerfileMode, &proj.CodingGuidelines, &proj.ManagedMode, &proj.TemplateID, &proj.DetectedSummary,
+		&proj.AgentMode, &proj.AgentCLIDriver, &proj.LLMProviderID, &proj.LLMModelOverride, &proj.CreatedAt, &proj.UpdatedAt,
 	)
 	if err != nil {
 		return domain.Project{}, err
@@ -58,10 +59,10 @@ func scanProject(row pgx.Row) (domain.Project, error) {
 func (p *PGStore) GetProjectDetail(ctx context.Context, orgID, projectID string) (*ProjectDetail, error) {
 	proj, err := scanProject(p.pool.QueryRow(ctx, `
 		SELECT id::text, organization_id::text, slug, name, description, avatar_color, tech_stack,
-		       repo_provider, repo_url, default_branch, branch_prefix, repo_auth_type, COALESCE(git_secret_id::text, ''),
+		       repo_provider, default_branch, branch_prefix, repo_auth_type, COALESCE(git_secret_id::text, ''),
 		       last_commit_sha, last_synced_at, runtime_image, install_cmd, build_cmd, test_cmd, e2e_cmd, start_cmd,
-		       app_port, health_path, dockerfile_mode, coding_guidelines, agent_mode, agent_cli_driver,
-		       COALESCE(llm_provider_id::text, ''), llm_model_override, created_at, updated_at
+		       app_port, health_path, dockerfile_mode, coding_guidelines, managed_mode, template_id, detected_summary,
+		       agent_mode, agent_cli_driver, COALESCE(llm_provider_id::text, ''), llm_model_override, created_at, updated_at
 		FROM projects WHERE id = $1::uuid AND organization_id = $2::uuid AND deleted_at IS NULL
 	`, projectID, orgID))
 	if err != nil {
@@ -70,6 +71,7 @@ func (p *PGStore) GetProjectDetail(ctx context.Context, orgID, projectID string)
 		}
 		return nil, err
 	}
+	proj.Repositories, _ = p.listRepositoriesByProject(ctx, orgID, projectID)
 
 	det := &ProjectDetail{Project: proj}
 	envRows, err := p.pool.Query(ctx, `
@@ -151,6 +153,9 @@ func (p *PGStore) GetProjectDetail(ctx context.Context, orgID, projectID string)
 
 	det.Requirements, _ = p.ListRequirements(ctx, orgID, projectID)
 	det.Deployments, _ = p.ListDeployments(ctx, orgID, projectID)
+	det.Memories, _ = p.ListProjectMemories(ctx, orgID, projectID)
+	det.Domains, _ = p.ListProjectDomains(ctx, orgID, projectID)
+	det.Style, _ = p.GetProjectStyle(ctx, orgID, projectID)
 	return det, nil
 }
 
@@ -199,11 +204,23 @@ func (p *PGStore) CreateProject(ctx context.Context, proj domain.Project, envs [
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
+	primaryURL := ""
+	if pr, ok := proj.PrimaryRepository(); ok {
+		primaryURL = pr.RepoURL
+	}
 	if _, err := tx.Exec(ctx, `
-		INSERT INTO projects (id, organization_id, slug, name, description, avatar_color, tech_stack, repo_provider, repo_url, default_branch, branch_prefix, repo_auth_type, runtime_image, install_cmd, build_cmd, test_cmd, e2e_cmd, start_cmd, app_port, health_path, dockerfile_mode, coding_guidelines, agent_mode, agent_cli_driver)
-		VALUES ($1, $2::uuid, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24)
-	`, proj.ID, proj.OrganizationID, proj.Slug, proj.Name, proj.Description, proj.AvatarColor, stackBytes, proj.RepoProvider, proj.RepoURL, proj.DefaultBranch, proj.BranchPrefix, proj.RepoAuthType, proj.RuntimeImage, proj.InstallCmd, proj.BuildCmd, proj.TestCmd, proj.E2ECmd, proj.StartCmd, proj.AppPort, proj.HealthPath, proj.DockerfileMode, proj.CodingGuidelines, proj.AgentMode, proj.AgentCLIDriver); err != nil {
+		INSERT INTO projects (id, organization_id, slug, name, description, avatar_color, tech_stack, repo_provider, repo_url, default_branch, branch_prefix, repo_auth_type, runtime_image, install_cmd, build_cmd, test_cmd, e2e_cmd, start_cmd, app_port, health_path, dockerfile_mode, coding_guidelines, managed_mode, template_id, detected_summary, agent_mode, agent_cli_driver)
+		VALUES ($1, $2::uuid, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27)
+	`, proj.ID, proj.OrganizationID, proj.Slug, proj.Name, proj.Description, proj.AvatarColor, stackBytes, proj.RepoProvider, primaryURL, proj.DefaultBranch, proj.BranchPrefix, proj.RepoAuthType, proj.RuntimeImage, proj.InstallCmd, proj.BuildCmd, proj.TestCmd, proj.E2ECmd, proj.StartCmd, proj.AppPort, proj.HealthPath, proj.DockerfileMode, proj.CodingGuidelines, proj.ManagedMode, proj.TemplateID, proj.DetectedSummary, proj.AgentMode, proj.AgentCLIDriver); err != nil {
 		return domain.Project{}, err
+	}
+	for _, r := range normalizeProjectRepos(proj.OrganizationID, proj.ID, proj.Repositories) {
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO project_repositories (id, organization_id, project_id, name, repo_url, mount_path, is_primary, last_commit_sha)
+			VALUES ($1::uuid, $2::uuid, $3::uuid, $4, $5, $6, $7, $8)
+		`, r.ID, r.OrganizationID, r.ProjectID, r.Name, r.RepoURL, r.MountPath, r.IsPrimary, r.LastCommitSHA); err != nil {
+			return domain.Project{}, err
+		}
 	}
 
 	if len(envs) == 0 {
@@ -261,7 +278,8 @@ func (p *PGStore) CreateProject(ctx context.Context, proj domain.Project, envs [
 
 func (p *PGStore) UpdateProject(ctx context.Context, orgID, projectID string, patch map[string]any) (domain.Project, error) {
 	allowed := map[string]string{
-		"name": "name", "description": "description", "repo_url": "repo_url", "default_branch": "default_branch",
+		"name": "name", "description": "description", "repo_provider": "repo_provider", "repo_auth_type": "repo_auth_type",
+		"repo_url": "repo_url", "default_branch": "default_branch",
 		"install_cmd": "install_cmd", "build_cmd": "build_cmd", "test_cmd": "test_cmd", "e2e_cmd": "e2e_cmd",
 		"start_cmd": "start_cmd", "health_path": "health_path", "coding_guidelines": "coding_guidelines",
 		"agent_mode": "agent_mode", "agent_cli_driver": "agent_cli_driver", "runtime_image": "runtime_image",
@@ -391,7 +409,7 @@ func (p *PGStore) CreateRequirement(ctx context.Context, r domain.Requirement, c
 	r.BranchName = fmt.Sprintf("matrix/req-%d", r.SeqNumber)
 	r.Status = domain.StatusDraft
 	if startNow {
-		r.Status = domain.StatusDeveloping
+		r.Status = domain.StatusPlanning
 		r.CurrentRound = 1
 	}
 	r.CreatedAt = time.Now()
@@ -416,11 +434,11 @@ func (p *PGStore) CreateRequirement(ctx context.Context, r domain.Requirement, c
 	var jobID string
 	if startNow {
 		jobID = db.NewUUIDv7()
-		payloadBytes, _ := json.Marshal(map[string]any{"round": 1, "instruction": r.Description})
+		payloadBytes, _ := json.Marshal(map[string]any{"round": 1})
 		if _, err := tx.Exec(ctx, `
 			INSERT INTO jobs (id, organization_id, project_id, requirement_id, kind, title, payload, status)
-			VALUES ($1, $2::uuid, $3::uuid, $4::uuid, 'develop', $5, $6, 'queued')
-		`, jobID, r.OrganizationID, r.ProjectID, r.ID, fmt.Sprintf("AI develop · #%d %s", r.SeqNumber, r.Title), payloadBytes); err != nil {
+			VALUES ($1, $2::uuid, $3::uuid, $4::uuid, 'analyze', $5, $6, 'queued')
+		`, jobID, r.OrganizationID, r.ProjectID, r.ID, fmt.Sprintf("AI 需求分析与优化 · #%d %s", r.SeqNumber, r.Title), payloadBytes); err != nil {
 			return domain.Requirement{}, "", err
 		}
 	}
@@ -433,12 +451,14 @@ func (p *PGStore) GetRequirementDetail(ctx context.Context, orgID, reqID string)
 		SELECT id::text, organization_id::text, project_id::text, seq_number, title, description, priority, status,
 		       branch_name, base_commit_sha, COALESCE(pr_number, 0), pr_url, plan_markdown, current_round,
 		       COALESCE(agent_mode_override, ''), COALESCE(active_sandbox_id::text, ''), latest_commit_sha,
+		       COALESCE(release_tag, ''), COALESCE(merged_commit_sha, ''),
 		       accepted_at, deployed_at, created_at, updated_at
 		FROM requirements WHERE id = $1::uuid AND organization_id = $2::uuid AND deleted_at IS NULL
 	`, reqID, orgID).Scan(
 		&r.ID, &r.OrganizationID, &r.ProjectID, &r.SeqNumber, &r.Title, &r.Description, &r.Priority, &r.Status,
 		&r.BranchName, &r.BaseCommitSHA, &r.PRNumber, &r.PRURL, &r.PlanMarkdown, &r.CurrentRound,
-		&r.AgentModeOverride, &r.ActiveSandboxID, &r.LatestCommitSHA, &r.AcceptedAt, &r.DeployedAt, &r.CreatedAt, &r.UpdatedAt,
+		&r.AgentModeOverride, &r.ActiveSandboxID, &r.LatestCommitSHA, &r.ReleaseTag, &r.MergedCommitSHA,
+		&r.AcceptedAt, &r.DeployedAt, &r.CreatedAt, &r.UpdatedAt,
 	)
 	if err != nil {
 		if err == pgx.ErrNoRows {
@@ -522,6 +542,25 @@ func (p *PGStore) GetRequirementDetail(ctx context.Context, orgID, reqID string)
 			var ci domain.AcceptanceCheckItem
 			if chkRows.Scan(&ci.ID, &ci.RequirementID, &ci.ReportID, &ci.SortOrder, &ci.Title, &ci.AIStatus, &ci.Confirmed, &ci.FixedInRound, &ci.CheckedAt) == nil {
 				det.CheckItems = append(det.CheckItems, ci)
+			}
+		}
+	}
+
+	det.Attachments, _ = p.ListRequirementAttachments(ctx, orgID, reqID)
+	det.Annotations, _ = p.ListPreviewAnnotations(ctx, orgID, reqID)
+	artRows, err := p.pool.Query(ctx, `
+		SELECT aa.id::text, aa.report_id::text, aa.kind, aa.name, aa.route_or_label, aa.mime_type, aa.size_bytes, aa.storage_path, aa.created_at
+		FROM acceptance_artifacts aa
+		JOIN acceptance_reports ar ON ar.id = aa.report_id
+		WHERE ar.requirement_id = $1::uuid AND aa.organization_id = $2::uuid
+		ORDER BY aa.created_at ASC
+	`, reqID, orgID)
+	if err == nil {
+		defer artRows.Close()
+		for artRows.Next() {
+			var art domain.AcceptanceArtifact
+			if artRows.Scan(&art.ID, &art.ReportID, &art.Kind, &art.Name, &art.RouteOrLabel, &art.MimeType, &art.SizeBytes, &art.StoragePath, &art.CreatedAt) == nil {
+				det.Artifacts = append(det.Artifacts, art)
 			}
 		}
 	}
@@ -853,5 +892,3 @@ func (p *PGStore) UpdateDeploymentStatus(ctx context.Context, depID, status, slo
 func (p *PGStore) AdvanceMockJobs(context.Context, time.Time) error {
 	return nil
 }
-
-var _ = maps.Copy[map[string]any, map[string]any]

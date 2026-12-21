@@ -3,7 +3,6 @@
 build:
 	npm --prefix web run build
 	go build -o bin/matrix ./cmd/matrix
-	go build -o bin/deployer ./cmd/deployer
 
 test:
 	go test -v -race ./...

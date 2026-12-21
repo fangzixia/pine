@@ -1,0 +1,236 @@
+package server
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+
+	sdkmcp "github.com/modelcontextprotocol/go-sdk/mcp"
+	"matrix/internal/auth"
+	"matrix/internal/billing"
+	"matrix/internal/config"
+	"matrix/internal/crypto"
+	"matrix/internal/preview"
+	"matrix/internal/store"
+)
+
+func newCollabGovernanceTestServer(t *testing.T) (*Server, string) {
+	t.Helper()
+	mem := store.NewMemStore(nil)
+	cipher, err := crypto.NewCipher("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+	if err != nil {
+		t.Fatalf("NewCipher: %v", err)
+	}
+	authSvc := auth.NewService(mem, cipher)
+	billSvc := billing.NewService(mem)
+	px := preview.NewProxy(cipher, "preview.local")
+	srv := New(config.Config{Mode: "dev"}, slog.New(slog.NewTextHandler(io.Discard, nil)), mem, authSvc, billSvc, px, nil)
+	srv.AttachRuntime(nil, nil, cipher)
+
+	// 注册一个 owner 账号并拿到 session cookie。
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/auth/register", strings.NewReader(`{"email":"owner@roadmap.test","password":"password123","display_name":"Owner"}`))
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("register failed: %d %s", rec.Code, rec.Body.String())
+	}
+	cookies := rec.Result().Cookies()
+	if len(cookies) == 0 {
+		t.Fatalf("expected session cookie")
+	}
+	return srv, cookies[0].String()
+}
+
+func doJSONReq(t *testing.T, srv *Server, method, path, cookie, body string) *httptest.ResponseRecorder {
+	t.Helper()
+	var r io.Reader
+	if body != "" {
+		r = strings.NewReader(body)
+	}
+	req := httptest.NewRequest(method, path, r)
+	req.Header.Set("Content-Type", "application/json")
+	if cookie != "" {
+		req.Header.Set("Cookie", cookie)
+	}
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	return rec
+}
+
+func TestCollabGovernanceAndPREndToEnd(t *testing.T) {
+	srv, cookie := newCollabGovernanceTestServer(t)
+
+	// 1. P0.1 获取内置模板 & 零配置全托管创建项目
+	rec := doJSONReq(t, srv, http.MethodGet, "/api/v1/project-templates", cookie, "")
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "crm") {
+		t.Fatalf("list templates failed: %d %s", rec.Code, rec.Body.String())
+	}
+
+	rec = doJSONReq(t, srv, http.MethodPost, "/api/v1/projects", cookie, `{"name":"托管CRM","description":"客户跟进看板","managed_mode":true,"template_id":"crm"}`)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create managed project failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var projEnv struct {
+		Data struct {
+			ID string `json:"id"`
+		} `json:"data"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &projEnv)
+	projID := projEnv.Data.ID
+	if projID == "" {
+		t.Fatalf("expected project id")
+	}
+
+	// 2. P0.2 创建需求 -> 上传附件 -> AI 需求澄清 -> 确认 PRD
+	rec = doJSONReq(t, srv, http.MethodPost, "/api/v1/projects/"+projID+"/requirements", cookie, `{"title":"客户线索列表","description":"支持按阶段筛选客户"}`)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create requirement failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var reqEnv struct {
+		Data struct {
+			Requirement struct {
+				ID string `json:"id"`
+			} `json:"requirement"`
+		} `json:"data"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &reqEnv)
+	reqID := reqEnv.Data.Requirement.ID
+
+	rec = doJSONReq(t, srv, http.MethodPost, "/api/v1/requirements/"+reqID+"/attachments", cookie, `{"name":"mockup.png","mime_type":"image/png","kind":"image","size_bytes":128,"extracted_text":"首页布局"}`)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("upload attachment failed: %d %s", rec.Code, rec.Body.String())
+	}
+
+	rec = doJSONReq(t, srv, http.MethodPost, "/api/v1/requirements/"+reqID+"/clarify", cookie, `{"answers":"面向内部销售团队"}`)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "clarified_prd") {
+		t.Fatalf("clarify requirement failed: %d %s", rec.Code, rec.Body.String())
+	}
+
+	rec = doJSONReq(t, srv, http.MethodPost, "/api/v1/requirements/"+reqID+"/confirm-prd", cookie, `{"clarified_prd":"## 目标\nCRM线索管理","criteria":["支持筛选"],"start_develop":false}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("confirm prd failed: %d %s", rec.Code, rec.Body.String())
+	}
+
+	// 3. P0.3 可视化预览标注 & 免登录外部预览分享链接
+	rec = doJSONReq(t, srv, http.MethodPost, "/api/v1/requirements/"+reqID+"/annotations", cookie, `{"selector":"#submit-btn","element_label":"提交按钮","pos_x":42,"pos_y":68,"comment":"把按钮颜色改为靛蓝"}`)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create annotation failed: %d %s", rec.Code, rec.Body.String())
+	}
+
+	rec = doJSONReq(t, srv, http.MethodPost, "/api/v1/projects/"+projID+"/share-links", cookie, `{"requirement_id":"`+reqID+`","label":"客户体验版","expires_hours":24}`)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create share link failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var shareEnv struct {
+		Data struct {
+			ShareURL string `json:"share_url"`
+		} `json:"data"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &shareEnv)
+	// 免登录直接访问 /share/{token}
+	pubRec := doJSONReq(t, srv, http.MethodGet, shareEnv.Data.ShareURL, "", "")
+	if pubRec.Code != http.StatusOK {
+		t.Fatalf("public share preview failed: %d %s", pubRec.Code, pubRec.Body.String())
+	}
+
+	// 4. P0.4 异步通知与外部渠道配置
+	rec = doJSONReq(t, srv, http.MethodPost, "/api/v1/org/notification-channels", cookie, `{"channel_type":"feishu","name":"产研群","webhook_url":"https://open.feishu.cn/open-apis/bot/v2/hook/demo"}`)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create notification channel failed: %d %s", rec.Code, rec.Body.String())
+	}
+	rec = doJSONReq(t, srv, http.MethodGet, "/api/v1/notifications", cookie, "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("list notifications failed: %d", rec.Code)
+	}
+
+	// 5. P1.5 项目长期记忆与设计规范
+	rec = doJSONReq(t, srv, http.MethodPost, "/api/v1/projects/"+projID+"/memories", cookie, `{"category":"design_system","title":"品牌主色","content":"统一使用靛蓝 #4F46E5"}`)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create project memory failed: %d %s", rec.Code, rec.Body.String())
+	}
+
+	// 6. P1.6 自定义域名、运行日志、AI 诊断与源码 ZIP 导出
+	rec = doJSONReq(t, srv, http.MethodPost, "/api/v1/projects/"+projID+"/domains", cookie, `{"hostname":"crm.demo.local","tls_mode":"auto_https"}`)
+	if rec.Code != http.StatusCreated || !strings.Contains(rec.Body.String(), "caddy_snippet") {
+		t.Fatalf("create domain failed: %d %s", rec.Code, rec.Body.String())
+	}
+	rec = doJSONReq(t, srv, http.MethodPost, "/api/v1/projects/"+projID+"/diagnose", cookie, `{"error_log":"panic: nil pointer dereference","create_requirement":true}`)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "diagnosis") {
+		t.Fatalf("diagnose failed: %d %s", rec.Code, rec.Body.String())
+	}
+	zipRec := doJSONReq(t, srv, http.MethodGet, "/api/v1/projects/"+projID+"/export.zip", cookie, "")
+	if zipRec.Code != http.StatusOK || !bytes.HasPrefix(zipRec.Body.Bytes(), []byte("PK")) {
+		t.Fatalf("export zip failed: %d len=%d", zipRec.Code, zipRec.Body.Len())
+	}
+
+	// 7. P1.7 团队邀请、审计日志与 RBAC
+	rec = doJSONReq(t, srv, http.MethodPost, "/api/v1/org/invitations", cookie, `{"email":"pm@roadmap.test","role":"member"}`)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create invitation failed: %d %s", rec.Code, rec.Body.String())
+	}
+	rec = doJSONReq(t, srv, http.MethodGet, "/api/v1/org/audit-logs", cookie, "")
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "member.invite") {
+		t.Fatalf("audit logs missing expected action: %d %s", rec.Code, rec.Body.String())
+	}
+
+	// 8. P2.9 基于官方 go-sdk 的真实 Streamable HTTP MCP Server 握手、Tools & Resources 发现及凭证加密验证
+	sdkSrv := sdkmcp.NewServer(&sdkmcp.Implementation{Name: "figma-test-mcp", Version: "1.0.0"}, nil)
+	sdkSrv.AddTool(&sdkmcp.Tool{
+		Name:        "get_figma_frame",
+		Description: "读取 Figma 设计稿节点",
+		InputSchema: map[string]any{"type": "object", "properties": map[string]any{"file_key": map[string]any{"type": "string"}}},
+	}, func(_ context.Context, _ *sdkmcp.CallToolRequest) (*sdkmcp.CallToolResult, error) {
+		return &sdkmcp.CallToolResult{
+			Content: []sdkmcp.Content{&sdkmcp.TextContent{Text: "frame: HeroSection"}},
+		}, nil
+	})
+	sdkSrv.AddResource(&sdkmcp.Resource{
+		URI:         "figma://design/tokens",
+		Name:        "Design Tokens",
+		Description: "品牌色板与字体规范",
+		MIMEType:    "application/json",
+	}, func(_ context.Context, _ *sdkmcp.ReadResourceRequest) (*sdkmcp.ReadResourceResult, error) {
+		return &sdkmcp.ReadResourceResult{
+			Contents: []*sdkmcp.ResourceContents{{URI: "figma://design/tokens", MIMEType: "application/json", Text: `{"primary":"#4F46E5"}`}},
+		}, nil
+	})
+
+	var gotAuth string
+	streamHandler := sdkmcp.NewStreamableHTTPHandler(func(_ *http.Request) *sdkmcp.Server { return sdkSrv }, nil)
+	mockMCP := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAuth = r.Header.Get("Authorization")
+		streamHandler.ServeHTTP(w, r)
+	}))
+	defer mockMCP.Close()
+
+	rec = doJSONReq(t, srv, http.MethodPost, "/api/v1/mcp-servers", cookie, `{"name":"Figma","transport":"streamable_http","endpoint_url":"`+mockMCP.URL+`","auth_header":"Bearer super-secret-token"}`)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create mcp server failed: %d %s", rec.Code, rec.Body.String())
+	}
+	if strings.Contains(rec.Body.String(), "super-secret-token") {
+		t.Fatalf("MCP auth_header must not leak in plaintext response")
+	}
+	var mcpEnv struct {
+		Data struct {
+			ID        string `json:"id"`
+			HasSecret bool   `json:"has_secret"`
+		} `json:"data"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &mcpEnv)
+	if !mcpEnv.Data.HasSecret {
+		t.Fatalf("expected has_secret=true")
+	}
+	rec = doJSONReq(t, srv, http.MethodPost, "/api/v1/mcp-servers/"+mcpEnv.Data.ID+"/discover", cookie, `{}`)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "get_figma_frame") || !strings.Contains(rec.Body.String(), "figma://design/tokens") {
+		t.Fatalf("discover official go-sdk mcp capabilities failed: %d %s", rec.Code, rec.Body.String())
+	}
+	if gotAuth != "Bearer super-secret-token" {
+		t.Fatalf("expected decrypted Authorization header to be sent, got %q", gotAuth)
+	}
+}

@@ -11,8 +11,4 @@ Write-Host "==> 编译主控制面 (bin/matrix.exe)..." -ForegroundColor Cyan
 go build -o bin/matrix.exe ./cmd/matrix
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-Write-Host "==> 编译蓝绿发布守卫 (bin/deployer.exe)..." -ForegroundColor Cyan
-go build -o bin/deployer.exe ./cmd/deployer
-if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
 Write-Host "==> 构建完成！" -ForegroundColor Green

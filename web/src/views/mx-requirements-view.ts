@@ -1,6 +1,12 @@
 import { LitElement, css, html } from 'lit';
 import { customElement, property, state } from 'lit/decorators.js';
-import { api, ApiClientError, type Requirement } from '../api/client';
+import {
+  api,
+  ApiClientError,
+  formatTokens,
+  type Requirement,
+  type RequirementDraftClarifyResult,
+} from '../api/client';
 import { appState, formatRelativeTime, requirementStatusMeta } from '../state/app-state';
 import {
   mxBadgeStyles,
@@ -10,6 +16,7 @@ import {
   mxFormStyles,
 } from '../styles/primitives';
 import { mxIcon } from '../components/mx-icons';
+import '../components/mx-ai-process-bar';
 
 interface KanbanColumn {
   key: string;
@@ -76,6 +83,19 @@ export class MxRequirementsView extends LitElement {
   @state() private startNow = true;
   @state() private creating = false;
   @state() private aiDrafting = false;
+  @state() private modalStep: 'input' | 'confirm' = 'input';
+  @state() private clarifyingDraft = false;
+  @state() private draftClarify: RequirementDraftClarifyResult | null = null;
+  @state() private draftAnswers: Record<string, string> = {};
+  @state() private draftAttachments: Array<{
+    name: string;
+    mime_type: string;
+    kind: string;
+    size_bytes: number;
+    content_base64: string;
+    extracted_text: string;
+    preview_url?: string;
+  }> = [];
 
   static override styles = [
     mxBaseStyles,
@@ -232,13 +252,40 @@ export class MxRequirementsView extends LitElement {
         padding: 16px;
       }
       .modal {
-        width: 580px;
+        width: 620px;
         max-width: 100%;
+        max-height: 88vh;
+        overflow: auto;
         background: var(--mx-surface);
         border: 1px solid var(--mx-line);
         border-radius: var(--mx-radius-xl);
         box-shadow: var(--mx-shadow-lg);
         padding: 24px;
+      }
+      .q-card {
+        padding: 12px 14px;
+        border-radius: 10px;
+        border: 1px solid var(--mx-border);
+        background: var(--mx-surface-subtle);
+      }
+      .q-opt {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        padding: 6px 10px;
+        border-radius: 8px;
+        border: 1px solid var(--mx-border);
+        background: var(--mx-surface);
+        color: var(--mx-text-secondary);
+        font-size: 12.5px;
+        cursor: pointer;
+        font-family: var(--mx-font-sans);
+      }
+      .q-opt.selected {
+        border-color: var(--mx-primary);
+        background: var(--mx-primary-soft);
+        color: var(--mx-primary);
+        font-weight: 600;
       }
     `,
   ];
@@ -280,7 +327,7 @@ export class MxRequirementsView extends LitElement {
   private async quickDeploy(e: Event, req: Requirement): Promise<void> {
     e.stopPropagation();
     try {
-      await api.transitionRequirement(req.id, 'deployed', '看板一键部署到生产');
+      await api.transitionRequirement(req.id, 'deploying', '看板一键部署到生产');
       appState.showToast(`需求 #${req.seq_number} 已进入生产部署`, 'success');
       await this.load();
     } catch (err) {
@@ -288,8 +335,65 @@ export class MxRequirementsView extends LitElement {
     }
   }
 
+  private resetModal(): void {
+    this.showModal = false;
+    this.modalStep = 'input';
+    this.draftClarify = null;
+    this.draftAnswers = {};
+    this.draftAttachments = [];
+  }
+
+  private async handleAttachDraftFiles(e: Event): Promise<void> {
+    const input = e.target as HTMLInputElement;
+    const files = input.files;
+    if (!files || files.length === 0) return;
+    const remaining = Math.max(0, 5 - this.draftAttachments.length);
+    if (remaining === 0) {
+      appState.showToast('单条需求最多附带 5 个参考附件', 'warning');
+      input.value = '';
+      return;
+    }
+    const next = [...this.draftAttachments];
+    for (let i = 0; i < Math.min(files.length, remaining); i++) {
+      const file = files[i];
+      if (!file) continue;
+      if (file.size > 4 * 1024 * 1024) {
+        appState.showToast(`「${file.name}」超过 4MB，请压缩后上传`, 'warning');
+        continue;
+      }
+      const dataUrl = await new Promise<string>((resolve) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(typeof reader.result === 'string' ? reader.result : '');
+        reader.onerror = () => resolve('');
+        reader.readAsDataURL(file);
+      });
+      const base64 = dataUrl.includes(',') ? (dataUrl.split(',')[1] ?? '') : '';
+      const isImg = file.type.startsWith('image/');
+      let extracted = '';
+      if (!isImg && file.size < 200 * 1024) {
+        extracted = await file.text().catch(() => '');
+      }
+      next.push({
+        name: file.name,
+        mime_type: file.type || 'application/octet-stream',
+        kind: isImg ? 'image' : 'doc',
+        size_bytes: file.size,
+        content_base64: base64,
+        extracted_text: extracted.slice(0, 3000),
+        preview_url: isImg ? dataUrl : undefined,
+      });
+    }
+    this.draftAttachments = next;
+    input.value = '';
+  }
+
   private async createReq(e: Event): Promise<void> {
     e.preventDefault();
+    if (!this.reqTitle.trim()) return;
+    await this.submitCreateReq();
+  }
+
+  private async submitCreateReq(): Promise<void> {
     if (!this.reqTitle.trim()) return;
     this.creating = true;
     try {
@@ -297,17 +401,41 @@ export class MxRequirementsView extends LitElement {
         .split('\n')
         .map((s) => s.trim())
         .filter(Boolean);
+      let finalDesc = this.description.trim();
+      const qs = this.draftClarify?.questions ?? [];
+      if (qs.length > 0) {
+        const lines = qs
+          .map((q) => {
+            const ans = (this.draftAnswers[q.id] ?? '').trim();
+            return ans ? `- ${q.question}：${ans}` : '';
+          })
+          .filter(Boolean);
+        if (lines.length > 0) {
+          finalDesc = `${finalDesc}\n\n【立项前已确认细节】\n${lines.join('\n')}`.trim();
+        }
+      }
       const res = await api.createRequirement(this.projectId, {
         title: this.reqTitle.trim(),
-        description: this.description.trim(),
+        description: finalDesc,
         priority: this.priority,
         criteria,
         start_now: this.startNow,
+        attachments: this.draftAttachments.map((a) => ({
+          name: a.name,
+          mime_type: a.mime_type,
+          kind: a.kind,
+          size_bytes: a.size_bytes,
+          content_base64: a.content_base64,
+          extracted_text: a.extracted_text,
+        })),
       });
-      this.showModal = false;
+      this.resetModal();
       this.reqTitle = '';
       this.description = '';
-      appState.showToast(this.startNow ? '需求已创建并启动 AI 研发流水线' : '需求草稿已保存', 'success');
+      appState.showToast(
+        this.startNow ? '需求已创建，AI 正在异步分析需求并准备开发' : '需求草稿已保存',
+        'success'
+      );
       appState.navigate(`/projects/${this.projectId}/requirements/${res.requirement.id}`);
     } catch (err) {
       appState.showToast(err instanceof ApiClientError ? err.message : '创建需求失败', 'danger');
@@ -350,7 +478,7 @@ export class MxRequirementsView extends LitElement {
           <p class="page-subtitle">通过 6 阶段全生命周期看板追踪需求从 AI 编码、自动化测试到验收部署</p>
         </div>
         <div style="display:flex;gap:10px;flex-wrap:wrap;">
-          <button class="btn btn-secondary" @click=${this.aiDecompose}>
+          <button class="btn btn-outline" @click=${this.aiDecompose}>
             ${mxIcon('sparkles', 15)} AI 拆解需求
           </button>
           <button
@@ -488,7 +616,12 @@ export class MxRequirementsView extends LitElement {
                                 : null}
 
                               <div class="k-foot">
-                                <span class="mono truncate" style="max-width:130px;">${r.branch_name}</span>
+                                <span
+                                  class="mono tnum"
+                                  title=${`输入 ${formatTokens(r.token_input)} / 输出 ${formatTokens(r.token_output)}`}
+                                >
+                                  Token ${formatTokens(r.token_total)}
+                                </span>
                                 <span>${formatRelativeTime(r.updated_at)}</span>
                               </div>
                             </div>
@@ -509,13 +642,14 @@ export class MxRequirementsView extends LitElement {
                       <th>需求标题</th>
                       <th>优先级</th>
                       <th>状态</th>
+                      <th>Token 用量</th>
                       <th>研发分支</th>
                       <th style="text-align:right;">更新时间</th>
                     </tr>
                   </thead>
                   <tbody>
                     ${filtered.length === 0
-                      ? html`<tr><td colspan="6" class="muted" style="text-align:center;padding:36px;">暂无需求记录</td></tr>`
+                      ? html`<tr><td colspan="7" class="muted" style="text-align:center;padding:36px;">暂无需求记录</td></tr>`
                       : filtered.map((r) => {
                           const meta = requirementStatusMeta(r.status);
                           return html`
@@ -546,6 +680,13 @@ export class MxRequirementsView extends LitElement {
                                   <span class="dot ${meta.tone === 'ai' ? 'pulse' : ''}"></span>${meta.label}
                                 </span>
                               </td>
+                              <td
+                                class="mono tnum muted"
+                                style="font-size:12px;"
+                                title=${`输入 ${formatTokens(r.token_input)} / 输出 ${formatTokens(r.token_output)}`}
+                              >
+                                ${formatTokens(r.token_total)}
+                              </td>
                               <td class="mono muted" style="font-size:12px;">${r.branch_name}</td>
                               <td class="muted" style="text-align:right;">${formatRelativeTime(r.updated_at)}</td>
                             </tr>
@@ -562,99 +703,244 @@ export class MxRequirementsView extends LitElement {
             <div
               class="modal-backdrop"
               @click=${(e: Event) => {
-                if (e.target === e.currentTarget) this.showModal = false;
+                if (e.target === e.currentTarget) this.resetModal();
               }}
             >
               <form class="modal" @submit=${this.createReq}>
-                <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:16px;">
-                  <h2 style="margin:0;font-size:16px;font-weight:600;display:flex;align-items:center;gap:8px;">
-                    ${mxIcon('sparkles', 16)} 创建新研发需求
-                  </h2>
-                  <button
-                    type="button"
-                    class="btn btn-ghost btn-sm"
-                    ?disabled=${this.aiDrafting}
-                    @click=${this.aiDecompose}
-                  >
-                    ${this.aiDrafting ? 'AI 生成中...' : '✨ AI 帮我补充'}
-                  </button>
-                </div>
-                <div class="field">
-                  <label class="field-label">需求标题 *</label>
-                  <input
-                    class="input"
-                    required
-                    placeholder="例如：新增用户操作审计日志导出功能"
-                    .value=${this.reqTitle}
-                    @input=${(e: Event) => {
-                      this.reqTitle = (e.target as HTMLInputElement).value;
-                    }}
-                  />
-                </div>
-                <div class="field">
-                  <label class="field-label">需求详细说明</label>
-                  <textarea
-                    class="textarea"
-                    placeholder="描述功能范围、接口约定与交互预期..."
-                    .value=${this.description}
-                    @input=${(e: Event) => {
-                      this.description = (e.target as HTMLTextAreaElement).value;
-                    }}
-                  ></textarea>
-                </div>
-                <div class="grid-2">
-                  <div class="field">
-                    <label class="field-label">优先级</label>
-                    <select
-                      class="select"
-                      .value=${this.priority}
-                      @change=${(e: Event) => {
-                        this.priority = (e.target as HTMLSelectElement).value as 'P0' | 'P1' | 'P2';
-                      }}
-                    >
-                      <option value="P0">P0 紧急</option>
-                      <option value="P1">P1 高优先级</option>
-                      <option value="P2">P2 普通</option>
-                    </select>
+                <div class="row-between" style="margin-bottom:16px;">
+                  <div>
+                    <h2 style="margin:0;font-size:16px;font-weight:600;display:flex;align-items:center;gap:8px;">
+                      ${mxIcon('sparkles', 16)} ${this.modalStep === 'input' ? '创建新研发需求' : '需求分析 · 请确认以下细节'}
+                    </h2>
+                    <div class="muted" style="font-size:12px;margin-top:3px;">
+                      ${this.modalStep === 'input'
+                        ? '提交后 AI 将先自动分析并优化需求；若无歧义直接开始编码，运行期间尽量不打扰。'
+                        : '确认以下关键点后即正式创建并启动 AI 自治开发，运行期间非必要不再打扰。'}
+                    </div>
                   </div>
-                  <div class="field">
-                    <label class="field-label">执行方式</label>
-                    <label style="display:flex;align-items:center;gap:8px;height:36px;cursor:pointer;font-size:13px;">
-                      <input
-                        type="checkbox"
-                        .checked=${this.startNow}
-                        @change=${(e: Event) => {
-                          this.startNow = (e.target as HTMLInputElement).checked;
-                        }}
-                      />
-                      <span>创建后立即启动 AI 研发流水线</span>
-                    </label>
-                  </div>
+                  ${this.modalStep === 'input'
+                    ? html`
+                        <button
+                          type="button"
+                          class="btn btn-ghost btn-sm"
+                          ?disabled=${this.aiDrafting || this.clarifyingDraft}
+                          @click=${this.aiDecompose}
+                        >
+                          ${this.aiDrafting ? 'AI 生成中...' : '✨ AI 帮我补充'}
+                        </button>
+                      `
+                    : null}
                 </div>
-                <div class="field">
-                  <label class="field-label">验收标准（每行一条）</label>
-                  <textarea
-                    class="textarea"
-                    .value=${this.criteriaText}
-                    @input=${(e: Event) => {
-                      this.criteriaText = (e.target as HTMLTextAreaElement).value;
-                    }}
-                  ></textarea>
-                </div>
-                <div style="display:flex;justify-content:flex-end;gap:10px;margin-top:12px;">
-                  <button
-                    type="button"
-                    class="btn btn-secondary"
-                    @click=${() => {
-                      this.showModal = false;
-                    }}
-                  >
-                    取消
-                  </button>
-                  <button class="btn btn-primary" ?disabled=${this.creating}>
-                    ${this.creating ? '提交中...' : '创建并交付 AI'}
-                  </button>
-                </div>
+
+                ${this.aiDrafting
+                  ? html`
+                      <div style="margin-bottom:14px;">
+                        <mx-ai-process-bar
+                          active
+                          compact
+                          title="AI 正在补充需求说明与验收标准"
+                          .steps=${[
+                            { label: '读取项目上下文', status: 'done' },
+                            { label: '梳理业务范围与验收项', status: 'active' },
+                            { label: '填充到需求表单', status: 'pending' },
+                          ]}
+                          detail="请稍候，马上为你补全结构化说明..."
+                        ></mx-ai-process-bar>
+                      </div>
+                    `
+                  : null}
+
+                ${this.modalStep === 'input'
+                  ? html`
+                      <div class="field">
+                        <label class="field-label">需求标题 *</label>
+                        <input
+                          class="input"
+                          required
+                          placeholder="例如：把天气换成雨天，或新增客户跟进记录导出"
+                          .value=${this.reqTitle}
+                          @input=${(e: Event) => {
+                            this.reqTitle = (e.target as HTMLInputElement).value;
+                          }}
+                        />
+                      </div>
+                      <div class="field">
+                        <label class="field-label">需求详细说明</label>
+                        <textarea
+                          class="textarea"
+                          placeholder="用业务语言描述期望效果、范围与交互..."
+                          .value=${this.description}
+                          @input=${(e: Event) => {
+                            this.description = (e.target as HTMLTextAreaElement).value;
+                          }}
+                        ></textarea>
+                      </div>
+                      <div class="field">
+                        <div class="row-between" style="margin-bottom:6px;">
+                          <label class="field-label" style="margin:0;">参考附件（原型截图 / PRD / 报错日志，可选）</label>
+                          <label class="btn btn-outline btn-sm" style="cursor:pointer;">
+                            📎 添加附件（${this.draftAttachments.length}/5）
+                            <input
+                              type="file"
+                              multiple
+                              style="display:none;"
+                              @change=${this.handleAttachDraftFiles}
+                            />
+                          </label>
+                        </div>
+                        ${this.draftAttachments.length > 0
+                          ? html`
+                              <div class="row-gap" style="margin-top:6px;">
+                                ${this.draftAttachments.map(
+                                  (att, idx) => html`
+                                    <div
+                                      style="display:inline-flex;align-items:center;gap:6px;padding:4px 8px;border-radius:8px;border:1px solid var(--mx-border);background:var(--mx-surface-subtle);font-size:12px;"
+                                    >
+                                      ${att.preview_url
+                                        ? html`<img src=${att.preview_url} alt=${att.name} style="width:20px;height:20px;object-fit:cover;border-radius:4px;" />`
+                                        : html`<span>📄</span>`}
+                                      <span class="truncate" style="max-width:140px;">${att.name}</span>
+                                      <button
+                                        type="button"
+                                        class="btn btn-ghost btn-sm"
+                                        style="height:20px;padding:0 4px;"
+                                        @click=${() => {
+                                          this.draftAttachments = this.draftAttachments.filter((_, i) => i !== idx);
+                                        }}
+                                      >
+                                        ×
+                                      </button>
+                                    </div>
+                                  `
+                                )}
+                              </div>
+                            `
+                          : null}
+                      </div>
+                      <div class="grid-2">
+                        <div class="field">
+                          <label class="field-label">优先级</label>
+                          <select
+                            class="select"
+                            .value=${this.priority}
+                            @change=${(e: Event) => {
+                              this.priority = (e.target as HTMLSelectElement).value as 'P0' | 'P1' | 'P2';
+                            }}
+                          >
+                            <option value="P0">P0 紧急</option>
+                            <option value="P1">P1 高优先级</option>
+                            <option value="P2">P2 普通</option>
+                          </select>
+                        </div>
+                        <div class="field">
+                          <label class="field-label">执行方式</label>
+                          <label style="display:flex;align-items:center;gap:8px;height:36px;cursor:pointer;font-size:13px;">
+                            <input
+                              type="checkbox"
+                              .checked=${this.startNow}
+                              @change=${(e: Event) => {
+                                this.startNow = (e.target as HTMLInputElement).checked;
+                              }}
+                            />
+                            <span>确认创建后立即启动 AI 自治开发</span>
+                          </label>
+                        </div>
+                      </div>
+                      <div class="form-actions">
+                        <button
+                          type="button"
+                          class="btn btn-outline"
+                          ?disabled=${this.clarifyingDraft || this.creating}
+                          @click=${this.resetModal}
+                        >
+                          取消
+                        </button>
+                        <button class="btn btn-primary" ?disabled=${this.clarifyingDraft || this.creating}>
+                          ${this.clarifyingDraft
+                            ? 'AI 正在分析需求...'
+                            : this.creating
+                              ? '提交中...'
+                              : '创建并交付 AI'}
+                        </button>
+                      </div>
+                    `
+                  : html`
+                      ${this.draftClarify?.summary
+                        ? html`
+                            <div
+                              style="padding:10px 12px;border-radius:10px;background:var(--mx-primary-soft);border:1px solid var(--mx-primary-border);font-size:12.5px;color:var(--mx-text);margin-bottom:14px;line-height:1.55;"
+                            >
+                              ${this.draftClarify.summary}
+                            </div>
+                          `
+                        : null}
+
+                      ${(this.draftClarify?.questions ?? []).length > 0
+                        ? html`
+                            <div class="stack-sm" style="margin-bottom:14px;">
+                              ${(this.draftClarify?.questions ?? []).map(
+                                (q, idx) => html`
+                                  <div class="q-card">
+                                    <div style="font-size:13px;font-weight:600;margin-bottom:8px;">
+                                      ${idx + 1}. ${q.question}
+                                    </div>
+                                    <div class="row-gap">
+                                      ${q.options.map(
+                                        (opt) => html`
+                                          <button
+                                            type="button"
+                                            class="q-opt ${this.draftAnswers[q.id] === opt ? 'selected' : ''}"
+                                            @click=${() => {
+                                              this.draftAnswers = { ...this.draftAnswers, [q.id]: opt };
+                                            }}
+                                          >
+                                            ${opt}${q.recommended === opt ? '（推荐）' : ''}
+                                          </button>
+                                        `
+                                      )}
+                                    </div>
+                                  </div>
+                                `
+                              )}
+                            </div>
+                          `
+                        : null}
+
+                      <div class="field">
+                        <label class="field-label">确认后的需求说明（可微调）</label>
+                        <textarea
+                          class="textarea"
+                          .value=${this.description}
+                          @input=${(e: Event) => {
+                            this.description = (e.target as HTMLTextAreaElement).value;
+                          }}
+                        ></textarea>
+                      </div>
+                      <div class="field">
+                        <label class="field-label">验收标准（每行一条）</label>
+                        <textarea
+                          class="textarea"
+                          .value=${this.criteriaText}
+                          @input=${(e: Event) => {
+                            this.criteriaText = (e.target as HTMLTextAreaElement).value;
+                          }}
+                        ></textarea>
+                      </div>
+                      <div class="form-actions">
+                        <button
+                          type="button"
+                          class="btn btn-outline"
+                          @click=${() => {
+                            this.modalStep = 'input';
+                          }}
+                        >
+                          返回上一步
+                        </button>
+                        <button class="btn btn-primary" ?disabled=${this.creating}>
+                          ${this.creating ? '创建中...' : '确认无误并交付 AI'}
+                        </button>
+                      </div>
+                    `}
               </form>
             </div>
           `

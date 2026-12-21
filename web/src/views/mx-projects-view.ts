@@ -1,6 +1,6 @@
 import { LitElement, css, html } from 'lit';
 import { customElement, state } from 'lit/decorators.js';
-import { api, type Project } from '../api/client';
+import { api, formatTokens, primaryRepoDisplay, type Project } from '../api/client';
 import { appState, formatRelativeTime } from '../state/app-state';
 import { mxBadgeStyles, mxBaseStyles, mxButtonStyles, mxCardStyles, mxFormStyles } from '../styles/primitives';
 import { mxIcon } from '../components/mx-icons';
@@ -71,8 +71,8 @@ export class MxProjectsView extends LitElement {
         align-items: center;
         justify-content: center;
         border-radius: 12px;
-        border: 2px dashed #e4e4e7;
-        background: rgba(255, 255, 255, 0.65);
+        border: 2px dashed var(--mx-border-strong);
+        background: var(--mx-surface-subtle);
         padding: 24px;
         text-align: center;
         cursor: pointer;
@@ -80,8 +80,8 @@ export class MxProjectsView extends LitElement {
       }
 
       .dashed-new:hover {
-        border-color: #a5b4fc;
-        background: rgba(238, 242, 255, 0.45);
+        border-color: var(--mx-primary-border);
+        background: var(--mx-primary-soft);
       }
     `,
   ];
@@ -94,10 +94,15 @@ export class MxProjectsView extends LitElement {
   private async load(): Promise<void> {
     this.loading = true;
     try {
-      this.projects = await api.listProjects();
+      this.projects = (await api.listProjects()) ?? [];
       appState.projects = this.projects;
-    } catch {
-      appState.showToast('获取项目列表失败', 'danger');
+    } catch (err) {
+      if (err instanceof Error && err.message.includes('401')) {
+        appState.showToast('登录已过期，请重新登录', 'warning');
+        appState.navigate('/auth');
+      } else {
+        appState.showToast('获取项目列表失败，请确认服务已启动', 'danger');
+      }
     } finally {
       this.loading = false;
     }
@@ -110,14 +115,14 @@ export class MxProjectsView extends LitElement {
         !kw ||
         p.name.toLowerCase().includes(kw) ||
         p.slug.toLowerCase().includes(kw) ||
-        p.repo_url.toLowerCase().includes(kw)
+        (p.repositories ?? []).some((r) => r.repo_url.toLowerCase().includes(kw) || r.mount_path.toLowerCase().includes(kw))
     );
 
     return html`
       <div class="page-header">
         <div>
           <h1 class="page-title">项目</h1>
-          <p class="page-subtitle">管理目标 Web 应用的基本信息、仓库与资源配置。</p>
+          <p class="page-subtitle">管理目标 Web 应用的基本信息、仓库与配置。</p>
         </div>
         <button class="btn btn-primary" @click=${() => appState.navigate('/projects/new')}>
           ${mxIcon('plus', 15)} 新建项目
@@ -208,6 +213,7 @@ export class MxProjectsView extends LitElement {
                         <th>项目</th>
                         <th>技术栈</th>
                         <th>仓库地址</th>
+                        <th>Token 用量</th>
                         <th>AI 引擎</th>
                         <th>更新时间</th>
                       </tr>
@@ -235,7 +241,14 @@ export class MxProjectsView extends LitElement {
                                 ${(p.tech_stack ?? []).map((t) => html`<span class="tag">${t}</span>`)}
                               </div>
                             </td>
-                            <td class="mono muted" style="font-size:12px;">${p.repo_url}</td>
+                            <td class="mono muted" style="font-size:12px;">${primaryRepoDisplay(p)}</td>
+                            <td
+                              class="mono tnum muted"
+                              style="font-size:12px;"
+                              title=${`输入 ${formatTokens(p.token_input)} / 输出 ${formatTokens(p.token_output)}`}
+                            >
+                              ${formatTokens(p.token_total)}
+                            </td>
                             <td><span class="badge badge-primary">${p.agent_mode}</span></td>
                             <td class="muted">${formatRelativeTime(p.updated_at)}</td>
                           </tr>
@@ -271,9 +284,11 @@ export class MxProjectsView extends LitElement {
                         </span>
                       </div>
 
-                      <p class="line-clamp-2" style="margin:12px 0 0;font-size:13.5px;color:var(--mx-text-secondary);min-height:40px;">
-                        ${p.description || '面向团队的受管 Web 应用项目'}
-                      </p>
+                      ${p.description
+                        ? html`<p class="line-clamp-2" style="margin:12px 0 0;font-size:13.5px;color:var(--mx-text-secondary);min-height:40px;">
+                            ${p.description}
+                          </p>`
+                        : null}
 
                       <div style="margin-top:12px;display:flex;flex-wrap:wrap;gap:6px;">
                         ${(p.tech_stack ?? []).map((t) => html`<span class="tag">${t}</span>`)}
@@ -282,10 +297,13 @@ export class MxProjectsView extends LitElement {
                       <div class="repo-strip">
                         <div style="min-width:0;flex:1;">
                           <div class="mono truncate" style="font-size:12px;color:var(--mx-text-secondary);display:flex;align-items:center;gap:6px;">
-                            ${mxIcon('git', 13)} ${p.repo_url.replace(/^https?:\/\//, '')}
+                            ${mxIcon('git', 13)} ${primaryRepoDisplay(p).replace(/^https?:\/\//, '')}
                           </div>
-                          <div style="margin-top:4px;font-size:11px;color:var(--mx-text-faint);">
-                            分支 ${p.default_branch} · 端口 :${p.app_port || 8080}
+                          <div
+                            style="margin-top:4px;font-size:11px;color:var(--mx-text-faint);"
+                            title=${`输入 ${formatTokens(p.token_input)} / 输出 ${formatTokens(p.token_output)}`}
+                          >
+                            分支 ${p.default_branch} · Token ${formatTokens(p.token_total)}
                           </div>
                         </div>
                         <div style="width:76px;flex-shrink:0;">

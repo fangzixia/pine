@@ -19,6 +19,7 @@ import (
 	"matrix/internal/crypto"
 	"matrix/internal/db"
 	"matrix/internal/deploy"
+	"matrix/internal/domain"
 	"matrix/internal/gitops"
 	"matrix/internal/llm"
 	"matrix/internal/preview"
@@ -29,7 +30,7 @@ import (
 	"matrix/internal/sandbox/local"
 	"matrix/internal/server"
 	"matrix/internal/store"
-	mgate "matrix/internal/testing"
+	"matrix/internal/testgate"
 	"matrix/internal/worker"
 	"matrix/web"
 )
@@ -51,44 +52,56 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	var (
-		repo    store.Repository
-		pgQueue *queue.PGQueue
-	)
-	if cfg.DatabaseURL != "" {
-		pool, err := db.Connect(ctx, cfg.DatabaseURL)
-		if err != nil {
-			logger.Error("连接 PostgreSQL 失败", "error", err)
-			os.Exit(1)
-		}
-		defer pool.Close()
-		if err := db.Migrate(ctx, pool); err != nil {
-			logger.Error("执行数据库迁移失败", "error", err)
-			os.Exit(1)
-		}
-		repo = store.NewPGStore(pool)
-		pgQueue = queue.NewPGQueue(pool, logger)
-		logger.Info("已连接 PostgreSQL 并完成迁移")
-	} else {
-		mem := store.NewMemStore(nil)
-		mem.EnableRealWorker()
-		repo = mem
-		logger.Warn("未设置 MATRIX_DATABASE_URL，当前以内存真实流水线模式启动")
+	pool, err := db.Connect(ctx, cfg.DatabaseURL)
+	if err != nil {
+		logger.Error("连接 PostgreSQL 失败", "error", err)
+		os.Exit(1)
 	}
+	defer pool.Close()
+	if err := db.Migrate(ctx, pool); err != nil {
+		logger.Error("执行数据库迁移失败", "error", err)
+		os.Exit(1)
+	}
+	repo := store.NewPGStore(pool)
+	pgQueue := queue.NewPGQueue(pool, logger)
+	logger.Info("已连接 PostgreSQL 并完成迁移")
 
 	authSvc := auth.NewService(repo, cipher)
-	if cfg.DatabaseURL != "" {
-		// 首次初始化 PostgreSQL 时自动确保演示账号可用（已存在则静默忽略）。
-		_, _, _ = authSvc.Register(ctx, "yaoji@acme.dev", "matrix2026", "yaoji")
-	}
+	// 首次初始化 PostgreSQL 时自动确保默认管理员账号可用（已存在则静默忽略）。
+	_, _, _ = authSvc.Register(ctx, "yaoji@acme.dev", "matrix2026", "yaoji")
 	billSvc := billing.NewService(repo)
 	px := preview.NewProxy(cipher, cfg.PreviewBaseDomain)
-	deployReg := deploy.NewRegistry(cfg.DeployerURL, cfg.DeployerToken)
-	depProvider := deployReg.Resolve("deployer_bluegreen")
+	deployReg := deploy.NewRegistry()
 
 	sbxDir := filepath.Join(os.TempDir(), "matrix-sandboxes")
-	sbxMgr := sandbox.NewManager("local", local.NewDriver(sbxDir), docker.NewDriver(), cloud.NewDriver())
+	sbxMgr := sandbox.NewManager(cfg.SandboxDriver, local.NewDriver(sbxDir), docker.NewDriver(), cloud.NewDriver())
 	gw := llm.NewGateway()
+	// 注册全局 AI 用量遥测观察者：所有阶段的大模型调用自动按组织/项目/需求/阶段入库，并向关联 Job 实时推送 SSE 用量。
+	gw.SetUsageObserver(func(obsCtx context.Context, ev llm.UsageEvent) {
+		_ = repo.RecordAIUsage(obsCtx, domain.AIUsageEvent{
+			OrganizationID: ev.Scope.OrganizationID,
+			ProjectID:      ev.Scope.ProjectID,
+			RequirementID:  ev.Scope.RequirementID,
+			JobID:          ev.Scope.JobID,
+			Phase:          ev.Scope.Phase,
+			Provider:       ev.Provider,
+			Model:          ev.Model,
+			TokenInput:     ev.TokenInput,
+			TokenOutput:    ev.TokenOutput,
+			DurationMS:     ev.DurationMS,
+		})
+		if ev.Scope.JobID != "" && ev.Scope.RequirementID != "" {
+			if totIn, totOut, err := repo.GetRequirementTokenTotal(obsCtx, ev.Scope.OrganizationID, ev.Scope.RequirementID); err == nil {
+				_, _ = repo.AppendJobLogWithMeta(obsCtx, ev.Scope.JobID, "usage",
+					"Token 实时统计", map[string]any{
+						"token_input":  totIn,
+						"token_output": totOut,
+						"token_total":  totIn + totOut,
+						"phase":        ev.Scope.Phase,
+					})
+			}
+		}
+	})
 
 	wk := worker.New(worker.Deps{
 		Repo:      repo,
@@ -97,18 +110,18 @@ func main() {
 		Sandbox:   sbxMgr,
 		Gateway:   gw,
 		Executor:  agent.NewDualExecutor(gw),
-		Gate:      mgate.NewGate(),
+		Gate:      testgate.NewGate(),
 		Git:       gitops.NewClient(),
 		Deployers: deployReg,
 		Billing:   billSvc,
 		Preview:   px,
 		Logger:    logger,
-		Workers:   2,
+		Workers:   cfg.WorkerConcurrency,
 	})
 	wk.Start(ctx)
 
-	srv := server.New(cfg, logger, repo, authSvc, billSvc, px, depProvider, web.DistFS)
-	srv.AttachRuntime(wk, deployReg, gw, cipher)
+	srv := server.New(cfg, logger, repo, authSvc, billSvc, px, web.DistFS)
+	srv.AttachRuntime(wk, gw, cipher)
 
 	httpSrv := &http.Server{
 		Addr:              cfg.ListenAddr,

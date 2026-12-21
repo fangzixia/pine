@@ -123,15 +123,6 @@ func HashToken(raw string) []byte {
 	return sum[:]
 }
 
-// MaskSecret 返回脱敏后的密钥展示文本（如 sk-••••••7a2c）。
-func MaskSecret(plaintext string) string {
-	n := len(plaintext)
-	if n <= 8 {
-		return "••••••••"
-	}
-	return plaintext[:4] + "••••••••••••" + plaintext[n-4:]
-}
-
 func (c *Cipher) computeHMAC(payload string) string {
 	mac := hmac.New(sha256.New, c.key)
 	mac.Write([]byte(payload))

@@ -34,7 +34,7 @@ func TestWorkerEndToEndRequirementPipeline(t *testing.T) {
 		Sandbox:   sbxMgr,
 		Gateway:   gw,
 		Executor:  agent.NewDualExecutor(gw),
-		Deployers: deploy.NewRegistry("http://127.0.0.1:9090", ""),
+		Deployers: deploy.NewRegistry(),
 		Billing:   billing.NewService(mem),
 		Preview:   preview.NewProxy(cipher, "preview.matrix.local"),
 		Logger:    slog.New(slog.NewTextHandler(io.Discard, nil)),
@@ -48,7 +48,6 @@ func TestWorkerEndToEndRequirementPipeline(t *testing.T) {
 	proj, err := mem.CreateProject(ctx, domain.Project{
 		OrganizationID: orgID,
 		Name:           "Worker Test App",
-		RepoURL:        "",
 		DefaultBranch:  "main",
 		AgentMode:      "builtin",
 	}, nil, nil, nil)

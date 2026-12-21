@@ -1,17 +1,14 @@
-// Package gitops 封装通用 Git 命令行操作（Clone/Worktree/Branch/Diff/Commit/Push/Merge）与 GitHub PR 适配器。
+// Package gitops 封装通用 Git 命令行操作（Clone/Branch/Commit/Push）。
 package gitops
 
 import (
 	"bytes"
 	"context"
-	"encoding/json"
+	"encoding/base64"
 	"fmt"
-	"net/http"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"strings"
-	"time"
 )
 
 // Client 提供标准 Git 操作能力。
@@ -20,7 +17,7 @@ type Client struct{}
 // NewClient 创建 Git 客户端。
 func NewClient() *Client { return &Client{} }
 
-// Clone 将远程仓库克隆到指定工作目录，支持注入 PAT 凭据。
+// Clone 将远程仓库克隆到指定工作目录，支持注入 PAT 凭据与容器内 localhost 自动回退。
 func (c *Client) Clone(ctx context.Context, repoURL, branch, destDir, token string) error {
 	args := []string{"clone", "--depth=1"}
 	if branch != "" {
@@ -28,18 +25,79 @@ func (c *Client) Clone(ctx context.Context, repoURL, branch, destDir, token stri
 	}
 	args = append(args, repoURL, destDir)
 	_, err := c.runGit(ctx, "", token, args...)
+	if err != nil && isLocalhostURL(repoURL) {
+		altURL := rewriteLocalhostForContainer(repoURL)
+		altArgs := []string{"clone", "--depth=1"}
+		if branch != "" {
+			altArgs = append(altArgs, "--branch", branch)
+		}
+		altArgs = append(altArgs, altURL, destDir)
+		if _, altErr := c.runGit(ctx, "", token, altArgs...); altErr == nil {
+			return nil
+		} else if !strings.Contains(altErr.Error(), "Could not connect to server") {
+			return altErr
+		}
+	}
 	return err
+}
+
+// CloneOrInit 克隆远程仓库并切出特性分支；若远程为空仓库（0 分支），则自动初始化本地仓库并绑定 origin。
+// 返回实际生效的远端地址及是否为空仓库初始化。
+func (c *Client) CloneOrInit(ctx context.Context, repoURL, defaultBranch, featureBranch, destDir, token string) (effectiveURL string, initializedEmpty bool, err error) {
+	if defaultBranch == "" {
+		defaultBranch = "main"
+	}
+	effectiveURL = strings.TrimSpace(repoURL)
+	probeOut, probeErr := c.runGit(ctx, "", token, "ls-remote", "--heads", effectiveURL)
+	if probeErr != nil && isLocalhostURL(effectiveURL) {
+		altURL := rewriteLocalhostForContainer(effectiveURL)
+		if altOut, altErr := c.runGit(ctx, "", token, "ls-remote", "--heads", altURL); altErr == nil {
+			effectiveURL = altURL
+			probeOut = altOut
+			probeErr = nil
+		} else if !strings.Contains(altErr.Error(), "Could not connect to server") {
+			probeErr = altErr
+		}
+	}
+	if probeErr != nil {
+		return effectiveURL, false, probeErr
+	}
+
+	// 空仓库（没有任何分支）：本地初始化并绑定 origin，准备首次提交与推送。
+	if strings.TrimSpace(probeOut) == "" {
+		if err := os.MkdirAll(destDir, 0o755); err != nil {
+			return effectiveURL, false, err
+		}
+		if _, err := c.runGit(ctx, destDir, "", "init", "-b", defaultBranch); err != nil {
+			return effectiveURL, false, err
+		}
+		_, _ = c.runGit(ctx, destDir, "", "remote", "remove", "origin")
+		if _, err := c.runGit(ctx, destDir, "", "remote", "add", "origin", effectiveURL); err != nil {
+			return effectiveURL, false, err
+		}
+		if featureBranch != "" && featureBranch != defaultBranch {
+			_, _ = c.runGit(ctx, destDir, "", "checkout", "-B", featureBranch)
+		}
+		return effectiveURL, true, nil
+	}
+
+	// 非空仓库：克隆后切出特性分支。
+	if _, err := c.runGit(ctx, "", token, "clone", "--depth=1", "--branch", defaultBranch, effectiveURL, destDir); err != nil {
+		// 指定分支不存在时回退为默认克隆。
+		if _, err2 := c.runGit(ctx, "", token, "clone", "--depth=1", effectiveURL, destDir); err2 != nil {
+			return effectiveURL, false, err2
+		}
+	}
+	if featureBranch != "" {
+		_ = c.CreateBranch(ctx, destDir, featureBranch)
+	}
+	return effectiveURL, false, nil
 }
 
 // CreateBranch 在指定工作目录创建或切换需求分支。
 func (c *Client) CreateBranch(ctx context.Context, repoDir, branch string) error {
 	_, err := c.runGit(ctx, repoDir, "", "checkout", "-B", branch)
 	return err
-}
-
-// Diff 返回工作区相对 HEAD 的统一 Diff 文本。
-func (c *Client) Diff(ctx context.Context, repoDir string) (string, error) {
-	return c.runGit(ctx, repoDir, "", "diff", "HEAD")
 }
 
 // CommitAll 暂存全部改动并提交，返回新的 Commit SHA。
@@ -61,115 +119,115 @@ func (c *Client) CommitAll(ctx context.Context, repoDir, message string) (string
 	return strings.TrimSpace(sha), err
 }
 
-// MergeIntoDefault 在本地仓库将需求分支快进或合并回默认分支。
-func (c *Client) MergeIntoDefault(ctx context.Context, repoDir, defaultBranch, featureBranch string) (string, error) {
-	if _, err := c.runGit(ctx, repoDir, "", "checkout", defaultBranch); err != nil {
-		return "", err
-	}
-	if _, err := c.runGit(ctx, repoDir, "", "merge", "--no-ff", featureBranch, "-m", "chore: merge "+featureBranch); err != nil {
-		return "", err
-	}
-	sha, err := c.runGit(ctx, repoDir, "", "rev-parse", "--short", "HEAD")
-	return strings.TrimSpace(sha), err
-}
-
 // Push 将指定分支推送到远程仓库。
 func (c *Client) Push(ctx context.Context, repoDir, branch, token string) error {
 	_, err := c.runGit(ctx, repoDir, token, "push", "-u", "origin", branch)
 	return err
 }
 
-func (c *Client) runGit(ctx context.Context, dir, token string, args ...string) (string, error) {
-	cmd := exec.CommandContext(ctx, "git", args...)
-	if dir != "" {
-		cmd.Dir = dir
+// RemoteBranchExists 通过 git ls-remote 校验远程仓库中是否存在指定分支。
+func (c *Client) RemoteBranchExists(ctx context.Context, repoURL, branch, token string) (bool, error) {
+	if strings.TrimSpace(repoURL) == "" || strings.TrimSpace(branch) == "" {
+		return false, nil
 	}
-	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
+	ref := "refs/heads/" + strings.TrimSpace(branch)
+	out, err := c.runGit(ctx, "", token, "ls-remote", "--heads", repoURL, ref)
+	if err != nil && isLocalhostURL(repoURL) {
+		alt := rewriteLocalhostForContainer(repoURL)
+		out, err = c.runGit(ctx, "", token, "ls-remote", "--heads", alt, ref)
+	}
+	if err != nil {
+		return false, err
+	}
+	return strings.TrimSpace(out) != "", nil
+}
 
-	if token != "" {
-		// 使用临时 ASKPASS 脚本传递凭据，避免 Token 出现在命令行参数或日志中。
-		askpassFile, cleanup, err := writeAskPassScript(token)
-		if err != nil {
-			return "", err
+// MergeAndTag 在临时工作区将需求分支合并至默认主分支、创建不可变版本标签并推送到远端。
+// 用于人工验收通过（reviewing -> accepted）阶段，与纯发布部署解耦。
+func (c *Client) MergeAndTag(ctx context.Context, repoURL, defaultBranch, featureBranch, tagName, token string) (string, error) {
+	if strings.TrimSpace(repoURL) == "" {
+		return "", fmt.Errorf("仓库地址为空")
+	}
+	if strings.TrimSpace(defaultBranch) == "" {
+		defaultBranch = "main"
+	}
+	tmpDir, err := os.MkdirTemp("", "matrix-merge-tag-*")
+	if err != nil {
+		return "", fmt.Errorf("创建临时合并目录失败: %w", err)
+	}
+	defer func() { _ = os.RemoveAll(tmpDir) }()
+
+	if err := c.Clone(ctx, repoURL, defaultBranch, tmpDir, token); err != nil {
+		return "", fmt.Errorf("克隆主分支 %s 失败: %w", defaultBranch, err)
+	}
+	_, _ = c.runGit(ctx, tmpDir, "", "config", "user.name", "Matrix Release Bot")
+	_, _ = c.runGit(ctx, tmpDir, "", "config", "user.email", "release@matrix.local")
+
+	if fb := strings.TrimSpace(featureBranch); fb != "" && fb != defaultBranch {
+		if _, err := c.runGit(ctx, tmpDir, token, "fetch", "origin", fb); err != nil {
+			return "", fmt.Errorf("拉取需求分支 %s 失败: %w", fb, err)
 		}
-		defer cleanup()
-		cmd.Env = append(cmd.Env, "GIT_ASKPASS="+askpassFile)
+		if _, err := c.runGit(ctx, tmpDir, "", "merge", "--no-ff", "FETCH_HEAD", "-m", fmt.Sprintf("merge: 验收通过合并 %s (%s)", fb, tagName)); err != nil {
+			return "", fmt.Errorf("合并需求分支 %s 至 %s 存在冲突或失败: %w", fb, defaultBranch, err)
+		}
+		if _, err := c.runGit(ctx, tmpDir, token, "push", "origin", defaultBranch); err != nil {
+			return "", fmt.Errorf("推送合并后的主分支 %s 失败: %w", defaultBranch, err)
+		}
 	}
 
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		return "", fmt.Errorf("git %v 失败: %w (%s)", args, err, strings.TrimSpace(stderr.String()))
-	}
-	return stdout.String(), nil
-}
-
-func writeAskPassScript(token string) (string, func(), error) {
-	dir, err := os.MkdirTemp("", "mx-askpass-*")
+	sha, err := c.runGit(ctx, tmpDir, "", "rev-parse", "--short", "HEAD")
 	if err != nil {
-		return "", func() {}, fmt.Errorf("创建临时目录失败: %w", err)
+		return "", err
 	}
-	cleanup := func() { _ = os.RemoveAll(dir) }
-
-	scriptPath := filepath.Join(dir, "askpass.bat")
-	content := "@echo off\r\necho " + token + "\r\n"
-	if os.PathSeparator == '/' {
-		scriptPath = filepath.Join(dir, "askpass.sh")
-		content = "#!/bin/sh\necho '" + strings.ReplaceAll(token, "'", "'\\''") + "'\n"
+	if tag := strings.TrimSpace(tagName); tag != "" {
+		_, _ = c.runGit(ctx, tmpDir, "", "tag", "-f", "-a", tag, "-m", "Matrix 验收通过发布标签 "+tag)
+		if _, err := c.runGit(ctx, tmpDir, token, "push", "-f", "origin", "refs/tags/"+tag); err != nil {
+			return strings.TrimSpace(sha), fmt.Errorf("推送版本标签 %s 失败: %w", tag, err)
+		}
 	}
-	if err := os.WriteFile(scriptPath, []byte(content), 0o700); err != nil {
-		cleanup()
-		return "", func() {}, fmt.Errorf("写入 ASKPASS 脚本失败: %w", err)
-	}
-	return scriptPath, cleanup, nil
+	return strings.TrimSpace(sha), nil
 }
 
-// HostProvider 定义 Git 托管平台（Generic Git / GitHub PR）操作接口。
-type HostProvider interface {
-	CreatePR(ctx context.Context, ownerRepo, head, base, title, body, token string) (number int, url string, err error)
+func isLocalhostURL(u string) bool {
+	return strings.Contains(u, "://localhost") || strings.Contains(u, "://127.0.0.1")
 }
 
-// GitHubProvider 实现 GitHub REST API PR 创建。
-type GitHubProvider struct {
-	httpClient *http.Client
+func rewriteLocalhostForContainer(u string) string {
+	u = strings.Replace(u, "://localhost", "://host.docker.internal", 1)
+	u = strings.Replace(u, "://127.0.0.1", "://host.docker.internal", 1)
+	return u
 }
 
-// NewGitHubProvider 创建 GitHub 托管适配器。
-func NewGitHubProvider() *GitHubProvider {
-	return &GitHubProvider{httpClient: &http.Client{Timeout: 15 * time.Second}}
-}
+func (c *Client) runGit(ctx context.Context, dir, token string, args ...string) (string, error) {
+	execOnce := func(extraHeader string) (string, error) {
+		fullArgs := make([]string, 0, len(args)+4)
+		fullArgs = append(fullArgs, "-c", "credential.helper=")
+		if extraHeader != "" {
+			fullArgs = append(fullArgs, "-c", "http.extraHeader="+extraHeader)
+		}
+		fullArgs = append(fullArgs, args...)
+		cmd := exec.CommandContext(ctx, "git", fullArgs...)
+		if dir != "" {
+			cmd.Dir = dir
+		}
+		cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
+		var stdout, stderr bytes.Buffer
+		cmd.Stdout = &stdout
+		cmd.Stderr = &stderr
+		if err := cmd.Run(); err != nil {
+			return "", fmt.Errorf("git %v 失败: %w (%s)", args, err, strings.TrimSpace(stderr.String()))
+		}
+		return stdout.String(), nil
+	}
 
-// CreatePR 调用 GitHub REST API 创建 Pull Request。
-func (g *GitHubProvider) CreatePR(ctx context.Context, ownerRepo, head, base, title, body, token string) (int, string, error) {
-	payload, _ := json.Marshal(map[string]string{
-		"title": title,
-		"head":  head,
-		"base":  base,
-		"body":  body,
-	})
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://api.github.com/repos/"+ownerRepo+"/pulls", bytes.NewReader(payload))
-	if err != nil {
-		return 0, "", err
+	tok := strings.TrimSpace(token)
+	if tok == "" {
+		return execOnce("")
 	}
-	req.Header.Set("Authorization", "Bearer "+token)
-	req.Header.Set("Accept", "application/vnd.github+json")
-	req.Header.Set("Content-Type", "application/json")
-
-	resp, err := g.httpClient.Do(req)
-	if err != nil {
-		return 0, "", fmt.Errorf("请求 GitHub PR API 失败: %w", err)
+	// 先尝试 token 头，失败自动回退至通用 HTTP Basic (oauth2:token)，兼容 Gitea/GitHub/GitLab/Gitee。
+	if out, err := execOnce("Authorization: token " + tok); err == nil {
+		return out, nil
 	}
-	defer resp.Body.Close()
-
-	var res struct {
-		Number  int    `json:"number"`
-		HTMLURL string `json:"html_url"`
-		Message string `json:"message"`
-	}
-	_ = json.NewDecoder(resp.Body).Decode(&res)
-	if resp.StatusCode >= 300 {
-		return 0, "", fmt.Errorf("GitHub 创建 PR 失败 (%d): %s", resp.StatusCode, res.Message)
-	}
-	return res.Number, res.HTMLURL, nil
+	basic := base64.StdEncoding.EncodeToString([]byte("oauth2:" + tok))
+	return execOnce("Authorization: Basic " + basic)
 }

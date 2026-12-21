@@ -1,6 +1,6 @@
 import { LitElement, css, html } from 'lit';
 import { customElement, state } from 'lit/decorators.js';
-import { api, type DashboardSummary, type Project } from '../api/client';
+import { api, type DashboardSummary, type Job, type Project } from '../api/client';
 import { appState, formatRelativeTime, requirementStatusMeta } from '../state/app-state';
 import { mxBadgeStyles, mxBaseStyles, mxButtonStyles, mxCardStyles } from '../styles/primitives';
 import { mxIcon } from '../components/mx-icons';
@@ -15,6 +15,7 @@ import '../components/mx-charts';
 export class MxDashboardView extends LitElement {
   @state() private data: DashboardSummary | null = null;
   @state() private projects: Project[] = [];
+  @state() private jobs: Job[] = [];
   @state() private loading = true;
   @state() private trendRange: '7d' | '14d' | '30d' = '14d';
   @state() private reqFilter: 'all' | 'developing' | 'testing' | 'failed' = 'all';
@@ -75,7 +76,7 @@ export class MxDashboardView extends LitElement {
         border-bottom: none;
       }
       .row-list > li:hover {
-        background: rgba(250, 250, 250, 0.7);
+        background: var(--mx-surface-subtle);
       }
       .stat-mini {
         background: var(--mx-surface-subtle);
@@ -100,9 +101,14 @@ export class MxDashboardView extends LitElement {
   private async load(): Promise<void> {
     this.loading = true;
     try {
-      const [sum, projects] = await Promise.all([api.dashboard(), api.listProjects()]);
+      const [sum, projects, jobs] = await Promise.all([
+        api.dashboard(),
+        api.listProjects(),
+        api.listJobs().catch(() => [] as Job[]),
+      ]);
       this.data = sum;
       this.projects = projects;
+      this.jobs = jobs;
       appState.projects = projects;
       await appState.refreshCredits();
     } catch {
@@ -110,6 +116,57 @@ export class MxDashboardView extends LitElement {
     } finally {
       this.loading = false;
     }
+  }
+
+  private greetingPrefix(): string {
+    const h = new Date().getHours();
+    if (h < 12) return '上午好';
+    if (h < 18) return '下午好';
+    return '晚上好';
+  }
+
+  private formatAvgDuration(ms: number): string {
+    if (!ms || ms <= 0) return '—';
+    const sec = Math.round(ms / 1000);
+    if (sec < 60) return `${sec}s`;
+    return `${Math.floor(sec / 60)}m ${sec % 60}s`;
+  }
+
+  private buildDailyBuckets(days: number): {
+    labels: string[];
+    devCounts: number[];
+    deployCounts: number[];
+  } {
+    const now = new Date();
+    const keys: string[] = [];
+    const labels: string[] = [];
+    for (let i = days - 1; i >= 0; i--) {
+      const dt = new Date(now.getFullYear(), now.getMonth(), now.getDate() - i);
+      const y = dt.getFullYear();
+      const m = String(dt.getMonth() + 1).padStart(2, '0');
+      const d = String(dt.getDate()).padStart(2, '0');
+      keys.push(`${y}-${m}-${d}`);
+      labels.push(`${m}/${d}`);
+    }
+    const devMap = new Map<string, number>();
+    const depMap = new Map<string, number>();
+    for (const j of this.jobs) {
+      if (j.kind === 'develop' && j.status === 'succeeded' && j.created_at) {
+        const k = j.created_at.slice(0, 10);
+        devMap.set(k, (devMap.get(k) ?? 0) + 1);
+      }
+    }
+    for (const dep of this.data?.recent_deployments ?? []) {
+      if (dep.created_at) {
+        const k = dep.created_at.slice(0, 10);
+        depMap.set(k, (depMap.get(k) ?? 0) + 1);
+      }
+    }
+    return {
+      labels,
+      devCounts: keys.map((k) => devMap.get(k) ?? 0),
+      deployCounts: keys.map((k) => depMap.get(k) ?? 0),
+    };
   }
 
   private projectById(id: string): Project | undefined {
@@ -130,25 +187,24 @@ export class MxDashboardView extends LitElement {
     );
     const activeJobs = d?.active_jobs ?? [];
     const recentDeploys = d?.recent_deployments ?? [];
-    const deployOk = recentDeploys.filter((x) => x.status === 'active').length;
+    const deployOk = recentDeploys.filter((x) => x.status === 'active' || x.status === 'succeeded').length;
     const deployFail = recentDeploys.filter((x) => x.status === 'failed' || x.status === 'rolled_back').length;
     const deployTotal = deployOk + deployFail;
-    const successRate = deployTotal > 0 ? Math.round((deployOk / deployTotal) * 1000) / 10 : 100;
+    const successRate = deployTotal > 0 ? Math.round((deployOk / deployTotal) * 1000) / 10 : 0;
+    const durItems = recentDeploys.filter((x) => x.duration_ms > 0);
+    const avgDurMS =
+      durItems.length > 0
+        ? durItems.reduce((acc, x) => acc + x.duration_ms, 0) / durItems.length
+        : 0;
 
-    const trendSeries =
-      this.trendRange === '7d'
-        ? [
-            { color: '#6366F1', values: [3, 5, 4, 7, 6, 8, Math.max(2, d?.active_req_count ?? 4)] },
-            { color: '#10B981', values: [1, 2, 2, 4, 3, 5, Math.max(1, d?.today_deploy_count ?? 2)] },
-          ]
-        : [
-            { color: '#6366F1', values: [3, 4, 3, 6, 5, 4, 7, 6, 8, 7, 9, 8, 11, Math.max(4, d?.active_req_count ?? 8)] },
-            { color: '#10B981', values: [1, 2, 2, 3, 2, 2, 4, 3, 4, 4, 5, 4, 6, Math.max(2, d?.today_deploy_count ?? 4)] },
-          ];
-    const trendLabels =
-      this.trendRange === '7d'
-        ? ['周一', '周二', '周三', '周四', '周五', '周六', '周日']
-        : ['12/01', '12/02', '12/03', '12/04', '12/05', '12/06', '12/07', '12/08', '12/09', '12/10', '12/11', '12/12', '12/13', '12/14'];
+    const rangeDays = this.trendRange === '7d' ? 7 : this.trendRange === '30d' ? 30 : 14;
+    const buckets = this.buildDailyBuckets(rangeDays);
+    const trendSeries = [
+      { color: '#6366F1', values: buckets.devCounts },
+      { color: '#10B981', values: buckets.deployCounts },
+    ];
+    const trendLabels = buckets.labels;
+    const weekBuckets = this.buildDailyBuckets(7);
 
     return html`
       <div class="page-header" style="margin-bottom:26px;">
@@ -156,7 +212,7 @@ export class MxDashboardView extends LitElement {
           <div style="font-size:13px;font-weight:500;color:var(--mx-primary);margin-bottom:4px;">
             ${this.greetingDate()}
           </div>
-          <h1 class="page-title">下午好，${appState.user?.display_name ?? 'yaoji'}</h1>
+          <h1 class="page-title">${this.greetingPrefix()}，${appState.user?.display_name ?? 'yaoji'}</h1>
           <p class="page-subtitle">
             今天有 <b style="color:var(--mx-text);">${d?.pending_review_count ?? 0}</b> 个需求等待你验收，
             <b style="color:var(--mx-text);">${activeJobs.length}</b> 个 AI 任务正在运行。
@@ -182,7 +238,7 @@ export class MxDashboardView extends LitElement {
         ? html`<div class="card card-pad muted">正在加载工作台数据...</div>`
         : d
           ? html`
-              <!-- 4 张 KPI 卡片（1:1 dashboard.html） -->
+              <!-- 4 张 KPI 卡片 -->
               <div class="grid-4">
                 <div class="card card-hover kpi-card" @click=${() => appState.navigate('/projects')}>
                   <div class="kpi-top">
@@ -192,12 +248,12 @@ export class MxDashboardView extends LitElement {
                     </div>
                     <div class="kpi-num-row">
                       <span class="kpi-num tnum">${d.project_count}</span>
-                      <span class="delta delta-up">${mxIcon('trending-up', 12)} 1</span>
+                      <span class="delta delta-flat">受管中</span>
                     </div>
                     <div class="kpi-sub">已接入全部受管应用</div>
                   </div>
                   <div style="margin-top:10px;">
-                    <mx-sparkline .values=${[2, 2, 3, 3, 4, Math.max(1, d.project_count)]} color="#6366F1" height=${40}></mx-sparkline>
+                    <mx-sparkline .values=${[0, 0, 0, 0, 0, d.project_count]} color="#6366F1" height=${40}></mx-sparkline>
                   </div>
                 </div>
 
@@ -209,14 +265,14 @@ export class MxDashboardView extends LitElement {
                     </div>
                     <div class="kpi-num-row">
                       <span class="kpi-num tnum">${d.active_req_count}</span>
-                      <span class="delta delta-up">${mxIcon('trending-up', 12)} 16%</span>
+                      <span class="delta delta-flat">${activeJobs.length > 0 ? '执行中' : '空闲'}</span>
                     </div>
                     <div class="kpi-sub">
-                      <span class="dot pulse" style="color:#8b5cf6;"></span>${activeJobs.length} 个 AI 开发中
+                      <span class="dot ${activeJobs.length > 0 ? 'pulse' : ''}" style="color:#8b5cf6;"></span>${activeJobs.length} 个 AI 任务运行中
                     </div>
                   </div>
                   <div style="margin-top:10px;">
-                    <mx-sparkline .values=${[4, 6, 5, 8, 7, Math.max(2, d.active_req_count)]} color="#8B5CF6" height=${40}></mx-sparkline>
+                    <mx-sparkline .values=${weekBuckets.devCounts} color="#8B5CF6" height=${40}></mx-sparkline>
                   </div>
                 </div>
 
@@ -228,12 +284,12 @@ export class MxDashboardView extends LitElement {
                     </div>
                     <div class="kpi-num-row">
                       <span class="kpi-num tnum">${d.pending_review_count}</span>
-                      <span class="delta delta-flat">待确认</span>
+                      <span class="delta delta-flat">${d.pending_review_count > 0 ? '待确认' : '已清零'}</span>
                     </div>
                     <div class="kpi-sub">等待人工预览验收确认</div>
                   </div>
                   <div style="margin-top:10px;">
-                    <mx-sparkline .values=${[3, 4, 2, 3, 2, Math.max(1, d.pending_review_count)]} color="#F59E0B" height=${40}></mx-sparkline>
+                    <mx-sparkline .values=${[0, 0, 0, 0, 0, d.pending_review_count]} color="#F59E0B" height=${40}></mx-sparkline>
                   </div>
                 </div>
 
@@ -245,12 +301,12 @@ export class MxDashboardView extends LitElement {
                     </div>
                     <div class="kpi-num-row">
                       <span class="kpi-num tnum">${d.today_deploy_count}</span>
-                      <span class="delta delta-up">${mxIcon('trending-up', 12)} 25%</span>
+                      <span class="delta ${deployOk > 0 ? 'delta-up' : 'delta-flat'}">成功 ${deployOk}</span>
                     </div>
-                    <div class="kpi-sub">成功率 ${successRate}%</div>
+                    <div class="kpi-sub">${deployTotal > 0 ? `成功率 ${successRate}%` : '暂无完成记录'}</div>
                   </div>
                   <div style="margin-top:10px;">
-                    <mx-sparkline .values=${[1, 2, 2, 3, 2, Math.max(1, d.today_deploy_count)]} color="#10B981" height=${40}></mx-sparkline>
+                    <mx-sparkline .values=${weekBuckets.deployCounts} color="#10B981" height=${40}></mx-sparkline>
                   </div>
                 </div>
               </div>
@@ -305,16 +361,20 @@ export class MxDashboardView extends LitElement {
                   </div>
                   <div style="padding:20px;display:flex;flex-direction:column;align-items:center;">
                     <mx-donut-chart
-                      .segments=${[
-                        { value: Math.max(1, deployOk), color: '#10B981' },
-                        ...(deployFail > 0 ? [{ value: deployFail, color: '#EF4444' }] : []),
-                      ]}
+                      .segments=${deployTotal === 0
+                        ? [{ value: 1, color: '#E4E4E7' }]
+                        : [
+                            ...(deployOk > 0 ? [{ value: deployOk, color: '#10B981' }] : []),
+                            ...(deployFail > 0 ? [{ value: deployFail, color: '#EF4444' }] : []),
+                          ]}
                       size=${148}
                       stroke=${14}
                     >
                       <div>
-                        <div style="font-size:24px;font-weight:600;letter-spacing:-0.02em;">${successRate}%</div>
-                        <div style="font-size:12px;color:var(--mx-text-muted);">成功</div>
+                        <div style="font-size:24px;font-weight:600;letter-spacing:-0.02em;">
+                          ${deployTotal > 0 ? `${successRate}%` : '—'}
+                        </div>
+                        <div style="font-size:12px;color:var(--mx-text-muted);">成功率</div>
                       </div>
                     </mx-donut-chart>
                     <div class="grid-3" style="width:100%;margin-top:20px;gap:8px;">
@@ -327,7 +387,7 @@ export class MxDashboardView extends LitElement {
                         <div style="font-size:11px;color:var(--mx-text-muted);">失败</div>
                       </div>
                       <div class="stat-mini">
-                        <div style="font-size:15px;font-weight:600;">1m 18s</div>
+                        <div style="font-size:15px;font-weight:600;">${this.formatAvgDuration(avgDurMS)}</div>
                         <div style="font-size:11px;color:var(--mx-text-muted);">平均耗时</div>
                       </div>
                     </div>
@@ -461,7 +521,7 @@ export class MxDashboardView extends LitElement {
                                         ${meta.label}
                                       </span>
                                     </td>
-                                    <td class="mono" style="font-size:12px;color:${r.status === 'developing' ? '#6d28d9' : 'var(--mx-text-muted)'};">
+                                    <td class="mono" style="font-size:12px;color:${r.status === 'developing' ? 'var(--mx-ai)' : 'var(--mx-text-muted)'};">
                                       ${r.status === 'developing'
                                         ? html`<span class="caret">${r.branch_name} 编码中</span>`
                                         : r.branch_name}
@@ -503,7 +563,7 @@ export class MxDashboardView extends LitElement {
                                   <span style="font-weight:500;" class="truncate">${j.title}</span>
                                   <span class="mono muted" style="font-size:12px;">${j.progress}%</span>
                                 </div>
-                                <div class="mono" style="margin-top:6px;font-size:12px;color:#6d28d9;">
+                                <div class="mono" style="margin-top:6px;font-size:12px;color:var(--mx-ai);">
                                   <span class="caret">${j.kind.toUpperCase()} 流水线执行中</span>
                                 </div>
                               </div>

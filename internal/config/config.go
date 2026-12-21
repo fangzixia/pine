@@ -16,21 +16,11 @@ type Config struct {
 	Slot              string // 当前运行槽位（blue / green / local）
 	Mode              string // 运行模式：all | api | worker | proxy
 	ListenAddr        string // 主 HTTP 服务监听地址
-	PreviewListenAddr string // 独立泛域名预览反代监听地址（可选，空则复用主端口）
 	PreviewBaseDomain string // 预览泛域名基础域（如 preview.matrix.local 或 lvh.me）
-	DatabaseURL       string // PostgreSQL 连接字符串（空时可使用内存开发仓储）
+	DatabaseURL       string // PostgreSQL 连接字符串（必填）
 	MasterKeyHex      string // 32 字节 AES-256-GCM 主密钥（64 位十六进制）
-	WorkspaceRoot     string // 本地沙箱与 Git 工作区根目录
 	SandboxDriver     string // 沙箱驱动：docker | local
-	DeployerURL       string // 独立蓝绿发布守卫地址
-	DeployerToken     string // 蓝绿发布守卫内部鉴权令牌
-	RunnerMode        string // 执行器模式：real | mock
 	WorkerConcurrency int    // 后台队列并发度
-	PlatformOpenAIKey string // 平台托管 OpenAI 兼容密钥
-	PlatformGeminiKey string // 平台托管 Gemini 密钥
-	PlatformClaudeKey string // 平台托管 Anthropic 密钥
-	GitHubClientID    string // GitHub OAuth Client ID
-	GitHubSecret      string // GitHub OAuth Client Secret
 }
 
 // Load 从环境变量读取并校验服务配置。
@@ -40,21 +30,15 @@ func Load() (Config, error) {
 		Slot:              envOr("MATRIX_SLOT", "blue"),
 		Mode:              strings.ToLower(envOr("MATRIX_MODE", "all")),
 		ListenAddr:        envOr("MATRIX_LISTEN_ADDR", ":8080"),
-		PreviewListenAddr: os.Getenv("MATRIX_PREVIEW_LISTEN_ADDR"),
 		PreviewBaseDomain: envOr("MATRIX_PREVIEW_BASE_DOMAIN", "lvh.me:8080"),
-		DatabaseURL:       os.Getenv("MATRIX_DATABASE_URL"),
+		DatabaseURL:       strings.TrimSpace(os.Getenv("MATRIX_DATABASE_URL")),
 		MasterKeyHex:      os.Getenv("MATRIX_MASTER_KEY"),
-		WorkspaceRoot:     envOr("MATRIX_WORKSPACE_ROOT", ".matrix-workspaces"),
 		SandboxDriver:     strings.ToLower(envOr("MATRIX_SANDBOX_DRIVER", "local")),
-		DeployerURL:       envOr("MATRIX_DEPLOYER_URL", "http://127.0.0.1:9090"),
-		DeployerToken:     envOr("MATRIX_DEPLOYER_TOKEN", "dev-deployer-token"),
-		RunnerMode:        strings.ToLower(envOr("MATRIX_RUNNER_MODE", "mock")),
-		WorkerConcurrency: envIntOr("MATRIX_WORKER_CONCURRENCY", 4),
-		PlatformOpenAIKey: os.Getenv("MATRIX_OPENAI_API_KEY"),
-		PlatformGeminiKey: os.Getenv("MATRIX_GEMINI_API_KEY"),
-		PlatformClaudeKey: os.Getenv("MATRIX_ANTHROPIC_API_KEY"),
-		GitHubClientID:    os.Getenv("MATRIX_GITHUB_CLIENT_ID"),
-		GitHubSecret:      os.Getenv("MATRIX_GITHUB_CLIENT_SECRET"),
+		WorkerConcurrency: envIntOr("MATRIX_WORKER_CONCURRENCY", 2),
+	}
+
+	if cfg.DatabaseURL == "" {
+		return Config{}, fmt.Errorf("未设置 MATRIX_DATABASE_URL，请配置 PostgreSQL 连接字符串")
 	}
 
 	if cfg.MasterKeyHex == "" {

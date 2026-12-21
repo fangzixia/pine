@@ -339,23 +339,39 @@ func (p *PGStore) DeleteLLMProvider(ctx context.Context, orgID, providerID strin
 }
 
 func (p *PGStore) GetDashboard(ctx context.Context, orgID string) (DashboardSummary, error) {
-	var sum DashboardSummary
+	sum := DashboardSummary{
+		PendingReviewItems: make([]domain.Requirement, 0),
+		InProgressItems:    make([]domain.Requirement, 0),
+		RecentDeployments:  make([]domain.Deployment, 0),
+		ActiveJobs:         make([]domain.Job, 0),
+	}
 	_ = p.pool.QueryRow(ctx, `SELECT COUNT(*) FROM projects WHERE organization_id = $1::uuid AND deleted_at IS NULL`, orgID).Scan(&sum.ProjectCount)
-	_ = p.pool.QueryRow(ctx, `SELECT COUNT(*) FROM requirements WHERE organization_id = $1::uuid AND deleted_at IS NULL AND status IN ('developing','testing','failed')`, orgID).Scan(&sum.ActiveReqCount)
-	_ = p.pool.QueryRow(ctx, `SELECT COUNT(*) FROM requirements WHERE organization_id = $1::uuid AND deleted_at IS NULL AND status = 'reviewing'`, orgID).Scan(&sum.PendingReviewCount)
-	_ = p.pool.QueryRow(ctx, `SELECT COUNT(*) FROM deployments WHERE organization_id = $1::uuid AND created_at >= CURRENT_DATE`, orgID).Scan(&sum.TodayDeployCount)
+	_ = p.pool.QueryRow(ctx, `
+		SELECT COUNT(*) FROM requirements r
+		JOIN projects p ON p.id = r.project_id AND p.deleted_at IS NULL
+		WHERE r.organization_id = $1::uuid AND r.deleted_at IS NULL AND r.status IN ('developing','testing','failed','deploying')
+	`, orgID).Scan(&sum.ActiveReqCount)
+	_ = p.pool.QueryRow(ctx, `
+		SELECT COUNT(*) FROM requirements r
+		JOIN projects p ON p.id = r.project_id AND p.deleted_at IS NULL
+		WHERE r.organization_id = $1::uuid AND r.deleted_at IS NULL AND r.status = 'reviewing'
+	`, orgID).Scan(&sum.PendingReviewCount)
+	_ = p.pool.QueryRow(ctx, `
+		SELECT COUNT(*) FROM deployments d
+		JOIN projects p ON p.id = d.project_id AND p.deleted_at IS NULL
+		WHERE d.organization_id = $1::uuid AND d.created_at >= CURRENT_DATE
+	`, orgID).Scan(&sum.TodayDeployCount)
 
 	reqs, _ := p.ListRequirements(ctx, orgID, "")
 	for _, r := range reqs {
 		if r.Status == domain.StatusReviewing {
 			sum.PendingReviewItems = append(sum.PendingReviewItems, r)
-		} else if r.Status == domain.StatusDeveloping || r.Status == domain.StatusTesting || r.Status == domain.StatusFailed {
+		} else if r.Status == domain.StatusDeveloping || r.Status == domain.StatusTesting || r.Status == domain.StatusFailed || r.Status == domain.StatusDeploying {
 			sum.InProgressItems = append(sum.InProgressItems, r)
 		}
 	}
-	sum.RecentDeployments, _ = p.ListDeployments(ctx, orgID, "")
-	if len(sum.RecentDeployments) > 8 {
-		sum.RecentDeployments = sum.RecentDeployments[:8]
+	if deps, derr := p.ListDeployments(ctx, orgID, ""); derr == nil && len(deps) > 0 {
+		sum.RecentDeployments = deps
 	}
 	jobs, _ := p.ListJobs(ctx, orgID)
 	for _, j := range jobs {

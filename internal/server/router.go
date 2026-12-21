@@ -3,6 +3,7 @@ package server
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io/fs"
@@ -10,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
@@ -23,27 +25,30 @@ import (
 	"matrix/internal/db"
 	"matrix/internal/deploy"
 	"matrix/internal/domain"
+	"matrix/internal/gitops"
 	"matrix/internal/llm"
+	"matrix/internal/notify"
+	"matrix/internal/onboarding"
 	"matrix/internal/preview"
 	"matrix/internal/store"
+	"matrix/internal/style"
 	"matrix/internal/worker"
 )
 
 // Server 封装 HTTP 路由与所有领域服务依赖。
 type Server struct {
-	cfg       config.Config
-	logger    *slog.Logger
-	repo      store.Repository
-	authSvc   *auth.Service
-	billSvc   *billing.Service
-	preview   *preview.Proxy
-	deploy    deploy.Provider
-	deployers *deploy.Registry
-	gateway   *llm.Gateway
-	cipher    *crypto.Cipher
-	worker    *worker.Worker
-	spaFS     fs.FS
-	mux       *http.ServeMux
+	cfg      config.Config
+	logger   *slog.Logger
+	repo     store.Repository
+	authSvc  *auth.Service
+	billSvc  *billing.Service
+	preview  *preview.Proxy
+	gateway  *llm.Gateway
+	cipher   *crypto.Cipher
+	worker   *worker.Worker
+	notifier *notify.Service
+	spaFS    fs.FS
+	mux      *http.ServeMux
 }
 
 // New 创建并注册完整 HTTP 路由表。
@@ -54,29 +59,27 @@ func New(
 	authSvc *auth.Service,
 	billSvc *billing.Service,
 	px *preview.Proxy,
-	dep deploy.Provider,
 	spaFS fs.FS,
 ) *Server {
 	s := &Server{
-		cfg:     cfg,
-		logger:  logger,
-		repo:    repo,
-		authSvc: authSvc,
-		billSvc: billSvc,
-		preview: px,
-		deploy:  dep,
-		gateway: llm.NewGateway(),
-		spaFS:   spaFS,
-		mux:     http.NewServeMux(),
+		cfg:      cfg,
+		logger:   logger,
+		repo:     repo,
+		authSvc:  authSvc,
+		billSvc:  billSvc,
+		preview:  px,
+		gateway:  llm.NewGateway(),
+		notifier: notify.NewService(repo, logger),
+		spaFS:    spaFS,
+		mux:      http.NewServeMux(),
 	}
 	s.registerRoutes()
 	return s
 }
 
-// AttachRuntime 注入后台异步流水线 Worker、部署注册表、LLM 网关与密钥加密器。
-func (s *Server) AttachRuntime(w *worker.Worker, reg *deploy.Registry, gw *llm.Gateway, c *crypto.Cipher) {
+// AttachRuntime 注入后台异步流水线 Worker、LLM 网关与密钥加密器。
+func (s *Server) AttachRuntime(w *worker.Worker, gw *llm.Gateway, c *crypto.Cipher) {
 	s.worker = w
-	s.deployers = reg
 	if gw != nil {
 		s.gateway = gw
 	}
@@ -97,7 +100,7 @@ func (s *Server) Handler() http.Handler {
 }
 
 func (s *Server) registerRoutes() {
-	// 健康检查（供独立 cmd/deployer 蓝绿守卫探活）
+	// 健康检查
 	s.mux.HandleFunc("GET /api/health", s.handleHealth)
 
 	// 认证与组织（无需前置登录态的入口）
@@ -113,8 +116,12 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/v1/projects", s.requireAuth(s.handleListProjects))
 	s.mux.HandleFunc("POST /api/v1/projects", s.requireAuth(s.handleCreateProject))
 	s.mux.HandleFunc("POST /api/v1/projects/test-repo", s.requireAuth(s.handleTestRepo))
+	s.mux.HandleFunc("POST /api/v1/projects/test-ssh", s.requireAuth(s.handleTestSSH))
 	s.mux.HandleFunc("GET /api/v1/projects/{id}", s.requireAuth(s.handleGetProject))
 	s.mux.HandleFunc("PATCH /api/v1/projects/{id}", s.requireAuth(s.handleUpdateProject))
+	s.mux.HandleFunc("POST /api/v1/projects/{id}/repositories", s.requireAuth(s.handleAddProjectRepository))
+	s.mux.HandleFunc("PUT /api/v1/projects/{id}/repositories", s.requireAuth(s.handleReplaceProjectRepositories))
+	s.mux.HandleFunc("DELETE /api/v1/projects/{id}/repositories/{repoId}", s.requireAuth(s.handleDeleteProjectRepository))
 	s.mux.HandleFunc("POST /api/v1/projects/{id}/resources", s.requireAuth(s.handleCreateResource))
 	s.mux.HandleFunc("POST /api/v1/projects/{id}/env-vars", s.requireAuth(s.handleCreateEnvVar))
 	s.mux.HandleFunc("PUT /api/v1/projects/{id}/deploy-target", s.requireAuth(s.handleUpdateDeployTarget))
@@ -132,27 +139,48 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/v1/jobs/{id}/cancel", s.requireAuth(s.handleCancelJob))
 	s.mux.HandleFunc("GET /api/v1/jobs/{id}/events", s.requireAuth(s.handleJobSSE))
 
-	// 部署中心
+	// 通用 AI Agent Session 控制面（Coding / Deploy / 未来任意任务共用）
+	s.mux.HandleFunc("GET /api/v1/agent-sessions/by-scope", s.requireAuth(s.handleGetAgentSessionByScope))
+	s.mux.HandleFunc("GET /api/v1/agent-sessions/{id}", s.requireAuth(s.handleGetAgentSession))
+	s.mux.HandleFunc("POST /api/v1/agent-sessions/{id}/approve-plan", s.requireAuth(s.handleApproveAgentPlan))
+	s.mux.HandleFunc("POST /api/v1/agent-sessions/{id}/revise-plan", s.requireAuth(s.handleReviseAgentPlan))
+	s.mux.HandleFunc("POST /api/v1/agent-sessions/{id}/answer", s.requireAuth(s.handleAnswerAgentQuestion))
+	s.mux.HandleFunc("POST /api/v1/agent-sessions/{id}/steer", s.requireAuth(s.handleSteerAgentSession))
+	s.mux.HandleFunc("POST /api/v1/agent-sessions/{id}/stop", s.requireAuth(s.handleStopAgentSession))
+
+	// 部署中心（生产发布需要 admin 及以上角色）
 	s.mux.HandleFunc("GET /api/v1/projects/{id}/deployments", s.requireAuth(s.handleListDeployments))
-	s.mux.HandleFunc("POST /api/v1/projects/{id}/deployments", s.requireAuth(s.handleTriggerDeployment))
+	s.mux.HandleFunc("POST /api/v1/projects/{id}/deployments", s.requireRole("admin", s.handleTriggerDeployment))
 
 	// 组织设置、BYOK、密钥库与 Credits 账本
 	s.mux.HandleFunc("GET /api/v1/org/settings", s.requireAuth(s.handleGetOrgSettings))
-	s.mux.HandleFunc("PATCH /api/v1/org/settings", s.requireAuth(s.handleUpdateOrgSettings))
+	s.mux.HandleFunc("PATCH /api/v1/org/settings", s.requireRole("admin", s.handleUpdateOrgSettings))
 	s.mux.HandleFunc("GET /api/v1/org/llm-providers", s.requireAuth(s.handleListLLMProviders))
-	s.mux.HandleFunc("POST /api/v1/org/llm-providers", s.requireAuth(s.handleCreateLLMProvider))
-	s.mux.HandleFunc("DELETE /api/v1/org/llm-providers/{id}", s.requireAuth(s.handleDeleteLLMProvider))
+	s.mux.HandleFunc("POST /api/v1/org/llm-providers", s.requireRole("admin", s.handleCreateLLMProvider))
+	s.mux.HandleFunc("POST /api/v1/org/llm-providers/test", s.requireAuth(s.handleTestLLMProvider))
+	s.mux.HandleFunc("DELETE /api/v1/org/llm-providers/{id}", s.requireRole("admin", s.handleDeleteLLMProvider))
 	s.mux.HandleFunc("GET /api/v1/org/secrets", s.requireAuth(s.handleListSecrets))
-	s.mux.HandleFunc("POST /api/v1/org/secrets", s.requireAuth(s.handleCreateSecret))
+	s.mux.HandleFunc("POST /api/v1/org/secrets", s.requireRole("admin", s.handleCreateSecret))
 	s.mux.HandleFunc("GET /api/v1/org/members", s.requireAuth(s.handleListMembers))
 	s.mux.HandleFunc("GET /api/v1/org/ledger", s.requireAuth(s.handleGetLedger))
 	s.mux.HandleFunc("POST /api/v1/org/credits/topup", s.requireAuth(s.handleTopUp))
 
-	// AI 研发助手实时对话端点
-	s.mux.HandleFunc("POST /api/v1/ai/assist", s.requireAuth(s.handleAIAssist))
+	// 需求协作、项目运维治理、Git PR 交付、MCP 外部工具与产品风格路由
+	s.registerRequirementCollabRoutes()
+	s.registerProjectGovernanceAndPRRoutes()
+	s.registerStyleRoutes()
 
-	// 模拟隔离预览示例页（第一阶段无 Docker 时用于验收预览窗格展示）
-	s.mux.HandleFunc("GET /preview/{id}", s.handleSimulatedPreview)
+	// AI 研发助手实时对话端点（流式 SSE + 兼容非流式）
+	s.mux.HandleFunc("POST /api/v1/ai/assist", s.requireAuth(s.handleAIAssist))
+	s.mux.HandleFunc("POST /api/v1/ai/assist/stream", s.requireAuth(s.handleAIAssistStream))
+
+	// 实时隔离预览（优先代理沙箱真实应用或静态 HTML 目录，未注册时回退未就绪提示）
+	s.mux.HandleFunc("GET /preview/{id}", s.handlePreviewRoute)
+	s.mux.HandleFunc("GET /preview/{id}/{rest...}", s.handlePreviewRoute)
+
+	// 本平台托管已发布静态应用访问入口（持久化卷 /tmp/matrix-sandboxes/live/{slug}）
+	s.mux.HandleFunc("GET /apps/{slug}", s.handleHostedAppRoute)
+	s.mux.HandleFunc("GET /apps/{slug}/{rest...}", s.handleHostedAppRoute)
 
 	// 嵌入式 Lit 3 SPA 静态资源与前端 History 路由回退
 	s.mux.HandleFunc("GET /", s.handleSPA)
@@ -237,9 +265,35 @@ func (s *Server) handleListProjects(w http.ResponseWriter, r *http.Request, org 
 	return nil
 }
 
-func (s *Server) handleTestRepo(w http.ResponseWriter, r *http.Request, _ *auth.OrgContext, reqID string) error {
+func probeGitRemote(ctx context.Context, repoURL, token string) ([]byte, error) {
+	runProbe := func(header string) ([]byte, error) {
+		args := []string{"-c", "credential.helper="}
+		if header != "" {
+			args = append(args, "-c", "http.extraHeader="+header)
+		}
+		args = append(args, "ls-remote", "--heads", repoURL)
+		cmd := exec.CommandContext(ctx, "git", args...)
+		cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
+		return cmd.CombinedOutput()
+	}
+
+	if token == "" {
+		return runProbe("")
+	}
+	// 先尝试 Gitea/GitHub Token 头，失败则自动回退到全平台通用的 Basic (oauth2:token)
+	if out, err := runProbe("Authorization: token " + token); err == nil {
+		return out, nil
+	}
+	basic := base64.StdEncoding.EncodeToString([]byte("oauth2:" + token))
+	return runProbe("Authorization: Basic " + basic)
+}
+
+func (s *Server) handleTestRepo(w http.ResponseWriter, r *http.Request, org *auth.OrgContext, reqID string) error {
 	var body struct {
-		RepoURL string `json:"repo_url"`
+		ProjectID      string `json:"project_id"`
+		RepoURL        string `json:"repo_url"`
+		RepoAuthType   string `json:"repo_auth_type"`
+		RepoCredential string `json:"repo_credential"`
 	}
 	if err := decodeJSON(r, &body); err != nil {
 		return err
@@ -248,12 +302,35 @@ func (s *Server) handleTestRepo(w http.ResponseWriter, r *http.Request, _ *auth.
 	if repoURL == "" {
 		return apperr.Validation("仓库地址不能为空", map[string]string{"repo_url": "必填"})
 	}
+	token := strings.TrimSpace(body.RepoCredential)
+	if token == "" && strings.TrimSpace(body.ProjectID) != "" && org != nil && s.cipher != nil {
+		// 从项目已加密保存的 git_token 密钥中自动读取令牌
+		if secrets, err := s.repo.ListSecrets(r.Context(), org.OrganizationID); err == nil {
+			for _, sec := range secrets {
+				if sec.ProjectID == strings.TrimSpace(body.ProjectID) && sec.Kind == "git_credential" {
+					if ct, nonce, gerr := s.repo.GetEncryptedSecret(r.Context(), org.OrganizationID, sec.ID); gerr == nil {
+						if raw, derr := s.cipher.DecryptSecret(ct, nonce); derr == nil && strings.TrimSpace(raw) != "" {
+							token = strings.TrimSpace(raw)
+							break
+						}
+					}
+				}
+			}
+		}
+	}
 
 	probeCtx, cancel := context.WithTimeout(r.Context(), 8*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(probeCtx, "git", "ls-remote", "--heads", repoURL)
-	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
-	out, err := cmd.CombinedOutput()
+	out, err := probeGitRemote(probeCtx, repoURL, token)
+	if err != nil && (strings.Contains(repoURL, "://localhost") || strings.Contains(repoURL, "://127.0.0.1")) {
+		// 容器内部访问宿主机 localhost 服务时自动回退 host.docker.internal，并保留回退后的真实报错
+		altURL := strings.Replace(strings.Replace(repoURL, "://localhost", "://host.docker.internal", 1), "://127.0.0.1", "://host.docker.internal", 1)
+		altOut, altErr := probeGitRemote(probeCtx, altURL, token)
+		if altErr == nil || !strings.Contains(string(altOut), "Could not connect to server") {
+			out = altOut
+			err = altErr
+		}
+	}
 	if err != nil {
 		writeJSON(w, http.StatusOK, map[string]any{
 			"connected":    false,
@@ -274,17 +351,15 @@ func (s *Server) handleTestRepo(w http.ResponseWriter, r *http.Request, _ *auth.
 			defaultBranch = "master"
 		}
 	}
+	msg := fmt.Sprintf("仓库连通成功，检测到 %d 个远程分支", lines)
+	if lines == 0 {
+		msg = "仓库连通成功（当前为空仓库，待 AI 初始化）"
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"connected":      true,
 		"default_branch": defaultBranch,
-		"message":        fmt.Sprintf("仓库连通成功，检测到 %d 个远程分支", lines),
-		"tech_stack":     []string{"Go 1.27", "Lit 3", "PostgreSQL"},
-		"install_cmd":    "npm --prefix web ci && go mod download",
-		"build_cmd":      "npm --prefix web run build && go build ./...",
-		"test_cmd":       "go test ./...",
-		"start_cmd":      "./bin/app --addr :8080",
-		"app_port":       8080,
-		"health_path":    "/api/health",
+		"message":        msg,
+		"tech_stack":     []string{},
 		"branch_count":   lines,
 	}, reqID)
 	return nil
@@ -303,12 +378,21 @@ func deriveProjectNameFromRepo(repoURL string) string {
 
 func (s *Server) handleCreateProject(w http.ResponseWriter, r *http.Request, org *auth.OrgContext, reqID string) error {
 	var body struct {
-		Name           string   `json:"name"`
-		Slug           string   `json:"slug"`
-		Description    string   `json:"description"`
-		AvatarColor    string   `json:"avatar_color"`
-		RepoProvider   string   `json:"repo_provider"`
-		RepoURL        string   `json:"repo_url"`
+		Name            string `json:"name"`
+		Slug            string `json:"slug"`
+		Description     string `json:"description"`
+		AvatarColor     string `json:"avatar_color"`
+		ManagedMode     bool   `json:"managed_mode"`
+		TemplateID      string `json:"template_id"`
+		DetectedSummary string `json:"detected_summary"`
+		RepoProvider    string `json:"repo_provider"`
+		RepoURL         string `json:"repo_url"`
+		Repositories    []struct {
+			Name      string `json:"name"`
+			RepoURL   string `json:"repo_url"`
+			MountPath string `json:"mount_path"`
+			IsPrimary bool   `json:"is_primary"`
+		} `json:"repositories"`
 		RepoAuthType   string   `json:"repo_auth_type"`
 		RepoCredential string   `json:"repo_credential"`
 		DefaultBranch  string   `json:"default_branch"`
@@ -334,17 +418,70 @@ func (s *Server) handleCreateProject(w http.ResponseWriter, r *http.Request, org
 			EnvInjectKey  string `json:"env_inject_key"`
 			ExternalURL   string `json:"external_url"`
 		} `json:"resources"`
+		StylePresetID        string `json:"style_preset_id"`
+		StyleBrandColor      string `json:"style_brand_color"`
+		StyleDensity         string `json:"style_density"`
+		StylePreferenceNote  string `json:"style_preference_note"`
+		StyleSourceProjectID string `json:"style_source_project_id"`
 	}
 	if err := decodeJSON(r, &body); err != nil {
 		return err
 	}
-	repoURL := strings.TrimSpace(body.RepoURL)
-	if repoURL == "" {
-		return apperr.Validation("仓库地址不能为空", map[string]string{"repo_url": "必填"})
+	repos := make([]domain.ProjectRepository, 0, max(1, len(body.Repositories)))
+	for _, rItem := range body.Repositories {
+		u := strings.TrimSpace(rItem.RepoURL)
+		if u == "" {
+			continue
+		}
+		mp := domain.NormalizeMountPath(rItem.MountPath)
+		if mp == "" {
+			mp = domain.DeriveRepoMountPath(u, rItem.Name)
+		}
+		repos = append(repos, domain.ProjectRepository{
+			Name:      strings.TrimSpace(rItem.Name),
+			RepoURL:   u,
+			MountPath: mp,
+			IsPrimary: rItem.IsPrimary,
+		})
+	}
+	if len(repos) == 0 {
+		if legacyURL := strings.TrimSpace(body.RepoURL); legacyURL != "" {
+			mp := domain.DeriveRepoMountPath(legacyURL, body.Slug)
+			repos = append(repos, domain.ProjectRepository{
+				Name:      mp,
+				RepoURL:   legacyURL,
+				MountPath: mp,
+				IsPrimary: true,
+			})
+		}
+	}
+	if len(repos) == 0 && body.ManagedMode {
+		name := strings.TrimSpace(body.Name)
+		if name == "" {
+			name = "新建全托管应用"
+		}
+		slug := strings.TrimSpace(body.Slug)
+		if slug == "" {
+			slug = "app-" + strconv.FormatInt(time.Now().Unix()%100000, 10)
+			body.Slug = slug
+		}
+		if localRepo, initErr := onboarding.InitManagedRepository(r.Context(), "", slug, name, body.Description, body.TemplateID); initErr == nil {
+			repos = append(repos, domain.ProjectRepository{
+				Name:      slug,
+				RepoURL:   localRepo,
+				MountPath: slug,
+				IsPrimary: true,
+			})
+			body.RepoProvider = "managed"
+			body.RepoAuthType = "none"
+		}
+	}
+	if len(repos) == 0 {
+		return apperr.Validation("至少需要配置一个 Git 仓库地址，或开启零配置全托管创建", map[string]string{"repositories": "至少填写 1 个仓库"})
 	}
 	name := strings.TrimSpace(body.Name)
 	if name == "" {
-		name = deriveProjectNameFromRepo(repoURL)
+		name = deriveProjectNameFromRepo(repos[0].RepoURL)
 	}
 	if body.AppPort <= 0 {
 		body.AppPort = 8080
@@ -364,28 +501,33 @@ func (s *Server) handleCreateProject(w http.ResponseWriter, r *http.Request, org
 		repoProvider = "github"
 	}
 	repoAuthType := strings.TrimSpace(body.RepoAuthType)
-	if repoAuthType == "" {
-		repoAuthType = "public"
+	switch repoAuthType {
+	case "token", "ssh", "none":
+	default:
+		repoAuthType = "none"
 	}
 	created, err := s.repo.CreateProject(r.Context(), domain.Project{
-		OrganizationID: org.OrganizationID,
-		Slug:           body.Slug,
-		Name:           name,
-		Description:    body.Description,
-		AvatarColor:    body.AvatarColor,
-		RepoProvider:   repoProvider,
-		RepoURL:        repoURL,
-		RepoAuthType:   repoAuthType,
-		TechStack:      body.TechStack,
-		InstallCmd:     body.InstallCmd,
-		BuildCmd:       body.BuildCmd,
-		TestCmd:        body.TestCmd,
-		StartCmd:       body.StartCmd,
-		AppPort:        body.AppPort,
-		HealthPath:     body.HealthPath,
-		DefaultBranch:  defaultBranch,
-		BranchPrefix:   "matrix/req-",
-		AgentMode:      "builtin",
+		OrganizationID:  org.OrganizationID,
+		Slug:            body.Slug,
+		Name:            name,
+		Description:     body.Description,
+		AvatarColor:     body.AvatarColor,
+		RepoProvider:    repoProvider,
+		Repositories:    repos,
+		RepoAuthType:    repoAuthType,
+		TechStack:       body.TechStack,
+		InstallCmd:      body.InstallCmd,
+		BuildCmd:        body.BuildCmd,
+		TestCmd:         body.TestCmd,
+		StartCmd:        body.StartCmd,
+		AppPort:         body.AppPort,
+		HealthPath:      body.HealthPath,
+		ManagedMode:     body.ManagedMode,
+		TemplateID:      strings.TrimSpace(body.TemplateID),
+		DetectedSummary: strings.TrimSpace(body.DetectedSummary),
+		DefaultBranch:   defaultBranch,
+		BranchPrefix:    "matrix/req-",
+		AgentMode:       "builtin",
 	}, nil, nil, nil)
 	if err != nil {
 		return err
@@ -393,12 +535,12 @@ func (s *Server) handleCreateProject(w http.ResponseWriter, r *http.Request, org
 
 	// 可选：加密保存仓库凭证
 	if cred := strings.TrimSpace(body.RepoCredential); cred != "" {
-		_, _ = s.authSvc.StoreSecret(r.Context(), org, created.ID, "project", "git_token", "GIT_CRED_"+created.Slug, cred, nil)
+		_, _ = s.authSvc.StoreSecret(r.Context(), org, created.ID, "project", "git_credential", "GIT_CRED_"+created.Slug, cred, nil)
 	}
 
-	// 可选：设置部署目标（本平台资源或外部 SSH）
+	// 可选：设置部署目标（本平台 Docker 或远程 SSH）
 	dp := strings.TrimSpace(body.DeployProvider)
-	if dp == "deployer_bluegreen" || dp == "docker_local" || dp == "docker_ssh" {
+	if dp == "docker_local" || dp == "docker_ssh" {
 		_ = s.repo.UpdateDeployTarget(r.Context(), org.OrganizationID, created.ID, dp)
 	}
 	if dp == "docker_ssh" && strings.TrimSpace(body.DeployConfig.Host) != "" {
@@ -435,8 +577,10 @@ func (s *Server) handleCreateProject(w http.ResponseWriter, r *http.Request, org
 			continue
 		}
 		mode := strings.TrimSpace(res.ProvisionMode)
-		if mode != "external" {
-			mode = "platform"
+		if mode == "external" || mode == "external_byo" {
+			mode = "external_byo"
+		} else {
+			mode = "sandbox_sidecar"
 		}
 		_, _ = s.repo.CreateResource(r.Context(), domain.ProjectResource{
 			OrganizationID: org.OrganizationID,
@@ -448,7 +592,7 @@ func (s *Server) handleCreateProject(w http.ResponseWriter, r *http.Request, org
 			EnvInjectKey:   strings.TrimSpace(res.EnvInjectKey),
 			Health:         "healthy",
 		})
-		if mode == "external" && strings.TrimSpace(res.ExternalURL) != "" && strings.TrimSpace(res.EnvInjectKey) != "" {
+		if mode == "external_byo" && strings.TrimSpace(res.ExternalURL) != "" && strings.TrimSpace(res.EnvInjectKey) != "" {
 			_, _ = s.repo.CreateEnvVar(r.Context(), domain.ProjectEnvVar{
 				OrganizationID: org.OrganizationID,
 				ProjectID:      created.ID,
@@ -457,6 +601,39 @@ func (s *Server) handleCreateProject(w http.ResponseWriter, r *http.Request, org
 				IsSecret:       true,
 			})
 		}
+	}
+
+	// 自动初始化项目级企业产品风格（支持复制已有项目、选用预置样板或默认清爽企业中后台）。
+	if srcID := strings.TrimSpace(body.StyleSourceProjectID); srcID != "" {
+		if srcStyle, serr := s.repo.GetProjectStyle(r.Context(), org.OrganizationID, srcID); serr == nil && srcStyle != nil {
+			cp := *srcStyle
+			cp.ProjectID = created.ID
+			cp.OrganizationID = org.OrganizationID
+			cp.SourceProjectID = srcID
+			_, _ = s.repo.UpsertProjectStyle(r.Context(), cp)
+		}
+	} else {
+		preset := style.GetPreset(body.StylePresetID)
+		brandColor := strings.TrimSpace(body.StyleBrandColor)
+		if brandColor == "" {
+			brandColor = preset.DefaultColor
+		}
+		density := body.StyleDensity
+		if strings.TrimSpace(density) == "" {
+			density = preset.DefaultDensity
+		}
+		st := domain.ProjectStyle{
+			ProjectID:       created.ID,
+			OrganizationID:  org.OrganizationID,
+			PresetID:        preset.ID,
+			BrandColor:      brandColor,
+			Density:         style.NormalizeDensity(density),
+			PreferenceNote:  strings.TrimSpace(body.StylePreferenceNote),
+			ReferenceImages: []domain.StyleReferenceImage{},
+		}
+		st.StyleSummary = style.DefaultStyleSummary(st)
+		st.CompiledSpecMD = style.DefaultCompiledSpec(created.Name, st)
+		_, _ = s.repo.UpsertProjectStyle(r.Context(), st)
 	}
 
 	writeJSON(w, http.StatusCreated, created, reqID)
@@ -477,11 +654,90 @@ func (s *Server) handleUpdateProject(w http.ResponseWriter, r *http.Request, org
 	if err := decodeJSON(r, &patch); err != nil {
 		return err
 	}
+	if authType, ok := patch["repo_auth_type"].(string); ok {
+		switch strings.TrimSpace(authType) {
+		case "token", "ssh", "none":
+		default:
+			patch["repo_auth_type"] = "none"
+		}
+	}
+	var newRepoCred string
+	if cred, ok := patch["repo_credential"].(string); ok {
+		newRepoCred = strings.TrimSpace(cred)
+		delete(patch, "repo_credential")
+	}
+	if rawRepos, ok := patch["repositories"]; ok {
+		b, _ := json.Marshal(rawRepos)
+		var parsed []domain.ProjectRepository
+		if json.Unmarshal(b, &parsed) == nil {
+			patch["repositories"] = parsed
+		} else {
+			delete(patch, "repositories")
+		}
+	}
 	updated, err := s.repo.UpdateProject(r.Context(), org.OrganizationID, r.PathValue("id"), patch)
 	if err != nil {
 		return err
 	}
+	if newRepoCred != "" && s.authSvc != nil {
+		_, _ = s.authSvc.StoreSecret(r.Context(), org, updated.ID, "project", "git_credential", "GIT_CRED_"+updated.Slug, newRepoCred, nil)
+	}
 	writeJSON(w, http.StatusOK, updated, reqID)
+	return nil
+}
+
+func (s *Server) handleAddProjectRepository(w http.ResponseWriter, r *http.Request, org *auth.OrgContext, reqID string) error {
+	var body struct {
+		Name      string `json:"name"`
+		RepoURL   string `json:"repo_url"`
+		MountPath string `json:"mount_path"`
+		IsPrimary bool   `json:"is_primary"`
+	}
+	if err := decodeJSON(r, &body); err != nil {
+		return err
+	}
+	repoURL := strings.TrimSpace(body.RepoURL)
+	if repoURL == "" {
+		return apperr.Validation("仓库地址不能为空", map[string]string{"repo_url": "必填"})
+	}
+	created, err := s.repo.AddProjectRepository(r.Context(), domain.ProjectRepository{
+		OrganizationID: org.OrganizationID,
+		ProjectID:      r.PathValue("id"),
+		Name:           strings.TrimSpace(body.Name),
+		RepoURL:        repoURL,
+		MountPath:      domain.NormalizeMountPath(body.MountPath),
+		IsPrimary:      body.IsPrimary,
+	})
+	if err != nil {
+		return err
+	}
+	writeJSON(w, http.StatusCreated, created, reqID)
+	return nil
+}
+
+func (s *Server) handleReplaceProjectRepositories(w http.ResponseWriter, r *http.Request, org *auth.OrgContext, reqID string) error {
+	var body struct {
+		Repositories []domain.ProjectRepository `json:"repositories"`
+	}
+	if err := decodeJSON(r, &body); err != nil {
+		return err
+	}
+	if len(body.Repositories) == 0 {
+		return apperr.Validation("至少需要保留一个 Git 仓库", map[string]string{"repositories": "不能为空"})
+	}
+	replaced, err := s.repo.ReplaceProjectRepositories(r.Context(), org.OrganizationID, r.PathValue("id"), body.Repositories)
+	if err != nil {
+		return err
+	}
+	writeJSON(w, http.StatusOK, replaced, reqID)
+	return nil
+}
+
+func (s *Server) handleDeleteProjectRepository(w http.ResponseWriter, r *http.Request, org *auth.OrgContext, reqID string) error {
+	if err := s.repo.DeleteProjectRepository(r.Context(), org.OrganizationID, r.PathValue("id"), r.PathValue("repoId")); err != nil {
+		return err
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"deleted": true}, reqID)
 	return nil
 }
 
@@ -492,6 +748,11 @@ func (s *Server) handleCreateResource(w http.ResponseWriter, r *http.Request, or
 	}
 	body.OrganizationID = org.OrganizationID
 	body.ProjectID = r.PathValue("id")
+	if body.ProvisionMode == "external" || body.ProvisionMode == "external_byo" {
+		body.ProvisionMode = "external_byo"
+	} else {
+		body.ProvisionMode = "sandbox_sidecar"
+	}
 	res, err := s.repo.CreateResource(r.Context(), body)
 	if err != nil {
 		return err
@@ -522,13 +783,70 @@ func (s *Server) handleUpdateDeployTarget(w http.ResponseWriter, r *http.Request
 	if err := decodeJSON(r, &body); err != nil {
 		return err
 	}
-	if body.Provider != "deployer_bluegreen" && body.Provider != "docker_local" && body.Provider != "docker_ssh" {
+	if body.Provider != "docker_local" && body.Provider != "docker_ssh" {
 		return apperr.BadRequest("INVALID_DEPLOY_PROVIDER", "不支持的部署目标类型")
 	}
 	if err := s.repo.UpdateDeployTarget(r.Context(), org.OrganizationID, r.PathValue("id"), body.Provider); err != nil {
 		return err
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"provider": body.Provider}, reqID)
+	return nil
+}
+
+// handleTestSSH 真实测试远程 SSH 主机连接与 Docker 运行环境可用性。
+func (s *Server) handleTestSSH(w http.ResponseWriter, r *http.Request, org *auth.OrgContext, reqID string) error {
+	var body struct {
+		ProjectID  string `json:"project_id"`
+		Host       string `json:"host"`
+		Port       string `json:"port"`
+		User       string `json:"user"`
+		Credential string `json:"credential"`
+	}
+	if err := decodeJSON(r, &body); err != nil {
+		return err
+	}
+	host := strings.TrimSpace(body.Host)
+	if host == "" {
+		return apperr.Validation("请填写远程 SSH 主机地址", map[string]string{"host": "必填"})
+	}
+	cred := strings.TrimSpace(body.Credential)
+	if cred == "" && strings.TrimSpace(body.ProjectID) != "" {
+		if plainVal, secID, err := s.repo.GetProjectEnvVarRaw(r.Context(), org.OrganizationID, strings.TrimSpace(body.ProjectID), "DEPLOY_SSH_KEY"); err == nil {
+			if secID != "" && s.cipher != nil {
+				if ct, nonce, serr := s.repo.GetEncryptedSecret(r.Context(), org.OrganizationID, secID); serr == nil {
+					if raw, derr := s.cipher.DecryptSecret(ct, nonce); derr == nil {
+						cred = raw
+					}
+				}
+			} else {
+				cred = plainVal
+			}
+		}
+	}
+
+	dockerVer, err := deploy.TestSSH(r.Context(), host, body.Port, body.User, cred)
+	if err != nil {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"connected":    false,
+			"docker_ready": false,
+			"message":      "SSH 连接失败：" + err.Error(),
+		}, reqID)
+		return nil
+	}
+	if dockerVer != "" {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"connected":      true,
+			"docker_ready":   true,
+			"docker_version": dockerVer,
+			"message":        "SSH 连通成功 · " + dockerVer,
+		}, reqID)
+		return nil
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"connected":    true,
+		"docker_ready": false,
+		"message":      "SSH 连通成功，但远端未检测到 Docker，请先安装 Docker 后再发布",
+	}, reqID)
 	return nil
 }
 
@@ -549,6 +867,14 @@ func (s *Server) handleCreateRequirement(w http.ResponseWriter, r *http.Request,
 		Priority    string   `json:"priority"`
 		Criteria    []string `json:"criteria"`
 		StartNow    bool     `json:"start_now"`
+		Attachments []struct {
+			Name          string `json:"name"`
+			MimeType      string `json:"mime_type"`
+			Kind          string `json:"kind"`
+			SizeBytes     int64  `json:"size_bytes"`
+			ContentBase64 string `json:"content_base64"`
+			ExtractedText string `json:"extracted_text"`
+		} `json:"attachments"`
 	}
 	if err := decodeJSON(r, &body); err != nil {
 		return err
@@ -568,6 +894,22 @@ func (s *Server) handleCreateRequirement(w http.ResponseWriter, r *http.Request,
 	}, body.Criteria, body.StartNow)
 	if err != nil {
 		return err
+	}
+	// 在入队 AI 分析任务前先保存所有参考附件，确保分析与编码阶段第一时间可读取。
+	for i, att := range body.Attachments {
+		if i >= 5 || strings.TrimSpace(att.Name) == "" || len(att.ContentBase64) > 5*1024*1024 {
+			continue
+		}
+		_, _ = s.repo.CreateRequirementAttachment(r.Context(), domain.RequirementAttachment{
+			OrganizationID: org.OrganizationID,
+			RequirementID:  req.ID,
+			Name:           strings.TrimSpace(att.Name),
+			MimeType:       att.MimeType,
+			Kind:           att.Kind,
+			SizeBytes:      att.SizeBytes,
+			ContentBase64:  att.ContentBase64,
+			ExtractedText:  att.ExtractedText,
+		})
 	}
 	if jobID != "" && s.worker != nil {
 		s.worker.Enqueue(r.Context(), jobID)
@@ -598,6 +940,113 @@ func (s *Server) handleTransitionRequirement(w http.ResponseWriter, r *http.Requ
 	if err != nil {
 		return err
 	}
+
+	// 人工验收通过（accepted）时自动执行代码合并至主分支与不可变版本标签（Tag）操作，与后续纯发布部署解耦。
+	if body.TargetStatus == domain.StatusAccepted {
+		releaseTag := fmt.Sprintf("v1.0.%d-r%d", updated.SeqNumber, max(1, updated.CurrentRound))
+		mergedSHA := updated.LatestCommitSHA
+		if projDet, perr := s.repo.GetProjectDetail(r.Context(), org.OrganizationID, updated.ProjectID); perr == nil && len(projDet.Project.Repositories) > 0 {
+			gitToken := s.resolveProjectGitToken(r.Context(), org.OrganizationID, updated.ProjectID)
+			defBranch := strings.TrimSpace(projDet.Project.DefaultBranch)
+			if defBranch == "" {
+				defBranch = "main"
+			}
+			gc := gitops.NewClient()
+			mergeCtx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+			for _, repoItem := range projDet.Project.Repositories {
+				if sha, merr := gc.MergeAndTag(mergeCtx, repoItem.RepoURL, defBranch, updated.BranchName, releaseTag, gitToken); merr == nil && sha != "" {
+					if repoItem.IsPrimary || mergedSHA == "" {
+						mergedSHA = sha
+					}
+				}
+			}
+			cancel()
+		}
+		if refreshed, uerr := s.repo.UpdateRequirementMeta(r.Context(), org.OrganizationID, updated.ID, map[string]any{
+			"release_tag":       releaseTag,
+			"merged_commit_sha": mergedSHA,
+		}); uerr == nil {
+			updated = refreshed
+		}
+		s.recordAudit(r.Context(), org, "requirement.accept_release", "requirement", updated.ID,
+			fmt.Sprintf("需求 #%d 验收通过，已合并主分支并打版本标签 %s", updated.SeqNumber, releaseTag),
+			map[string]any{"release_tag": releaseTag, "merged_commit_sha": mergedSHA})
+	}
+
+	// 当需求从 accepted 跃迁至 deploying 时，自动创建真实部署记录并入队纯发布 deploy 流水线任务。
+	if body.TargetStatus == domain.StatusDeploying && s.worker != nil {
+		if projDet, perr := s.repo.GetProjectDetail(r.Context(), org.OrganizationID, updated.ProjectID); perr == nil {
+			envID, envKind := "", "production"
+			for _, e := range projDet.Environments {
+				if e.Kind == "production" {
+					envID = e.ID
+					envKind = e.Kind
+					break
+				}
+			}
+			if envID == "" && len(projDet.Environments) > 0 {
+				envID = projDet.Environments[0].ID
+				envKind = projDet.Environments[0].Kind
+			}
+			providerName := "docker_local"
+			targetURL := ""
+			for _, t := range projDet.DeployTargets {
+				if t.IsActive {
+					providerName = t.Provider
+					if u, ok := t.Config["target_url"].(string); ok {
+						targetURL = u
+					}
+					break
+				}
+			}
+			// 若为 docker_ssh 且环境变量存有主机信息，自动组装 user@host。
+			if providerName == "docker_ssh" && targetURL == "" {
+				var sshHost, sshUser string
+				for _, ev := range projDet.EnvVars {
+					switch ev.Key {
+					case "DEPLOY_SSH_HOST":
+						sshHost = strings.TrimSpace(ev.Value)
+					case "DEPLOY_SSH_USER":
+						sshUser = strings.TrimSpace(ev.Value)
+					}
+				}
+				if sshHost != "" {
+					if sshUser != "" {
+						targetURL = sshUser + "@" + sshHost
+					} else {
+						targetURL = sshHost
+					}
+				}
+			}
+
+			versionTag := strings.TrimSpace(updated.ReleaseTag)
+			if versionTag == "" {
+				versionTag = fmt.Sprintf("v1.0.%d-r%d", updated.SeqNumber, max(1, updated.CurrentRound))
+			}
+			dep, derr := s.repo.TriggerDeployment(r.Context(), org.OrganizationID, updated.ProjectID, envID, versionTag, []string{updated.ID}, "")
+			if derr == nil {
+				if j, jerr := s.repo.CreateJob(r.Context(), domain.Job{
+					OrganizationID: org.OrganizationID,
+					ProjectID:      updated.ProjectID,
+					RequirementID:  updated.ID,
+					Kind:           "deploy",
+					Title:          fmt.Sprintf("部署发布 · #%d %s (%s)", updated.SeqNumber, updated.Title, versionTag),
+					Payload: map[string]any{
+						"deployment_id":  dep.ID,
+						"requirement_id": updated.ID,
+						"branch_name":    updated.BranchName,
+						"provider":       providerName,
+						"version_tag":    versionTag,
+						"environment":    envKind,
+						"target_url":     targetURL,
+					},
+				}); jerr == nil {
+					jobID = j.ID
+				}
+			}
+		}
+	}
+
 	if jobID != "" && s.worker != nil {
 		s.worker.Enqueue(r.Context(), jobID)
 	}
@@ -719,11 +1168,22 @@ func (s *Server) handleTriggerDeployment(w http.ResponseWriter, r *http.Request,
 	if err != nil {
 		return err
 	}
+	auditAction := "deployment.trigger"
+	auditSummary := "触发环境发布 " + dep.VersionTag
+	if body.RollbackOf != "" {
+		auditAction = "deployment.rollback"
+		auditSummary = "触发一键回滚至历史版本 " + dep.VersionTag
+	}
+	s.recordAudit(r.Context(), org, auditAction, "deployment", dep.ID, auditSummary, map[string]any{"rollback_of": body.RollbackOf})
 	if s.worker != nil {
-		providerName := "deployer_bluegreen"
+		providerName := "docker_local"
 		envKind := "production"
 		targetURL := ""
+		branchName := "main"
 		if pDet, perr := s.repo.GetProjectDetail(r.Context(), org.OrganizationID, r.PathValue("id")); perr == nil {
+			if pDet.Project.DefaultBranch != "" {
+				branchName = pDet.Project.DefaultBranch
+			}
 			for _, t := range pDet.DeployTargets {
 				if t.IsActive {
 					providerName = t.Provider
@@ -731,6 +1191,23 @@ func (s *Server) handleTriggerDeployment(w http.ResponseWriter, r *http.Request,
 						targetURL = u
 					}
 					break
+				}
+			}
+			if providerName == "docker_ssh" && targetURL == "" {
+				var sshHost, sshUser string
+				for _, ev := range pDet.EnvVars {
+					if ev.Key == "DEPLOY_SSH_HOST" {
+						sshHost = ev.Value
+					} else if ev.Key == "DEPLOY_SSH_USER" {
+						sshUser = ev.Value
+					}
+				}
+				if sshHost != "" {
+					if sshUser != "" {
+						targetURL = sshUser + "@" + sshHost
+					} else {
+						targetURL = sshHost
+					}
 				}
 			}
 			for _, e := range pDet.Environments {
@@ -751,6 +1228,8 @@ func (s *Server) handleTriggerDeployment(w http.ResponseWriter, r *http.Request,
 				"version_tag":   dep.VersionTag,
 				"environment":   envKind,
 				"target_url":    targetURL,
+				"branch_name":   branchName,
+				"rollback_of":   body.RollbackOf,
 			},
 		}); jerr == nil {
 			s.worker.Enqueue(r.Context(), j.ID)
@@ -841,6 +1320,108 @@ func (s *Server) handleDeleteLLMProvider(w http.ResponseWriter, r *http.Request,
 	return nil
 }
 
+func (s *Server) handleTestLLMProvider(w http.ResponseWriter, r *http.Request, org *auth.OrgContext, reqID string) error {
+	var body struct {
+		ProviderID   string `json:"provider_id"`
+		ProviderType string `json:"provider_type"`
+		BaseURL      string `json:"base_url"`
+		DefaultModel string `json:"default_model"`
+		APIKey       string `json:"api_key"`
+	}
+	if err := decodeJSON(r, &body); err != nil {
+		return err
+	}
+
+	pType := strings.TrimSpace(body.ProviderType)
+	baseURL := strings.TrimSpace(body.BaseURL)
+	model := strings.TrimSpace(body.DefaultModel)
+	apiKey := strings.TrimSpace(body.APIKey)
+
+	if pid := strings.TrimSpace(body.ProviderID); pid != "" {
+		providers, err := s.repo.ListLLMProviders(r.Context(), org.OrganizationID)
+		if err != nil {
+			return err
+		}
+		var found *domain.OrgLLMProvider
+		for i := range providers {
+			if providers[i].ID == pid {
+				found = &providers[i]
+				break
+			}
+		}
+		if found == nil {
+			return apperr.NotFound("模型渠道不存在")
+		}
+		if pType == "" {
+			pType = found.ProviderType
+		}
+		if baseURL == "" {
+			baseURL = found.BaseURL
+		}
+		if model == "" {
+			model = found.DefaultModel
+		}
+		if apiKey == "" && found.SecretID != "" && s.cipher != nil {
+			if ct, nonce, gerr := s.repo.GetEncryptedSecret(r.Context(), org.OrganizationID, found.SecretID); gerr == nil {
+				if raw, derr := s.cipher.DecryptSecret(ct, nonce); derr == nil {
+					apiKey = strings.TrimSpace(raw)
+				}
+			}
+		}
+	}
+
+	if pType == "" {
+		pType = "openai_compat"
+	}
+	if model == "" {
+		return apperr.Validation("默认模型不能为空", map[string]string{"default_model": "必填"})
+	}
+	if apiKey == "" && !strings.Contains(strings.ToLower(baseURL), "localhost") && !strings.Contains(strings.ToLower(baseURL), "127.0.0.1") && !strings.Contains(strings.ToLower(baseURL), "host.docker.internal") {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":         false,
+			"latency_ms": 0,
+			"model":      model,
+			"message":    "缺少 API Key，请先填写有效的 API Key 后再测试",
+		}, reqID)
+		return nil
+	}
+
+	// 容器内部访问宿主机 Ollama / 本地兼容网关时自动回退 host.docker.internal
+	if strings.Contains(baseURL, "://localhost") || strings.Contains(baseURL, "://127.0.0.1") {
+		baseURL = strings.Replace(strings.Replace(baseURL, "://localhost", "://host.docker.internal", 1), "://127.0.0.1", "://host.docker.internal", 1)
+	}
+
+	testCtx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	defer cancel()
+	start := time.Now()
+	resp, err := s.gateway.Chat(testCtx, llm.ChatRequest{
+		ProviderType: pType,
+		BaseURL:      baseURL,
+		Model:        model,
+		APIKey:       apiKey,
+		IsBYOK:       true,
+		Messages:     []llm.Message{{Role: "user", Content: "Reply with OK only."}},
+	})
+	latency := time.Since(start).Milliseconds()
+	if err != nil {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":         false,
+			"latency_ms": latency,
+			"model":      model,
+			"message":    "连接失败: " + err.Error(),
+		}, reqID)
+		return nil
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":         true,
+		"latency_ms": latency,
+		"model":      model,
+		"reply":      strings.TrimSpace(resp.Content),
+		"message":    fmt.Sprintf("模型 %s 连通成功（耗时 %dms）", model, latency),
+	}, reqID)
+	return nil
+}
+
 func (s *Server) handleAIAssist(w http.ResponseWriter, r *http.Request, org *auth.OrgContext, reqID string) error {
 	var body struct {
 		Prompt    string        `json:"prompt"`
@@ -854,47 +1435,60 @@ func (s *Server) handleAIAssist(w http.ResponseWriter, r *http.Request, org *aut
 		return apperr.Validation("请输入对话内容", map[string]string{"prompt": "必填"})
 	}
 
-	req := llm.ChatRequest{ProviderType: "mock", Model: "matrix-assistant"}
-	if providers, err := s.repo.ListLLMProviders(r.Context(), org.OrganizationID); err == nil {
-		for _, p := range providers {
-			if p.Enabled && p.IsDefault && p.SecretID != "" && s.cipher != nil {
-				if ct, nonce, err := s.repo.GetEncryptedSecret(r.Context(), org.OrganizationID, p.SecretID); err == nil {
-					if raw, derr := s.cipher.DecryptSecret(ct, nonce); derr == nil && raw != "" {
-						req = llm.ChatRequest{
-							ProviderType: p.ProviderType,
-							BaseURL:      p.BaseURL,
-							Model:        p.DefaultModel,
-							APIKey:       raw,
-							IsBYOK:       true,
-						}
-					}
-				}
-				break
-			}
-		}
-	}
-
-	sysPrompt := "你是 Matrix AI Web 应用研发平台助手，协助用户拆解需求验收标准、定位测试门禁报错与制定蓝绿发布方案，回答精炼专业。"
-	if body.ProjectID != "" {
-		if det, err := s.repo.GetProjectDetail(r.Context(), org.OrganizationID, body.ProjectID); err == nil {
-			sysPrompt += fmt.Sprintf("\n当前项目：%s（仓库：%s，技术栈：%v）", det.Project.Name, det.Project.RepoURL, det.Project.TechStack)
-		}
-	}
-	msgs := append([]llm.Message{{Role: "system", Content: sysPrompt}}, body.History...)
-	msgs = append(msgs, llm.Message{Role: "user", Content: body.Prompt})
-	req.Messages = msgs
-
-	resp, err := s.gateway.Chat(r.Context(), req)
+	out, err := s.runAIAssistant(r.Context(), org, body.ProjectID, body.Prompt, body.History, nil)
 	if err != nil {
 		return apperr.BadRequest("LLM_ERROR", err.Error())
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"reply":        resp.Content,
-		"provider":     req.ProviderType,
-		"model":        req.Model,
-		"token_input":  resp.TokenInput,
-		"token_output": resp.TokenOutput,
+		"reply":        out.Reply,
+		"provider":     out.Provider,
+		"model":        out.Model,
+		"token_input":  out.TokenInput,
+		"token_output": out.TokenOutput,
+		"mutated":      out.Mutated,
 	}, reqID)
+	return nil
+}
+
+func (s *Server) handleAIAssistStream(w http.ResponseWriter, r *http.Request, org *auth.OrgContext, _ string) error {
+	var body struct {
+		Prompt    string        `json:"prompt"`
+		ProjectID string        `json:"project_id"`
+		History   []llm.Message `json:"history"`
+	}
+	if err := decodeJSON(r, &body); err != nil {
+		return err
+	}
+	if strings.TrimSpace(body.Prompt) == "" {
+		return apperr.Validation("请输入对话内容", map[string]string{"prompt": "必填"})
+	}
+
+	w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "keep-alive")
+	rc := http.NewResponseController(w)
+	sendSSE := func(event string, payload any) {
+		b, _ := json.Marshal(payload)
+		_, _ = fmt.Fprintf(w, "event: %s\ndata: %s\n\n", event, b)
+		_ = rc.Flush()
+	}
+
+	out, err := s.runAIAssistant(r.Context(), org, body.ProjectID, body.Prompt, body.History, func(kind, text string) {
+		if text != "" {
+			sendSSE("delta", map[string]string{"kind": kind, "text": text})
+		}
+	})
+	if err != nil {
+		sendSSE("error", map[string]string{"message": err.Error()})
+		return nil
+	}
+	sendSSE("done", map[string]any{
+		"provider":     out.Provider,
+		"model":        out.Model,
+		"token_input":  out.TokenInput,
+		"token_output": out.TokenOutput,
+		"mutated":      out.Mutated,
+	})
 	return nil
 }
 
@@ -968,14 +1562,126 @@ func (s *Server) handleTopUp(w http.ResponseWriter, r *http.Request, org *auth.O
 	return nil
 }
 
-func (s *Server) handleSimulatedPreview(w http.ResponseWriter, r *http.Request) {
-	reqID := r.PathValue("id")
+func (s *Server) handlePreviewRoute(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	rest := r.PathValue("rest")
+	// 无尾斜杠访问根路径时重定向加斜杠，确保 HTML 内相对路径 JS/CSS 正确解析。
+	if rest == "" && !strings.HasSuffix(r.URL.Path, "/") {
+		http.Redirect(w, r, r.URL.Path+"/", http.StatusFound)
+		return
+	}
+	if s.preview != nil && s.preview.ServeByKey(w, r, id, "/"+rest) {
+		return
+	}
+	// 容器重启或内存路由表为空时，按需从需求分支拉取真实静态页面并注册预览。
+	if s.preview != nil && s.hydrateStaticPreview(r.Context(), r, id) {
+		if s.preview.ServeByKey(w, r, id, "/"+rest) {
+			return
+		}
+	}
+	s.handlePreviewNotReady(w, id)
+}
+
+func (s *Server) hydrateStaticPreview(ctx context.Context, r *http.Request, reqID string) bool {
+	org, err := s.authSvc.ResolveRequest(ctx, r)
+	if err != nil {
+		return false
+	}
+	reqDet, err := s.repo.GetRequirementDetail(ctx, org.OrganizationID, reqID)
+	if err != nil {
+		return false
+	}
+	projDet, err := s.repo.GetProjectDetail(ctx, org.OrganizationID, reqDet.Requirement.ProjectID)
+	if err != nil {
+		return false
+	}
+	previewDir := filepath.Join("/tmp/matrix-sandboxes", "preview-"+reqID)
+	findStatic := func(base string) string {
+		for _, sub := range []string{"dist", "build", "public", "."} {
+			cand := filepath.Join(base, sub)
+			if info, serr := os.Stat(filepath.Join(cand, "index.html")); serr == nil && !info.IsDir() {
+				return cand
+			}
+		}
+		return ""
+	}
+	if dir := findStatic(previewDir); dir != "" {
+		s.preview.RegisterStaticDir(reqID, dir)
+		return true
+	}
+
+	token := ""
+	if s.cipher != nil {
+		if secrets, serr := s.repo.ListSecrets(ctx, org.OrganizationID); serr == nil {
+			for _, sec := range secrets {
+				if sec.ProjectID == projDet.Project.ID && sec.Kind == "git_credential" {
+					if ct, nonce, gerr := s.repo.GetEncryptedSecret(ctx, org.OrganizationID, sec.ID); gerr == nil {
+						if raw, derr := s.cipher.DecryptSecret(ct, nonce); derr == nil && strings.TrimSpace(raw) != "" {
+							token = strings.TrimSpace(raw)
+							break
+						}
+					}
+				}
+			}
+		}
+	}
+
+	_ = os.RemoveAll(previewDir)
+	branch := reqDet.Requirement.BranchName
+	if branch == "" {
+		branch = projDet.Project.DefaultBranch
+	}
+	cloneCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	gitClient := gitops.NewClient()
+	primaryRepo, hasRepo := projDet.Project.PrimaryRepository()
+	if !hasRepo || primaryRepo.RepoURL == "" {
+		return false
+	}
+	if err := gitClient.Clone(cloneCtx, primaryRepo.RepoURL, branch, previewDir, token); err != nil {
+		if err2 := gitClient.Clone(cloneCtx, primaryRepo.RepoURL, projDet.Project.DefaultBranch, previewDir, token); err2 != nil {
+			return false
+		}
+	}
+	if dir := findStatic(previewDir); dir != "" {
+		s.preview.RegisterStaticDir(reqID, dir)
+		return true
+	}
+	return false
+}
+
+func (s *Server) handleHostedAppRoute(w http.ResponseWriter, r *http.Request) {
+	slug := r.PathValue("slug")
+	rest := r.PathValue("rest")
+	if rest == "" && !strings.HasSuffix(r.URL.Path, "/") {
+		http.Redirect(w, r, r.URL.Path+"/", http.StatusFound)
+		return
+	}
+	key := "app:" + slug
+	if s.preview != nil && s.preview.ServeByKey(w, r, key, "/"+rest) {
+		return
+	}
+	// 容器重启后自动从持久化卷恢复已发布的静态应用目录。
+	liveDir := filepath.Join("/tmp/matrix-sandboxes", "live", slug)
+	if info, err := os.Stat(filepath.Join(liveDir, "index.html")); err == nil && !info.IsDir() {
+		if s.preview != nil {
+			s.preview.RegisterStaticDir(key, liveDir)
+			if s.preview.ServeByKey(w, r, key, "/"+rest) {
+				return
+			}
+		}
+	}
+	s.handlePreviewNotReady(w, "app/"+slug)
+}
+
+func (s *Server) handlePreviewNotReady(w http.ResponseWriter, reqID string) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	fmt.Fprintf(w, `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>预览环境</title>
-<style>body{font-family:system-ui,sans-serif;margin:0;padding:24px;background:#f7f7fa;color:#18181b}.card{max-width:340px;margin:16px auto;background:#fff;border:1px solid #ececf0;border-radius:16px;padding:22px;box-shadow:0 6px 20px rgba(16,24,40,.06)}input{width:100%%;box-sizing:border-box;padding:10px 12px;border-radius:8px;border:1px solid #e4e4e7;margin-top:10px}button{width:100%%;margin-top:14px;padding:10px;border:0;border-radius:8px;background:#f97316;color:#fff;font-weight:600;cursor:pointer}</style>
-</head><body><div class="card"><div style="font-size:12px;color:#71717a;font-family:monospace">预览实例 · %s</div>
-<h2 style="margin:8px 0 4px">欢迎来到 ACME 商城</h2><p style="margin:0;font-size:12px;color:#71717a">未注册手机号验证后将自动创建账号</p>
-<input value="+86 138 0013 8000" /><input value="4 8 2 _" /><button onclick="this.textContent='登录成功 ✓'">登录</button></div></body></html>`, reqID)
+	w.WriteHeader(http.StatusNotFound)
+	_, _ = fmt.Fprintf(w, `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>预览未就绪</title>
+<style>body{font-family:Inter,system-ui,sans-serif;margin:0;background:#f7f7fa;color:#18181b;display:grid;place-items:center;min-height:100vh}
+.card{background:#fff;border:1px solid #ececf0;border-radius:14px;padding:28px 32px;max-width:440px;text-align:center;box-shadow:0 4px 16px rgba(16,24,40,.06)}
+h1{font-size:16px;margin:0 0 8px}p{font-size:13px;color:#71717a;margin:0;line-height:1.6}code{font-family:monospace;font-size:11px;color:#4f46e5}</style></head>
+<body><div class="card"><h1>实时预览尚未就绪</h1><p>当前需求 <code>%s</code> 暂无运行中的预览服务或已推送的静态页面（<code>index.html</code>），请等待 AI 编码完成并推送分支后刷新。</p></div></body></html>`, reqID)
 }
 
 func (s *Server) handleSPA(w http.ResponseWriter, r *http.Request) {
@@ -1088,4 +1794,15 @@ func setSessionCookie(w http.ResponseWriter, rawToken string) {
 		SameSite: http.SameSiteLaxMode,
 		MaxAge:   7 * 24 * 3600,
 	})
+}
+
+func formatProjectReposSummary(repos []domain.ProjectRepository) string {
+	if len(repos) == 0 {
+		return "未绑定仓库"
+	}
+	parts := make([]string, 0, len(repos))
+	for _, r := range repos {
+		parts = append(parts, fmt.Sprintf("%s/ -> %s", r.MountPath, r.RepoURL))
+	}
+	return strings.Join(parts, "; ")
 }

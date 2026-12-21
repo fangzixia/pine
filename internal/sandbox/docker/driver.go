@@ -1,39 +1,82 @@
-// Package docker 实现标准 Docker 容器沙箱驱动，支持专属网络与预览期 PostgreSQL/Redis/MinIO Sidecar 自动拉起。
+// Package docker 基于官方 Docker Engine SDK (github.com/docker/docker/client) 实现隔离容器沙箱驱动，
+// 支持专属 Bridge 网络、PostgreSQL/Redis/MinIO Sidecar 自动拉起、Exec 复用与容器资源清理。
 package docker
 
 import (
+	"archive/tar"
 	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"maps"
-	"os/exec"
+	"path"
 	"strings"
+	"sync"
 	"time"
 
+	"github.com/docker/docker/api/types/container"
+	"github.com/docker/docker/api/types/mount"
+	"github.com/docker/docker/api/types/network"
+	"github.com/docker/docker/client"
+	"github.com/docker/docker/pkg/stdcopy"
 	"matrix/internal/sandbox"
 )
 
-// Driver 封装基于 Docker CLI 的隔离容器沙箱实现。
-type Driver struct{}
+// Driver 封装基于官方 Docker Engine SDK 的隔离容器沙箱实现。
+type Driver struct {
+	mu  sync.Mutex
+	cli *client.Client
+}
 
-// NewDriver 创建 Docker 沙箱驱动。
+// NewDriver 创建 Docker 沙箱驱动（延迟初始化 Docker Socket 客户端，无本地 Docker Daemon 时不阻断控制面启动）。
 func NewDriver() *Driver { return &Driver{} }
 
 // Name 返回驱动标识。
 func (d *Driver) Name() string { return "docker" }
 
+func (d *Driver) getClient() (*client.Client, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.cli != nil {
+		return d.cli, nil
+	}
+	cli, err := client.NewClientWithOpts(client.FromEnv, client.WithAPIVersionNegotiation())
+	if err != nil {
+		return nil, fmt.Errorf("初始化官方 Docker SDK 客户端失败: %w", err)
+	}
+	d.cli = cli
+	return d.cli, nil
+}
+
 // Create 创建专属隔离 Bridge 网络、按需拉起资源 Sidecar 并启动工作容器。
 func (d *Driver) Create(ctx context.Context, spec sandbox.CreateSpec) (*sandbox.Instance, error) {
+	cli, err := d.getClient()
+	if err != nil {
+		return nil, err
+	}
 	shortID := spec.SandboxID[:min(12, len(spec.SandboxID))]
 	netName := "mx-net-" + shortID
 	containerName := "mx-sbx-" + shortID
 
-	if _, err := runDocker(ctx, "network", "create", netName); err != nil {
+	if _, err := cli.NetworkCreate(ctx, netName, network.CreateOptions{Driver: "bridge"}); err != nil {
 		return nil, fmt.Errorf("创建 Docker 隔离网络失败: %w", err)
 	}
 
 	envMap := make(map[string]string, len(spec.EnvVars))
 	maps.Copy(envMap, spec.EnvVars)
+
+	startSidecar := func(scName, img string, env []string, cmd []string) error {
+		resp, cerr := cli.ContainerCreate(ctx,
+			&container.Config{Image: img, Env: env, Cmd: cmd},
+			&container.HostConfig{AutoRemove: false},
+			&network.NetworkingConfig{EndpointsConfig: map[string]*network.EndpointSettings{netName: {}}},
+			nil, scName,
+		)
+		if cerr != nil {
+			return cerr
+		}
+		return cli.ContainerStart(ctx, resp.ID, container.StartOptions{})
+	}
 
 	// 根据项目资源声明拉起隔离 Sidecar 并注入连接环境变量。
 	for _, res := range spec.Resources {
@@ -43,9 +86,8 @@ func (d *Driver) Create(ctx context.Context, spec sandbox.CreateSpec) (*sandbox.
 		switch strings.ToLower(res.Engine) {
 		case "postgres", "postgresql":
 			scName := "mx-pg-" + shortID
-			if _, err := runDocker(ctx, "run", "-d", "--name", scName, "--network", netName,
-				"-e", "POSTGRES_USER=matrix", "-e", "POSTGRES_PASSWORD=matrix", "-e", "POSTGRES_DB=app",
-				"postgres:17-alpine"); err != nil {
+			if err := startSidecar(scName, "postgres:17-alpine",
+				[]string{"POSTGRES_USER=matrix", "POSTGRES_PASSWORD=matrix", "POSTGRES_DB=app"}, nil); err != nil {
 				_ = d.Destroy(ctx, spec.SandboxID)
 				return nil, fmt.Errorf("启动 PostgreSQL Sidecar 失败: %w", err)
 			}
@@ -57,7 +99,7 @@ func (d *Driver) Create(ctx context.Context, spec sandbox.CreateSpec) (*sandbox.
 
 		case "redis":
 			scName := "mx-redis-" + shortID
-			if _, err := runDocker(ctx, "run", "-d", "--name", scName, "--network", netName, "redis:7-alpine"); err != nil {
+			if err := startSidecar(scName, "redis:7-alpine", nil, nil); err != nil {
 				_ = d.Destroy(ctx, spec.SandboxID)
 				return nil, fmt.Errorf("启动 Redis Sidecar 失败: %w", err)
 			}
@@ -69,9 +111,8 @@ func (d *Driver) Create(ctx context.Context, spec sandbox.CreateSpec) (*sandbox.
 
 		case "minio", "s3":
 			scName := "mx-minio-" + shortID
-			if _, err := runDocker(ctx, "run", "-d", "--name", scName, "--network", netName,
-				"-e", "MINIO_ROOT_USER=minioadmin", "-e", "MINIO_ROOT_PASSWORD=minioadmin",
-				"minio/minio:latest", "server", "/data"); err != nil {
+			if err := startSidecar(scName, "minio/minio:latest",
+				[]string{"MINIO_ROOT_USER=minioadmin", "MINIO_ROOT_PASSWORD=minioadmin"}, []string{"server", "/data"}); err != nil {
 				_ = d.Destroy(ctx, spec.SandboxID)
 				return nil, fmt.Errorf("启动 MinIO Sidecar 失败: %w", err)
 			}
@@ -87,15 +128,39 @@ func (d *Driver) Create(ctx context.Context, spec sandbox.CreateSpec) (*sandbox.
 	if image == "" {
 		image = "golang:1.27-bookworm"
 	}
-
-	args := []string{"run", "-d", "--name", containerName, "--network", netName, "-w", "/workspace"}
+	envSlice := make([]string, 0, len(envMap))
 	for k, v := range envMap {
-		args = append(args, "-e", k+"="+v)
+		envSlice = append(envSlice, k+"="+v)
 	}
-	args = append(args, image, "sleep", "infinity")
 
-	out, err := runDocker(ctx, args...)
+	created, err := cli.ContainerCreate(ctx,
+		&container.Config{
+			Image:      image,
+			WorkingDir: "/workspace",
+			Env:        envSlice,
+			Cmd:        []string{"sleep", "infinity"},
+		},
+		&container.HostConfig{
+			Mounts: []mount.Mount{
+				{Type: mount.TypeVolume, Source: "mx-cache-m2", Target: "/root/.m2"},
+				{Type: mount.TypeVolume, Source: "mx-cache-npm", Target: "/root/.npm"},
+				{Type: mount.TypeVolume, Source: "mx-cache-gomod", Target: "/go/pkg/mod"},
+				{Type: mount.TypeVolume, Source: "mx-cache-pip", Target: "/root/.cache/pip"},
+			},
+			Resources: container.Resources{
+				Memory: 3 * 1024 * 1024 * 1024, // 单沙箱 3GB 内存上限，保障 Maven/Vite/Go 编译流畅
+			},
+		},
+		&network.NetworkingConfig{
+			EndpointsConfig: map[string]*network.EndpointSettings{netName: {}},
+		},
+		nil, containerName,
+	)
 	if err != nil {
+		_ = d.Destroy(ctx, spec.SandboxID)
+		return nil, fmt.Errorf("创建沙箱容器失败: %w", err)
+	}
+	if err := cli.ContainerStart(ctx, created.ID, container.StartOptions{}); err != nil {
 		_ = d.Destroy(ctx, spec.SandboxID)
 		return nil, fmt.Errorf("启动沙箱容器失败: %w", err)
 	}
@@ -103,29 +168,74 @@ func (d *Driver) Create(ctx context.Context, spec sandbox.CreateSpec) (*sandbox.
 	return &sandbox.Instance{
 		ID:         spec.SandboxID,
 		Driver:     d.Name(),
-		ExternalID: strings.TrimSpace(out),
+		ExternalID: created.ID,
 		WorkDir:    "/workspace",
 		Status:     "running",
 		StartedAt:  time.Now(),
 	}, nil
 }
 
-// Exec 在运行中的容器内执行命令。
+// Exists 检查对应的 Docker 沙箱容器是否处于运行中。
+func (d *Driver) Exists(ctx context.Context, id string) (bool, error) {
+	if id == "" {
+		return false, nil
+	}
+	cli, err := d.getClient()
+	if err != nil {
+		return false, nil
+	}
+	containerName := "mx-sbx-" + id[:min(12, len(id))]
+	info, err := cli.ContainerInspect(ctx, containerName)
+	if err != nil || info.State == nil {
+		return false, nil
+	}
+	return info.State.Running, nil
+}
+
+// Exec 在运行中的容器内执行命令并返回结构化退出码、标准输出与标准错误。
 func (d *Driver) Exec(ctx context.Context, id string, cmdSpec sandbox.ExecCmd, onOutput func(stream, chunk string)) (*sandbox.ExecResult, error) {
+	cli, err := d.getClient()
+	if err != nil {
+		return nil, err
+	}
 	containerName := "mx-sbx-" + id[:min(12, len(id))]
 	start := time.Now()
-	out, err := runDocker(ctx, "exec", containerName, "sh", "-c", cmdSpec.Command)
-	dur := time.Since(start)
-	if onOutput != nil && out != "" {
-		onOutput("stdout", out)
-	}
-	code := 0
-	stderr := ""
+
+	execResp, err := cli.ContainerExecCreate(ctx, containerName, container.ExecOptions{
+		Cmd:          []string{"sh", "-c", cmdSpec.Command},
+		AttachStdout: true,
+		AttachStderr: true,
+		WorkingDir:   "/workspace",
+	})
 	if err != nil {
-		code = 1
-		stderr = err.Error()
+		return &sandbox.ExecResult{ExitCode: 1, Stderr: err.Error(), Duration: time.Since(start)}, nil
 	}
-	return &sandbox.ExecResult{ExitCode: code, Stdout: out, Stderr: stderr, Duration: dur}, nil
+	attach, err := cli.ContainerExecAttach(ctx, execResp.ID, container.ExecAttachOptions{})
+	if err != nil {
+		return &sandbox.ExecResult{ExitCode: 1, Stderr: err.Error(), Duration: time.Since(start)}, nil
+	}
+	defer attach.Close()
+
+	var stdout, stderr bytes.Buffer
+	_, _ = stdcopy.StdCopy(&stdout, &stderr, attach.Reader)
+
+	inspect, ierr := cli.ContainerExecInspect(ctx, execResp.ID)
+	code := 0
+	if ierr == nil {
+		code = inspect.ExitCode
+	}
+	if onOutput != nil && stdout.Len() > 0 {
+		onOutput("stdout", stdout.String())
+	}
+	if onOutput != nil && stderr.Len() > 0 {
+		onOutput("stderr", stderr.String())
+	}
+	return &sandbox.ExecResult{
+		ExitCode: code,
+		Stdout:   stdout.String(),
+		Stderr:   stderr.String(),
+		Duration: time.Since(start),
+	}, nil
 }
 
 // ReadFile 读取容器内文件内容。
@@ -138,19 +248,44 @@ func (d *Driver) ReadFile(ctx context.Context, id, relPath string) ([]byte, erro
 	if err != nil {
 		return nil, err
 	}
+	if res.ExitCode != 0 {
+		return nil, fmt.Errorf("读取容器文件失败: %s", strings.TrimSpace(res.Stderr))
+	}
 	return []byte(res.Stdout), nil
 }
 
-// WriteFile 将内容写入容器工作区文件。
+// WriteFile 使用官方 Docker SDK CopyToContainer 原子写入容器工作区文件。
 func (d *Driver) WriteFile(ctx context.Context, id, relPath string, data []byte) error {
 	safe, err := sandbox.SafeRelPath(strings.TrimPrefix(relPath, "/"))
 	if err != nil {
 		return err
 	}
+	cli, err := d.getClient()
+	if err != nil {
+		return err
+	}
 	containerName := "mx-sbx-" + id[:min(12, len(id))]
-	cmd := exec.CommandContext(ctx, "docker", "exec", "-i", containerName, "sh", "-c", "mkdir -p $(dirname "+safe+") && cat > "+safe)
-	cmd.Stdin = bytes.NewReader(data)
-	return cmd.Run()
+	dir := path.Dir(safe)
+	if dir != "" && dir != "." {
+		_, _ = d.Exec(ctx, id, sandbox.ExecCmd{Command: "mkdir -p " + dir}, nil)
+	}
+
+	var buf bytes.Buffer
+	tw := tar.NewWriter(&buf)
+	if err := tw.WriteHeader(&tar.Header{
+		Name: safe,
+		Mode: 0o644,
+		Size: int64(len(data)),
+	}); err != nil {
+		return err
+	}
+	if _, err := tw.Write(data); err != nil {
+		return err
+	}
+	if err := tw.Close(); err != nil {
+		return err
+	}
+	return cli.CopyToContainer(ctx, containerName, "/workspace", bytes.NewReader(buf.Bytes()), container.CopyToContainerOptions{})
 }
 
 // ListFiles 列出容器工作区文件列表。
@@ -171,8 +306,20 @@ func (d *Driver) ListFiles(ctx context.Context, id, _ string) ([]sandbox.FileEnt
 
 // StartApp 在容器内后台启动预览服务并返回内部访问地址。
 func (d *Driver) StartApp(ctx context.Context, id string, spec sandbox.StartAppSpec) (string, error) {
+	cli, err := d.getClient()
+	if err != nil {
+		return "", err
+	}
 	containerName := "mx-sbx-" + id[:min(12, len(id))]
-	if _, err := runDocker(ctx, "exec", "-d", containerName, "sh", "-c", spec.StartCmd); err != nil {
+	execResp, err := cli.ContainerExecCreate(ctx, containerName, container.ExecOptions{
+		Cmd:        []string{"sh", "-c", spec.StartCmd},
+		WorkingDir: "/workspace",
+		Detach:     true,
+	})
+	if err != nil {
+		return "", err
+	}
+	if err := cli.ContainerExecStart(ctx, execResp.ID, container.ExecStartOptions{Detach: true}); err != nil {
 		return "", err
 	}
 	port := spec.AppPort
@@ -184,21 +331,38 @@ func (d *Driver) StartApp(ctx context.Context, id string, spec sandbox.StartAppS
 
 // Destroy 删除沙箱容器、关联 Sidecar 与专属网络。
 func (d *Driver) Destroy(ctx context.Context, id string) error {
+	cli, err := d.getClient()
+	if err != nil {
+		return nil
+	}
 	shortID := id[:min(12, len(id))]
 	for _, prefix := range []string{"mx-sbx-", "mx-pg-", "mx-redis-", "mx-minio-"} {
-		_, _ = runDocker(ctx, "rm", "-f", prefix+shortID)
+		_ = cli.ContainerRemove(ctx, prefix+shortID, container.RemoveOptions{Force: true, RemoveVolumes: true})
 	}
-	_, _ = runDocker(ctx, "network", "rm", "mx-net-"+shortID)
+	_ = cli.NetworkRemove(ctx, "mx-net-"+shortID)
 	return nil
 }
 
-func runDocker(ctx context.Context, args ...string) (string, error) {
-	cmd := exec.CommandContext(ctx, "docker", args...)
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		return "", fmt.Errorf("%w: %s", err, strings.TrimSpace(stderr.String()))
+// TailContainerLogs 使用官方 Docker SDK 拉取指定容器最近 N 行日志。
+func TailContainerLogs(ctx context.Context, containerName string, tail string) (string, error) {
+	cli, err := client.NewClientWithOpts(client.FromEnv, client.WithAPIVersionNegotiation())
+	if err != nil {
+		return "", err
 	}
-	return stdout.String(), nil
+	defer func() { _ = cli.Close() }()
+	rc, err := cli.ContainerLogs(ctx, containerName, container.LogsOptions{
+		ShowStdout: true,
+		ShowStderr: true,
+		Tail:       tail,
+	})
+	if err != nil {
+		return "", err
+	}
+	defer rc.Close()
+	var out bytes.Buffer
+	if _, err := stdcopy.StdCopy(&out, &out, rc); err != nil {
+		// 非多路复用流（如 TTY 容器）直接回退读取
+		_, _ = io.Copy(&out, rc)
+	}
+	return out.String(), nil
 }

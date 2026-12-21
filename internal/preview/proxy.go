@@ -2,9 +2,11 @@
 package preview
 
 import (
+	"bytes"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -12,14 +14,103 @@ import (
 	"matrix/internal/crypto"
 )
 
+// visualInspectorScript 注入到 ?mx_inspect=1 预览页面中的轻量 DOM 点选标注脚本（悬停高亮 + 点击 postMessage 回传）。
+const visualInspectorScript = `<script data-matrix-inspector="1">
+(function(){
+  if (window.__mxInspectorLoaded) return;
+  window.__mxInspectorLoaded = true;
+  var box = document.createElement('div');
+  box.style.cssText = 'position:fixed;pointer-events:none;z-index:2147483647;border:2px solid #4F46E5;background:rgba(79,70,229,0.08);border-radius:4px;display:none;transition:all 60ms ease;';
+  document.documentElement.appendChild(box);
+  function cssPath(el){
+    if (!el || el.nodeType !== 1) return '';
+    if (el.id) return '#' + el.id;
+    var parts = [];
+    while (el && el.nodeType === 1 && parts.length < 4) {
+      var seg = el.tagName.toLowerCase();
+      if (el.className && typeof el.className === 'string') {
+        var cls = el.className.trim().split(/\s+/).filter(Boolean).slice(0,2);
+        if (cls.length) seg += '.' + cls.join('.');
+      }
+      parts.unshift(seg);
+      el = el.parentElement;
+    }
+    return parts.join(' > ');
+  }
+  document.addEventListener('mousemove', function(e){
+    var t = e.target;
+    if (!t || t === box || !t.getBoundingClientRect) return;
+    var r = t.getBoundingClientRect();
+    box.style.display = 'block';
+    box.style.left = r.left + 'px';
+    box.style.top = r.top + 'px';
+    box.style.width = r.width + 'px';
+    box.style.height = r.height + 'px';
+  }, true);
+  document.addEventListener('click', function(e){
+    e.preventDefault();
+    e.stopPropagation();
+    var t = e.target;
+    var r = t && t.getBoundingClientRect ? t.getBoundingClientRect() : {left:0,top:0};
+    var label = (t && (t.innerText || t.getAttribute('aria-label') || t.tagName) || '元素').trim().slice(0, 48);
+    window.parent.postMessage({
+      type: 'mx-inspect-select',
+      selector: cssPath(t),
+      element_label: label,
+      page_url: window.location.pathname,
+      pos_x: Math.round(((r.left + (r.width||0)/2) / Math.max(window.innerWidth, 1)) * 100),
+      pos_y: Math.round(((r.top + (r.height||0)/2) / Math.max(window.innerHeight, 1)) * 100)
+    }, '*');
+  }, true);
+})();
+</script>`
+
+type htmlInjectWriter struct {
+	http.ResponseWriter
+	buf        bytes.Buffer
+	statusCode int
+}
+
+func (w *htmlInjectWriter) WriteHeader(code int) {
+	w.statusCode = code
+}
+
+func (w *htmlInjectWriter) Write(p []byte) (int, error) {
+	return w.buf.Write(p)
+}
+
+func (w *htmlInjectWriter) flush() {
+	if w.statusCode == 0 {
+		w.statusCode = http.StatusOK
+	}
+	body := w.buf.Bytes()
+	ct := strings.ToLower(w.Header().Get("Content-Type"))
+	if strings.Contains(ct, "text/html") {
+		if idx := bytes.LastIndex(bytes.ToLower(body), []byte("</body>")); idx >= 0 {
+			var out bytes.Buffer
+			out.Write(body[:idx])
+			out.WriteString(visualInspectorScript)
+			out.Write(body[idx:])
+			body = out.Bytes()
+		} else {
+			body = append(body, []byte(visualInspectorScript)...)
+		}
+		w.Header().Del("Content-Encoding")
+		w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+	}
+	w.ResponseWriter.WriteHeader(w.statusCode)
+	_, _ = w.ResponseWriter.Write(body)
+}
+
 const previewCookieName = "_matrix_preview_session"
 
-// Proxy 管理泛域名预览路由表与 HMAC 鉴权反代。
+// Proxy 管理泛域名预览路由表、路径级静态目录直出与 HMAC 鉴权反代。
 type Proxy struct {
 	cipher     *crypto.Cipher
 	baseDomain string
 	mu         sync.RWMutex
-	targets    map[string]*url.URL // sandboxID -> internal endpoint
+	targets    map[string]*url.URL // key (sandboxID / requirementID) -> internal endpoint
+	staticDirs map[string]string   // key (sandboxID / requirementID) -> local static root dir
 }
 
 // NewProxy 创建预览反向代理实例。
@@ -29,26 +120,71 @@ func NewProxy(cipher *crypto.Cipher, baseDomain string) *Proxy {
 		cipher:     cipher,
 		baseDomain: hostOnly,
 		targets:    make(map[string]*url.URL),
+		staticDirs: make(map[string]string),
 	}
 }
 
-// Register 绑定沙箱 ID 到内部预览端点地址。
-func (p *Proxy) Register(sandboxID, endpoint string) error {
+// Register 绑定沙箱或需求 ID 到内部预览端点地址。
+func (p *Proxy) Register(key, endpoint string) error {
 	u, err := url.Parse(endpoint)
 	if err != nil {
 		return err
 	}
 	p.mu.Lock()
-	p.targets[sandboxID] = u
+	p.targets[key] = u
+	delete(p.staticDirs, key)
 	p.mu.Unlock()
 	return nil
 }
 
-// Unregister 移除已销毁沙箱的预览路由。
-func (p *Proxy) Unregister(sandboxID string) {
+// RegisterStaticDir 绑定需求或沙箱 ID 到本地静态文件目录（适用于纯 HTML/前端构建产物预览）。
+func (p *Proxy) RegisterStaticDir(key, dir string) {
 	p.mu.Lock()
-	delete(p.targets, sandboxID)
+	p.staticDirs[key] = dir
+	delete(p.targets, key)
 	p.mu.Unlock()
+}
+
+// ServeByKey 按路径键（requirementID 或 sandboxID）直接代理实时应用或静态目录，未注册返回 false。
+func (p *Proxy) ServeByKey(w http.ResponseWriter, r *http.Request, key, subPath string) bool {
+	p.mu.RLock()
+	target, hasTarget := p.targets[key]
+	staticDir, hasStatic := p.staticDirs[key]
+	p.mu.RUnlock()
+
+	inspect := r.URL.Query().Get("mx_inspect") == "1"
+	if hasTarget {
+		r2 := r.Clone(r.Context())
+		if !strings.HasPrefix(subPath, "/") {
+			subPath = "/" + subPath
+		}
+		r2.URL.Path = subPath
+		if inspect {
+			r2.Header.Del("Accept-Encoding")
+			iw := &htmlInjectWriter{ResponseWriter: w}
+			httputil.NewSingleHostReverseProxy(target).ServeHTTP(iw, r2)
+			iw.flush()
+			return true
+		}
+		httputil.NewSingleHostReverseProxy(target).ServeHTTP(w, r2)
+		return true
+	}
+	if hasStatic {
+		r2 := r.Clone(r.Context())
+		if !strings.HasPrefix(subPath, "/") {
+			subPath = "/" + subPath
+		}
+		r2.URL.Path = subPath
+		if inspect {
+			iw := &htmlInjectWriter{ResponseWriter: w}
+			http.FileServer(http.Dir(staticDir)).ServeHTTP(iw, r2)
+			iw.flush()
+			return true
+		}
+		http.FileServer(http.Dir(staticDir)).ServeHTTP(w, r2)
+		return true
+	}
+	return false
 }
 
 // ExtractSandboxID 判断当前请求的 Host 是否属于预览泛域名，并解析出对应的沙箱 ID。

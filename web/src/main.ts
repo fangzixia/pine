@@ -9,7 +9,6 @@ import './views/mx-new-project-view';
 import './views/mx-overview-view';
 import './views/mx-requirements-view';
 import './views/mx-requirement-detail-view';
-import './views/mx-repository-view';
 import './views/mx-resources-view';
 import './views/mx-deployments-view';
 import './views/mx-jobs-view';
@@ -65,8 +64,6 @@ export class MxApp extends LitElement {
         return '需求与 AI 交付';
       case 'project-requirement-detail':
         return '需求详情与验收';
-      case 'project-repository':
-        return '代码仓库';
       case 'project-resources':
         return '资源与环境变量';
       case 'project-deployments':
@@ -100,8 +97,6 @@ export class MxApp extends LitElement {
           .projectId=${r.projectId ?? ''}
           .requirementId=${r.requirementId ?? ''}
         ></mx-requirement-detail-view>`;
-      case 'project-repository':
-        return html`<mx-repository-view .projectId=${r.projectId ?? ''}></mx-repository-view>`;
       case 'project-resources':
         return html`<mx-resources-view .projectId=${r.projectId ?? ''}></mx-resources-view>`;
       case 'project-deployments':

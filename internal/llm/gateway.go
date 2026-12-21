@@ -2,10 +2,11 @@
 package llm
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"strings"
 	"time"
@@ -27,12 +28,19 @@ type ToolCall struct {
 	Arguments map[string]any `json:"arguments"`
 }
 
+// ImagePart 表示随对话消息发送的多模态图片载荷（支持 Data URL / Base64）。
+type ImagePart struct {
+	MimeType   string `json:"mime_type"`
+	DataBase64 string `json:"data_base64"`
+}
+
 // Message 表示对话上下文中的一条消息。
 type Message struct {
-	Role       string     `json:"role"` // system | user | assistant | tool
-	Content    string     `json:"content"`
-	ToolCallID string     `json:"tool_call_id,omitempty"`
-	ToolCalls  []ToolCall `json:"tool_calls,omitempty"`
+	Role       string      `json:"role"` // system | user | assistant | tool
+	Content    string      `json:"content"`
+	Images     []ImagePart `json:"images,omitempty"`
+	ToolCallID string      `json:"tool_call_id,omitempty"`
+	ToolCalls  []ToolCall  `json:"tool_calls,omitempty"`
 }
 
 // ChatRequest 描述一次统一的 LLM 调用请求。
@@ -47,39 +55,205 @@ type ChatRequest struct {
 	MaxTokens    int
 }
 
-// ChatResponse 返回模型输出文本、工具调用与 Token 用量。
+// ChatResponse 返回模型输出文本、思考摘要、工具调用与 Token 用量。
 type ChatResponse struct {
 	Content      string     `json:"content"`
+	Reasoning    string     `json:"reasoning,omitempty"`
 	ToolCalls    []ToolCall `json:"tool_calls,omitempty"`
 	TokenInput   int64      `json:"token_input"`
 	TokenOutput  int64      `json:"token_output"`
 	FinishReason string     `json:"finish_reason"`
 }
 
-// Gateway 封装多厂商 LLM 协议适配与路由。
+// Gateway 封装多厂商 LLM 协议适配、路由、统一 Token 遥测与瞬时错误退避重试。
 type Gateway struct {
-	httpClient *http.Client
+	httpClient    *http.Client
+	maxRetries    int
+	retryBaseDur  time.Duration
+	usageObserver UsageObserver
 }
 
-// NewGateway 创建统一 LLM 网关。
+// SetUsageObserver 注册全局 AI 用量遥测观察者（由控制面在启动时装配，与各业务阶段解耦）。
+func (g *Gateway) SetUsageObserver(obs UsageObserver) {
+	g.usageObserver = obs
+}
+
+func (g *Gateway) emitUsage(ctx context.Context, req ChatRequest, resp *ChatResponse, start time.Time) {
+	if g.usageObserver == nil || resp == nil {
+		return
+	}
+	if resp.TokenInput <= 0 && resp.TokenOutput <= 0 {
+		return
+	}
+	scope, ok := UsageScopeFromContext(ctx)
+	if !ok || strings.TrimSpace(scope.OrganizationID) == "" {
+		return
+	}
+	g.usageObserver(ctx, UsageEvent{
+		Scope:       scope,
+		Provider:    req.ProviderType,
+		Model:       req.Model,
+		TokenInput:  resp.TokenInput,
+		TokenOutput: resp.TokenOutput,
+		DurationMS:  time.Since(start).Milliseconds(),
+		OccurredAt:  time.Now().UTC(),
+	})
+}
+
+// NewGateway 创建统一 LLM 网关（默认对 429/5xx 瞬时异常最多指数退避重试 3 次）。
 func NewGateway() *Gateway {
-	return &Gateway{httpClient: &http.Client{Timeout: 60 * time.Second}}
+	return &Gateway{
+		httpClient:   &http.Client{Timeout: 5 * time.Minute},
+		maxRetries:   3,
+		retryBaseDur: 800 * time.Millisecond,
+	}
 }
 
-// Chat 根据 ProviderType 路由到对应大模型接口或确定性 Mock 实现。
+// WithRetryPolicy 配置瞬时错误重试次数与基础退避时长（便于测试与精细调优）。
+func (g *Gateway) WithRetryPolicy(maxRetries int, baseDelay time.Duration) *Gateway {
+	if maxRetries >= 0 {
+		g.maxRetries = maxRetries
+	}
+	if baseDelay > 0 {
+		g.retryBaseDur = baseDelay
+	}
+	return g
+}
+
+// StreamDelta 表示流式模型输出的一段增量事件（思考摘要、正文文本、工具调用启动或重试提示）。
+type StreamDelta struct {
+	Kind     string // reasoning | text | tool_call | retry
+	Text     string
+	ToolName string
+}
+
+// IsContextLengthError 判断错误是否为模型物理上下文窗口超限，供上层 Harness 触发兜底压缩。
+func IsContextLengthError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "context_length_exceeded") ||
+		strings.Contains(msg, "maximum context length") ||
+		strings.Contains(msg, "too many tokens") ||
+		strings.Contains(msg, "context window")
+}
+
+// isRetryableOpenAIError 判断 OpenAI Responses API 错误是否属于可退避重试的瞬时故障（429/408/5xx 或临时断连）。
+func isRetryableOpenAIError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	if IsContextLengthError(err) {
+		return false
+	}
+	if apiErr, ok := errors.AsType[*openai.APIError](err); ok {
+		return isRetryableHTTPStatus(apiErr.HTTPStatusCode)
+	}
+	if reqErr, ok := errors.AsType[*openai.RequestError](err); ok {
+		return isRetryableHTTPStatus(reqErr.HTTPStatusCode)
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "status code: 429") ||
+		strings.Contains(msg, "status code: 500") ||
+		strings.Contains(msg, "status code: 502") ||
+		strings.Contains(msg, "status code: 503") ||
+		strings.Contains(msg, "status code: 504") ||
+		strings.Contains(msg, "connection reset") ||
+		strings.Contains(msg, "unexpected eof") ||
+		strings.Contains(msg, "timeout")
+}
+
+func isRetryableHTTPStatus(code int) bool {
+	return code == http.StatusTooManyRequests ||
+		code == http.StatusRequestTimeout ||
+		code == http.StatusInternalServerError ||
+		code == http.StatusBadGateway ||
+		code == http.StatusServiceUnavailable ||
+		code == http.StatusGatewayTimeout
+}
+
+func (g *Gateway) sleepRetry(ctx context.Context, attempt int) error {
+	base := g.retryBaseDur
+	if base <= 0 {
+		base = 800 * time.Millisecond
+	}
+	delay := min(base<<min(attempt, 4), 15*time.Second)
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
+// Chat 根据 ProviderType 路由到对应的非流式大模型接口（适用于压缩、摘要、测活等一次性调用）。
 func (g *Gateway) Chat(ctx context.Context, req ChatRequest) (*ChatResponse, error) {
+	start := time.Now()
 	if req.APIKey == "" || strings.EqualFold(req.ProviderType, "mock") {
-		return g.chatMock(req), nil
+		resp := g.chatMock(req)
+		g.emitUsage(ctx, req, resp, start)
+		return resp, nil
+	}
+	var (
+		resp *ChatResponse
+		err  error
+	)
+	switch strings.ToLower(req.ProviderType) {
+	case "openai_compat", "openai":
+		resp, err = g.chatOpenAICompat(ctx, req)
+	case "anthropic":
+		resp, err = g.chatAnthropic(ctx, req)
+	case "gemini":
+		resp, err = g.chatGemini(ctx, req)
+	default:
+		return nil, fmt.Errorf("不支持的 LLM 协议类型: %s", req.ProviderType)
+	}
+	if err == nil {
+		g.emitUsage(ctx, req, resp, start)
+	}
+	return resp, err
+}
+
+// ChatStream 使用流式 API 调用大模型并实时回调增量事件（适用于编码 Agent 与 AI 助手等可交互场景）。
+func (g *Gateway) ChatStream(ctx context.Context, req ChatRequest, onDelta func(StreamDelta)) (*ChatResponse, error) {
+	start := time.Now()
+	if onDelta == nil {
+		onDelta = func(StreamDelta) {}
+	}
+	if req.APIKey == "" || strings.EqualFold(req.ProviderType, "mock") {
+		resp := g.chatMock(req)
+		if resp.Content != "" {
+			onDelta(StreamDelta{Kind: "text", Text: resp.Content})
+		}
+		g.emitUsage(ctx, req, resp, start)
+		return resp, nil
 	}
 	switch strings.ToLower(req.ProviderType) {
 	case "openai_compat", "openai":
-		return g.chatOpenAICompat(ctx, req)
-	case "anthropic":
-		return g.chatAnthropic(ctx, req)
-	case "gemini":
-		return g.chatGemini(ctx, req)
+		resp, err := g.chatOpenAICompatStream(ctx, req, onDelta)
+		if err == nil {
+			g.emitUsage(ctx, req, resp, start)
+		}
+		return resp, err
 	default:
-		return nil, fmt.Errorf("不支持的 LLM 协议类型: %s", req.ProviderType)
+		// Chat 内部已统一触发 emitUsage，此处不重复上报。
+		resp, err := g.Chat(ctx, req)
+		if err != nil {
+			return nil, err
+		}
+		if resp.Reasoning != "" {
+			onDelta(StreamDelta{Kind: "reasoning", Text: resp.Reasoning})
+		}
+		if resp.Content != "" {
+			onDelta(StreamDelta{Kind: "text", Text: resp.Content})
+		}
+		return resp, nil
 	}
 }
 
@@ -96,8 +270,7 @@ func (g *Gateway) chatMock(req ChatRequest) *ChatResponse {
 	}
 }
 
-// chatOpenAICompat 使用 github.com/sashabaranov/go-openai 的 Responses API 接口发起大模型调用。
-func (g *Gateway) chatOpenAICompat(ctx context.Context, req ChatRequest) (*ChatResponse, error) {
+func (g *Gateway) buildOpenAIResponseReq(req ChatRequest) (*openai.Client, openai.CreateResponseRequest) {
 	cfg := openai.DefaultConfig(req.APIKey)
 	cfg.HTTPClient = g.httpClient
 	if baseURL := strings.TrimRight(req.BaseURL, "/"); baseURL != "" {
@@ -173,13 +346,231 @@ func (g *Gateway) chatOpenAICompat(ctx context.Context, req ChatRequest) (*ChatR
 	if req.MaxTokens > 0 {
 		respReq.MaxOutputTokens = req.MaxTokens
 	}
+	return client, respReq
+}
 
-	resp, err := client.CreateResponse(ctx, respReq)
+func (g *Gateway) chatOpenAICompatStream(ctx context.Context, req ChatRequest, onDelta func(StreamDelta)) (*ChatResponse, error) {
+	maxAttempts := max(1, g.maxRetries+1)
+	var lastErr error
+	for attempt := range maxAttempts {
+		resp, fallbackNonStream, err := g.chatOpenAICompatStreamOnce(ctx, req, onDelta)
+		if err == nil {
+			return resp, nil
+		}
+		if fallbackNonStream {
+			// 部分兼容代理不支持流式 Responses SSE（或直接返回 application/json）时自动回退非流式。
+			fallbackResp, fallbackErr := g.chatOpenAICompat(ctx, req)
+			if fallbackErr != nil {
+				return nil, fallbackErr
+			}
+			if fallbackResp.Reasoning != "" {
+				onDelta(StreamDelta{Kind: "reasoning", Text: fallbackResp.Reasoning})
+			}
+			if fallbackResp.Content != "" {
+				onDelta(StreamDelta{Kind: "text", Text: fallbackResp.Content})
+			}
+			return fallbackResp, nil
+		}
+		lastErr = err
+		if attempt+1 >= maxAttempts || !isRetryableOpenAIError(err) {
+			break
+		}
+		onDelta(StreamDelta{
+			Kind: "retry",
+			Text: fmt.Sprintf("模型接口遇到瞬时异常（%v），正在进行第 %d/%d 次退避重试...", err, attempt+1, g.maxRetries),
+		})
+		if sleepErr := g.sleepRetry(ctx, attempt); sleepErr != nil {
+			return nil, sleepErr
+		}
+	}
+	return nil, lastErr
+}
+
+func (g *Gateway) chatOpenAICompatStreamOnce(ctx context.Context, req ChatRequest, onDelta func(StreamDelta)) (*ChatResponse, bool, error) {
+	client, respReq := g.buildOpenAIResponseReq(req)
+	stream, err := client.CreateResponseStream(ctx, respReq)
 	if err != nil {
-		return nil, fmt.Errorf("调用 OpenAI Responses API 失败: %w", err)
+		if isRetryableOpenAIError(err) {
+			return nil, false, fmt.Errorf("调用 OpenAI Responses Stream 失败: %w", err)
+		}
+		return nil, true, fmt.Errorf("调用 OpenAI Responses Stream 失败: %w", err)
+	}
+	if !strings.Contains(strings.ToLower(stream.Header().Get("Content-Type")), "text/event-stream") {
+		_ = stream.Close()
+		return nil, true, errors.New("响应非 text/event-stream，回退非流式")
+	}
+	defer func() { _ = stream.Close() }()
+
+	type pendingCall struct {
+		callID string
+		name   string
+		args   strings.Builder
+	}
+	pending := make(map[string]*pendingCall)
+	var callOrder []string
+	var contentBuf, reasonBuf strings.Builder
+	var tokIn, tokOut int64
+	finish := "stop"
+
+	for {
+		ev, err := stream.Recv()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return nil, false, fmt.Errorf("读取 OpenAI Responses 流失败: %w", err)
+		}
+		switch string(ev.Type) {
+		case "response.output_text.delta":
+			if ev.Delta != "" {
+				contentBuf.WriteString(ev.Delta)
+				onDelta(StreamDelta{Kind: "text", Text: ev.Delta})
+			}
+		case "response.reasoning_summary_text.delta", "response.reasoning_text.delta", "response.reasoning.delta":
+			if ev.Delta != "" {
+				reasonBuf.WriteString(ev.Delta)
+				onDelta(StreamDelta{Kind: "reasoning", Text: ev.Delta})
+			}
+		case "response.output_item.added":
+			if ev.Item != nil && ev.Item.Type == "function_call" {
+				key := ev.Item.ID
+				if key == "" {
+					key = ev.Item.CallID
+				}
+				callID := ev.Item.CallID
+				if callID == "" {
+					callID = key
+				}
+				if _, exists := pending[key]; !exists {
+					pending[key] = &pendingCall{callID: callID, name: ev.Item.Name}
+					callOrder = append(callOrder, key)
+				}
+				if ev.Item.Name != "" {
+					onDelta(StreamDelta{Kind: "tool_call", ToolName: ev.Item.Name})
+				}
+			}
+		case "response.function_call_arguments.delta":
+			if pc, ok := pending[ev.ItemID]; ok && ev.Delta != "" {
+				pc.args.WriteString(ev.Delta)
+			}
+		case "response.output_item.done":
+			if ev.Item != nil && ev.Item.Type == "function_call" {
+				key := ev.Item.ID
+				if key == "" {
+					key = ev.Item.CallID
+				}
+				callID := ev.Item.CallID
+				if callID == "" {
+					callID = key
+				}
+				pc, exists := pending[key]
+				if !exists {
+					pc = &pendingCall{callID: callID, name: ev.Item.Name}
+					pending[key] = pc
+					callOrder = append(callOrder, key)
+				}
+				if ev.Item.Name != "" {
+					pc.name = ev.Item.Name
+				}
+				if ev.Item.Arguments != "" {
+					pc.args.Reset()
+					pc.args.WriteString(ev.Item.Arguments)
+				}
+			}
+		case "response.completed", "response.incomplete":
+			if ev.Response != nil {
+				if ev.Response.Usage != nil {
+					tokIn = int64(ev.Response.Usage.InputTokens)
+					tokOut = int64(ev.Response.Usage.OutputTokens)
+				}
+				if st := string(ev.Response.Status); st != "" && st != "completed" {
+					finish = st
+				}
+			}
+		case "error", "response.failed":
+			msg := ev.Message
+			if msg == "" && ev.Error != nil {
+				msg = ev.Error.Message
+			}
+			if msg == "" {
+				msg = "流式响应失败"
+			}
+			return nil, false, fmt.Errorf("OpenAI Responses Stream 错误: %s", msg)
+		}
+	}
+
+	toolCalls := make([]ToolCall, 0, len(callOrder))
+	for _, key := range callOrder {
+		pc := pending[key]
+		if pc == nil || pc.name == "" {
+			continue
+		}
+		args := make(map[string]any)
+		if raw := strings.TrimSpace(pc.args.String()); raw != "" {
+			if uerr := json.Unmarshal([]byte(raw), &args); uerr != nil {
+				args["_raw_arguments"] = raw
+				args["_parse_error"] = uerr.Error()
+			}
+		}
+		toolCalls = append(toolCalls, ToolCall{
+			ID:        pc.callID,
+			Name:      pc.name,
+			Arguments: args,
+		})
+	}
+
+	if tokIn == 0 && tokOut == 0 {
+		// 部分第三方 OpenAI 兼容网关在流式模式下不返回 usage 字段，仅此时按字符长度提供保守估算兜底。
+		var inChars, outChars int
+		for _, m := range req.Messages {
+			inChars += len([]rune(m.Content))
+		}
+		outChars = len([]rune(contentBuf.String())) + len([]rune(reasonBuf.String()))
+		for _, tc := range toolCalls {
+			if b, err := json.Marshal(tc.Arguments); err == nil {
+				outChars += len([]rune(string(b)))
+			}
+		}
+		if inChars > 0 {
+			tokIn = int64(max(1, inChars/2))
+		}
+		if outChars > 0 {
+			tokOut = int64(max(1, outChars/2))
+		}
+	}
+
+	return &ChatResponse{
+		Content:      contentBuf.String(),
+		Reasoning:    reasonBuf.String(),
+		ToolCalls:    toolCalls,
+		TokenInput:   tokIn,
+		TokenOutput:  tokOut,
+		FinishReason: finish,
+	}, false, nil
+}
+
+// chatOpenAICompat 使用 github.com/sashabaranov/go-openai 的 Responses API（非流式）发起大模型调用，内置 429/5xx 退避重试。
+func (g *Gateway) chatOpenAICompat(ctx context.Context, req ChatRequest) (*ChatResponse, error) {
+	client, respReq := g.buildOpenAIResponseReq(req)
+
+	maxAttempts := max(1, g.maxRetries+1)
+	var resp openai.CreateResponseResponse
+	var err error
+	for attempt := range maxAttempts {
+		resp, err = client.CreateResponse(ctx, respReq)
+		if err == nil {
+			break
+		}
+		if attempt+1 >= maxAttempts || !isRetryableOpenAIError(err) {
+			return nil, fmt.Errorf("调用 OpenAI Responses API 失败: %w", err)
+		}
+		if sleepErr := g.sleepRetry(ctx, attempt); sleepErr != nil {
+			return nil, sleepErr
+		}
 	}
 
 	var toolCalls []ToolCall
+	var reasoningParts []string
 	for _, rawItem := range resp.Output {
 		b, err := json.Marshal(rawItem)
 		if err != nil {
@@ -188,6 +579,28 @@ func (g *Gateway) chatOpenAICompat(ctx context.Context, req ChatRequest) (*ChatR
 		var item openai.ResponseOutputItem
 		if err := json.Unmarshal(b, &item); err != nil {
 			continue
+		}
+		if item.Type == "reasoning" {
+			var rItem struct {
+				Summary []struct {
+					Text string `json:"text"`
+				} `json:"summary"`
+				Content []struct {
+					Text string `json:"text"`
+				} `json:"content"`
+			}
+			if json.Unmarshal(b, &rItem) == nil {
+				for _, s := range rItem.Summary {
+					if t := strings.TrimSpace(s.Text); t != "" {
+						reasoningParts = append(reasoningParts, t)
+					}
+				}
+				for _, c := range rItem.Content {
+					if t := strings.TrimSpace(c.Text); t != "" {
+						reasoningParts = append(reasoningParts, t)
+					}
+				}
+			}
 		}
 		if item.Type == "function_call" && item.Name != "" {
 			args := make(map[string]any)
@@ -218,114 +631,10 @@ func (g *Gateway) chatOpenAICompat(ctx context.Context, req ChatRequest) (*ChatR
 
 	return &ChatResponse{
 		Content:      resp.GetOutputText(),
+		Reasoning:    strings.Join(reasoningParts, "\n"),
 		ToolCalls:    toolCalls,
 		TokenInput:   tokIn,
 		TokenOutput:  tokOut,
 		FinishReason: finish,
-	}, nil
-}
-
-func (g *Gateway) chatAnthropic(ctx context.Context, req ChatRequest) (*ChatResponse, error) {
-	baseURL := strings.TrimRight(req.BaseURL, "/")
-	if baseURL == "" {
-		baseURL = "https://api.anthropic.com"
-	}
-	maxTok := req.MaxTokens
-	if maxTok <= 0 {
-		maxTok = 4096
-	}
-	body, _ := json.Marshal(map[string]any{
-		"model":      req.Model,
-		"max_tokens": maxTok,
-		"messages":   req.Messages,
-	})
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+"/v1/messages", bytes.NewReader(body))
-	if err != nil {
-		return nil, err
-	}
-	httpReq.Header.Set("x-api-key", req.APIKey)
-	httpReq.Header.Set("anthropic-version", "2023-06-01")
-	httpReq.Header.Set("Content-Type", "application/json")
-
-	resp, err := g.httpClient.Do(httpReq)
-	if err != nil {
-		return nil, fmt.Errorf("调用 Anthropic 接口失败: %w", err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("Anthropic 接口返回异常状态码: %d", resp.StatusCode)
-	}
-	var parsed struct {
-		Content []struct {
-			Text string `json:"text"`
-		} `json:"content"`
-		Usage struct {
-			InputTokens  int64 `json:"input_tokens"`
-			OutputTokens int64 `json:"output_tokens"`
-		} `json:"usage"`
-	}
-	if err := json.NewDecoder(resp.Body).Decode(&parsed); err != nil {
-		return nil, err
-	}
-	txt := ""
-	if len(parsed.Content) > 0 {
-		txt = parsed.Content[0].Text
-	}
-	return &ChatResponse{
-		Content:      txt,
-		TokenInput:   parsed.Usage.InputTokens,
-		TokenOutput:  parsed.Usage.OutputTokens,
-		FinishReason: "stop",
-	}, nil
-}
-
-func (g *Gateway) chatGemini(ctx context.Context, req ChatRequest) (*ChatResponse, error) {
-	model := req.Model
-	if model == "" {
-		model = "gemini-2.5-pro"
-	}
-	endpoint := fmt.Sprintf("https://generativelanguage.googleapis.com/v1beta/models/%s:generateContent?key=%s", model, req.APIKey)
-	var parts []map[string]string
-	for _, m := range req.Messages {
-		parts = append(parts, map[string]string{"text": m.Role + ": " + m.Content})
-	}
-	body, _ := json.Marshal(map[string]any{
-		"contents": []map[string]any{{"parts": parts}},
-	})
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
-	if err != nil {
-		return nil, err
-	}
-	httpReq.Header.Set("Content-Type", "application/json")
-
-	resp, err := g.httpClient.Do(httpReq)
-	if err != nil {
-		return nil, fmt.Errorf("调用 Gemini 接口失败: %w", err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("Gemini 接口返回异常状态码: %d", resp.StatusCode)
-	}
-	var parsed struct {
-		Candidates []struct {
-			Content struct {
-				Parts []struct {
-					Text string `json:"text"`
-				} `json:"parts"`
-			} `json:"content"`
-		} `json:"candidates"`
-	}
-	if err := json.NewDecoder(resp.Body).Decode(&parsed); err != nil {
-		return nil, err
-	}
-	txt := ""
-	if len(parsed.Candidates) > 0 && len(parsed.Candidates[0].Content.Parts) > 0 {
-		txt = parsed.Candidates[0].Content.Parts[0].Text
-	}
-	return &ChatResponse{
-		Content:      txt,
-		TokenInput:   500,
-		TokenOutput:  220,
-		FinishReason: "stop",
 	}, nil
 }

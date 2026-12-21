@@ -1,0 +1,129 @@
+package harness
+
+import (
+	"context"
+	"fmt"
+	"strings"
+
+	"matrix/internal/llm"
+)
+
+const (
+	defaultContextWindowTokens = 128000
+	compactionTriggerRatio     = 85 // 逼近物理窗口 85% 时兜底压缩
+	keepRecentMessagesMin      = 6
+)
+
+// shouldCompact 判断当前上下文是否已逼近物理窗口上限（按上次真实 input_tokens 或字符启发式估算）。
+func shouldCompact(msgs []llm.Message, lastInputTokens int64, windowTokens int64) bool {
+	if len(msgs) <= keepRecentMessagesMin+2 {
+		return false
+	}
+	if windowTokens <= 0 {
+		windowTokens = defaultContextWindowTokens
+	}
+	threshold := windowTokens * compactionTriggerRatio / 100
+	if lastInputTokens >= threshold {
+		return true
+	}
+	return estimateMessagesTokens(msgs) >= threshold
+}
+
+// estimateMessagesTokens 对消息历史做粗略 Token 估算（约 3.5 字节/token，保守覆盖中英文混合代码）。
+func estimateMessagesTokens(msgs []llm.Message) int64 {
+	var totalBytes int64
+	for _, m := range msgs {
+		totalBytes += int64(len(m.Content))
+		for _, tc := range m.ToolCalls {
+			totalBytes += int64(len(tc.Name)) + 64
+		}
+	}
+	return totalBytes / 3
+}
+
+// compactMessages 将早期对话历史压缩为结构化 <compacted_memory>，严格保持 system、原始目标及最近完整工具调用对。
+func (r *Runner) compactMessages(
+	ctx context.Context,
+	baseReq llm.ChatRequest,
+	msgs []llm.Message,
+	emit func(Event),
+) ([]llm.Message, string, int64, int64) {
+	if len(msgs) <= keepRecentMessagesMin+2 {
+		return msgs, "", 0, 0
+	}
+
+	// 定位头部固定区（system + 首条 user 目标）。
+	headEnd := 0
+	if headEnd < len(msgs) && msgs[headEnd].Role == "system" {
+		headEnd++
+	}
+	if headEnd < len(msgs) && msgs[headEnd].Role == "user" {
+		headEnd++
+	}
+
+	// 定位尾部保留区起点，确保不会把 tool 消息与对应的 assistant(ToolCalls) 切开。
+	tailStart := max(headEnd, len(msgs)-keepRecentMessagesMin)
+	for tailStart > headEnd && msgs[tailStart].Role == "tool" {
+		tailStart--
+	}
+	if tailStart <= headEnd {
+		return msgs, "", 0, 0
+	}
+
+	middle := msgs[headEnd:tailStart]
+	var transcript strings.Builder
+	for _, m := range middle {
+		content := TruncateHeadTail(m.Content, 1200)
+		if len(m.ToolCalls) > 0 {
+			names := make([]string, 0, len(m.ToolCalls))
+			for _, tc := range m.ToolCalls {
+				names = append(names, tc.Name)
+			}
+			fmt.Fprintf(&transcript, "[%s] tools=%s %s\n", m.Role, strings.Join(names, ","), content)
+		} else {
+			fmt.Fprintf(&transcript, "[%s] %s\n", m.Role, content)
+		}
+	}
+
+	emit(Event{
+		Kind: "compact",
+		Text: fmt.Sprintf("上下文逼近物理窗口上限，正在将早期 %d 条历史消息压缩为结构化记忆...", len(middle)),
+	})
+
+	summaryText := ""
+	var tokIn, tokOut int64
+	sumReq := baseReq
+	sumReq.Tools = nil
+	sumReq.Messages = []llm.Message{
+		{
+			Role:    "system",
+			Content: "你是上下文压缩助手。请将以下软件工程或部署执行历史压缩为精炼的结构化中文摘要，务必保留：1）已确认的代码/环境事实；2）已修改或创建的文件及关键变更；3）已执行的命令与测试结果；4）尚未解决的报错或下一步待办。严禁编造事实。",
+		},
+		{
+			Role:    "user",
+			Content: TruncateHeadTail(transcript.String(), 24000),
+		},
+	}
+	if resp, err := r.gateway.Chat(ctx, sumReq); err == nil && strings.TrimSpace(resp.Content) != "" {
+		summaryText = strings.TrimSpace(resp.Content)
+		tokIn = resp.TokenInput
+		tokOut = resp.TokenOutput
+	} else {
+		// 若压缩调用失败，降级为保底截断摘要，确保主循环不中断。
+		summaryText = TruncateHeadTail(transcript.String(), 4000)
+	}
+
+	compacted := make([]llm.Message, 0, headEnd+1+len(msgs)-tailStart)
+	compacted = append(compacted, msgs[:headEnd]...)
+	compacted = append(compacted, llm.Message{
+		Role:    "user",
+		Content: "<compacted_memory>\n" + summaryText + "\n</compacted_memory>",
+	})
+	compacted = append(compacted, msgs[tailStart:]...)
+
+	emit(Event{
+		Kind: "compact",
+		Text: fmt.Sprintf("✓ 上下文压缩完成（消息数 %d → %d）", len(msgs), len(compacted)),
+	})
+	return compacted, summaryText, tokIn, tokOut
+}

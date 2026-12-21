@@ -17,7 +17,7 @@ type CreateSpec struct {
 	ProjectID      string
 	EnvironmentID  string
 	RequirementID  string
-	RepoURL        string
+	Repositories   []domain.ProjectRepository
 	Branch         string
 	RuntimeImage   string
 	Resources      []domain.ProjectResource
@@ -45,10 +45,10 @@ type ExecCmd struct {
 
 // ExecResult 记录命令执行的退出码与标准输出/错误。
 type ExecResult struct {
-	ExitCode   int           `json:"exit_code"`
-	Stdout     string        `json:"stdout"`
-	Stderr     string        `json:"stderr"`
-	Duration   time.Duration `json:"duration"`
+	ExitCode int           `json:"exit_code"`
+	Stdout   string        `json:"stdout"`
+	Stderr   string        `json:"stderr"`
+	Duration time.Duration `json:"duration"`
 }
 
 // StartAppSpec 描述在沙箱中启动预览 Web 应用的命令与健康检查路径。
@@ -70,6 +70,7 @@ type FileEntry struct {
 type Provider interface {
 	Name() string
 	Create(ctx context.Context, spec CreateSpec) (*Instance, error)
+	Exists(ctx context.Context, id string) (bool, error)
 	Exec(ctx context.Context, id string, cmd ExecCmd, onOutput func(stream, chunk string)) (*ExecResult, error)
 	ReadFile(ctx context.Context, id, relPath string) ([]byte, error)
 	WriteFile(ctx context.Context, id, relPath string, data []byte) error

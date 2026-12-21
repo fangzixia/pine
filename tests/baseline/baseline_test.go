@@ -12,7 +12,6 @@ import (
 	"matrix/internal/billing"
 	"matrix/internal/config"
 	"matrix/internal/crypto"
-	"matrix/internal/deploy"
 	"matrix/internal/domain"
 	"matrix/internal/pipeline"
 	"matrix/internal/preview"
@@ -37,9 +36,8 @@ func TestBaselineHealthAndCoreRoutes(t *testing.T) {
 	authSvc := auth.NewService(repo, cipher)
 	billSvc := billing.NewService(repo)
 	px := preview.NewProxy(cipher, cfg.PreviewBaseDomain)
-	dep := deploy.NewDockerSSHProvider("docker_local")
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	srv := server.New(cfg, logger, repo, authSvc, billSvc, px, dep, web.DistFS)
+	srv := server.New(cfg, logger, repo, authSvc, billSvc, px, web.DistFS)
 
 	req := httptest.NewRequest(http.MethodGet, "/api/health", nil)
 	rec := httptest.NewRecorder()
@@ -59,7 +57,7 @@ func TestBaselineHealthAndCoreRoutes(t *testing.T) {
 	}
 
 	// 核心保护路径校验
-	if !domain.IsCorePath("cmd/deployer/main.go") {
-		t.Fatalf("expected cmd/deployer/main.go to be core path")
+	if !domain.IsCorePath("internal/agent/executor.go") {
+		t.Fatalf("expected internal/agent/executor.go to be core path")
 	}
 }

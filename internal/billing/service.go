@@ -19,26 +19,6 @@ type Store interface {
 	ListLedgerEntries(ctx context.Context, orgID string, limit int) ([]domain.UsageLedgerEntry, error)
 }
 
-// BillingProvider 定义充值支付通道适配器接口（首期内置 ManualProvider，预留 Stripe 扩展）。
-type BillingProvider interface {
-	Name() string
-	CreateTopUp(ctx context.Context, orgID string, credits int64) (idempotencyKey string, err error)
-}
-
-// ManualProvider 实现开发/测试及手动入账的模拟充值通道。
-type ManualProvider struct{}
-
-// Name 返回适配器名称。
-func (ManualProvider) Name() string { return "manual" }
-
-// CreateTopUp 生成一次手动充值的幂等凭证。
-func (ManualProvider) CreateTopUp(_ context.Context, orgID string, credits int64) (string, error) {
-	if credits <= 0 {
-		return "", apperr.BadRequest("INVALID_TOPUP", "充值额度必须大于 0")
-	}
-	return fmt.Sprintf("manual:%s:%d", orgID, credits), nil
-}
-
 // Service 封装组织 Credits 账本与用量扣费逻辑。
 type Service struct {
 	store Store

@@ -1,6 +1,6 @@
 import { LitElement, css, html } from 'lit';
 import { customElement, property, state } from 'lit/decorators.js';
-import { api, type ProjectDetail, type Requirement } from '../api/client';
+import { api, formatTokens, primaryRepoDisplay, type ProjectDetail, type Requirement } from '../api/client';
 import { appState, formatRelativeTime, requirementStatusMeta } from '../state/app-state';
 import {
   mxBadgeStyles,
@@ -11,6 +11,7 @@ import {
 import { mxIcon, type MxIconName } from '../components/mx-icons';
 import { projectAvatarClass } from '../components/mx-app-shell';
 import '../components/mx-charts';
+import './mx-project-ops-panel';
 
 /**
  * 项目概览工作台视图（严格 1:1 对齐 design/overview.html 布局、比例、配色与交互细节）。
@@ -74,9 +75,9 @@ export class MxOverviewView extends LitElement {
         gap: 6px;
         padding: 2px 9px;
         border-radius: 9999px;
-        border: 1px solid #ddd6fe;
-        background: #f5f3ff;
-        color: #6d28d9;
+        border: 1px solid var(--mx-ai-border);
+        background: var(--mx-ai-soft);
+        color: var(--mx-ai);
         font-size: 12px;
         font-weight: 500;
       }
@@ -206,7 +207,7 @@ export class MxOverviewView extends LitElement {
         border-bottom: none;
       }
       .req-row:hover {
-        background: rgba(250, 250, 250, 0.75);
+        background: var(--mx-surface-subtle);
       }
       .req-seq {
         font-size: 12px;
@@ -445,7 +446,13 @@ export class MxOverviewView extends LitElement {
     const avgRounds =
       reqs.length > 0
         ? (reqs.reduce((sum, r) => sum + Math.max(1, r.current_round), 0) / reqs.length).toFixed(1)
-        : '1.0';
+        : '—';
+    const hasDeployed = deps.some((x) => x.status === 'active' || x.status === 'succeeded');
+    const verifiedReqs = reqs.filter((r) => ['reviewing', 'accepted', 'deploying', 'deployed'].includes(r.status));
+    const failedReqs = reqs.filter((r) => r.status === 'failed');
+    const testedTotal = verifiedReqs.length + failedReqs.length;
+    const passRateText = testedTotal > 0 ? `${Math.round((verifiedReqs.length / testedTotal) * 100)}%` : '—';
+    const recentReqsForBars = reqs.slice(0, 8);
 
     return html`
       <div class="proj-hero">
@@ -456,19 +463,29 @@ export class MxOverviewView extends LitElement {
           <div style="min-width:0;">
             <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
               <h1 class="page-title">${p.name}</h1>
-              <span class="badge badge-deployed"><span class="dot"></span>生产运行中</span>
+              ${hasDeployed
+                ? html`<span class="badge badge-deployed"><span class="dot"></span>生产运行中</span>`
+                : html`<span class="badge badge-draft"><span class="dot"></span>未部署</span>`}
               ${devCount > 0
                 ? html`<span class="ai-pill"><span class="dot pulse"></span>AI 开发中 ${devCount}</span>`
                 : null}
             </div>
-            <p class="page-subtitle">${p.description || '基于 Matrix 全流程 AI 研发、测试、验收与部署托管的 Web 应用'}</p>
+            ${p.description ? html`<p class="page-subtitle">${p.description}</p>` : null}
             <div class="hero-meta-bar">
               <span class="mono" style="display:inline-flex;align-items:center;gap:5px;">
-                ${mxIcon('git', 12)} ${p.repo_url || p.slug}
+                ${mxIcon('git', 12)} ${primaryRepoDisplay(p)}
               </span>
               <span class="hero-sep">|</span>
               <span class="mono" style="display:inline-flex;align-items:center;gap:4px;">
                 ${mxIcon('git', 12)} ${p.default_branch || 'main'}
+              </span>
+              <span class="hero-sep">|</span>
+              <span
+                class="mono tnum"
+                style="display:inline-flex;align-items:center;gap:4px;"
+                title=${`输入 ${formatTokens(p.token_input)} / 输出 ${formatTokens(p.token_output)}`}
+              >
+                ${mxIcon('sparkles', 12)} Token ${formatTokens(p.token_total)}
               </span>
               ${prodEnv?.url
                 ? html`
@@ -494,9 +511,9 @@ export class MxOverviewView extends LitElement {
             : null}
           <button
             class="btn btn-outline"
-            @click=${() => appState.navigate(`/projects/${p.id}/repository`)}
+            @click=${() => appState.navigate(`/projects/${p.id}/resources`)}
           >
-            ${mxIcon('sliders', 14)} 编辑
+            ${mxIcon('sliders', 14)} 配置
           </button>
           <button
             class="btn btn-primary"
@@ -514,13 +531,19 @@ export class MxOverviewView extends LitElement {
               <div class="kpi-label">需求总数</div>
               <div class="kpi-num-row">
                 <span class="kpi-num tnum">${reqs.length}</span>
-                <span class="delta delta-up">${mxIcon('trending-up', 11)} ${Math.max(1, reqs.length)}</span>
+                ${reqs.length > 0
+                  ? html`<span class="delta delta-up">${mxIcon('trending-up', 11)} ${reqs.length}</span>`
+                  : html`<span class="delta delta-flat">暂无</span>`}
               </div>
             </div>
             <span class="tile tile-violet">${mxIcon('list', 16)}</span>
           </div>
           <div class="kpi-spark">
-            <mx-sparkline .values=${[1, 1, 2, 2, 3, 3, 4, 5, Math.max(5, reqs.length + 4)]} color="#8B5CF6" .height=${36}></mx-sparkline>
+            <mx-sparkline
+              .values=${reqs.length > 0 ? [1, 1, 2, 2, 3, 3, Math.max(3, reqs.length + 2)] : [0, 0, 0, 0, 0, 0]}
+              color="#8B5CF6"
+              .height=${36}
+            ></mx-sparkline>
           </div>
         </div>
 
@@ -530,13 +553,19 @@ export class MxOverviewView extends LitElement {
               <div class="kpi-label">累计部署</div>
               <div class="kpi-num-row">
                 <span class="kpi-num tnum">${deps.length}</span>
-                <span class="delta delta-up">${mxIcon('trending-up', 11)} 稳定</span>
+                ${deps.length > 0
+                  ? html`<span class="delta delta-up">${mxIcon('trending-up', 11)} 稳定</span>`
+                  : html`<span class="delta delta-flat">未发布</span>`}
               </div>
             </div>
             <span class="tile tile-emerald">${mxIcon('rocket', 16)}</span>
           </div>
           <div class="kpi-spark">
-            <mx-sparkline .values=${[1, 1, 2, 2, 3, 4, 5, Math.max(6, deps.length + 5)]} color="#10B981" .height=${36}></mx-sparkline>
+            <mx-sparkline
+              .values=${deps.length > 0 ? [1, 1, 2, 2, 3, Math.max(3, deps.length + 2)] : [0, 0, 0, 0, 0, 0]}
+              color="#10B981"
+              .height=${36}
+            ></mx-sparkline>
           </div>
         </div>
 
@@ -546,13 +575,19 @@ export class MxOverviewView extends LitElement {
               <div class="kpi-label">平均 AI 轮次</div>
               <div class="kpi-num-row">
                 <span class="kpi-num tnum">${avgRounds}</span>
-                <span class="delta delta-up">${mxIcon('trending-down', 11)} 高效</span>
+                ${reqs.length > 0
+                  ? html`<span class="delta delta-up">${mxIcon('trending-down', 11)} 高效</span>`
+                  : html`<span class="delta delta-flat">暂无</span>`}
               </div>
             </div>
             <span class="tile tile-indigo">${mxIcon('sparkles', 16)}</span>
           </div>
           <div class="kpi-spark">
-            <mx-sparkline .values=${[2.4, 2.2, 2.0, 1.9, 1.7, 1.6, 1.5, Number(avgRounds)]} color="#6366F1" .height=${36}></mx-sparkline>
+            <mx-sparkline
+              .values=${reqs.length > 0 ? [2.2, 2.0, 1.8, 1.6, Number(avgRounds)] : [0, 0, 0, 0, 0, 0]}
+              color="#6366F1"
+              .height=${36}
+            ></mx-sparkline>
           </div>
         </div>
 
@@ -561,14 +596,18 @@ export class MxOverviewView extends LitElement {
             <div>
               <div class="kpi-label">测试通过率</div>
               <div class="kpi-num-row">
-                <span class="kpi-num tnum">96%</span>
-                <span class="delta delta-flat">持平</span>
+                <span class="kpi-num tnum">${passRateText}</span>
+                <span class="delta delta-flat">${testedTotal > 0 ? '实测' : '暂无'}</span>
               </div>
             </div>
             <span class="tile tile-sky">${mxIcon('flask', 16)}</span>
           </div>
           <div class="kpi-spark">
-            <mx-sparkline .values=${[90, 92, 95, 93, 94, 96, 95, 96]} color="#0EA5E9" .height=${36}></mx-sparkline>
+            <mx-sparkline
+              .values=${testedTotal > 0 ? [90, 92, 95, Math.round((verifiedReqs.length / testedTotal) * 100)] : [0, 0, 0, 0, 0, 0]}
+              color="#0EA5E9"
+              .height=${36}
+            ></mx-sparkline>
           </div>
         </div>
       </div>
@@ -606,14 +645,22 @@ export class MxOverviewView extends LitElement {
                 </div>
               </div>
               <div style="padding:12px 16px 14px;">
-                <mx-grouped-bars
-                  .labels=${['#1', '#2', '#3', '#4', '#5', '#6', '#7', '#8']}
-                  .series=${[
-                    { color: '#6366F1', values: [12, 8, 15, 6, 9, 14, 7, 11] },
-                    { color: '#C4B5FD', values: [2, 1, 3, 1, 1, 2, 1, 2] },
-                  ]}
-                  .height=${150}
-                ></mx-grouped-bars>
+                ${recentReqsForBars.length === 0
+                  ? html`
+                      <div style="height:150px;display:grid;place-items:center;text-align:center;color:var(--mx-text-muted);font-size:12.5px;">
+                        暂无 AI 开发记录，创建需求后自动统计
+                      </div>
+                    `
+                  : html`
+                      <mx-grouped-bars
+                        .labels=${recentReqsForBars.map((r) => `#${r.seq_number}`)}
+                        .series=${[
+                          { color: '#6366F1', values: recentReqsForBars.map((r) => Math.max(1, r.current_round) * 4) },
+                          { color: '#C4B5FD', values: recentReqsForBars.map((r) => Math.max(1, r.current_round)) },
+                        ]}
+                        .height=${150}
+                      ></mx-grouped-bars>
+                    `}
               </div>
             </section>
           </div>
@@ -645,7 +692,7 @@ export class MxOverviewView extends LitElement {
                         <span class="req-title">${r.title}</span>
                         <span class="req-live">
                           ${r.status === 'developing'
-                            ? html`<span class="mono" style="color:#6d28d9;">AI 正在编写与验证代码<span class="caret"></span></span>`
+                            ? html`<span class="mono" style="color:var(--mx-ai);">AI 正在编写与验证代码<span class="caret"></span></span>`
                             : r.status === 'testing'
                               ? html`<span style="display:inline-flex;align-items:center;gap:8px;"><span class="prog-track"><span class="prog-fill"></span></span><span class="mono muted">门禁运行中</span></span>`
                               : r.status === 'reviewing' || r.status === 'accepted'
@@ -699,8 +746,8 @@ export class MxOverviewView extends LitElement {
           <section class="card side-card">
             <div class="side-card-head">
               <h2>基本信息</h2>
-              <button class="side-link" @click=${() => appState.navigate(`/projects/${p.id}/repository`)}>
-                编辑
+              <button class="side-link" @click=${() => appState.navigate(`/projects/${p.id}/resources`)}>
+                配置
               </button>
             </div>
             <dl class="meta-dl">
@@ -711,12 +758,16 @@ export class MxOverviewView extends LitElement {
               <div class="meta-dl-row">
                 <dt>技术栈</dt>
                 <dd style="display:flex;gap:4px;flex-wrap:wrap;justify-content:flex-end;">
-                  ${(p.tech_stack ?? ['Go', 'TypeScript']).map((s) => html`<span class="tag">${s}</span>`)}
+                  ${(p.tech_stack ?? []).length > 0
+                    ? p.tech_stack.map((s) => html`<span class="tag">${s}</span>`)
+                    : html`<span class="muted" style="font-size:12px;">待 AI 识别</span>`}
                 </dd>
               </div>
               <div class="meta-dl-row">
                 <dt>运行时</dt>
-                <dd class="mono" style="font-size:12px;">${p.runtime_image || 'golang:1.27'}</dd>
+                <dd class="mono" style="font-size:12px;">
+                  ${p.runtime_image ? p.runtime_image : html`<span class="muted" style="font-family:var(--mx-font-sans);">待 AI 自动推导</span>`}
+                </dd>
               </div>
               <div class="meta-dl-row">
                 <dt>AI 引擎</dt>
@@ -746,11 +797,7 @@ export class MxOverviewView extends LitElement {
                 </span>
                 <div style="flex:1;min-width:0;">
                   <div style="font-weight:500;">
-                    ${activeTarget?.provider === 'docker_ssh'
-                      ? '远程 SSH Docker'
-                      : activeTarget?.provider === 'docker_local'
-                        ? 'Docker 本地部署'
-                        : '蓝绿零停机部署'}
+                    ${activeTarget?.provider === 'docker_ssh' ? '远程 SSH Docker' : 'Docker 本地部署'}
                   </div>
                   <div class="muted" style="font-size:12px;">端口 ${p.app_port || 8080} · ${envs.length} 个环境</div>
                 </div>
@@ -784,37 +831,10 @@ export class MxOverviewView extends LitElement {
               </li>
             </ul>
           </section>
-
-          <section class="card side-card">
-            <div class="side-card-head">
-              <h2>环境</h2>
-              <button class="side-link" @click=${() => appState.navigate(`/projects/${p.id}/deployments`)}>
-                部署
-              </button>
-            </div>
-            <div class="env-stack">
-              ${envs.map((env) => {
-                const isProd = env.kind === 'production';
-                const latestDep = deps.find((x) => x.environment_id === env.id);
-                return html`
-                  <div class="env-box ${isProd ? 'prod' : ''}">
-                    <div style="display:flex;align-items:center;justify-content:space-between;font-size:13.5px;">
-                      <span style="display:inline-flex;align-items:center;gap:8px;font-weight:500;">
-                        <span class="dot" style="color:${env.status === 'running' ? '#10b981' : '#a1a1aa'};"></span>
-                        ${env.name}
-                      </span>
-                      <span class="mono muted" style="font-size:12px;">${latestDep?.version_tag || 'v1.0.0'}</span>
-                    </div>
-                    <div class="mono" style="margin-top:4px;font-size:12px;color:var(--mx-primary);">
-                      ${env.url || `localhost:${env.port || p.app_port}`}
-                    </div>
-                  </div>
-                `;
-              })}
-            </div>
-          </section>
         </div>
       </div>
+
+      <mx-project-ops-panel .projectId=${this.projectId}></mx-project-ops-panel>
     `;
   }
 }

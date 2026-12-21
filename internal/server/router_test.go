@@ -13,7 +13,6 @@ import (
 	"matrix/internal/billing"
 	"matrix/internal/config"
 	"matrix/internal/crypto"
-	"matrix/internal/deploy"
 	"matrix/internal/pipeline"
 	"matrix/internal/preview"
 	"matrix/internal/server"
@@ -38,9 +37,8 @@ func newTestServer(t *testing.T) *server.Server {
 	authSvc := auth.NewService(repo, cipher)
 	billSvc := billing.NewService(repo)
 	px := preview.NewProxy(cipher, cfg.PreviewBaseDomain)
-	dep := deploy.NewDockerSSHProvider("docker_local")
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	return server.New(cfg, logger, repo, authSvc, billSvc, px, dep, web.DistFS)
+	return server.New(cfg, logger, repo, authSvc, billSvc, px, web.DistFS)
 }
 
 func TestHealthAndAuthIsolation(t *testing.T) {

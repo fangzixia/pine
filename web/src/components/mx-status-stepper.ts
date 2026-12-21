@@ -8,6 +8,7 @@ interface StepNode {
 
 const PHASES: StepNode[] = [
   { key: 'draft', label: '需求草稿' },
+  { key: 'planning', label: 'AI 分析优化' },
   { key: 'developing', label: 'AI 编码' },
   { key: 'testing', label: '自动门禁' },
   { key: 'reviewing', label: '人工验收' },
@@ -18,24 +19,25 @@ const PHASES: StepNode[] = [
 function phaseIndexForStatus(status: string): { index: number; failed: boolean } {
   switch (status) {
     case 'draft':
+      return { index: 0, failed: false };
     case 'planning':
     case 'plan_review':
-      return { index: 0, failed: false };
-    case 'developing':
       return { index: 1, failed: false };
-    case 'testing':
+    case 'developing':
       return { index: 2, failed: false };
-    case 'failed':
-      return { index: 2, failed: true };
-    case 'reviewing':
+    case 'testing':
       return { index: 3, failed: false };
-    case 'cancelled':
+    case 'failed':
       return { index: 3, failed: true };
+    case 'reviewing':
+      return { index: 4, failed: false };
+    case 'cancelled':
+      return { index: 4, failed: true };
     case 'accepted':
     case 'deploying':
-      return { index: 4, failed: false };
-    case 'deployed':
       return { index: 5, failed: false };
+    case 'deployed':
+      return { index: 6, failed: false };
     default:
       return { index: 0, failed: false };
   }

@@ -161,6 +161,14 @@ func (s *Service) ResolveRequest(ctx context.Context, r *http.Request) (*OrgCont
 	return orgCtx, nil
 }
 
+// SwitchOrg 切换当前会话激活的所属组织。
+func (s *Service) SwitchOrg(ctx context.Context, rawToken, orgID string) error {
+	if strings.TrimSpace(rawToken) == "" || strings.TrimSpace(orgID) == "" {
+		return apperr.BadRequest("INVALID_ORG_SWITCH", "缺少有效的会话或目标组织 ID")
+	}
+	return s.store.SwitchSessionOrg(ctx, crypto.HashToken(rawToken), orgID)
+}
+
 // StoreSecret 加密并保存租户或项目级敏感凭证。
 func (s *Service) StoreSecret(ctx context.Context, orgCtx *OrgContext, projectID, scope, kind, name, plaintext string, expiresAt *time.Time) (domain.SecretMeta, error) {
 	if orgCtx.Role == "member" && scope == "org" {
@@ -176,26 +184,11 @@ func (s *Service) StoreSecret(ctx context.Context, orgCtx *OrgContext, projectID
 	return s.store.SaveSecret(ctx, orgCtx.OrganizationID, projectID, scope, kind, name, ct, nonce, expiresAt, orgCtx.UserID)
 }
 
-// RevealSecret 解密指定组织内的密钥明文（仅供内部执行器/GitOps/部署模块调用，绝不直接暴露给前端列表）。
-func (s *Service) RevealSecret(ctx context.Context, orgID, secretID string) (string, error) {
-	ct, nonce, err := s.store.GetEncryptedSecret(ctx, orgID, secretID)
-	if err != nil {
-		return "", err
-	}
-	return s.cipher.DecryptSecret(ct, nonce)
-}
-
 type ctxKey struct{}
 
 // WithOrgContext 将租户上下文写入标准 context。
 func WithOrgContext(ctx context.Context, org *OrgContext) context.Context {
 	return context.WithValue(ctx, ctxKey{}, org)
-}
-
-// FromContext 从 context 读取当前租户上下文。
-func FromContext(ctx context.Context) (*OrgContext, bool) {
-	org, ok := ctx.Value(ctxKey{}).(*OrgContext)
-	return org, ok && org != nil
 }
 
 // HashPassword 使用 Argon2id 对用户密码加盐哈希。

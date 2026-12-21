@@ -49,12 +49,16 @@ func AvailableActions(status RequirementStatus) []ActionDescriptor {
 	switch status {
 	case StatusDraft:
 		return []ActionDescriptor{
-			{Action: "start_develop", Label: "开始 AI 开发", Style: "primary"},
+			{Action: "start_develop", Label: "开始 AI 分析与开发", Style: "primary"},
+		}
+	case StatusPlanning:
+		return []ActionDescriptor{
+			{Action: "stop", Label: "停止", Style: "danger"},
 		}
 	case StatusPlanReview:
 		return []ActionDescriptor{
-			{Action: "approve_plan", Label: "确认方案并开发", Style: "primary"},
-			{Action: "revise_plan", Label: "调整方案", Style: "outline"},
+			{Action: "approve_plan", Label: "确认需求并开始编码", Style: "primary"},
+			{Action: "stop", Label: "取消", Style: "danger"},
 		}
 	case StatusDeveloping:
 		return []ActionDescriptor{
@@ -67,22 +71,31 @@ func AvailableActions(status RequirementStatus) []ActionDescriptor {
 	case StatusReviewing:
 		return []ActionDescriptor{
 			{Action: "approve", Label: "验收通过", Style: "primary"},
-			{Action: "reject", Label: "驳回", Style: "danger"},
+			{Action: "reject", Label: "退回修改", Style: "outline"},
 		}
 	case StatusAccepted:
 		return []ActionDescriptor{
-			{Action: "deploy", Label: "部署", Style: "primary"},
+			{Action: "deploy", Label: "部署上线", Style: "primary"},
+			{Action: "reject", Label: "退回修改", Style: "outline"},
+		}
+	case StatusDeployed:
+		return []ActionDescriptor{
+			{Action: "reject", Label: "发起新一轮优化", Style: "outline"},
 		}
 	case StatusFailed:
 		return []ActionDescriptor{
 			{Action: "ai_fix", Label: "让 AI 修复", Style: "primary"},
+		}
+	case StatusCancelled:
+		return []ActionDescriptor{
+			{Action: "reopen", Label: "重新开启", Style: "outline"},
 		}
 	default:
 		return nil
 	}
 }
 
-// IsCorePath 判断文件路径是否命中核心高风险路径（迁移、加密、执行器、部署守卫），命中时验收页置顶提示。
+// IsCorePath 判断文件路径是否命中核心高风险路径（迁移、加密、执行器、基线测试），命中时验收页置顶提示。
 func IsCorePath(relPath string) bool {
 	norm := strings.ToLower(strings.ReplaceAll(relPath, "\\", "/"))
 	corePrefixes := []string{
@@ -90,7 +103,6 @@ func IsCorePath(relPath string) bool {
 		"internal/crypto/",
 		"internal/agent/",
 		"internal/pipeline/",
-		"cmd/deployer/",
 		"tests/baseline/",
 	}
 	for _, prefix := range corePrefixes {

@@ -1,6 +1,9 @@
 ﻿# 本地开发启动脚本（Go 后端 + Vite HMR 前端）
 $ErrorActionPreference = "Stop"
 
+if (-not $env:MATRIX_DATABASE_URL) {
+  $env:MATRIX_DATABASE_URL = "postgres://matrix:matrix_dev_password@127.0.0.1:5432/matrix?sslmode=disable"
+}
 if (-not $env:MATRIX_MASTER_KEY) {
   $env:MATRIX_MASTER_KEY = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 }

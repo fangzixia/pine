@@ -31,15 +31,6 @@ func NewDriver() *Driver {
 	}
 }
 
-// NewDriverWithEndpoint 使用显式云端网关地址与令牌创建驱动。
-func NewDriverWithEndpoint(baseURL, token string) *Driver {
-	return &Driver{
-		baseURL:    strings.TrimRight(baseURL, "/"),
-		token:      token,
-		httpClient: &http.Client{Timeout: 60 * time.Second},
-	}
-}
-
 // Name 返回驱动标识。
 func (d *Driver) Name() string { return "cloud" }
 
@@ -89,6 +80,20 @@ func (d *Driver) Create(ctx context.Context, spec sandbox.CreateSpec) (*sandbox.
 	}
 	inst.Driver = d.Name()
 	return &inst, nil
+}
+
+// Exists 探测云端沙箱实例是否仍存活。
+func (d *Driver) Exists(ctx context.Context, id string) (bool, error) {
+	if id == "" || d.baseURL == "" {
+		return false, nil
+	}
+	var res struct {
+		Status string `json:"status"`
+	}
+	if err := d.doJSON(ctx, http.MethodGet, "/v1/sandboxes/"+url.PathEscape(id), nil, &res); err != nil {
+		return false, nil
+	}
+	return res.Status == "" || res.Status == "running", nil
 }
 
 func (d *Driver) Exec(ctx context.Context, id string, cmd sandbox.ExecCmd, onOutput func(string, string)) (*sandbox.ExecResult, error) {

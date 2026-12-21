@@ -1,15 +1,22 @@
-// Package deploy 提供受控部署目标适配器（Blue-Green Deployer 守卫、Docker 本地与远程 SSH 宿主机），不包含 Vercel/Cloudflare。
+// Package deploy 提供受控部署目标适配器（Docker 本地与纯 Go golang.org/x/crypto/ssh 远程宿主机部署），不包含 Vercel/Cloudflare。
 package deploy
 
 import (
+	"archive/tar"
 	"bytes"
+	"compress/gzip"
 	"context"
-	"encoding/json"
 	"fmt"
+	"io"
+	"net"
 	"net/http"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"time"
+
+	"golang.org/x/crypto/ssh"
 )
 
 // Request 描述一次向目标环境发起的部署请求。
@@ -27,6 +34,8 @@ type Request struct {
 	HealthPath   string `json:"health_path"`
 	BuildCmd     string `json:"build_cmd"`
 	StartCmd     string `json:"start_cmd"`
+	SSHPort      string `json:"ssh_port,omitempty"`
+	SSHKey       string `json:"-"`
 }
 
 // Result 记录部署适配器执行结果。
@@ -49,12 +58,11 @@ type Registry struct {
 }
 
 // NewRegistry 创建部署适配器注册表。
-func NewRegistry(deployerURL, deployerToken string) *Registry {
+func NewRegistry() *Registry {
 	return &Registry{
 		providers: map[string]Provider{
-			"deployer_bluegreen": NewBlueGreenDeployerProvider(deployerURL, deployerToken),
-			"docker_local":       NewDockerSSHProvider("docker_local"),
-			"docker_ssh":         NewDockerSSHProvider("docker_ssh"),
+			"docker_local": NewDockerSSHProvider("docker_local"),
+			"docker_ssh":   NewDockerSSHProvider("docker_ssh"),
 		},
 	}
 }
@@ -64,88 +72,10 @@ func (r *Registry) Resolve(name string) Provider {
 	if p, ok := r.providers[name]; ok {
 		return p
 	}
-	return r.providers["deployer_bluegreen"]
+	return r.providers["docker_local"]
 }
 
-// BlueGreenDeployerProvider 对接独立 cmd/deployer 蓝绿发布守卫。
-type BlueGreenDeployerProvider struct {
-	deployerURL string
-	token       string
-	httpClient  *http.Client
-}
-
-// NewBlueGreenDeployerProvider 创建蓝绿守卫部署适配器。
-func NewBlueGreenDeployerProvider(deployerURL, token string) *BlueGreenDeployerProvider {
-	return &BlueGreenDeployerProvider{
-		deployerURL: strings.TrimRight(deployerURL, "/"),
-		token:       token,
-		httpClient:  &http.Client{Timeout: 90 * time.Second},
-	}
-}
-
-// Name 返回适配器名称。
-func (b *BlueGreenDeployerProvider) Name() string { return "deployer_bluegreen" }
-
-// Deploy 向独立 cmd/deployer 发送受控发布请求，由守卫执行构建、/api/health 探活与原子切流或回滚。
-func (b *BlueGreenDeployerProvider) Deploy(ctx context.Context, req Request) (*Result, error) {
-	payload, _ := json.Marshal(req)
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, b.deployerURL+"/internal/deploy", bytes.NewReader(payload))
-	if err != nil {
-		return nil, err
-	}
-	if b.token != "" {
-		httpReq.Header.Set("X-Deployer-Token", b.token)
-		httpReq.Header.Set("Authorization", "Bearer "+b.token)
-	}
-	httpReq.Header.Set("Content-Type", "application/json")
-
-	start := time.Now()
-	resp, err := b.httpClient.Do(httpReq)
-	if err != nil {
-		return nil, fmt.Errorf("连接蓝绿发布守卫失败: %w", err)
-	}
-	defer resp.Body.Close()
-
-	var parsed struct {
-		Status     string `json:"status"`
-		ActiveSlot string `json:"active_slot"`
-		Slot       string `json:"slot"`
-		Error      string `json:"error"`
-		Message    string `json:"message"`
-		RolledBack bool   `json:"rolled_back"`
-	}
-	if err := json.NewDecoder(resp.Body).Decode(&parsed); err != nil {
-		return nil, fmt.Errorf("解析发布守卫响应失败: %w", err)
-	}
-	slot := parsed.Slot
-	if slot == "" {
-		slot = parsed.ActiveSlot
-	}
-	msg := parsed.Message
-	if msg == "" {
-		msg = parsed.Error
-	}
-	if resp.StatusCode >= 300 || parsed.RolledBack {
-		status := "failed"
-		if parsed.RolledBack {
-			status = "rolled_back"
-		}
-		return &Result{
-			Status:     status,
-			Slot:       slot,
-			Message:    msg,
-			DurationMS: time.Since(start).Milliseconds(),
-		}, fmt.Errorf("发布守卫返回异常 (%d): %s", resp.StatusCode, msg)
-	}
-	return &Result{
-		Status:     "active",
-		Slot:       slot,
-		Message:    fmt.Sprintf("已切换至 %s 槽位 (%s)", slot, req.VersionTag),
-		DurationMS: time.Since(start).Milliseconds(),
-	}, nil
-}
-
-// DockerSSHProvider 实现标准 Docker 本地或远程 SSH 宿主机真实部署适配器。
+// DockerSSHProvider 实现标准 Docker 本地或纯 Go SSH 远程宿主机真实部署适配器。
 type DockerSSHProvider struct {
 	mode string // docker_local | docker_ssh
 }
@@ -158,7 +88,7 @@ func NewDockerSSHProvider(mode string) *DockerSSHProvider {
 // Name 返回适配器名称。
 func (d *DockerSSHProvider) Name() string { return d.mode }
 
-// Deploy 执行容器化镜像构建/拉取、旧容器替换与健康探活。
+// Deploy 执行容器化镜像构建/拉取（或历史版本镜像直启回滚）、旧容器替换与健康探活。
 func (d *DockerSSHProvider) Deploy(ctx context.Context, req Request) (*Result, error) {
 	start := time.Now()
 	containerName := fmt.Sprintf("mx-%s-%s", sanitizeToken(req.ProjectSlug), sanitizeToken(req.Environment))
@@ -172,25 +102,10 @@ func (d *DockerSSHProvider) Deploy(ctx context.Context, req Request) (*Result, e
 	}
 
 	if d.mode == "docker_ssh" {
-		sshHost := strings.TrimSpace(req.TargetURL)
-		if sshHost == "" {
-			return nil, fmt.Errorf("docker_ssh 部署缺少目标主机地址 (target_url)")
-		}
-		remoteCmd := fmt.Sprintf(
-			"docker rm -f %s >/dev/null 2>&1 || true; docker run -d --restart=unless-stopped --name %s -p %d:%d %s",
-			containerName, containerName, port, port, image,
-		)
-		if out, err := runCmd(ctx, "ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", sshHost, remoteCmd); err != nil {
-			return &Result{Status: "failed", Message: out, DurationMS: time.Since(start).Milliseconds()}, fmt.Errorf("SSH Docker 部署失败: %w", err)
-		}
-		return &Result{
-			Status:     "active",
-			Message:    fmt.Sprintf("[docker_ssh:%s] 容器 %s 已启动 (%s)", sshHost, containerName, req.VersionTag),
-			DurationMS: time.Since(start).Milliseconds(),
-		}, nil
+		return d.deployViaSSH(ctx, start, req, containerName, image, port)
 	}
 
-	// docker_local 模式：若指定了构建目录则先构建镜像，随后重建容器并探测健康端点。
+	// docker_local 模式：若指定了构建目录则先构建镜像（回滚时 ContextDir 为空，直接复用历史镜像标签）。
 	if req.ContextDir != "" {
 		if out, err := runCmd(ctx, "docker", "build", "-t", image, req.ContextDir); err != nil {
 			return &Result{Status: "failed", Message: out, DurationMS: time.Since(start).Milliseconds()}, fmt.Errorf("构建本地 Docker 镜像失败: %w", err)
@@ -214,6 +129,291 @@ func (d *DockerSSHProvider) Deploy(ctx context.Context, req Request) (*Result, e
 		Message:    fmt.Sprintf("[docker_local] 容器 %s 健康就绪 (%s)", containerName, req.VersionTag),
 		DurationMS: time.Since(start).Milliseconds(),
 	}, nil
+}
+
+func (d *DockerSSHProvider) deployViaSSH(ctx context.Context, start time.Time, req Request, containerName, image string, port int) (*Result, error) {
+	sshHost := strings.TrimSpace(req.TargetURL)
+	if sshHost == "" {
+		return nil, fmt.Errorf("docker_ssh 部署缺少目标主机地址 (DEPLOY_SSH_HOST)")
+	}
+	runner, err := NewSSHRunner(sshHost, req.SSHPort, "root", req.SSHKey)
+	if err != nil {
+		return nil, err
+	}
+	defer runner.Close()
+
+	containerPort := port
+	var out string
+	if req.ContextDir != "" {
+		// 若静态 HTML 仓库缺少 Dockerfile，自动生成轻量 nginx:alpine 容器镜像定义。
+		dockerfilePath := filepath.Join(req.ContextDir, "Dockerfile")
+		if _, statErr := os.Stat(dockerfilePath); statErr != nil {
+			if _, htmlErr := os.Stat(filepath.Join(req.ContextDir, "index.html")); htmlErr == nil {
+				const nginxDF = "FROM nginx:alpine\nCOPY . /usr/share/nginx/html\nEXPOSE 80\n"
+				if werr := os.WriteFile(dockerfilePath, []byte(nginxDF), 0o644); werr != nil {
+					return nil, fmt.Errorf("生成静态站点 Dockerfile 失败: %w", werr)
+				}
+				containerPort = 80
+			}
+		}
+
+		remoteDir := fmt.Sprintf("/tmp/matrix-deploy-%s", sanitizeToken(req.ProjectSlug))
+		if upOut, uerr := runner.UploadDir(ctx, req.ContextDir, remoteDir); uerr != nil {
+			return &Result{Status: "failed", Message: upOut, DurationMS: time.Since(start).Milliseconds()}, fmt.Errorf("SSH 上传构建目录失败: %w", uerr)
+		}
+		remoteCmd := fmt.Sprintf(
+			"set -e; docker build -t %s %s && (docker rm -f %s >/dev/null 2>&1 || true) && docker run -d --restart=unless-stopped --name %s -p %d:%d %s",
+			image, remoteDir, containerName, containerName, port, containerPort, image,
+		)
+		out, err = runner.Run(ctx, remoteCmd)
+	} else {
+		// 回滚或直接拉起已有镜像
+		remoteCmd := fmt.Sprintf(
+			"set -e; (docker rm -f %s >/dev/null 2>&1 || true) && docker run -d --restart=unless-stopped --name %s -p %d:%d %s",
+			containerName, containerName, port, containerPort, image,
+		)
+		out, err = runner.Run(ctx, remoteCmd)
+	}
+	if err != nil {
+		msg := strings.TrimSpace(out)
+		if msg == "" {
+			msg = err.Error()
+		} else if len(msg) > 800 {
+			msg = msg[len(msg)-800:]
+		}
+		return &Result{Status: "failed", Message: msg, DurationMS: time.Since(start).Milliseconds()}, fmt.Errorf("SSH Docker 部署失败: %s", msg)
+	}
+
+	return &Result{
+		Status:     "active",
+		Message:    fmt.Sprintf("[docker_ssh:%s] 容器 %s 已上线，访问地址：http://%s:%d (%s)", runner.Target(), containerName, runner.HostOnly(), port, req.VersionTag),
+		DurationMS: time.Since(start).Milliseconds(),
+	}, nil
+}
+
+// TestSSH 使用纯 Go golang.org/x/crypto/ssh 探测远程主机连通性与 Docker 版本（零外部 ssh/sshpass CLI 依赖）。
+func TestSSH(ctx context.Context, host, port, user, credential string) (dockerVersion string, err error) {
+	runner, err := NewSSHRunner(host, port, user, credential)
+	if err != nil {
+		return "", err
+	}
+	defer runner.Close()
+
+	probeCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
+	defer cancel()
+	out, rerr := runner.Run(probeCtx, "echo MATRIX_SSH_OK && (docker --version 2>/dev/null || echo NO_DOCKER)")
+	if rerr != nil {
+		msg := strings.TrimSpace(out)
+		if msg == "" {
+			msg = rerr.Error()
+		} else if len(msg) > 400 {
+			msg = msg[len(msg)-400:]
+		}
+		return "", fmt.Errorf("%s", msg)
+	}
+	for line := range strings.SplitSeq(out, "\n") {
+		l := strings.TrimSpace(line)
+		if strings.HasPrefix(l, "Docker version") {
+			return l, nil
+		}
+	}
+	return "", nil
+}
+
+// SSHRunner 基于官方 golang.org/x/crypto/ssh 实现纯 Go 远程命令执行与流式 tar.gz 上传，无需临时私钥文件或 sshpass。
+type SSHRunner struct {
+	addr     string
+	target   string
+	hostOnly string
+	cfg      *ssh.ClientConfig
+}
+
+// NewSSHRunner 初始化纯 Go SSH 执行器（支持 PEM 私钥或密码认证）。
+func NewSSHRunner(host, port, user, credential string) (*SSHRunner, error) {
+	host = strings.TrimSpace(host)
+	if host == "" {
+		return nil, fmt.Errorf("SSH 主机地址不能为空")
+	}
+	user = strings.TrimSpace(user)
+	if user == "" {
+		user = "root"
+	}
+	hostOnly := host
+	if u, h, ok := strings.Cut(host, "@"); ok {
+		if strings.TrimSpace(u) != "" {
+			user = strings.TrimSpace(u)
+		}
+		hostOnly = strings.TrimSpace(h)
+	}
+	p := strings.TrimSpace(port)
+	if p == "" {
+		p = "22"
+	}
+	addr := net.JoinHostPort(hostOnly, p)
+
+	var authMethods []ssh.AuthMethod
+	rawCred := strings.TrimSpace(strings.ReplaceAll(credential, "\r\n", "\n"))
+	if rawCred != "" {
+		if strings.Contains(rawCred, "-----BEGIN") {
+			signer, err := ssh.ParsePrivateKey([]byte(rawCred))
+			if err != nil {
+				return nil, fmt.Errorf("解析 SSH 私钥失败: %w", err)
+			}
+			authMethods = append(authMethods, ssh.PublicKeys(signer))
+		} else {
+			authMethods = append(authMethods,
+				ssh.Password(rawCred),
+				ssh.KeyboardInteractive(func(_, _ string, questions []string, _ []bool) ([]string, error) {
+					ans := make([]string, len(questions))
+					for i := range questions {
+						ans[i] = rawCred
+					}
+					return ans, nil
+				}),
+			)
+		}
+	}
+
+	return &SSHRunner{
+		addr:     addr,
+		target:   user + "@" + hostOnly,
+		hostOnly: hostOnly,
+		cfg: &ssh.ClientConfig{
+			User:            user,
+			Auth:            authMethods,
+			HostKeyCallback: ssh.InsecureIgnoreHostKey(), //nolint:gosec // 面向动态租户自备宿主机，由调用方隔离控制
+			Timeout:         12 * time.Second,
+		},
+	}, nil
+}
+
+// HostOnly 返回不含用户名的远程主机地址。
+func (r *SSHRunner) HostOnly() string { return r.hostOnly }
+
+// Target 返回 user@host 格式的 SSH 目标。
+func (r *SSHRunner) Target() string { return r.target }
+
+// Close 保持接口兼容（纯 Go 内存签名无需清理磁盘临时私钥文件）。
+func (r *SSHRunner) Close() {}
+
+func (r *SSHRunner) dial(ctx context.Context) (*ssh.Client, error) {
+	dialer := net.Dialer{Timeout: 12 * time.Second}
+	conn, err := dialer.DialContext(ctx, "tcp", r.addr)
+	if err != nil {
+		return nil, fmt.Errorf("连接 SSH 宿主机 %s 失败: %w", r.addr, err)
+	}
+	c, chans, reqs, err := ssh.NewClientConn(conn, r.addr, r.cfg)
+	if err != nil {
+		_ = conn.Close()
+		return nil, fmt.Errorf("SSH 认证握手失败: %w", err)
+	}
+	return ssh.NewClient(c, chans, reqs), nil
+}
+
+// Run 在远程主机执行 Shell 命令并返回合并输出。
+func (r *SSHRunner) Run(ctx context.Context, remoteCmd string) (string, error) {
+	client, err := r.dial(ctx)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = client.Close() }()
+
+	sess, err := client.NewSession()
+	if err != nil {
+		return "", fmt.Errorf("创建 SSH 会话失败: %w", err)
+	}
+	defer func() { _ = sess.Close() }()
+
+	var buf bytes.Buffer
+	sess.Stdout = &buf
+	sess.Stderr = &buf
+
+	done := make(chan error, 1)
+	go func() {
+		done <- sess.Run(remoteCmd)
+	}()
+	select {
+	case <-ctx.Done():
+		_ = sess.Signal(ssh.SIGKILL)
+		return strings.TrimSpace(buf.String()), ctx.Err()
+	case err := <-done:
+		return strings.TrimSpace(buf.String()), err
+	}
+}
+
+// UploadDir 使用纯 Go archive/tar + compress/gzip 将本地目录流式上传并解压至远程目录（排除 .git）。
+func (r *SSHRunner) UploadDir(ctx context.Context, localDir, remoteDir string) (string, error) {
+	remoteDir = strings.TrimSpace(remoteDir)
+	if remoteDir == "" || remoteDir == "/" {
+		return "", fmt.Errorf("无效的远程部署目录")
+	}
+	var tarBuf bytes.Buffer
+	if err := packTarGz(localDir, &tarBuf); err != nil {
+		return "", fmt.Errorf("打包发布目录失败: %w", err)
+	}
+
+	client, err := r.dial(ctx)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = client.Close() }()
+
+	sess, err := client.NewSession()
+	if err != nil {
+		return "", fmt.Errorf("创建 SSH 上传会话失败: %w", err)
+	}
+	defer func() { _ = sess.Close() }()
+
+	var outBuf bytes.Buffer
+	sess.Stdin = &tarBuf
+	sess.Stdout = &outBuf
+	sess.Stderr = &outBuf
+
+	cmd := fmt.Sprintf("set -e; mkdir -p %q && rm -rf %q/* && tar -xzf - -C %q", remoteDir, remoteDir, remoteDir)
+	err = sess.Run(cmd)
+	return strings.TrimSpace(outBuf.String()), err
+}
+
+func packTarGz(srcDir string, dst io.Writer) error {
+	gz := gzip.NewWriter(dst)
+	defer gz.Close()
+	tw := tar.NewWriter(gz)
+	defer tw.Close()
+
+	return filepath.WalkDir(srcDir, func(path string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() && (d.Name() == ".git" || d.Name() == "node_modules") {
+			return filepath.SkipDir
+		}
+		rel, err := filepath.Rel(srcDir, path)
+		if err != nil || rel == "." {
+			return err
+		}
+		info, err := d.Info()
+		if err != nil {
+			return err
+		}
+		hdr, err := tar.FileInfoHeader(info, "")
+		if err != nil {
+			return err
+		}
+		hdr.Name = filepath.ToSlash(rel)
+		if err := tw.WriteHeader(hdr); err != nil {
+			return err
+		}
+		if d.IsDir() {
+			return nil
+		}
+		f, err := os.Open(path)
+		if err != nil {
+			return err
+		}
+		defer f.Close()
+		_, err = io.Copy(tw, f)
+		return err
+	})
 }
 
 func runCmd(ctx context.Context, name string, args ...string) (string, error) {

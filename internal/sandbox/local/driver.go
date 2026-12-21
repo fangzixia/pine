@@ -62,6 +62,38 @@ func (d *Driver) Create(_ context.Context, spec sandbox.CreateSpec) (*sandbox.In
 	return &inst, nil
 }
 
+// Exists 检查本机沙箱实例及工作目录是否仍然存活。
+func (d *Driver) Exists(_ context.Context, id string) (bool, error) {
+	if id == "" {
+		return false, nil
+	}
+	d.mu.Lock()
+	inst, ok := d.instances[id]
+	d.mu.Unlock()
+	if !ok {
+		// 兼容服务重启后同目录仍存在的情况：若磁盘目录存在则重新挂载实例。
+		workDir := filepath.Join(d.rootDir, id)
+		if info, err := os.Stat(workDir); err == nil && info.IsDir() {
+			d.mu.Lock()
+			d.instances[id] = &localInstance{
+				meta: sandbox.Instance{
+					ID:         id,
+					Driver:     d.Name(),
+					ExternalID: id,
+					WorkDir:    workDir,
+					Status:     "running",
+					StartedAt:  time.Now(),
+				},
+			}
+			d.mu.Unlock()
+			return true, nil
+		}
+		return false, nil
+	}
+	info, err := os.Stat(inst.meta.WorkDir)
+	return err == nil && info.IsDir(), nil
+}
+
 // Exec 在沙箱工作目录内执行命令并实时回调输出。
 func (d *Driver) Exec(ctx context.Context, id string, cmdSpec sandbox.ExecCmd, onOutput func(stream, chunk string)) (*sandbox.ExecResult, error) {
 	inst, err := d.get(id)

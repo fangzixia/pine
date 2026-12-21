@@ -1,10 +1,14 @@
 import { LitElement, css, html } from 'lit';
 import { customElement, property, state } from 'lit/decorators.js';
-import { api, type Project } from '../api/client';
+import { api, type NotificationItem, type Project } from '../api/client';
 import { appState, formatCredits } from '../state/app-state';
 import { mxBadgeStyles, mxBaseStyles, mxButtonStyles, mxCardStyles } from '../styles/primitives';
 import { mxIcon } from './mx-icons';
 import './mx-command-menu';
+import './mx-confirm-dialog';
+import './mx-ai-process-bar';
+import './mx-markdown';
+import './mx-notifications-popover';
 
 const AVATAR_CLASSES = ['av-indigo', 'av-emerald', 'av-amber', 'av-sky', 'av-zinc'] as const;
 
@@ -30,12 +34,32 @@ export class MxAppShell extends LitElement {
   @property({ type: String }) projectId = '';
 
   @state() private switcherOpen = false;
+  @state() private notifOpen = false;
+  @state() private notifications: NotificationItem[] = [];
+  @state() private unreadNotifs = 0;
+  private notifTimer: number | null = null;
+  private readonly onWindowDismiss = (e: Event): void => {
+    if (e instanceof KeyboardEvent && e.key !== 'Escape') return;
+    if (this.notifOpen) this.notifOpen = false;
+    if (this.switcherOpen) this.switcherOpen = false;
+  };
+  private async refreshNotifications(): Promise<void> {
+    if (!appState.user) return;
+    try {
+      const res = await api.listNotifications();
+      this.notifications = res.items;
+      this.unreadNotifs = res.unread_count;
+    } catch {
+      // 静默忽略未登录或网络抖动
+    }
+  }
   @state() private aiPrompt = '';
   @state() private aiBusy = false;
+  @state() private aiStatusText = '';
   @state() private aiMessages: Array<{ role: 'user' | 'assistant'; content: string }> = [
     {
       role: 'assistant',
-      content: '你好！我是 Matrix AI 研发助手。你可以让我协助拆解需求验收标准、排查测试失败原因，或生成蓝绿发布检查清单。',
+      content: '你好！我是 Matrix 智能助手。\n\n我可以帮你：\n- 了解平台功能与操作流程\n- 实时查询项目、需求进度、发布记录与 Token 用量\n- 直接代你创建需求、推进验收或触发发布',
     },
   ];
 
@@ -453,9 +477,31 @@ export class MxAppShell extends LitElement {
     `,
   ];
 
+  private readonly onStateChange = (): void => {
+    this.requestUpdate();
+  };
+
   override connectedCallback(): void {
     super.connectedCallback();
+    appState.addEventListener('change', this.onStateChange);
+    window.addEventListener('click', this.onWindowDismiss);
+    window.addEventListener('keydown', this.onWindowDismiss);
     void this.ensureShellData();
+    void this.refreshNotifications();
+    this.notifTimer = window.setInterval(() => {
+      void this.refreshNotifications();
+    }, 30000);
+  }
+
+  override disconnectedCallback(): void {
+    super.disconnectedCallback();
+    appState.removeEventListener('change', this.onStateChange);
+    window.removeEventListener('click', this.onWindowDismiss);
+    window.removeEventListener('keydown', this.onWindowDismiss);
+    if (this.notifTimer !== null) {
+      window.clearInterval(this.notifTimer);
+      this.notifTimer = null;
+    }
   }
 
   private async ensureShellData(): Promise<void> {
@@ -479,21 +525,60 @@ export class MxAppShell extends LitElement {
     const msg = this.aiPrompt.trim();
     if (!msg || this.aiBusy) return;
     const history = this.aiMessages.slice(-8);
-    this.aiMessages = [...this.aiMessages, { role: 'user', content: msg }];
+    this.aiMessages = [
+      ...this.aiMessages,
+      { role: 'user', content: msg },
+      { role: 'assistant', content: '' },
+    ];
+    const replyIdx = this.aiMessages.length - 1;
     this.aiPrompt = '';
     this.aiBusy = true;
+    this.aiStatusText = '';
+    let didMutate = false;
     try {
-      const res = await api.aiAssist({
-        prompt: msg,
-        project_id: this.projectId || undefined,
-        history,
-      });
-      this.aiMessages = [...this.aiMessages, { role: 'assistant', content: res.reply }];
+      await api.aiAssistStream(
+        {
+          prompt: msg,
+          project_id: this.projectId || undefined,
+          history,
+        },
+        (delta) => {
+          if (delta.kind === 'status') {
+            this.aiStatusText = delta.text;
+            return;
+          }
+          if (delta.kind === 'reasoning') {
+            return;
+          }
+          this.aiStatusText = '';
+          const updated = [...this.aiMessages];
+          const cur = updated[replyIdx];
+          if (cur) {
+            updated[replyIdx] = { ...cur, content: cur.content + delta.text };
+            this.aiMessages = updated;
+          }
+        },
+        (info) => {
+          if (info.mutated) {
+            didMutate = true;
+          }
+        }
+      );
+      if (didMutate) {
+        const projects = await api.listProjects().catch(() => null);
+        if (projects) {
+          appState.projects = projects;
+        }
+        appState.showToast('AI 助手已完成系统操作，页面数据已同步更新', 'success');
+      }
     } catch (err) {
-      const errMsg = err instanceof Error ? err.message : '请求大模型失败';
-      this.aiMessages = [...this.aiMessages, { role: 'assistant', content: `调用失败：${errMsg}` }];
+      const errMsg = err instanceof Error ? err.message : '请求失败，请稍后重试';
+      const updated = [...this.aiMessages];
+      updated[replyIdx] = { role: 'assistant', content: `处理失败：${errMsg}` };
+      this.aiMessages = updated;
     } finally {
       this.aiBusy = false;
+      this.aiStatusText = '';
     }
   }
 
@@ -501,7 +586,7 @@ export class MxAppShell extends LitElement {
     const route = appState.route;
     const activeProj = appState.projects.find((p) => p.id === this.projectId);
     const inProject = Boolean(this.projectId);
-    const showFab = route.view === 'dashboard' || route.view === 'projects' || route.view === 'project-overview' || route.view === 'project-requirements';
+    const showFab = route.view !== 'auth';
 
     return html`
       <div class="shell">
@@ -596,16 +681,10 @@ export class MxAppShell extends LitElement {
                     ${mxIcon('list', 16)}<span>需求</span>
                   </button>
                   <button
-                    class="nav-item ${route.view === 'project-repository' ? 'active' : ''}"
-                    @click=${() => appState.navigate(`/projects/${this.projectId}/repository`)}
-                  >
-                    ${mxIcon('git', 16)}<span>仓库与构建</span>
-                  </button>
-                  <button
                     class="nav-item ${route.view === 'project-resources' ? 'active' : ''}"
                     @click=${() => appState.navigate(`/projects/${this.projectId}/resources`)}
                   >
-                    ${mxIcon('layers', 16)}<span>资源配置</span>
+                    ${mxIcon('layers', 16)}<span>配置</span>
                   </button>
                   <button
                     class="nav-item ${route.view === 'project-deployments' ? 'active' : ''}"
@@ -741,10 +820,40 @@ export class MxAppShell extends LitElement {
 
               <span style="width:1px;height:20px;background:var(--mx-border);margin:0 4px;"></span>
 
-              <button class="icon-btn" @click=${() => appState.navigate('/jobs')} title="任务通知">
-                ${mxIcon('bell', 16)}
-                <span class="bell-dot"></span>
-              </button>
+              <div style="position:relative;" @click=${(e: Event) => e.stopPropagation()}>
+                <button
+                  class="icon-btn"
+                  @click=${async () => {
+                    this.notifOpen = !this.notifOpen;
+                    if (this.notifOpen) {
+                      await this.refreshNotifications();
+                    }
+                  }}
+                  title="异步通知中心"
+                >
+                  ${mxIcon('bell', 16)}
+                  ${this.unreadNotifs > 0 ? html`<span class="bell-dot"></span>` : null}
+                </button>
+                <mx-notifications-popover
+                  .open=${this.notifOpen}
+                  .items=${this.notifications}
+                  .unreadCount=${this.unreadNotifs}
+                  @mark-all-read=${async () => {
+                    await api.markNotificationsRead();
+                    this.unreadNotifs = 0;
+                    this.notifications = this.notifications.map((n) => ({ ...n, is_read: true }));
+                  }}
+                  @select-notification=${(e: CustomEvent<NotificationItem>) => {
+                    this.notifOpen = false;
+                    const item = e.detail;
+                    if (item.ref_type === 'requirement' && item.ref_id) {
+                      appState.navigate(`/requirements/${item.ref_id}`);
+                    } else {
+                      appState.navigate('/jobs');
+                    }
+                  }}
+                ></mx-notifications-popover>
+              </div>
 
               <button
                 class="icon-btn"
@@ -778,21 +887,38 @@ export class MxAppShell extends LitElement {
               <div class="ai-drawer-head">
                 <span style="display:inline-flex;align-items:center;gap:8px;">
                   <span class="tile tile-violet tile-sm">${mxIcon('sparkles', 14)}</span>
-                  Matrix AI 研发助手
+                  Matrix 智能助手
                 </span>
                 <button class="btn btn-ghost btn-sm" @click=${() => appState.setAiDrawerOpen(false)}>
                   关闭
                 </button>
               </div>
               <div class="ai-drawer-body">
-                ${this.aiMessages.map(
-                  (m) => html`<div class="ai-bubble ${m.role}">${m.content}</div>`
+                ${this.aiMessages.map((m) =>
+                  m.role === 'assistant'
+                    ? html`<div class="ai-bubble assistant"><mx-markdown compact .content=${m.content || (this.aiBusy ? '正在思考...' : '')}></mx-markdown></div>`
+                    : html`<div class="ai-bubble user">${m.content}</div>`
                 )}
+                ${this.aiBusy
+                  ? html`
+                      <mx-ai-process-bar
+                        active
+                        compact
+                        title="Matrix 智能助手正在处理"
+                        .steps=${[
+                          { label: '理解意图', status: 'done' },
+                          { label: this.aiStatusText ? '调用平台能力' : '思考分析', status: 'active' },
+                          { label: '整理回复', status: 'pending' },
+                        ]}
+                        .detail=${this.aiStatusText || '正在实时生成回复...'}
+                      ></mx-ai-process-bar>
+                    `
+                  : null}
               </div>
               <div class="ai-drawer-foot">
                 <input
                   style="flex:1;height:36px;border:1px solid var(--mx-border);border-radius:8px;padding:0 10px;background:var(--mx-surface);color:var(--mx-text);"
-                  placeholder="输入研发问题、需求拆解或报错排查..."
+                  placeholder="问我平台用法、查项目/需求进度，或让我直接帮你建需求、触发发布..."
                   .value=${this.aiPrompt}
                   @input=${(e: Event) => {
                     this.aiPrompt = (e.target as HTMLInputElement).value;
@@ -814,6 +940,17 @@ export class MxAppShell extends LitElement {
       </div>
 
       <mx-command-menu ?open=${appState.commandMenuOpen}></mx-command-menu>
+
+      <mx-confirm-dialog
+        ?open=${appState.confirmDialog.open}
+        .title=${appState.confirmDialog.title}
+        .message=${appState.confirmDialog.message}
+        .confirmText=${appState.confirmDialog.confirmText}
+        .cancelText=${appState.confirmDialog.cancelText}
+        .tone=${appState.confirmDialog.tone}
+        @confirm=${() => appState.resolveConfirm(true)}
+        @cancel=${() => appState.resolveConfirm(false)}
+      ></mx-confirm-dialog>
     `;
   }
 }

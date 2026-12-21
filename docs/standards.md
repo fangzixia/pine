@@ -8,9 +8,14 @@
   - 使用 `any` 替代 `interface{}`；禁用 `io/ioutil`。
   - 使用标准库增强 `net/http.ServeMux`（如 `GET /api/v1/projects/{id}`），不引入第三方路由框架。
   - 优先使用 `for range n`、`slices` / `maps` 标准库、`min` / `max` / `clear`、`sync.WaitGroup.Go`、`log/slog`、`strings.SplitSeq`、`errors.AsType`、`errors.Join`。
+- **Effective Go（`https://go.dev/doc/effective_go`）与领域命名红线**：
+  - **格式化**：所有 Go 源码提交前必须通过 `gofmt -l cmd internal tests` 零差异检查。
+  - **命名与实际职责对齐**：文件、包、类型与函数必须以**业务领域职责**命名，严禁以开发排期/阶段（如 `roadmap_p1_p2`）命名；新包严禁遮蔽 Go 标准库包名（如 `testing`、`http`、`errors`）；导出标识符不得与包名口吃重复（如 `gate.GateRunner` 应简化为 `gate.Runner` 或 `testgate.Gate`）；单方法接口以 `-er` 结尾。
+  - **接收者与控制流**：同一类型的全部方法必须使用一致且简短（1–2 字母）的接收者名，禁用 `this`/`self`；`if` 分支以 `return`/`break`/`continue` 结尾时必须省略多余的 `else`。
+  - **空白标识符与错误处理**：禁止在提交代码中残留 `var _ = pkg.Sym` 等临时屏蔽未用导入的占位符（编译期接口实现断言 `var _ Interface = (*Impl)(nil)` 除外）；库代码禁止调用 `panic`；错误信息不以句号/感叹号结尾。
 - **包组织（Feature-sliced 领域分包）**：
-  - `cmd/matrix`、`cmd/deployer`：仅负责配置加载、依赖装配、HTTP 启动与信号优雅退出，不写业务逻辑。
-  - `internal/<domain>/`：按业务域分包（`auth`、`billing`、`domain`、`project`、`gitops`、`sandbox`、`preview`、`llm`、`agent`、`testing`、`pipeline`、`deploy`、`queue`），接口定义在消费侧且保持小巧。
+  - `cmd/matrix`：仅负责配置加载、依赖装配、HTTP 启动与信号优雅退出，不写业务逻辑。
+  - `internal/<domain>/`：按业务域分包（`auth`、`billing`、`domain`、`gitops`、`sandbox`、`preview`、`llm`、`agent`、`testgate`、`pipeline`、`deploy`、`queue`），接口定义在消费侧且保持小巧。
   - `internal/server/`：集中处理路由、参数解析校验、统一响应/错误编码与 SSE 推送。
   - 严禁包级可变全局变量与隐式 `init()` 副作用。
 - **Context、错误与日志**：

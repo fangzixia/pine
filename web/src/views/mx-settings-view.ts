@@ -3,6 +3,7 @@ import { customElement, state } from 'lit/decorators.js';
 import {
   api,
   ApiClientError,
+  type Job,
   type LedgerResponse,
   type OrgLLMProvider,
   type OrgMember,
@@ -19,8 +20,94 @@ import {
 } from '../styles/primitives';
 import { mxIcon, type MxIconName } from '../components/mx-icons';
 import '../components/mx-charts';
+import './mx-settings-integrations-panel';
 
-type SettingsSection = 'engine' | 'llm' | 'runtime' | 'secrets' | 'team' | 'appearance';
+type SettingsSection =
+  | 'engine'
+  | 'llm'
+  | 'runtime'
+  | 'secrets'
+  | 'team'
+  | 'notifications'
+  | 'governance'
+  | 'mcp'
+  | 'appearance';
+
+interface LLMPreset {
+  id: string;
+  label: string;
+  icon: MxIconName;
+  providerType: 'openai_compat' | 'anthropic' | 'gemini';
+  baseUrl: string;
+  models: string[];
+}
+
+const LLM_PRESETS: LLMPreset[] = [
+  {
+    id: 'openai',
+    label: 'OpenAI',
+    icon: 'brand-openai',
+    providerType: 'openai_compat',
+    baseUrl: 'https://api.openai.com/v1',
+    models: ['gpt-4.1', 'gpt-4.1-mini', 'o4-mini', 'gpt-5'],
+  },
+  {
+    id: 'anthropic',
+    label: 'Claude',
+    icon: 'brand-anthropic',
+    providerType: 'anthropic',
+    baseUrl: 'https://api.anthropic.com',
+    models: ['claude-sonnet-4-20250514', 'claude-3-7-sonnet-latest', 'claude-3-5-haiku-latest'],
+  },
+  {
+    id: 'gemini',
+    label: 'Gemini',
+    icon: 'brand-gemini',
+    providerType: 'gemini',
+    baseUrl: 'https://generativelanguage.googleapis.com',
+    models: ['gemini-2.5-pro', 'gemini-2.5-flash', 'gemini-2.0-flash'],
+  },
+  {
+    id: 'deepseek',
+    label: 'DeepSeek',
+    icon: 'brand-deepseek',
+    providerType: 'openai_compat',
+    baseUrl: 'https://api.deepseek.com/v1',
+    models: ['deepseek-chat', 'deepseek-reasoner'],
+  },
+  {
+    id: 'qwen',
+    label: '通义千问',
+    icon: 'brand-qwen',
+    providerType: 'openai_compat',
+    baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
+    models: ['qwen-coder-plus', 'qwen-max', 'qwen-plus'],
+  },
+  {
+    id: 'zhipu',
+    label: '智谱 GLM',
+    icon: 'brand-zhipu',
+    providerType: 'openai_compat',
+    baseUrl: 'https://open.bigmodel.cn/api/paas/v4',
+    models: ['glm-4.5', 'glm-4-plus', 'glm-4-air'],
+  },
+  {
+    id: 'moonshot',
+    label: 'Kimi',
+    icon: 'brand-moonshot',
+    providerType: 'openai_compat',
+    baseUrl: 'https://api.moonshot.cn/v1',
+    models: ['kimi-k2-0711-preview', 'moonshot-v1-128k', 'moonshot-v1-32k'],
+  },
+  {
+    id: 'ollama',
+    label: 'Ollama / 本地',
+    icon: 'brand-ollama',
+    providerType: 'openai_compat',
+    baseUrl: 'http://localhost:11434/v1',
+    models: ['qwen2.5-coder:32b', 'deepseek-r1:14b', 'llama3.3'],
+  },
+];
 
 /**
  * 平台设置视图（1:1 对齐 design/settings.html：左侧纵向菜单 + 引擎/策略/BYOK/密钥/团队额度/外观 + 底部悬浮保存栏）。
@@ -36,13 +123,19 @@ export class MxSettingsView extends LitElement {
   @state() private secrets: SecretMeta[] = [];
   @state() private members: OrgMember[] = [];
   @state() private ledger: LedgerResponse = { balance_micros: 0, entries: [] };
+  @state() private jobs: Job[] = [];
 
+  @state() private llmPresetId = 'openai';
   @state() private llmType: 'openai_compat' | 'anthropic' | 'gemini' = 'openai_compat';
-  @state() private llmName = '';
+  @state() private llmName = 'OpenAI';
   @state() private llmBaseUrl = 'https://api.openai.com/v1';
   @state() private llmModel = 'gpt-4.1';
   @state() private llmKey = '';
   @state() private llmDefault = true;
+  @state() private llmTesting = false;
+  @state() private llmTestResult: { ok: boolean; message: string; latencyMs: number } | null = null;
+  @state() private rowTestingId = '';
+  @state() private rowTestResults: Record<string, { ok: boolean; message: string; latencyMs: number }> = {};
 
   @state() private secretName = '';
   @state() private secretVal = '';
@@ -131,6 +224,60 @@ export class MxSettingsView extends LitElement {
         align-items: center;
         gap: 12px;
       }
+      .preset-grid {
+        display: grid;
+        grid-template-columns: repeat(4, minmax(0, 1fr));
+        gap: 10px;
+        margin-bottom: 18px;
+      }
+      .preset-card {
+        position: relative;
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        padding: 10px 12px;
+        border-radius: 10px;
+        border: 1px solid var(--mx-border);
+        background: var(--mx-surface);
+        cursor: pointer;
+        text-align: left;
+        font-family: var(--mx-font-sans);
+        transition: border-color 150ms ease, box-shadow 150ms ease;
+      }
+      .preset-card:hover {
+        border-color: #c7d2fe;
+      }
+      .preset-card.selected {
+        border: 2px solid var(--mx-primary);
+        background: var(--mx-primary-soft);
+      }
+      .model-chips {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 6px;
+        margin-top: 8px;
+      }
+      .model-chip {
+        padding: 3px 9px;
+        border-radius: 9999px;
+        border: 1px solid var(--mx-border);
+        background: var(--mx-surface-subtle);
+        color: var(--mx-text-secondary);
+        font-family: var(--mx-font-mono);
+        font-size: 11.5px;
+        cursor: pointer;
+      }
+      .model-chip.active {
+        border-color: var(--mx-primary);
+        background: var(--mx-primary-soft);
+        color: var(--mx-primary);
+        font-weight: 600;
+      }
+      @media (max-width: 900px) {
+        .preset-grid {
+          grid-template-columns: repeat(2, minmax(0, 1fr));
+        }
+      }
       input[type='range'] {
         accent-color: var(--mx-primary);
         width: 180px;
@@ -159,12 +306,13 @@ export class MxSettingsView extends LitElement {
 
   private async load(): Promise<void> {
     try {
-      const [settings, providers, secrets, members, ledger] = await Promise.all([
+      const [settings, providers, secrets, members, ledger, jobs] = await Promise.all([
         api.getOrgSettings(),
         api.listLLMProviders(),
         api.listSecrets(),
         api.listMembers(),
         api.listLedger(),
+        api.listJobs(),
       ]);
       const base: OrgSettingsMap = {
         ai_engine: 'builtin',
@@ -182,6 +330,7 @@ export class MxSettingsView extends LitElement {
       this.secrets = secrets ?? [];
       this.members = members ?? [];
       this.ledger = ledger ?? { balance_micros: 0, entries: [] };
+      this.jobs = jobs ?? [];
       appState.creditsMicros = this.ledger.balance_micros;
     } catch {
       appState.showToast('加载平台设置失败', 'danger');
@@ -213,6 +362,73 @@ export class MxSettingsView extends LitElement {
     }
   }
 
+  private selectPreset(preset: LLMPreset): void {
+    this.llmPresetId = preset.id;
+    this.llmType = preset.providerType;
+    this.llmName = preset.label;
+    this.llmBaseUrl = preset.baseUrl;
+    this.llmModel = preset.models[0] ?? '';
+    this.llmTestResult = null;
+  }
+
+  private inferBrandIcon(p: OrgLLMProvider): MxIconName {
+    const hay = `${p.display_name} ${p.base_url} ${p.default_model} ${p.provider_type}`.toLowerCase();
+    if (hay.includes('anthropic') || hay.includes('claude')) return 'brand-anthropic';
+    if (hay.includes('gemini') || hay.includes('googleapis')) return 'brand-gemini';
+    if (hay.includes('deepseek')) return 'brand-deepseek';
+    if (hay.includes('qwen') || hay.includes('dashscope') || hay.includes('千问')) return 'brand-qwen';
+    if (hay.includes('glm') || hay.includes('bigmodel') || hay.includes('智谱')) return 'brand-zhipu';
+    if (hay.includes('kimi') || hay.includes('moonshot')) return 'brand-moonshot';
+    if (hay.includes('ollama') || hay.includes('11434')) return 'brand-ollama';
+    return 'brand-openai';
+  }
+
+  private async testDraftLLM(): Promise<void> {
+    if (!this.llmModel.trim()) {
+      appState.showToast('请先选择或填写默认模型', 'warning');
+      return;
+    }
+    this.llmTesting = true;
+    this.llmTestResult = null;
+    try {
+      const res = await api.testLLMProvider({
+        provider_type: this.llmType,
+        base_url: this.llmBaseUrl.trim(),
+        default_model: this.llmModel.trim(),
+        api_key: this.llmKey.trim(),
+      });
+      this.llmTestResult = { ok: res.ok, message: res.message, latencyMs: res.latency_ms };
+      appState.showToast(res.message, res.ok ? 'success' : 'danger');
+    } catch (err) {
+      const msg = err instanceof ApiClientError ? err.message : '测试连接失败';
+      this.llmTestResult = { ok: false, message: msg, latencyMs: 0 };
+      appState.showToast(msg, 'danger');
+    } finally {
+      this.llmTesting = false;
+    }
+  }
+
+  private async testSavedLLM(p: OrgLLMProvider): Promise<void> {
+    this.rowTestingId = p.id;
+    try {
+      const res = await api.testLLMProvider({ provider_id: p.id });
+      this.rowTestResults = {
+        ...this.rowTestResults,
+        [p.id]: { ok: res.ok, message: res.message, latencyMs: res.latency_ms },
+      };
+      appState.showToast(res.message, res.ok ? 'success' : 'danger');
+    } catch (err) {
+      const msg = err instanceof ApiClientError ? err.message : '测试失败';
+      this.rowTestResults = {
+        ...this.rowTestResults,
+        [p.id]: { ok: false, message: msg, latencyMs: 0 },
+      };
+      appState.showToast(msg, 'danger');
+    } finally {
+      this.rowTestingId = '';
+    }
+  }
+
   private async addLLMProvider(e: Event): Promise<void> {
     e.preventDefault();
     if (!this.llmName.trim() || !this.llmModel.trim()) return;
@@ -236,6 +452,13 @@ export class MxSettingsView extends LitElement {
   }
 
   private async removeLLMProvider(id: string): Promise<void> {
+    const ok = await appState.confirm({
+      title: '删除该 AI 模型渠道？',
+      message: '删除后依赖此渠道的项目将回退到组织默认渠道，此操作不可恢复。',
+      confirmText: '确认删除',
+      tone: 'danger',
+    });
+    if (!ok) return;
     try {
       await api.deleteLLMProvider(id);
       this.providers = await api.listLLMProviders();
@@ -285,6 +508,9 @@ export class MxSettingsView extends LitElement {
       { k: 'runtime', l: '运行环境', icon: 'box' },
       { k: 'secrets', l: '密钥库', icon: 'key' },
       { k: 'team', l: '团队与额度', icon: 'users' },
+      { k: 'notifications', l: '外部通知渠道', icon: 'bell' },
+      { k: 'governance', l: '邀请与审计日志', icon: 'key' },
+      { k: 'mcp', l: 'MCP 外部工具', icon: 'globe' },
       { k: 'appearance', l: '外观', icon: 'sun' },
     ];
 
@@ -449,25 +675,60 @@ export class MxSettingsView extends LitElement {
                     </button>
                   </div>
                   <div class="usage-grid">
-                    <div class="usage-card">
-                      <div class="muted" style="font-size:12px;">可用 Credits 余额</div>
-                      <div class="tnum" style="font-size:22px;font-weight:700;margin:4px 0 8px;">
-                        ${formatCredits(this.ledger.balance_micros)}
-                      </div>
-                      <mx-sparkline .values=${[48, 52, 49, 61, 58, 72, 68]} color="#4f46e5"></mx-sparkline>
-                    </div>
-                    <div class="usage-card">
-                      <div class="muted" style="font-size:12px;">已配置 BYOK 渠道</div>
-                      <div class="tnum" style="font-size:22px;font-weight:700;margin:4px 0 8px;">
-                        ${this.providers.length} 个
-                      </div>
-                      <mx-sparkline .values=${[1, 1, 2, 2, 2, 3, Math.max(1, this.providers.length)]} color="#7c3aed"></mx-sparkline>
-                    </div>
-                    <div class="usage-card">
-                      <div class="muted" style="font-size:12px;">近 7 天平均耗时</div>
-                      <div class="tnum" style="font-size:22px;font-weight:700;margin:4px 0 8px;">2m 18s</div>
-                      <mx-sparkline .values=${[180, 165, 152, 148, 142, 139, 138]} color="#10b981"></mx-sparkline>
-                    </div>
+                    ${(() => {
+                      const entries = [...(this.ledger.entries ?? [])].reverse().slice(-7);
+                      const creditSpark =
+                        entries.length >= 2
+                          ? entries.map((e) => Math.max(0, Math.round(e.balance_after_micros / 1_000_000)))
+                          : [0, 0, 0, 0, 0, 0];
+
+                      const sevenDaysAgo = Date.now() - 7 * 24 * 3600 * 1000;
+                      const recentDurs = this.jobs
+                        .filter((j) => j.started_at && j.finished_at && new Date(j.created_at).getTime() >= sevenDaysAgo)
+                        .map((j) =>
+                          Math.max(
+                            1,
+                            Math.round((new Date(j.finished_at!).getTime() - new Date(j.started_at!).getTime()) / 1000)
+                          )
+                        );
+                      const avgSec =
+                        recentDurs.length > 0
+                          ? Math.round(recentDurs.reduce((a, b) => a + b, 0) / recentDurs.length)
+                          : 0;
+                      const avgLabel =
+                        recentDurs.length === 0
+                          ? '—'
+                          : avgSec < 60
+                            ? `${avgSec}s`
+                            : `${Math.floor(avgSec / 60)}m ${avgSec % 60}s`;
+                      const durSpark = recentDurs.length >= 2 ? recentDurs.slice(-7) : [0, 0, 0, 0, 0, 0];
+                      const provSpark =
+                        this.providers.length > 0
+                          ? Array.from({ length: 6 }, (_, i) => (i === 5 ? this.providers.length : this.providers.length))
+                          : [0, 0, 0, 0, 0, 0];
+
+                      return html`
+                        <div class="usage-card">
+                          <div class="muted" style="font-size:12px;">可用 Credits 余额</div>
+                          <div class="tnum" style="font-size:22px;font-weight:700;margin:4px 0 8px;">
+                            ${formatCredits(this.ledger.balance_micros)}
+                          </div>
+                          <mx-sparkline .values=${creditSpark} color="#4f46e5"></mx-sparkline>
+                        </div>
+                        <div class="usage-card">
+                          <div class="muted" style="font-size:12px;">已配置 BYOK 渠道</div>
+                          <div class="tnum" style="font-size:22px;font-weight:700;margin:4px 0 8px;">
+                            ${this.providers.length} 个
+                          </div>
+                          <mx-sparkline .values=${provSpark} color="#7c3aed"></mx-sparkline>
+                        </div>
+                        <div class="usage-card">
+                          <div class="muted" style="font-size:12px;">近 7 天平均耗时（${recentDurs.length} 次任务）</div>
+                          <div class="tnum" style="font-size:22px;font-weight:700;margin:4px 0 8px;">${avgLabel}</div>
+                          <mx-sparkline .values=${durSpark} color="#10b981"></mx-sparkline>
+                        </div>
+                      `;
+                    })()}
                   </div>
                 </div>
               `
@@ -478,73 +739,132 @@ export class MxSettingsView extends LitElement {
                 <div class="card card-pad">
                   <div class="section-head">
                     <h2>新增组织 BYOK 模型渠道</h2>
-                    <span class="badge st-info">OpenAI Responses API</span>
+                    <span class="badge st-info">支持主流模型预设与实时测活</span>
                   </div>
-                  <form @submit=${this.addLLMProvider} class="grid-3">
-                    <div class="field">
-                      <label class="field-label">协议类型</label>
-                      <select
-                        class="select"
-                        .value=${this.llmType}
-                        @change=${(e: Event) => {
-                          this.llmType = (e.target as HTMLSelectElement).value as
-                            | 'openai_compat'
-                            | 'anthropic'
-                            | 'gemini';
-                        }}
-                      >
-                        <option value="openai_compat">OpenAI Responses API / 兼容</option>
-                        <option value="anthropic">Anthropic Messages</option>
-                        <option value="gemini">Google Gemini</option>
-                      </select>
+
+                  <div style="font-size:12px;font-weight:500;color:var(--mx-text-muted);margin-bottom:8px;">
+                    选择主流模型厂商（自动填充官方端点与常用模型）
+                  </div>
+                  <div class="preset-grid">
+                    ${LLM_PRESETS.map(
+                      (preset) => html`
+                        <button
+                          type="button"
+                          class="preset-card ${this.llmPresetId === preset.id ? 'selected' : ''}"
+                          @click=${() => this.selectPreset(preset)}
+                        >
+                          <span class="brand-tile" style="width:32px;height:32px;border-radius:8px;">
+                            ${mxIcon(preset.icon, 17)}
+                          </span>
+                          <div style="min-width:0;flex:1;">
+                            <div style="font-size:13px;font-weight:600;color:var(--mx-text);">${preset.label}</div>
+                            <div class="mono muted truncate" style="font-size:11px;">${preset.models[0]}</div>
+                          </div>
+                        </button>
+                      `
+                    )}
+                  </div>
+
+                  <form @submit=${this.addLLMProvider}>
+                    <div class="grid-3">
+                      <div class="field">
+                        <label class="field-label">协议类型</label>
+                        <select
+                          class="select"
+                          .value=${this.llmType}
+                          @change=${(e: Event) => {
+                            this.llmType = (e.target as HTMLSelectElement).value as
+                              | 'openai_compat'
+                              | 'anthropic'
+                              | 'gemini';
+                          }}
+                        >
+                          <option value="openai_compat">OpenAI Responses API / 兼容</option>
+                          <option value="anthropic">Anthropic Messages</option>
+                          <option value="gemini">Google Gemini</option>
+                        </select>
+                      </div>
+                      <div class="field">
+                        <label class="field-label">渠道名称 *</label>
+                        <input
+                          class="input"
+                          required
+                          placeholder="例如：OpenAI 主力渠道"
+                          .value=${this.llmName}
+                          @input=${(e: Event) => {
+                            this.llmName = (e.target as HTMLInputElement).value;
+                          }}
+                        />
+                      </div>
+                      <div class="field">
+                        <label class="field-label">默认模型 *</label>
+                        <input
+                          class="input mono"
+                          required
+                          .value=${this.llmModel}
+                          @input=${(e: Event) => {
+                            this.llmModel = (e.target as HTMLInputElement).value;
+                          }}
+                        />
+                        <div class="model-chips">
+                          ${(LLM_PRESETS.find((x) => x.id === this.llmPresetId)?.models ?? []).map(
+                            (m) => html`
+                              <button
+                                type="button"
+                                class="model-chip ${this.llmModel === m ? 'active' : ''}"
+                                @click=${() => {
+                                  this.llmModel = m;
+                                }}
+                              >
+                                ${m}
+                              </button>
+                            `
+                          )}
+                        </div>
+                      </div>
                     </div>
-                    <div class="field">
-                      <label class="field-label">渠道名称 *</label>
-                      <input
-                        class="input"
-                        required
-                        placeholder="例如：OpenAI 主力渠道"
-                        .value=${this.llmName}
-                        @input=${(e: Event) => {
-                          this.llmName = (e.target as HTMLInputElement).value;
-                        }}
-                      />
+
+                    <div class="grid-2" style="margin-top:4px;">
+                      <div class="field">
+                        <label class="field-label">Base URL</label>
+                        <input
+                          class="input mono"
+                          .value=${this.llmBaseUrl}
+                          @input=${(e: Event) => {
+                            this.llmBaseUrl = (e.target as HTMLInputElement).value;
+                          }}
+                        />
+                      </div>
+                      <div class="field">
+                        <label class="field-label">API Key（AES-256-GCM 加密保存）</label>
+                        <input
+                          class="input mono"
+                          type="password"
+                          placeholder="sk-...（Ollama 本地模型可留空）"
+                          .value=${this.llmKey}
+                          @input=${(e: Event) => {
+                            this.llmKey = (e.target as HTMLInputElement).value;
+                          }}
+                        />
+                      </div>
                     </div>
-                    <div class="field">
-                      <label class="field-label">默认模型 *</label>
-                      <input
-                        class="input mono"
-                        required
-                        .value=${this.llmModel}
-                        @input=${(e: Event) => {
-                          this.llmModel = (e.target as HTMLInputElement).value;
-                        }}
-                      />
-                    </div>
-                    <div class="field">
-                      <label class="field-label">Base URL</label>
-                      <input
-                        class="input mono"
-                        .value=${this.llmBaseUrl}
-                        @input=${(e: Event) => {
-                          this.llmBaseUrl = (e.target as HTMLInputElement).value;
-                        }}
-                      />
-                    </div>
-                    <div class="field">
-                      <label class="field-label">API Key（AES-256-GCM 加密）</label>
-                      <input
-                        class="input mono"
-                        type="password"
-                        placeholder="sk-..."
-                        .value=${this.llmKey}
-                        @input=${(e: Event) => {
-                          this.llmKey = (e.target as HTMLInputElement).value;
-                        }}
-                      />
-                    </div>
-                    <div class="field" style="justify-content:flex-end;">
-                      <label style="display:flex;align-items:center;gap:6px;margin-bottom:8px;font-size:12.5px;">
+
+                    ${this.llmTestResult
+                      ? html`
+                          <div
+                            style="margin-bottom:14px;padding:10px 12px;border-radius:8px;font-size:12.5px;border:1px solid ${this.llmTestResult.ok
+                              ? '#a7f3d0'
+                              : '#fecaca'};background:${this.llmTestResult.ok
+                              ? '#ecfdf5'
+                              : '#fef2f2'};color:${this.llmTestResult.ok ? '#047857' : '#b91c1c'};"
+                          >
+                            ${this.llmTestResult.ok ? '✓' : '✕'} ${this.llmTestResult.message}
+                          </div>
+                        `
+                      : null}
+
+                    <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;">
+                      <label style="display:flex;align-items:center;gap:6px;font-size:12.5px;cursor:pointer;">
                         <input
                           type="checkbox"
                           .checked=${this.llmDefault}
@@ -552,9 +872,19 @@ export class MxSettingsView extends LitElement {
                             this.llmDefault = (e.target as HTMLInputElement).checked;
                           }}
                         />
-                        设为默认渠道
+                        设为组织默认 AI 编码渠道
                       </label>
-                      <button class="btn btn-primary">${mxIcon('plus', 14)} 添加渠道</button>
+                      <div style="display:flex;gap:8px;">
+                        <button
+                          type="button"
+                          class="btn btn-outline"
+                          ?disabled=${this.llmTesting}
+                          @click=${this.testDraftLLM}
+                        >
+                          ${mxIcon('refresh', 14)} ${this.llmTesting ? '测试中...' : '测试连接'}
+                        </button>
+                        <button class="btn btn-primary">${mxIcon('plus', 14)} 添加渠道</button>
+                      </div>
                     </div>
                   </form>
                 </div>
@@ -569,33 +899,60 @@ export class MxSettingsView extends LitElement {
                       <thead>
                         <tr>
                           <th>渠道名称</th>
-                          <th>协议类型</th>
-                          <th>Endpoint</th>
                           <th>默认模型</th>
+                          <th>Endpoint</th>
+                          <th>连通状态</th>
                           <th style="text-align:right;">操作</th>
                         </tr>
                       </thead>
                       <tbody>
                         ${this.providers.length === 0
-                          ? html`<tr><td colspan="5" class="muted" style="text-align:center;padding:28px;">暂无自定义模型渠道，默认使用平台内置网关</td></tr>`
-                          : this.providers.map(
-                              (p) => html`
+                          ? html`<tr><td colspan="5" class="muted" style="text-align:center;padding:28px;">暂无自定义模型渠道，点击上方主流模型预设快速添加</td></tr>`
+                          : this.providers.map((p) => {
+                              const tr = this.rowTestResults[p.id];
+                              return html`
                                 <tr>
-                                  <td style="font-weight:600;">
-                                    ${p.display_name}
-                                    ${p.is_default ? html`<span class="badge st-info" style="margin-left:6px;">默认</span>` : null}
+                                  <td>
+                                    <div style="display:flex;align-items:center;gap:10px;">
+                                      <span class="brand-tile" style="width:30px;height:30px;border-radius:8px;">
+                                        ${mxIcon(this.inferBrandIcon(p), 16)}
+                                      </span>
+                                      <div>
+                                        <span style="font-weight:600;">${p.display_name}</span>
+                                        ${p.is_default
+                                          ? html`<span class="badge st-info" style="margin-left:6px;">默认</span>`
+                                          : null}
+                                      </div>
+                                    </div>
                                   </td>
-                                  <td class="mono">${p.provider_type}</td>
-                                  <td class="mono muted">${p.base_url || '默认官方端点'}</td>
                                   <td class="mono">${p.default_model}</td>
+                                  <td class="mono muted" style="font-size:12px;">${p.base_url || '默认官方端点'}</td>
+                                  <td>
+                                    ${tr
+                                      ? html`
+                                          <span class="badge ${tr.ok ? 'st-ok' : 'st-err'}" title=${tr.message}>
+                                            ${tr.ok ? `连通 · ${tr.latencyMs}ms` : '失败'}
+                                          </span>
+                                        `
+                                      : html`<span class="badge st-muted">未测试</span>`}
+                                  </td>
                                   <td style="text-align:right;">
-                                    <button class="btn btn-danger btn-sm" @click=${() => this.removeLLMProvider(p.id)}>
-                                      删除
-                                    </button>
+                                    <div style="display:inline-flex;gap:6px;">
+                                      <button
+                                        class="btn btn-outline btn-sm"
+                                        ?disabled=${this.rowTestingId === p.id}
+                                        @click=${() => this.testSavedLLM(p)}
+                                      >
+                                        ${this.rowTestingId === p.id ? '测试中...' : '测试'}
+                                      </button>
+                                      <button class="btn btn-danger btn-sm" @click=${() => this.removeLLMProvider(p.id)}>
+                                        删除
+                                      </button>
+                                    </div>
                                   </td>
                                 </tr>
-                              `
-                            )}
+                              `;
+                            })}
                       </tbody>
                     </table>
                   </div>
@@ -778,7 +1135,39 @@ export class MxSettingsView extends LitElement {
                                 </div>
                               </td>
                               <td class="mono">${m.email}</td>
-                              <td><span class="badge st-info">${m.role}</span></td>
+                              <td>
+                                ${appState.user?.role === 'owner' && m.user_id !== appState.user?.user_id
+                                  ? html`
+                                      <select
+                                        class="select"
+                                        style="height:28px;padding:0 8px;font-size:12px;width:auto;"
+                                        .value=${m.role}
+                                        @change=${async (e: Event) => {
+                                          const nextRole = (e.target as HTMLSelectElement).value as
+                                            | 'owner'
+                                            | 'admin'
+                                            | 'member';
+                                          try {
+                                            await api.updateOrgMemberRole(m.user_id, nextRole);
+                                            appState.showToast(`已将 ${m.display_name || m.email} 调整为 ${nextRole}`, 'success');
+                                            this.members = this.members.map((x) =>
+                                              x.user_id === m.user_id ? { ...x, role: nextRole } : x
+                                            );
+                                          } catch (err) {
+                                            appState.showToast(
+                                              err instanceof ApiClientError ? err.message : '调整角色失败',
+                                              'danger'
+                                            );
+                                          }
+                                        }}
+                                      >
+                                        <option value="member">member</option>
+                                        <option value="admin">admin</option>
+                                        <option value="owner">owner</option>
+                                      </select>
+                                    `
+                                  : html`<span class="badge st-info">${m.role}</span>`}
+                              </td>
                               <td class="muted">${formatRelativeTime(m.joined_at)}</td>
                             </tr>
                           `
@@ -828,6 +1217,18 @@ export class MxSettingsView extends LitElement {
                   </div>
                 </div>
               `
+            : null}
+
+          ${this.section === 'notifications'
+            ? html`<mx-settings-integrations-panel mode="notifications"></mx-settings-integrations-panel>`
+            : null}
+
+          ${this.section === 'governance'
+            ? html`<mx-settings-integrations-panel mode="governance"></mx-settings-integrations-panel>`
+            : null}
+
+          ${this.section === 'mcp'
+            ? html`<mx-settings-integrations-panel mode="mcp"></mx-settings-integrations-panel>`
             : null}
 
           ${this.section === 'appearance'

@@ -36,8 +36,8 @@ func TestIsCorePath(t *testing.T) {
 	if !domain.IsCorePath("internal/crypto/crypto.go") {
 		t.Fatal("expected internal/crypto/crypto.go to be core path")
 	}
-	if !domain.IsCorePath("cmd/deployer/main.go") {
-		t.Fatal("expected cmd/deployer/main.go to be core path")
+	if !domain.IsCorePath("internal/agent/executor.go") {
+		t.Fatal("expected internal/agent/executor.go to be core path")
 	}
 	if domain.IsCorePath("web/src/views/dashboard-view.ts") {
 		t.Fatal("did not expect dashboard view to be core path")

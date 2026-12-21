@@ -1,0 +1,304 @@
+package harness
+
+import (
+	"context"
+	"fmt"
+	"strings"
+	"sync/atomic"
+
+	"matrix/internal/domain"
+	"matrix/internal/llm"
+)
+
+const maxSubagentDepth = 2
+
+// CollabOptions 配置 4 个内核级协作原语（update_plan / ask_user / request_plan_review / spawn_subagent）的回调与上下文。
+type CollabOptions struct {
+	Runner          *Runner
+	ParentAgentID   string
+	CurrentDepth    int
+	BaseLLMRequest  llm.ChatRequest
+	BaseSystemHint  string
+	BudgetGuard     BudgetGuard
+	OnTodosUpdate   func([]domain.AgentTodo)
+	OnSubagentUsage func(tokIn, tokOut int64)
+}
+
+// RegisterCollabTools 将 4 个内核级协作原语注册到任意任务 Profile 的工具表中。
+// 所有接入 Thin Harness 的任务（Coding、Deploy 及未来任务）均可直接复用。
+func RegisterCollabTools(reg *Registry, opts CollabOptions) {
+	if reg == nil {
+		return
+	}
+
+	// 1. update_plan：结构化 TodoList 实时进度维护。
+	reg.Register(Tool{
+		ReadOnly: false,
+		Def: llm.ToolDef{
+			Name:        "update_plan",
+			Description: "实时维护当前任务的结构化子任务清单（TodoList）并同步展示给用户。每开始一个子任务时将其设为 in_progress，每完成一个子任务后必须立即调用本工具将其设为 done 并把下一项设为 in_progress，严禁等到整个任务结束时才一次性批量标记完成。",
+			Parameters: map[string]any{
+				"type":     "object",
+				"required": []string{"todos"},
+				"properties": map[string]any{
+					"todos": map[string]any{
+						"type":        "array",
+						"description": "完整有序的子任务列表",
+						"items": map[string]any{
+							"type":     "object",
+							"required": []string{"title", "status"},
+							"properties": map[string]any{
+								"id":     map[string]any{"type": "string", "description": "可选子任务 ID"},
+								"title":  map[string]any{"type": "string", "description": "简短中文任务标题"},
+								"status": map[string]any{"type": "string", "enum": []string{"pending", "in_progress", "done", "failed", "skipped"}},
+								"note":   map[string]any{"type": "string", "description": "可选补充说明"},
+							},
+						},
+					},
+				},
+			},
+		},
+		Execute: func(_ context.Context, args map[string]any, emit func(Event)) ToolResult {
+			rawList, _ := args["todos"].([]any)
+			todos := make([]domain.AgentTodo, 0, len(rawList))
+			doneCount := 0
+			for i, item := range rawList {
+				m, ok := item.(map[string]any)
+				if !ok {
+					continue
+				}
+				id, _ := m["id"].(string)
+				if strings.TrimSpace(id) == "" {
+					id = fmt.Sprintf("step-%d", i+1)
+				}
+				title, _ := m["title"].(string)
+				status, _ := m["status"].(string)
+				note, _ := m["note"].(string)
+				if strings.TrimSpace(title) == "" {
+					continue
+				}
+				if status == "" {
+					status = "pending"
+				}
+				if status == "done" {
+					doneCount++
+				}
+				todos = append(todos, domain.AgentTodo{
+					ID:     id,
+					Title:  strings.TrimSpace(title),
+					Status: status,
+					Note:   strings.TrimSpace(note),
+				})
+			}
+			if opts.OnTodosUpdate != nil {
+				opts.OnTodosUpdate(todos)
+			}
+			emit(Event{
+				Kind: "todo",
+				Text: fmt.Sprintf("已更新任务清单（%d/%d 已完成）", doneCount, len(todos)),
+				Meta: map[string]any{"todos": todos},
+			})
+			return ToolResult{Output: fmt.Sprintf("ok: 已更新 %d 项任务清单（%d 已完成）", len(todos), doneCount)}
+		},
+	})
+
+	// 2. ask_user：遇到关键歧义、缺少必要外部配置或高风险变更确认时挂起等待用户回复。
+	reg.Register(Tool{
+		ReadOnly: false,
+		Def: llm.ToolDef{
+			Name:        "ask_user",
+			Description: "当需求存在关键歧义、缺少必要环境变量/凭据，或即将执行高风险操作需要用户确认时调用此工具向用户提问并暂停等待答复。",
+			Parameters: map[string]any{
+				"type":     "object",
+				"required": []string{"question"},
+				"properties": map[string]any{
+					"question": map[string]any{"type": "string", "description": "需要用户明确回答的中文问题"},
+					"options": map[string]any{
+						"type":        "array",
+						"description": "可选建议选项列表，便于用户快速选择",
+						"items":       map[string]any{"type": "string"},
+					},
+					"context": map[string]any{"type": "string", "description": "可选背景说明，帮助用户做决策"},
+				},
+			},
+		},
+		Execute: func(_ context.Context, args map[string]any, emit func(Event)) ToolResult {
+			question, _ := args["question"].(string)
+			question = strings.TrimSpace(question)
+			if question == "" {
+				return ToolResult{Output: "error: question 不能为空", IsError: true}
+			}
+			ctxNote, _ := args["context"].(string)
+			var options []string
+			if rawOpts, ok := args["options"].([]any); ok {
+				for _, o := range rawOpts {
+					if s, ok := o.(string); ok && strings.TrimSpace(s) != "" {
+						options = append(options, strings.TrimSpace(s))
+					}
+				}
+			}
+			data := map[string]any{
+				"kind":     "question",
+				"question": question,
+				"options":  options,
+				"context":  strings.TrimSpace(ctxNote),
+			}
+			emit(Event{
+				Kind: "question",
+				Text: "等待用户答复：" + question,
+				Meta: data,
+			})
+			return ToolResult{
+				Output:      "已向用户发起提问并挂起当前会话，等待用户回复后继续执行。",
+				Suspend:     true,
+				SuspendKind: "question",
+				SuspendData: data,
+			}
+		},
+	})
+
+	// 3. request_plan_review：提交实施方案 Markdown 并挂起等待用户确认或调整。
+	reg.Register(Tool{
+		ReadOnly: false,
+		Def: llm.ToolDef{
+			Name:        "request_plan_review",
+			Description: "在复杂改造、架构变更或高风险部署前，提交结构化 Markdown 实施方案并挂起等待用户审批；用户确认或提出调整意见后将在当前会话无缝继续。",
+			Parameters: map[string]any{
+				"type":     "object",
+				"required": []string{"plan_markdown"},
+				"properties": map[string]any{
+					"plan_title":    map[string]any{"type": "string", "description": "可选方案标题"},
+					"plan_markdown": map[string]any{"type": "string", "description": "完整的 Markdown 实施方案（包含目标、改动范围、验证方式与风险点）"},
+					"context":       map[string]any{"type": "string", "description": "可选补充说明"},
+				},
+			},
+		},
+		Execute: func(_ context.Context, args map[string]any, emit func(Event)) ToolResult {
+			planMD, _ := args["plan_markdown"].(string)
+			planMD = strings.TrimSpace(planMD)
+			if planMD == "" {
+				return ToolResult{Output: "error: plan_markdown 不能为空", IsError: true}
+			}
+			title, _ := args["plan_title"].(string)
+			if strings.TrimSpace(title) == "" {
+				title = "实施方案待确认"
+			}
+			ctxNote, _ := args["context"].(string)
+			data := map[string]any{
+				"kind":          "approval",
+				"plan_title":    strings.TrimSpace(title),
+				"plan_markdown": planMD,
+				"context":       strings.TrimSpace(ctxNote),
+			}
+			emit(Event{
+				Kind: "plan",
+				Text: "已提交实施方案《" + strings.TrimSpace(title) + "》，等待用户确认",
+				Meta: data,
+			})
+			return ToolResult{
+				Output:      "实施方案已提交，当前会话已挂起等待用户确认。",
+				Suspend:     true,
+				SuspendKind: "approval",
+				SuspendData: data,
+			}
+		},
+	})
+
+	// 4. spawn_subagent：通用子 Agent 委派（模型自主指定 role/task/read_only，支持单轮并发派生）。
+	if opts.Runner != nil && opts.CurrentDepth < maxSubagentDepth {
+		var seq atomic.Int32
+		reg.Register(Tool{
+			// 标记 ReadOnly=true 以便主循环单轮发起多个 spawn_subagent 时自动并发执行（写操作由模型自行划分职责边界）。
+			ReadOnly: true,
+			Def: llm.ToolDef{
+				Name:        "spawn_subagent",
+				Description: "派生一个拥有独立上下文的子 Agent 协同处理调研、代码分析或独立子模块实现，并在完成后返回精炼结果。可单轮并发调用多个子 Agent。",
+				Parameters: map[string]any{
+					"type":     "object",
+					"required": []string{"role", "task"},
+					"properties": map[string]any{
+						"role":      map[string]any{"type": "string", "description": "自定义子 Agent 角色名，如 '认证模块调研'、'前端组件测试编写'"},
+						"task":      map[string]any{"type": "string", "description": "清晰的任务目标、上下文范围与期望返回内容"},
+						"read_only": map[string]any{"type": "boolean", "description": "是否仅授予只读工具（调研/代码分析建议 true，独立编码任务可设 false）"},
+					},
+				},
+			},
+			Execute: func(ctx context.Context, args map[string]any, emit func(Event)) ToolResult {
+				role, _ := args["role"].(string)
+				task, _ := args["task"].(string)
+				readOnly, _ := args["read_only"].(bool)
+				role = strings.TrimSpace(role)
+				task = strings.TrimSpace(task)
+				if role == "" || task == "" {
+					return ToolResult{Output: "error: role 和 task 均不能为空", IsError: true}
+				}
+
+				subID := fmt.Sprintf("sub-%d", seq.Add(1))
+				parentID := opts.ParentAgentID
+				if parentID == "" {
+					parentID = "main"
+				}
+
+				emit(Event{
+					Kind:          "subagent_start",
+					Text:          fmt.Sprintf("派生子 Agent [%s]（read_only=%v）：%s", role, readOnly, TruncateHeadTail(task, 160)),
+					AgentID:       subID,
+					ParentAgentID: parentID,
+					Meta: map[string]any{
+						"role":      role,
+						"read_only": readOnly,
+					},
+				})
+
+				var childTools *Registry
+				if readOnly {
+					childTools = reg.FilterReadOnly().CloneExcluding("spawn_subagent")
+				} else {
+					childTools = reg.CloneExcluding("ask_user", "request_plan_review", "update_plan", "spawn_subagent")
+				}
+
+				childSys := fmt.Sprintf("你是受主 Agent 委派的子 Agent，角色为「%s」。请专注完成交付给你的子任务，并在最后输出精炼、准确的中文结论（包含关键文件路径、行号、变更或验证结果）。", role)
+				if opts.BaseSystemHint != "" {
+					childSys += "\n\n" + opts.BaseSystemHint
+				}
+
+				subRes, err := opts.Runner.Run(ctx, RunRequest{
+					AgentID:       subID,
+					ParentAgentID: parentID,
+					Depth:         opts.CurrentDepth + 1,
+					LLMRequest:    opts.BaseLLMRequest,
+					SystemPrompt:  childSys,
+					Messages:      []llm.Message{{Role: "user", Content: task}},
+					Tools:         childTools,
+					BudgetGuard:   opts.BudgetGuard,
+					OnEvent:       emit,
+				})
+				if subRes != nil && opts.OnSubagentUsage != nil && (subRes.TokenInput > 0 || subRes.TokenOutput > 0) {
+					opts.OnSubagentUsage(subRes.TokenInput, subRes.TokenOutput)
+				}
+				if err != nil {
+					emit(Event{
+						Kind:          "subagent_end",
+						Text:          fmt.Sprintf("子 Agent [%s] 执行失败: %v", role, err),
+						AgentID:       subID,
+						ParentAgentID: parentID,
+						Meta:          map[string]any{"role": role, "status": "failed"},
+					})
+					return ToolResult{Output: fmt.Sprintf("error: 子 Agent [%s] 失败: %v", role, err), IsError: true}
+				}
+				summary := strings.TrimSpace(subRes.Summary)
+				if summary == "" {
+					summary = fmt.Sprintf("子 Agent [%s] 已完成 %d 轮、%d 次工具调用。", role, subRes.Turns, subRes.ToolCalls)
+				}
+				emit(Event{
+					Kind:          "subagent_end",
+					Text:          fmt.Sprintf("✓ 子 Agent [%s] 已完成（%d 轮，%d 次工具调用）", role, subRes.Turns, subRes.ToolCalls),
+					AgentID:       subID,
+					ParentAgentID: parentID,
+					Meta:          map[string]any{"role": role, "status": "completed", "turns": subRes.Turns, "tool_calls": subRes.ToolCalls},
+				})
+				return ToolResult{Output: fmt.Sprintf("[子 Agent %s 返回结果]\n%s", role, summary)}
+			},
+		})
+	}
+}

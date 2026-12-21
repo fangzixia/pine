@@ -38,16 +38,6 @@ func New(status int, code, message string) *AppError {
 	}
 }
 
-// Wrap 包装底层错误并附带结构化错误码与用户提示。
-func Wrap(status int, code, message string, err error) *AppError {
-	return &AppError{
-		Code:       code,
-		HTTPStatus: status,
-		Message:    message,
-		Err:        err,
-	}
-}
-
 // WithDetails 为校验失败等错误附加字段级详情。
 func (e *AppError) WithDetails(details any) *AppError {
 	e.Details = details

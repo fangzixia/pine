@@ -24,7 +24,6 @@ export type MxIconName =
   | 'tablet'
   | 'mobile'
   | 'refresh'
-  | 'copy'
   | 'external'
   | 'chevron-right'
   | 'chevron-down'
@@ -32,10 +31,7 @@ export type MxIconName =
   | 'arrow-left'
   | 'arrow-right'
   | 'arrow-up'
-  | 'shield'
-  | 'coins'
   | 'cpu'
-  | 'logout'
   | 'list'
   | 'layers'
   | 'bell'
@@ -48,18 +44,12 @@ export type MxIconName =
   | 'lock'
   | 'key'
   | 'globe'
-  | 'clock'
   | 'download'
   | 'pause'
   | 'play'
   | 'kanban'
-  | 'file-plus'
-  | 'file-diff'
   | 'file-text'
-  | 'wrench'
   | 'more-horizontal'
-  | 'history'
-  | 'filter'
   | 'sliders'
   | 'square'
   | 'users'
@@ -67,7 +57,15 @@ export type MxIconName =
   | 'hard-drive'
   | 'brand-github'
   | 'brand-gitlab'
-  | 'brand-gitee';
+  | 'brand-gitee'
+  | 'brand-openai'
+  | 'brand-anthropic'
+  | 'brand-gemini'
+  | 'brand-deepseek'
+  | 'brand-qwen'
+  | 'brand-zhipu'
+  | 'brand-moonshot'
+  | 'brand-ollama';
 
 /**
  * 统一矢量图标库（全部使用 Lit svg 命名空间模板，1.75px 描边对齐 Lucide 视觉规范）。
@@ -123,6 +121,86 @@ export function mxIcon(name: MxIconName, size = 16): TemplateResult {
     `;
   }
 
+  if (name === 'brand-openai') {
+    return html`
+      <svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="currentColor" style="flex-shrink:0;">
+        <path
+          d="M22.28 9.82a5.98 5.98 0 0 0-.51-4.91 6.05 6.05 0 0 0-6.51-2.9A6.07 6.07 0 0 0 4.98 4.18a5.98 5.98 0 0 0-4 2.9 6.05 6.05 0 0 0 .74 7.1 5.98 5.98 0 0 0 .51 4.91 6.05 6.05 0 0 0 6.51 2.9A5.98 5.98 0 0 0 13.26 24a6.06 6.06 0 0 0 5.77-4.2 5.99 5.99 0 0 0 4-2.9 6.06 6.06 0 0 0-.75-7.08zm-9.02 12.61a4.48 4.48 0 0 1-2.88-1.04l.14-.08 4.78-2.76a.8.8 0 0 0 .39-.68v-6.74l2.02 1.17a.07.07 0 0 1 .04.05v5.58a4.5 4.5 0 0 1-4.49 4.5zm-9.66-4.13a4.47 4.47 0 0 1-.54-3.01l.14.09 4.78 2.76a.77.77 0 0 0 .78 0l5.84-3.37v2.33a.08.08 0 0 1-.03.06l-4.84 2.79a4.5 4.5 0 0 1-6.13-1.65zM2.34 7.9a4.49 4.49 0 0 1 2.37-1.97V11.6a.77.77 0 0 0 .39.68l5.81 3.35-2.02 1.17a.08.08 0 0 1-.07 0l-4.83-2.79A4.5 4.5 0 0 1 2.34 7.9zm16.6 3.86-5.84-3.37 2.02-1.16a.08.08 0 0 1 .07 0l4.83 2.79a4.49 4.49 0 0 1-.68 8.1v-5.68a.79.79 0 0 0-.4-.68zm2.01-3.02-.14-.09-4.77-2.78a.78.78 0 0 0-.79 0L9.41 9.23V6.9a.07.07 0 0 1 .03-.06l4.83-2.79a4.5 4.5 0 0 1 6.68 4.69zM8.31 12.86 6.29 11.7a.08.08 0 0 1-.04-.06V6.07a4.5 4.5 0 0 1 7.38-3.45l-.14.08L8.7 5.46a.8.8 0 0 0-.39.68zm1.1-2.37 2.6-1.5 2.6 1.5v3l-2.6 1.5-2.6-1.5z"
+        />
+      </svg>
+    `;
+  }
+
+  if (name === 'brand-anthropic') {
+    return html`
+      <svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="#D97757" style="flex-shrink:0;">
+        <path d="M13.83 3.5h3.1l5.57 17h-3.17l-1.18-3.75h-5.6l-1.17 3.75H8.26l5.57-17zm-.37 10.6h3.82l-1.91-6.1-1.91 6.1zM4.56 3.5h3.07l5.57 17h-3.12L4.56 3.5z" />
+      </svg>
+    `;
+  }
+
+  if (name === 'brand-gemini') {
+    return html`
+      <svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" style="flex-shrink:0;">
+        <path
+          d="M12 2C12.8 7.6 16.4 11.2 22 12C16.4 12.8 12.8 16.4 12 22C11.2 16.4 7.6 12.8 2 12C7.6 11.2 11.2 7.6 12 2Z"
+          fill="url(#mxGeminiGrad)"
+        />
+        <defs>
+          <linearGradient id="mxGeminiGrad" x1="2" y1="2" x2="22" y2="22" gradientUnits="userSpaceOnUse">
+            <stop stop-color="#4285F4" />
+            <stop offset="0.5" stop-color="#9B72CB" />
+            <stop offset="1" stop-color="#D96570" />
+          </linearGradient>
+        </defs>
+      </svg>
+    `;
+  }
+
+  if (name === 'brand-deepseek') {
+    return html`
+      <svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="#4D6BFE" style="flex-shrink:0;">
+        <path d="M12 2.5C6.75 2.5 2.5 6.75 2.5 12S6.75 21.5 12 21.5 21.5 17.25 21.5 12 17.25 2.5 12 2.5zm4.6 10.6c-.8 2.6-3.2 4.1-6 3.7-1.9-.3-3.5-1.5-4.1-3.2-.2-.5.2-1 .7-.9 1.4.2 2.7-.2 3.7-1.1.8-.8 1.2-1.8 1.1-2.9 0-.5.5-.9 1-.7 2.5.8 4.3 2.7 3.6 5.1z" />
+      </svg>
+    `;
+  }
+
+  if (name === 'brand-qwen') {
+    return html`
+      <svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="#615CED" style="flex-shrink:0;">
+        <path d="M12 2 20.5 7v10L12 22 3.5 17V7L12 2zm0 4.2L7.2 9v6l4.8 2.8 4.8-2.8V9L12 6.2zm0 2.6a3.2 3.2 0 1 1 0 6.4 3.2 3.2 0 0 1 0-6.4z" />
+      </svg>
+    `;
+  }
+
+  if (name === 'brand-zhipu') {
+    return html`
+      <svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="#2563EB" style="flex-shrink:0;">
+        <rect x="3" y="3" width="18" height="18" rx="5" fill="#2563EB" />
+        <path d="M8 8.5h8l-6.5 7H16" stroke="#ffffff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" fill="none" />
+      </svg>
+    `;
+  }
+
+  if (name === 'brand-moonshot') {
+    return html`
+      <svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="#18181B" style="flex-shrink:0;">
+        <circle cx="12" cy="12" r="10" fill="#18181B" />
+        <path d="M9.5 7.5v9M15 7.5l-4.5 4.5L15.5 16.5" stroke="#ffffff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" fill="none" />
+      </svg>
+    `;
+  }
+
+  if (name === 'brand-ollama') {
+    return html`
+      <svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" style="flex-shrink:0;">
+        <path d="M8 4v4M16 4v4M7 10a5 5 0 0 1 10 0v5a5 5 0 0 1-10 0v-5z" />
+        <circle cx="10" cy="11.5" r="0.8" fill="currentColor" />
+        <circle cx="14" cy="11.5" r="0.8" fill="currentColor" />
+      </svg>
+    `;
+  }
+
   const paths: Record<string, SVGTemplateResult> = {
     hexagon: svg`<path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z" />`,
     dashboard: svg`<rect x="3" y="3" width="7" height="9" rx="1.5" /><rect x="14" y="3" width="7" height="5" rx="1.5" /><rect x="14" y="12" width="7" height="9" rx="1.5" /><rect x="3" y="16" width="7" height="5" rx="1.5" />`,
@@ -146,7 +224,6 @@ export function mxIcon(name: MxIconName, size = 16): TemplateResult {
     tablet: svg`<rect x="4" y="2" width="16" height="20" rx="2" /><line x1="12" y1="18" x2="12.01" y2="18" />`,
     mobile: svg`<rect x="6" y="2" width="12" height="20" rx="2" /><line x1="12" y1="18" x2="12.01" y2="18" />`,
     refresh: svg`<path d="M3 12a9 9 0 1 0 3-6.7L3 8" /><path d="M3 3v5h5" />`,
-    copy: svg`<rect x="9" y="9" width="13" height="13" rx="2" /><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />`,
     external: svg`<path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6" /><polyline points="15 3 21 3 21 9" /><line x1="10" y1="14" x2="21" y2="3" />`,
     'chevron-right': svg`<path d="m9 18 6-6-6-6" />`,
     'chevron-down': svg`<path d="m6 9 6 6 6-6" />`,
@@ -154,10 +231,7 @@ export function mxIcon(name: MxIconName, size = 16): TemplateResult {
     'arrow-left': svg`<path d="m12 19-7-7 7-7M19 12H5" />`,
     'arrow-right': svg`<path d="M5 12h14m-7-7 7 7-7 7" />`,
     'arrow-up': svg`<path d="M12 19V5m-7 7 7-7 7 7" />`,
-    shield: svg`<path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />`,
-    coins: svg`<circle cx="8" cy="8" r="6" /><path d="M18.09 10.37A6 6 0 1 1 10.34 18" /><path d="M7 6h1v4" />`,
     cpu: svg`<rect x="4" y="4" width="16" height="16" rx="2" /><rect x="9" y="9" width="6" height="6" /><path d="M9 1v3M15 1v3M9 20v3M15 20v3M20 9h3M20 14h3M1 9h3M1 14h3" />`,
-    logout: svg`<path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4" /><polyline points="16 17 21 12 16 7" /><line x1="21" y1="12" x2="9" y2="12" />`,
     list: svg`<line x1="8" y1="6" x2="21" y2="6" /><line x1="8" y1="12" x2="21" y2="12" /><line x1="8" y1="18" x2="21" y2="18" /><line x1="3" y1="6" x2="3.01" y2="6" /><line x1="3" y1="12" x2="3.01" y2="12" /><line x1="3" y1="18" x2="3.01" y2="18" />`,
     layers: svg`<polygon points="12 2 2 7 12 12 22 7 12 2" /><polyline points="2 17 12 22 22 17" /><polyline points="2 12 12 17 22 12" />`,
     bell: svg`<path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9" /><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0" />`,
@@ -170,18 +244,12 @@ export function mxIcon(name: MxIconName, size = 16): TemplateResult {
     lock: svg`<rect width="18" height="11" x="3" y="11" rx="2" /><path d="M7 11V7a5 5 0 0 1 10 0v4" />`,
     key: svg`<circle cx="7.5" cy="15.5" r="5.5" /><path d="m21 2-9.6 9.6M15.5 7.5l3 3L22 7l-3-3" />`,
     globe: svg`<circle cx="12" cy="12" r="10" /><path d="M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20M2 12h20" />`,
-    clock: svg`<circle cx="12" cy="12" r="10" /><polyline points="12 6 12 12 16 14" />`,
     download: svg`<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" /><polyline points="7 10 12 15 17 10" /><line x1="12" x2="12" y1="15" y2="3" />`,
     pause: svg`<rect x="6" y="4" width="4" height="16" /><rect x="14" y="4" width="4" height="16" />`,
     play: svg`<polygon points="6 4 20 12 6 20 6 4" />`,
     kanban: svg`<rect width="18" height="18" x="3" y="3" rx="2" /><path d="M8 7v7M12 7v4M16 7v9" />`,
-    'file-plus': svg`<path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z" /><path d="M14 2v4a2 2 0 0 0 2 2h4M9 15h6M12 12v6" />`,
-    'file-diff': svg`<path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z" /><path d="M9 10h6M12 7v6M9 17h6" />`,
     'file-text': svg`<path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z" /><path d="M14 2v4a2 2 0 0 0 2 2h4M10 9H8M16 13H8M16 17H8" />`,
-    wrench: svg`<path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z" />`,
     'more-horizontal': svg`<circle cx="12" cy="12" r="1" /><circle cx="19" cy="12" r="1" /><circle cx="5" cy="12" r="1" />`,
-    history: svg`<path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8" /><path d="M3 3v5h5" /><path d="M12 7v5l4 2" />`,
-    filter: svg`<polygon points="22 3 2 3 10 12.46 10 19 14 21 14 12.46 22 3" />`,
     sliders: svg`<line x1="21" x2="14" y1="4" y2="4" /><line x1="10" x2="3" y1="4" y2="4" /><line x1="21" x2="12" y1="12" y2="12" /><line x1="8" x2="3" y1="12" y2="12" /><line x1="21" x2="16" y1="20" y2="20" /><line x1="12" x2="3" y1="20" y2="20" /><circle cx="12" cy="4" r="2" /><circle cx="10" cy="12" r="2" /><circle cx="14" cy="20" r="2" />`,
     square: svg`<rect width="14" height="14" x="5" y="5" rx="2" />`,
     users: svg`<path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2" /><circle cx="9" cy="7" r="4" /><path d="M22 21v-2a4 4 0 0 0-3-3.87" /><path d="M16 3.13a4 4 0 0 1 0 7.75" />`,

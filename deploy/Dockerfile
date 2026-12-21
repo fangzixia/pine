@@ -17,7 +17,7 @@ RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/matrix 
 
 # Stage 3: 最小运行时镜像
 FROM alpine:3.21
-RUN apk add --no-cache ca-certificates git tzdata
+RUN apk add --no-cache ca-certificates git tzdata openssh-client sshpass
 WORKDIR /app
 COPY --from=go-builder /out/matrix /usr/local/bin/matrix
 EXPOSE 8080

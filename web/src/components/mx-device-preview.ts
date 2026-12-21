@@ -12,6 +12,10 @@ export class MxDevicePreview extends LitElement {
   @property({ type: String }) url = '';
   @property({ type: String }) title = '沙箱预览环境';
   @property({ type: String }) envBadge = '预览环境';
+  /** 是否开启“指哪改哪”可视化元素点选标注模式 */
+  @property({ type: Boolean }) inspectMode = false;
+  /** 是否在工具栏展示免登录分享按钮 */
+  @property({ type: Boolean }) showShare = false;
 
   @state() private viewport: 'desktop' | 'tablet' | 'mobile' = 'desktop';
   @state() private refreshNonce = 0;
@@ -32,7 +36,7 @@ export class MxDevicePreview extends LitElement {
         align-items: center;
         gap: 10px;
         padding: 8px 12px;
-        background: rgba(250, 250, 250, 0.85);
+        background: var(--mx-bg-subtle);
         border-bottom: 1px solid var(--mx-border-subtle);
         flex-wrap: wrap;
       }
@@ -159,9 +163,9 @@ export class MxDevicePreview extends LitElement {
   ];
 
   override render() {
-    const iframeSrc = this.url
-      ? `${this.url}${this.url.includes('?') ? '&' : '?'}_r=${this.refreshNonce}`
-      : '';
+    const sep = this.url.includes('?') ? '&' : '?';
+    const inspectQuery = this.inspectMode ? '&mx_inspect=1' : '';
+    const iframeSrc = this.url ? `${this.url}${sep}_r=${this.refreshNonce}${inspectQuery}` : '';
 
     const frameClass =
       this.viewport === 'mobile'
@@ -228,6 +232,42 @@ export class MxDevicePreview extends LitElement {
               ${mxIcon('mobile', 14)}
             </button>
           </div>
+
+          ${this.url
+            ? html`
+                <button
+                  type="button"
+                  class="btn btn-sm ${this.inspectMode ? 'btn-primary' : 'btn-outline'}"
+                  @click=${() => {
+                    this.inspectMode = !this.inspectMode;
+                    this.dispatchEvent(
+                      new CustomEvent('toggle-inspect', {
+                        detail: { active: this.inspectMode },
+                        bubbles: true,
+                        composed: true,
+                      })
+                    );
+                  }}
+                  title="开启后可直接点击页面任意元素提修改意见"
+                >
+                  ${mxIcon('sparkles', 13)} ${this.inspectMode ? '点选中（点击元素标注）' : '指哪改哪'}
+                </button>
+              `
+            : null}
+
+          ${this.showShare && this.url
+            ? html`
+                <button
+                  type="button"
+                  class="btn btn-outline btn-sm"
+                  @click=${() =>
+                    this.dispatchEvent(new CustomEvent('share-preview', { bubbles: true, composed: true }))}
+                  title="生成免登录外部预览链接发给客户或同事"
+                >
+                  ${mxIcon('external', 13)} 分享预览
+                </button>
+              `
+            : null}
 
           ${this.url
             ? html`

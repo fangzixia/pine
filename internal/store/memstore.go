@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -47,35 +48,49 @@ type memJobSchedule struct {
 
 // MemStore 提供线程安全的内存仓储与完整演示种子数据，便于单测及无本地 PostgreSQL 时的开发联调。
 type MemStore struct {
-	mu           sync.RWMutex
-	runner       pipeline.JobRunner
-	users        map[string]memUser
-	usersByEmail map[string]string
-	orgs         map[string]domain.Organization
-	members      map[string][]auth.OrgMember
-	sessions     map[string]memSession
-	secrets      map[string]memSecret
-	llmProviders map[string][]domain.OrgLLMProvider
-	ledger       map[string][]domain.UsageLedgerEntry
-	ledgerSeen   map[string]domain.UsageLedgerEntry
-	projects     map[string]domain.Project
-	envs         map[string]domain.ProjectEnvironment
-	resources    map[string]domain.ProjectResource
-	targets      map[string]domain.ProjectDeployTarget
-	envVars      map[string]domain.ProjectEnvVar
-	activities   map[string][]domain.ProjectActivity
-	requirements map[string]domain.Requirement
-	runs         map[string][]domain.RequirementRun
-	fileChanges  map[string][]domain.FileChange
-	testRuns     map[string][]domain.TestRun
-	reports      map[string][]domain.AcceptanceReport
-	checkItems   map[string][]domain.AcceptanceCheckItem
-	deployments  map[string]domain.Deployment
-	jobs         map[string]domain.Job
-	jobLogs      map[string][]domain.JobLog
-	schedules    map[string]*memJobSchedule
-	nextLogID    int64
-	realWorker   bool
+	mu            sync.RWMutex
+	runner        pipeline.JobRunner
+	users         map[string]memUser
+	usersByEmail  map[string]string
+	orgs          map[string]domain.Organization
+	members       map[string][]auth.OrgMember
+	sessions      map[string]memSession
+	secrets       map[string]memSecret
+	llmProviders  map[string][]domain.OrgLLMProvider
+	ledger        map[string][]domain.UsageLedgerEntry
+	ledgerSeen    map[string]domain.UsageLedgerEntry
+	projects      map[string]domain.Project
+	envs          map[string]domain.ProjectEnvironment
+	resources     map[string]domain.ProjectResource
+	targets       map[string]domain.ProjectDeployTarget
+	envVars       map[string]domain.ProjectEnvVar
+	activities    map[string][]domain.ProjectActivity
+	requirements  map[string]domain.Requirement
+	runs          map[string][]domain.RequirementRun
+	fileChanges   map[string][]domain.FileChange
+	testRuns      map[string][]domain.TestRun
+	reports       map[string][]domain.AcceptanceReport
+	checkItems    map[string][]domain.AcceptanceCheckItem
+	deployments   map[string]domain.Deployment
+	jobs          map[string]domain.Job
+	jobLogs       map[string][]domain.JobLog
+	agentSessions map[string]domain.AgentSession
+	schedules     map[string]*memJobSchedule
+	attachments   map[string][]domain.RequirementAttachment
+	artifacts     map[string][]domain.AcceptanceArtifact
+	annotations   map[string][]domain.PreviewAnnotation
+	shareLinks    map[string]domain.PreviewShareLink
+	notifications map[string][]domain.Notification
+	notifChannels map[string][]domain.NotificationChannel
+	memories      map[string][]domain.ProjectMemory
+	domains       map[string][]domain.ProjectDomain
+	invitations   map[string]domain.OrgInvitation
+	auditLogs     map[string][]domain.AuditLog
+	mcpServers    map[string][]domain.MCPServer
+	styles        map[string]domain.ProjectStyle
+	aiUsage       []domain.AIUsageEvent
+	nextLogID     int64
+	realWorker    bool
 }
 
 // NewMemStore 初始化内存仓储并写入与设计稿一致的演示种子数据。
@@ -84,33 +99,45 @@ func NewMemStore(runner pipeline.JobRunner) *MemStore {
 		runner = pipeline.NewMockRunner()
 	}
 	m := &MemStore{
-		runner:       runner,
-		users:        make(map[string]memUser),
-		usersByEmail: make(map[string]string),
-		orgs:         make(map[string]domain.Organization),
-		members:      make(map[string][]auth.OrgMember),
-		sessions:     make(map[string]memSession),
-		secrets:      make(map[string]memSecret),
-		llmProviders: make(map[string][]domain.OrgLLMProvider),
-		ledger:       make(map[string][]domain.UsageLedgerEntry),
-		ledgerSeen:   make(map[string]domain.UsageLedgerEntry),
-		projects:     make(map[string]domain.Project),
-		envs:         make(map[string]domain.ProjectEnvironment),
-		resources:    make(map[string]domain.ProjectResource),
-		targets:      make(map[string]domain.ProjectDeployTarget),
-		envVars:      make(map[string]domain.ProjectEnvVar),
-		activities:   make(map[string][]domain.ProjectActivity),
-		requirements: make(map[string]domain.Requirement),
-		runs:         make(map[string][]domain.RequirementRun),
-		fileChanges:  make(map[string][]domain.FileChange),
-		testRuns:     make(map[string][]domain.TestRun),
-		reports:      make(map[string][]domain.AcceptanceReport),
-		checkItems:   make(map[string][]domain.AcceptanceCheckItem),
-		deployments:  make(map[string]domain.Deployment),
-		jobs:         make(map[string]domain.Job),
-		jobLogs:      make(map[string][]domain.JobLog),
-		schedules:    make(map[string]*memJobSchedule),
-		nextLogID:    1,
+		runner:        runner,
+		users:         make(map[string]memUser),
+		usersByEmail:  make(map[string]string),
+		orgs:          make(map[string]domain.Organization),
+		members:       make(map[string][]auth.OrgMember),
+		sessions:      make(map[string]memSession),
+		secrets:       make(map[string]memSecret),
+		llmProviders:  make(map[string][]domain.OrgLLMProvider),
+		ledger:        make(map[string][]domain.UsageLedgerEntry),
+		ledgerSeen:    make(map[string]domain.UsageLedgerEntry),
+		projects:      make(map[string]domain.Project),
+		envs:          make(map[string]domain.ProjectEnvironment),
+		resources:     make(map[string]domain.ProjectResource),
+		targets:       make(map[string]domain.ProjectDeployTarget),
+		envVars:       make(map[string]domain.ProjectEnvVar),
+		activities:    make(map[string][]domain.ProjectActivity),
+		requirements:  make(map[string]domain.Requirement),
+		runs:          make(map[string][]domain.RequirementRun),
+		fileChanges:   make(map[string][]domain.FileChange),
+		testRuns:      make(map[string][]domain.TestRun),
+		reports:       make(map[string][]domain.AcceptanceReport),
+		checkItems:    make(map[string][]domain.AcceptanceCheckItem),
+		deployments:   make(map[string]domain.Deployment),
+		jobs:          make(map[string]domain.Job),
+		jobLogs:       make(map[string][]domain.JobLog),
+		agentSessions: make(map[string]domain.AgentSession),
+		schedules:     make(map[string]*memJobSchedule),
+		attachments:   make(map[string][]domain.RequirementAttachment),
+		artifacts:     make(map[string][]domain.AcceptanceArtifact),
+		annotations:   make(map[string][]domain.PreviewAnnotation),
+		shareLinks:    make(map[string]domain.PreviewShareLink),
+		notifications: make(map[string][]domain.Notification),
+		notifChannels: make(map[string][]domain.NotificationChannel),
+		memories:      make(map[string][]domain.ProjectMemory),
+		domains:       make(map[string][]domain.ProjectDomain),
+		invitations:   make(map[string]domain.OrgInvitation),
+		auditLogs:     make(map[string][]domain.AuditLog),
+		mcpServers:    make(map[string][]domain.MCPServer),
+		nextLogID:     1,
 	}
 	m.seed()
 	return m
@@ -173,24 +200,37 @@ func (m *MemStore) seed() {
 	m.projects[p1ID] = domain.Project{
 		ID: p1ID, OrganizationID: oid, Slug: "shop-web", Name: "商城前台", Description: "面向 C 端用户的电商前台，包含商品浏览、购物车、下单支付与会员中心。",
 		AvatarColor: "indigo", TechStack: []string{"Go 1.27", "Lit 3", "PostgreSQL"},
-		RepoProvider: "github", RepoURL: "https://github.com/acme/shop-web.git", DefaultBranch: "main", BranchPrefix: "matrix/req-",
-		RepoAuthType: "token", LastCommitSHA: "a3f9c21", InstallCmd: "npm --prefix web ci && go mod download",
-		BuildCmd: "npm --prefix web run build && go build ./...", TestCmd: "go test -race ./...", StartCmd: "./bin/shop-web",
+		RepoProvider: "github",
+		Repositories: []domain.ProjectRepository{
+			{ID: "01940000-0000-7000-8000-000000001101", OrganizationID: oid, ProjectID: p1ID, Name: "shop-web", RepoURL: "https://github.com/acme/shop-web.git", MountPath: "shop-web", IsPrimary: true, LastCommitSHA: "a3f9c21", CreatedAt: now, UpdatedAt: now},
+			{ID: "01940000-0000-7000-8000-000000001102", OrganizationID: oid, ProjectID: p1ID, Name: "shop-api", RepoURL: "https://github.com/acme/shop-api.git", MountPath: "shop-api", IsPrimary: false, LastCommitSHA: "b7e2d10", CreatedAt: now, UpdatedAt: now},
+		},
+		DefaultBranch: "main", BranchPrefix: "matrix/req-",
+		RepoAuthType: "token", LastCommitSHA: "a3f9c21", InstallCmd: "npm --prefix shop-web/web ci && go mod download",
+		BuildCmd: "npm --prefix shop-web/web run build && go build ./...", TestCmd: "go test -race ./...", StartCmd: "./bin/shop-web",
 		AppPort: 3000, HealthPath: "/api/health", DockerfileMode: "auto", AgentMode: "builtin",
 		CodingGuidelines: "# 项目约定\n- 严格使用 Go 1.27 现代语法\n- Lit 组件使用 mx- 前缀与 --mx-* 令牌",
-		CommitSpark: []int{2, 4, 3, 6, 4, 5, 8}, CreatedAt: now.Add(-14 * 24 * time.Hour), UpdatedAt: now,
+		CommitSpark:      []int{2, 4, 3, 6, 4, 5, 8}, CreatedAt: now.Add(-14 * 24 * time.Hour), UpdatedAt: now,
 	}
 	m.projects[p2ID] = domain.Project{
 		ID: p2ID, OrganizationID: oid, Slug: "admin-console", Name: "运营后台", Description: "内部运营管理系统：商品、订单、营销活动与权限管理。",
 		AvatarColor: "emerald", TechStack: []string{"Go 1.27", "TypeScript", "PostgreSQL"},
-		RepoProvider: "gitlab", RepoURL: "https://gitlab.acme.internal/ops/admin-console.git", DefaultBranch: "main", BranchPrefix: "matrix/req-",
+		RepoProvider: "gitlab",
+		Repositories: []domain.ProjectRepository{
+			{ID: "01940000-0000-7000-8000-000000001103", OrganizationID: oid, ProjectID: p2ID, Name: "admin-console", RepoURL: "https://gitlab.acme.internal/ops/admin-console.git", MountPath: "admin-console", IsPrimary: true, CreatedAt: now, UpdatedAt: now},
+		},
+		DefaultBranch: "main", BranchPrefix: "matrix/req-",
 		AppPort: 8080, HealthPath: "/api/health", DockerfileMode: "auto", AgentMode: "builtin",
 		CommitSpark: []int{4, 3, 7, 5, 8, 6, 9}, CreatedAt: now.Add(-12 * 24 * time.Hour), UpdatedAt: now,
 	}
 	m.projects[p3ID] = domain.Project{
 		ID: p3ID, OrganizationID: oid, Slug: "bi-dashboard", Name: "数据看板", Description: "经营数据可视化大屏，汇总销售、流量与用户增长指标。",
 		AvatarColor: "amber", TechStack: []string{"Lit 3", "Go 1.27", "PostgreSQL"},
-		RepoProvider: "github", RepoURL: "https://github.com/acme/bi-dashboard.git", DefaultBranch: "main", BranchPrefix: "matrix/req-",
+		RepoProvider: "github",
+		Repositories: []domain.ProjectRepository{
+			{ID: "01940000-0000-7000-8000-000000001104", OrganizationID: oid, ProjectID: p3ID, Name: "bi-dashboard", RepoURL: "https://github.com/acme/bi-dashboard.git", MountPath: "bi-dashboard", IsPrimary: true, CreatedAt: now, UpdatedAt: now},
+		},
+		DefaultBranch: "main", BranchPrefix: "matrix/req-",
 		AppPort: 8081, HealthPath: "/api/health", DockerfileMode: "auto", AgentMode: "cli", AgentCLIDriver: "codex",
 		CommitSpark: []int{1, 2, 1, 4, 2, 6, 4}, CreatedAt: now.Add(-8 * 24 * time.Hour), UpdatedAt: now,
 	}
@@ -206,7 +246,7 @@ func (m *MemStore) seed() {
 	m.resources[resS3] = domain.ProjectResource{ID: resS3, OrganizationID: oid, ProjectID: p1ID, Name: "MinIO / S3", ResourceType: "object_storage", Engine: "minio", Purpose: "对象存储", Version: "2026.1", ProvisionMode: "sandbox_sidecar", EnvInjectKey: "S3_ENDPOINT", Health: "healthy", CreatedAt: now}
 
 	tgtBG := "01940000-0000-7000-8000-000000000401"
-	m.targets[tgtBG] = domain.ProjectDeployTarget{ID: tgtBG, OrganizationID: oid, ProjectID: p1ID, EnvironmentID: envProdID, Name: "Blue-Green Deployer", Provider: "deployer_bluegreen", Config: map[string]any{"deployer_url": "http://127.0.0.1:9090"}, IsActive: true, CreatedAt: now}
+	m.targets[tgtBG] = domain.ProjectDeployTarget{ID: tgtBG, OrganizationID: oid, ProjectID: p1ID, EnvironmentID: envProdID, Name: "Docker 本地容器", Provider: "docker_local", Config: map[string]any{}, IsActive: true, CreatedAt: now}
 
 	m.envVars["ev1"] = domain.ProjectEnvVar{ID: "ev1", OrganizationID: oid, ProjectID: p1ID, Key: "DATABASE_URL", IsSecret: true, Value: "postgres://••••••@db:5432/shop_db", SourceResourceID: resPG, CreatedAt: now}
 	m.envVars["ev2"] = domain.ProjectEnvVar{ID: "ev2", OrganizationID: oid, ProjectID: p1ID, Key: "S3_ENDPOINT", IsSecret: false, Value: "http://minio:9000", SourceResourceID: resS3, CreatedAt: now}
@@ -266,7 +306,7 @@ func (m *MemStore) seed() {
 			{Name: "拉取合并分支", Status: "done", DurationMS: 3000},
 			{Name: "构建 Go 1.27 + Lit 3 产物", Status: "done", DurationMS: 34000},
 			{Name: "轮询 /api/health (3/3)", Status: "done", DurationMS: 6000},
-			{Name: "原子切换蓝绿流量", Status: "done", DurationMS: 100},
+			{Name: "健康检查与路由生效", Status: "done", DurationMS: 100},
 		},
 		DurationMS: 98000, CreatedAt: now.Add(-2 * time.Hour),
 	}
@@ -486,13 +526,54 @@ func (m *MemStore) GetDashboard(_ context.Context, orgID string) (DashboardSumma
 	return sum, nil
 }
 
+func (m *MemStore) enrichRequirementTokensLocked(r *domain.Requirement) {
+	var runIn, runOut int64
+	for _, run := range m.runs[r.ID] {
+		runIn += run.TokenInput
+		runOut += run.TokenOutput
+	}
+	var sessIn, sessOut int64
+	for _, sess := range m.agentSessions {
+		if sess.OrganizationID == r.OrganizationID && sess.ScopeType == "requirement" && sess.ScopeID == r.ID {
+			sessIn = max(sessIn, sess.TotalInputTokens)
+			sessOut = max(sessOut, sess.TotalOutputTokens)
+		}
+	}
+	r.TokenInput = max(runIn, sessIn)
+	r.TokenOutput = max(runOut, sessOut)
+	r.TokenTotal = r.TokenInput + r.TokenOutput
+}
+
+func (m *MemStore) enrichProjectTokensLocked(p *domain.Project) {
+	var totalIn, totalOut int64
+	for _, req := range m.requirements {
+		if req.OrganizationID == p.OrganizationID && req.ProjectID == p.ID {
+			r := req
+			m.enrichRequirementTokensLocked(&r)
+			totalIn += r.TokenInput
+			totalOut += r.TokenOutput
+		}
+	}
+	for _, sess := range m.agentSessions {
+		if sess.OrganizationID == p.OrganizationID && sess.ProjectID == p.ID && sess.ScopeType == "deployment" {
+			totalIn += sess.TotalInputTokens
+			totalOut += sess.TotalOutputTokens
+		}
+	}
+	p.TokenInput = totalIn
+	p.TokenOutput = totalOut
+	p.TokenTotal = totalIn + totalOut
+}
+
 func (m *MemStore) ListProjects(_ context.Context, orgID string) ([]domain.Project, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	var out []domain.Project
 	for _, p := range m.projects {
 		if p.OrganizationID == orgID {
-			out = append(out, p)
+			proj := p
+			m.enrichProjectTokensLocked(&proj)
+			out = append(out, proj)
 		}
 	}
 	return out, nil
@@ -505,6 +586,7 @@ func (m *MemStore) GetProjectDetail(_ context.Context, orgID, projectID string) 
 	if !ok || p.OrganizationID != orgID {
 		return nil, apperr.NotFound("项目不存在")
 	}
+	m.enrichProjectTokensLocked(&p)
 	det := &ProjectDetail{Project: p, Activities: slices.Clone(m.activities[projectID])}
 	for _, e := range m.envs {
 		if e.ProjectID == projectID {
@@ -528,13 +610,22 @@ func (m *MemStore) GetProjectDetail(_ context.Context, orgID, projectID string) 
 	}
 	for _, req := range m.requirements {
 		if req.ProjectID == projectID {
-			det.Requirements = append(det.Requirements, req)
+			r := req
+			m.enrichRequirementTokensLocked(&r)
+			det.Requirements = append(det.Requirements, r)
 		}
 	}
 	for _, d := range m.deployments {
 		if d.ProjectID == projectID {
 			det.Deployments = append(det.Deployments, d)
 		}
+	}
+	det.Memories = slices.Clone(m.memories[projectID])
+	det.Domains = slices.Clone(m.domains[projectID])
+	if st, ok := m.styles[projectID]; ok && st.OrganizationID == orgID {
+		cp := st
+		cp.ReferenceImages = slices.Clone(st.ReferenceImages)
+		det.Style = &cp
 	}
 	return det, nil
 }
@@ -548,6 +639,7 @@ func (m *MemStore) CreateProject(_ context.Context, p domain.Project, envs []dom
 	now := time.Now()
 	p.CreatedAt = now
 	p.UpdatedAt = now
+	p.Repositories = normalizeProjectRepos(p.OrganizationID, p.ID, p.Repositories)
 	if len(envs) == 0 {
 		envs = []domain.ProjectEnvironment{
 			{ID: db.NewUUIDv7(), OrganizationID: p.OrganizationID, ProjectID: p.ID, Name: "preview", Kind: "preview", Status: "stopped", CreatedAt: now},
@@ -595,8 +687,14 @@ func (m *MemStore) UpdateProject(_ context.Context, orgID, projectID string, pat
 	if v, ok := patch["description"].(string); ok {
 		p.Description = v
 	}
-	if v, ok := patch["repo_url"].(string); ok {
-		p.RepoURL = v
+	if v, ok := patch["repo_provider"].(string); ok {
+		p.RepoProvider = v
+	}
+	if v, ok := patch["repo_auth_type"].(string); ok {
+		p.RepoAuthType = v
+	}
+	if repos, ok := patch["repositories"].([]domain.ProjectRepository); ok {
+		p.Repositories = normalizeProjectRepos(orgID, projectID, repos)
 	}
 	if v, ok := patch["default_branch"].(string); ok {
 		p.DefaultBranch = v
@@ -627,6 +725,131 @@ func (m *MemStore) UpdateProject(_ context.Context, orgID, projectID string, pat
 	return p, nil
 }
 
+func (m *MemStore) AddProjectRepository(_ context.Context, repo domain.ProjectRepository) (domain.ProjectRepository, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	p, ok := m.projects[repo.ProjectID]
+	if !ok || p.OrganizationID != repo.OrganizationID {
+		return domain.ProjectRepository{}, apperr.NotFound("项目不存在")
+	}
+	now := time.Now()
+	if repo.ID == "" {
+		repo.ID = db.NewUUIDv7()
+	}
+	repo.MountPath = domain.DeriveRepoMountPath(repo.RepoURL, repo.MountPath)
+	if repo.Name == "" {
+		repo.Name = repo.MountPath
+	}
+	for _, existing := range p.Repositories {
+		if existing.MountPath == repo.MountPath {
+			return domain.ProjectRepository{}, apperr.Conflict("MOUNT_PATH_CONFLICT", "挂载子目录已存在: "+repo.MountPath)
+		}
+	}
+	if len(p.Repositories) == 0 {
+		repo.IsPrimary = true
+	}
+	repo.CreatedAt = now
+	repo.UpdatedAt = now
+	p.Repositories = append(p.Repositories, repo)
+	p.UpdatedAt = now
+	m.projects[p.ID] = p
+	return repo, nil
+}
+
+func (m *MemStore) DeleteProjectRepository(_ context.Context, orgID, projectID, repoID string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	p, ok := m.projects[projectID]
+	if !ok || p.OrganizationID != orgID {
+		return apperr.NotFound("项目不存在")
+	}
+	filtered := make([]domain.ProjectRepository, 0, len(p.Repositories))
+	removed := false
+	for _, r := range p.Repositories {
+		if r.ID == repoID {
+			removed = true
+			continue
+		}
+		filtered = append(filtered, r)
+	}
+	if !removed {
+		return apperr.NotFound("仓库记录不存在")
+	}
+	if len(filtered) > 0 {
+		hasPrimary := false
+		for _, r := range filtered {
+			if r.IsPrimary {
+				hasPrimary = true
+				break
+			}
+		}
+		if !hasPrimary {
+			filtered[0].IsPrimary = true
+		}
+	}
+	p.Repositories = filtered
+	p.UpdatedAt = time.Now()
+	m.projects[p.ID] = p
+	return nil
+}
+
+func (m *MemStore) ReplaceProjectRepositories(_ context.Context, orgID, projectID string, repos []domain.ProjectRepository) ([]domain.ProjectRepository, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	p, ok := m.projects[projectID]
+	if !ok || p.OrganizationID != orgID {
+		return nil, apperr.NotFound("项目不存在")
+	}
+	norm := normalizeProjectRepos(orgID, projectID, repos)
+	p.Repositories = norm
+	p.UpdatedAt = time.Now()
+	m.projects[p.ID] = p
+	return norm, nil
+}
+
+func normalizeProjectRepos(orgID, projectID string, repos []domain.ProjectRepository) []domain.ProjectRepository {
+	now := time.Now()
+	seenMount := make(map[string]int, len(repos))
+	out := make([]domain.ProjectRepository, 0, len(repos))
+	hasPrimary := false
+	for _, r := range repos {
+		urlStr := strings.TrimSpace(r.RepoURL)
+		if urlStr == "" {
+			continue
+		}
+		if r.ID == "" {
+			r.ID = db.NewUUIDv7()
+		}
+		r.OrganizationID = orgID
+		r.ProjectID = projectID
+		r.RepoURL = urlStr
+		mp := domain.NormalizeMountPath(r.MountPath)
+		if mp == "" {
+			mp = domain.DeriveRepoMountPath(urlStr, r.Name)
+		}
+		if count := seenMount[mp]; count > 0 {
+			mp = fmt.Sprintf("%s-%d", mp, count+1)
+		}
+		seenMount[mp]++
+		r.MountPath = mp
+		if strings.TrimSpace(r.Name) == "" {
+			r.Name = mp
+		}
+		if r.IsPrimary {
+			hasPrimary = true
+		}
+		if r.CreatedAt.IsZero() {
+			r.CreatedAt = now
+		}
+		r.UpdatedAt = now
+		out = append(out, r)
+	}
+	if len(out) > 0 && !hasPrimary {
+		out[0].IsPrimary = true
+	}
+	return out
+}
+
 func (m *MemStore) CreateResource(_ context.Context, r domain.ProjectResource) (domain.ProjectResource, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -644,12 +867,31 @@ func (m *MemStore) CreateResource(_ context.Context, r domain.ProjectResource) (
 func (m *MemStore) CreateEnvVar(_ context.Context, v domain.ProjectEnvVar) (domain.ProjectEnvVar, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	for id, existing := range m.envVars {
+		if existing.OrganizationID == v.OrganizationID && existing.ProjectID == v.ProjectID && existing.Key == v.Key {
+			existing.IsSecret = v.IsSecret
+			existing.Value = v.Value
+			m.envVars[id] = existing
+			return existing, nil
+		}
+	}
 	if v.ID == "" {
 		v.ID = db.NewUUIDv7()
 	}
 	v.CreatedAt = time.Now()
 	m.envVars[v.ID] = v
 	return v, nil
+}
+
+func (m *MemStore) GetProjectEnvVarRaw(_ context.Context, orgID, projectID, key string) (string, string, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	for _, v := range m.envVars {
+		if v.OrganizationID == orgID && v.ProjectID == projectID && v.Key == key {
+			return v.Value, v.SecretID, nil
+		}
+	}
+	return "", "", apperr.NotFound("环境变量不存在")
 }
 
 func (m *MemStore) UpdateDeployTarget(_ context.Context, orgID, projectID, provider string) error {
@@ -673,7 +915,9 @@ func (m *MemStore) ListRequirements(_ context.Context, orgID, projectID string) 
 	var out []domain.Requirement
 	for _, r := range m.requirements {
 		if r.OrganizationID == orgID && (projectID == "" || r.ProjectID == projectID) {
-			out = append(out, r)
+			req := r
+			m.enrichRequirementTokensLocked(&req)
+			out = append(out, req)
 		}
 	}
 	return out, nil
@@ -703,9 +947,15 @@ func (m *MemStore) CreateRequirement(_ context.Context, r domain.Requirement, cr
 
 	var jobID string
 	if startNow {
-		r.Status = domain.StatusDeveloping
-		r.CurrentRound = 1
-		jobID = m.scheduleJobLocked(r, "develop", 1, r.Description)
+		if m.realWorker {
+			r.Status = domain.StatusPlanning
+			r.CurrentRound = 1
+			jobID = m.scheduleJobLocked(r, "analyze", 1, "")
+		} else {
+			r.Status = domain.StatusDeveloping
+			r.CurrentRound = 1
+			jobID = m.scheduleJobLocked(r, "develop", 1, r.Description)
+		}
 	}
 	m.requirements[r.ID] = r
 	return r, jobID, nil
@@ -718,6 +968,7 @@ func (m *MemStore) GetRequirementDetail(_ context.Context, orgID, reqID string) 
 	if !ok || r.OrganizationID != orgID {
 		return nil, apperr.NotFound("需求不存在")
 	}
+	m.enrichRequirementTokensLocked(&r)
 	det := &RequirementDetail{
 		Requirement: r,
 		Actions:     domain.AvailableActions(r.Status),
@@ -725,6 +976,11 @@ func (m *MemStore) GetRequirementDetail(_ context.Context, orgID, reqID string) 
 		TestRuns:    slices.Clone(m.testRuns[reqID]),
 		Reports:     slices.Clone(m.reports[reqID]),
 		CheckItems:  slices.Clone(m.checkItems[reqID]),
+		Attachments: slices.Clone(m.attachments[reqID]),
+		Annotations: slices.Clone(m.annotations[reqID]),
+	}
+	for _, rep := range det.Reports {
+		det.Artifacts = append(det.Artifacts, m.artifacts[rep.ID]...)
 	}
 	for _, run := range det.Runs {
 		det.FileChanges = append(det.FileChanges, m.fileChanges[run.ID]...)
@@ -795,7 +1051,7 @@ func (m *MemStore) scheduleJobLocked(req domain.Requirement, kind string, round 
 			ID: jobID, OrganizationID: req.OrganizationID, ProjectID: req.ProjectID, RequirementID: req.ID,
 			Kind: kind, Title: fmt.Sprintf("AI %s · #%d %s", kind, req.SeqNumber, req.Title),
 			Status: "queued", Progress: 0,
-			Payload: map[string]any{"round": round, "instruction": instruction},
+			Payload:   map[string]any{"round": round, "instruction": instruction},
 			CreatedAt: now,
 		}
 		return jobID
@@ -941,7 +1197,7 @@ func (m *MemStore) TriggerDeployment(_ context.Context, orgID, projectID, envID,
 			{Name: "拉取合并分支", Status: "done", DurationMS: 2000},
 			{Name: "构建单一产物", Status: "done", DurationMS: 18000},
 			{Name: "健康检查 /api/health", Status: "done", DurationMS: 4000},
-			{Name: "原子切换蓝绿流量", Status: "done", DurationMS: 100},
+			{Name: "健康检查与路由生效", Status: "done", DurationMS: 100},
 		},
 		DurationMS: 24100, StartedAt: &now, FinishedAt: &now, CreatedAt: now,
 	}
@@ -1004,7 +1260,11 @@ func (m *MemStore) CreateJob(_ context.Context, job domain.Job) (domain.Job, err
 	return job, nil
 }
 
-func (m *MemStore) AppendJobLog(_ context.Context, jobID, kind, text string) (domain.JobLog, error) {
+func (m *MemStore) AppendJobLog(ctx context.Context, jobID, kind, text string) (domain.JobLog, error) {
+	return m.AppendJobLogWithMeta(ctx, jobID, kind, text, nil)
+}
+
+func (m *MemStore) AppendJobLogWithMeta(_ context.Context, jobID, kind, text string, meta map[string]any) (domain.JobLog, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	lg := domain.JobLog{
@@ -1013,10 +1273,76 @@ func (m *MemStore) AppendJobLog(_ context.Context, jobID, kind, text string) (do
 		TS:    time.Now(),
 		Kind:  kind,
 		Text:  text,
+		Meta:  meta,
 	}
 	m.nextLogID++
 	m.jobLogs[jobID] = append(m.jobLogs[jobID], lg)
 	return lg, nil
+}
+
+func (m *MemStore) UpsertAgentSession(_ context.Context, sess domain.AgentSession) (domain.AgentSession, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	now := time.Now()
+	// 若按租户+scope 已存在会话，复用其 ID 并更新最新检查点。
+	if sess.ID == "" {
+		for _, existing := range m.agentSessions {
+			if existing.OrganizationID == sess.OrganizationID && existing.ScopeType == sess.ScopeType && existing.ScopeID == sess.ScopeID {
+				sess.ID = existing.ID
+				sess.CreatedAt = existing.CreatedAt
+				break
+			}
+		}
+	}
+	if sess.ID == "" {
+		sess.ID = db.NewUUIDv7()
+		sess.CreatedAt = now
+	} else if prev, ok := m.agentSessions[sess.ID]; ok && !prev.CreatedAt.IsZero() {
+		sess.CreatedAt = prev.CreatedAt
+	}
+	if sess.Status == "" {
+		sess.Status = "running"
+	}
+	sess.UpdatedAt = now
+	m.agentSessions[sess.ID] = sess
+
+	// 同步反向绑定到需求或部署记录上，便于前端直接从详情页感知活跃 Session。
+	if sess.ScopeType == "requirement" {
+		if req, ok := m.requirements[sess.ScopeID]; ok && req.OrganizationID == sess.OrganizationID {
+			req.ActiveSessionID = sess.ID
+			if sess.PlanMarkdown != "" {
+				req.PlanMarkdown = sess.PlanMarkdown
+			}
+			m.requirements[sess.ScopeID] = req
+		}
+	} else if sess.ScopeType == "deployment" {
+		if dep, ok := m.deployments[sess.ScopeID]; ok && dep.OrganizationID == sess.OrganizationID {
+			dep.ActiveSessionID = sess.ID
+			m.deployments[sess.ScopeID] = dep
+		}
+	}
+	return sess, nil
+}
+
+func (m *MemStore) GetAgentSessionByID(_ context.Context, orgID, sessionID string) (domain.AgentSession, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	sess, ok := m.agentSessions[sessionID]
+	if !ok || sess.OrganizationID != orgID {
+		return domain.AgentSession{}, apperr.NotFound("Agent 会话不存在")
+	}
+	return sess, nil
+}
+
+func (m *MemStore) GetAgentSessionByScope(_ context.Context, orgID, scopeType, scopeID string) (domain.AgentSession, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	for _, sess := range m.agentSessions {
+		if sess.OrganizationID == orgID && sess.ScopeType == scopeType && sess.ScopeID == scopeID {
+			return sess, nil
+		}
+	}
+	return domain.AgentSession{}, apperr.NotFound("该业务域尚无 Agent 会话")
 }
 
 func (m *MemStore) UpdateJobState(_ context.Context, jobID, status string, progress int, errMsg string) error {

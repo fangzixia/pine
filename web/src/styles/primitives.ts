@@ -199,6 +199,84 @@ export const mxBaseStyles = css`
       opacity: 0;
     }
   }
+
+  /* 统一企业级布局与交互原语 */
+  .stack-sm {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .stack-md {
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+  }
+
+  .stack-lg {
+    display: flex;
+    flex-direction: column;
+    gap: 20px;
+  }
+
+  .row-between {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+  }
+
+  .row-gap {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+
+  .tabs-bar {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .form-actions {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 10px;
+    flex-wrap: wrap;
+    margin-top: 16px;
+  }
+
+  .page-back {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    margin-bottom: 10px;
+  }
+
+  .skeleton {
+    border-radius: var(--mx-radius-md);
+    background: linear-gradient(
+      90deg,
+      var(--mx-surface-muted) 25%,
+      var(--mx-border-subtle) 50%,
+      var(--mx-surface-muted) 75%
+    );
+    background-size: 200% 100%;
+    animation: mxShimmer 1.4s ease-in-out infinite;
+  }
+
+  @keyframes mxShimmer {
+    0% {
+      background-position: 200% 0;
+    }
+    100% {
+      background-position: -200% 0;
+    }
+  }
 `;
 
 /**
@@ -379,24 +457,19 @@ export const mxCardStyles = css`
     box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.25), 0 1px 2px rgba(16, 24, 40, 0.12);
   }
 
-  .av-indigo,
-  .av-1 {
+  .av-indigo {
     background: linear-gradient(135deg, #818cf8, #4f46e5);
   }
-  .av-emerald,
-  .av-2 {
+  .av-emerald {
     background: linear-gradient(135deg, #34d399, #059669);
   }
-  .av-amber,
-  .av-3 {
+  .av-amber {
     background: linear-gradient(135deg, #fbbf24, #ea580c);
   }
-  .av-zinc,
-  .av-4 {
+  .av-zinc {
     background: linear-gradient(135deg, #52525b, #18181b);
   }
-  .av-sky,
-  .av-5 {
+  .av-sky {
     background: linear-gradient(135deg, #38bdf8, #2563eb);
   }
 `;
@@ -465,14 +538,14 @@ export const mxButtonStyles = css`
   .btn-secondary {
     background: var(--mx-surface);
     color: var(--mx-text);
-    border-color: #e4e4e7;
-    box-shadow: 0 1px 2px rgba(16, 24, 40, 0.05);
+    border-color: var(--mx-border-strong);
+    box-shadow: var(--mx-shadow-xs);
   }
 
   .btn-outline:hover:not(:disabled),
   .btn-secondary:hover:not(:disabled) {
     background: var(--mx-surface-subtle);
-    border-color: var(--mx-border-strong);
+    border-color: var(--mx-primary-border);
   }
 
   .btn-ghost {
@@ -487,14 +560,14 @@ export const mxButtonStyles = css`
 
   .btn-danger {
     background: var(--mx-surface);
-    color: #dc2626;
-    border-color: #fecaca;
-    box-shadow: 0 1px 2px rgba(16, 24, 40, 0.04);
+    color: var(--mx-danger);
+    border-color: var(--mx-danger-border);
+    box-shadow: var(--mx-shadow-xs);
   }
 
   .btn-danger:hover:not(:disabled) {
-    background: #fef2f2;
-    border-color: #f87171;
+    background: var(--mx-danger-soft);
+    border-color: var(--mx-danger);
   }
 
   /* 分段控件 .seg / .seg-tabs */
@@ -504,8 +577,10 @@ export const mxButtonStyles = css`
     align-items: center;
     padding: 3px;
     border-radius: 8px;
-    background: #f1f1f4;
+    background: var(--mx-surface-muted);
+    border: 1px solid var(--mx-border-subtle);
     gap: 2px;
+    flex-wrap: wrap;
   }
 
   .seg > button,
@@ -513,17 +588,18 @@ export const mxButtonStyles = css`
     display: inline-flex;
     align-items: center;
     gap: 6px;
-    height: 26px;
-    padding: 0 10px;
+    height: 28px;
+    padding: 0 12px;
     border: none;
     border-radius: 6px;
     background: transparent;
     font-family: var(--mx-font-sans);
-    font-size: 12px;
+    font-size: 12.5px;
     font-weight: 500;
-    color: #71717a;
+    color: var(--mx-text-muted);
     cursor: pointer;
     transition: all 120ms ease;
+    white-space: nowrap;
   }
 
   .seg > button:hover,
@@ -532,6 +608,7 @@ export const mxButtonStyles = css`
   }
 
   .seg > button.on,
+  .seg > button.active,
   .seg-tab.active {
     background: var(--mx-surface);
     color: var(--mx-text);
@@ -669,20 +746,12 @@ export const mxBadgeStyles = css`
     font-weight: 600;
   }
 
-  .delta-up,
-  .delta.up {
+  .delta-up {
     background: #ecfdf5;
     color: #047857;
   }
 
-  .delta-down,
-  .delta.down {
-    background: #fef2f2;
-    color: #b91c1c;
-  }
-
-  .delta-flat,
-  .delta.flat {
+  .delta-flat {
     background: #f4f4f5;
     color: #52525b;
   }
@@ -764,9 +833,12 @@ export const mxBadgeStyles = css`
     padding: 0;
   }
 
-  .cb.on {
+  .cb.checked {
     background: var(--mx-primary);
     border-color: var(--mx-primary);
+    color: #ffffff;
+    font-size: 11px;
+    font-weight: 700;
   }
 `;
 

@@ -17,10 +17,8 @@ type ScriptLog struct {
 
 // JobRunner 定义异步研发任务执行接口，实现第一阶段 Mock 与第二阶段真实 Worker 的无缝替换。
 type JobRunner interface {
-	Mode() string
 	BuildDevelopScript(req domain.Requirement, round int, instruction string) []ScriptLog
 	BuildTestScript(req domain.Requirement, round int) (logs []ScriptLog, passed bool)
-	BuildDeployScript(version, slot string) []ScriptLog
 }
 
 // MockRunner 提供脚本化的确定性研发流水线模拟执行器，用于无外部依赖的端到端演示与基线测试。
@@ -28,9 +26,6 @@ type MockRunner struct{}
 
 // NewMockRunner 创建模拟执行器实例。
 func NewMockRunner() *MockRunner { return &MockRunner{} }
-
-// Mode 返回执行器模式标识。
-func (m *MockRunner) Mode() string { return "mock" }
 
 // BuildDevelopScript 生成贴合真实研发过程的 AI 开发增量日志序列。
 func (m *MockRunner) BuildDevelopScript(req domain.Requirement, round int, instruction string) []ScriptLog {
@@ -59,13 +54,4 @@ func (m *MockRunner) BuildTestScript(_ domain.Requirement, round int) ([]ScriptL
 		{Offset: 1000 * time.Millisecond, Kind: "cmd", Text: "$ npx playwright test"},
 		{Offset: 1400 * time.Millisecond, Kind: "ok", Text: "  ✓ 6 / 6 E2E 校验通过，已采集预览截图与健康探活快照"},
 	}, true
-}
-
-// BuildDeployScript 生成蓝绿发布流水线日志。
-func (m *MockRunner) BuildDeployScript(version, slot string) []ScriptLog {
-	return []ScriptLog{
-		{Offset: 200 * time.Millisecond, Kind: "cmd", Text: fmt.Sprintf("[deployer] 构建 %s 并启动 %s 槽位", version, slot)},
-		{Offset: 600 * time.Millisecond, Kind: "ok", Text: "✓ GET /api/health -> 200 OK (3/3)"},
-		{Offset: 900 * time.Millisecond, Kind: "ok", Text: fmt.Sprintf("✓ 入口流量已零中断切换至 %s 槽位", slot)},
-	}
 }

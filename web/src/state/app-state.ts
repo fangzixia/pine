@@ -1,4 +1,4 @@
-import { api, type OrgContext, type Project } from '../api/client';
+import { api, ApiClientError, setUnauthorizedHandler, type OrgContext, type Project } from '../api/client';
 
 export type ThemeMode = 'light' | 'dark';
 
@@ -6,6 +6,23 @@ export interface ToastItem {
   id: string;
   message: string;
   tone: 'info' | 'success' | 'warning' | 'danger';
+}
+
+export interface ConfirmDialogOptions {
+  title: string;
+  message?: string;
+  confirmText?: string;
+  cancelText?: string;
+  tone?: 'danger' | 'primary';
+}
+
+export interface ConfirmDialogState {
+  open: boolean;
+  title: string;
+  message: string;
+  confirmText: string;
+  cancelText: string;
+  tone: 'danger' | 'primary';
 }
 
 export interface RouteMatch {
@@ -19,7 +36,6 @@ export interface RouteMatch {
     | 'project-overview'
     | 'project-requirements'
     | 'project-requirement-detail'
-    | 'project-repository'
     | 'project-resources'
     | 'project-deployments'
     | 'dev-components';
@@ -41,6 +57,15 @@ class AppState extends EventTarget {
   toasts: ToastItem[] = [];
   commandMenuOpen = false;
   aiDrawerOpen = false;
+  confirmDialog: ConfirmDialogState = {
+    open: false,
+    title: '',
+    message: '',
+    confirmText: '确认',
+    cancelText: '取消',
+    tone: 'danger',
+  };
+  private confirmResolver: ((ok: boolean) => void) | null = null;
 
   constructor() {
     super();
@@ -51,6 +76,13 @@ class AppState extends EventTarget {
     window.addEventListener('popstate', () => {
       this.route = this.parsePath(window.location.pathname);
       this.emit('change');
+    });
+    setUnauthorizedHandler(() => {
+      this.user = null;
+      if (this.route.view !== 'auth' && this.route.view !== 'dev-components') {
+        this.showToast('登录态已失效，请先登录 Matrix 账号', 'warning');
+        this.navigate('/auth');
+      }
     });
   }
 
@@ -96,8 +128,6 @@ class AppState extends EventTarget {
       switch (sub) {
         case 'requirements':
           return { view: 'project-requirements', projectId: pid };
-        case 'repository':
-          return { view: 'project-repository', projectId: pid };
         case 'resources':
           return { view: 'project-resources', projectId: pid };
         case 'deployments':
@@ -154,17 +184,25 @@ class AppState extends EventTarget {
         api.listLedger(),
       ]);
       this.user = me;
-      this.projects = projects;
+      this.projects = projects ?? [];
       this.creditsMicros = ledger.balance_micros;
       this.emit('change');
-    } catch {
-      // 未登录时保持默认状态
+    } catch (err) {
+      this.user = null;
+      if (
+        err instanceof ApiClientError &&
+        err.status === 401 &&
+        this.route.view !== 'auth' &&
+        this.route.view !== 'dev-components'
+      ) {
+        this.navigate('/auth');
+      }
     }
   }
 
   async refreshProjects(): Promise<void> {
     try {
-      this.projects = await api.listProjects();
+      this.projects = (await api.listProjects()) ?? [];
       this.emit('change');
     } catch {
       // ignore
@@ -179,6 +217,37 @@ class AppState extends EventTarget {
     } catch {
       // ignore
     }
+  }
+
+  /**
+   * 弹出全局统一的企业级二次确认弹窗（替代浏览器原生 window.confirm）。
+   */
+  confirm(opts: ConfirmDialogOptions): Promise<boolean> {
+    if (this.confirmResolver) {
+      this.confirmResolver(false);
+      this.confirmResolver = null;
+    }
+    this.confirmDialog = {
+      open: true,
+      title: opts.title,
+      message: opts.message ?? '',
+      confirmText: opts.confirmText ?? (opts.tone === 'primary' ? '确认' : '确认执行'),
+      cancelText: opts.cancelText ?? '取消',
+      tone: opts.tone ?? 'danger',
+    };
+    this.emit('change');
+    return new Promise<boolean>((resolve) => {
+      this.confirmResolver = resolve;
+    });
+  }
+
+  /** 结束当前全局确认弹窗并返回用户选择 */
+  resolveConfirm(ok: boolean): void {
+    const resolver = this.confirmResolver;
+    this.confirmResolver = null;
+    this.confirmDialog = { ...this.confirmDialog, open: false };
+    this.emit('change');
+    resolver?.(ok);
   }
 }
 
@@ -207,6 +276,23 @@ export function formatRelativeTime(iso?: string): string {
   if (diffHour < 24) return `${diffHour} 小时前`;
   const diffDay = Math.floor(diffHour / 24);
   return `${diffDay} 天前`;
+}
+
+/**
+ * 将服务端 ISO 时间戳按浏览器本地时区格式化为 HH:mm:ss（避免直接截取 UTC 字符串导致 8 小时偏差）。
+ */
+export function formatLocalTime(iso?: string): string {
+  if (!iso) return '--:--:--';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) {
+    return iso.slice(11, 19) || '--:--:--';
+  }
+  return d.toLocaleTimeString('zh-CN', {
+    hour12: false,
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+  });
 }
 
 /**

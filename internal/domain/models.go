@@ -1,7 +1,11 @@
 // Package domain 定义 Matrix 平台的核心领域实体、声明式 Manifest 结构以及需求状态机规则。
 package domain
 
-import "time"
+import (
+	"path"
+	"strings"
+	"time"
+)
 
 // RequirementStatus 定义需求研发与验收流水线中的全部合法状态。
 type RequirementStatus string
@@ -66,6 +70,22 @@ type OrgLLMProvider struct {
 	CreatedAt      time.Time `json:"created_at"`
 }
 
+// AIUsageEvent 记录单次 AI 调用的统一 Token 遥测明细（归属组织/项目/需求/阶段）。
+type AIUsageEvent struct {
+	ID             string    `json:"id"`
+	OrganizationID string    `json:"organization_id"`
+	ProjectID      string    `json:"project_id,omitempty"`
+	RequirementID  string    `json:"requirement_id,omitempty"`
+	JobID          string    `json:"job_id,omitempty"`
+	Phase          string    `json:"phase"`
+	Provider       string    `json:"provider"`
+	Model          string    `json:"model"`
+	TokenInput     int64     `json:"token_input"`
+	TokenOutput    int64     `json:"token_output"`
+	DurationMS     int64     `json:"duration_ms"`
+	CreatedAt      time.Time `json:"created_at"`
+}
+
 // UsageLedgerEntry 表示不可变幂等用量与 Credits 账本记录。
 type UsageLedgerEntry struct {
 	ID                 string         `json:"id"`
@@ -87,40 +107,106 @@ type UsageLedgerEntry struct {
 	CreatedAt          time.Time      `json:"created_at"`
 }
 
+// ProjectRepository 表示受管项目下绑定的单个 Git 仓库及其沙箱挂载子目录。
+// 同一项目下的所有仓库共享项目级的默认分支与 Git 认证凭据。
+type ProjectRepository struct {
+	ID             string    `json:"id"`
+	OrganizationID string    `json:"organization_id"`
+	ProjectID      string    `json:"project_id"`
+	Name           string    `json:"name"`
+	RepoURL        string    `json:"repo_url"`
+	MountPath      string    `json:"mount_path"`
+	IsPrimary      bool      `json:"is_primary"`
+	LastCommitSHA  string    `json:"last_commit_sha,omitempty"`
+	CreatedAt      time.Time `json:"created_at"`
+	UpdatedAt      time.Time `json:"updated_at"`
+}
+
+// DeriveRepoMountPath 从 Git 仓库地址自动推导安全的相对挂载子目录名（如 https://github.com/org/web-app.git -> web-app）。
+func DeriveRepoMountPath(repoURL, fallback string) string {
+	trimmed := strings.TrimSpace(strings.TrimSuffix(repoURL, "/"))
+	trimmed = strings.TrimSuffix(trimmed, ".git")
+	if idx := strings.LastIndexAny(trimmed, "/:"); idx >= 0 && idx+1 < len(trimmed) {
+		trimmed = trimmed[idx+1:]
+	}
+	clean := NormalizeMountPath(trimmed)
+	if clean != "" {
+		return clean
+	}
+	if fb := NormalizeMountPath(fallback); fb != "" {
+		return fb
+	}
+	return "repo"
+}
+
+// NormalizeMountPath 规范化仓库挂载子目录，防止路径穿越或绝对路径。
+func NormalizeMountPath(raw string) string {
+	raw = strings.TrimSpace(strings.ReplaceAll(raw, "\\", "/"))
+	raw = strings.Trim(raw, "/")
+	if raw == "" || raw == "." {
+		return ""
+	}
+	cleaned := path.Clean(raw)
+	if cleaned == "." || cleaned == "/" || strings.HasPrefix(cleaned, "..") || strings.Contains(cleaned, "/../") {
+		return ""
+	}
+	return cleaned
+}
+
 // Project 表示受管 Web 应用项目实体。
 type Project struct {
-	ID               string     `json:"id"`
-	OrganizationID   string     `json:"organization_id"`
-	Slug             string     `json:"slug"`
-	Name             string     `json:"name"`
-	Description      string     `json:"description"`
-	AvatarColor      string     `json:"avatar_color"`
-	TechStack        []string   `json:"tech_stack"`
-	RepoProvider     string     `json:"repo_provider"`
-	RepoURL          string     `json:"repo_url"`
-	DefaultBranch    string     `json:"default_branch"`
-	BranchPrefix     string     `json:"branch_prefix"`
-	RepoAuthType     string     `json:"repo_auth_type"`
-	GitSecretID      string     `json:"git_secret_id,omitempty"`
-	LastCommitSHA    string     `json:"last_commit_sha"`
-	LastSyncedAt     *time.Time `json:"last_synced_at,omitempty"`
-	RuntimeImage     string     `json:"runtime_image"`
-	InstallCmd       string     `json:"install_cmd"`
-	BuildCmd         string     `json:"build_cmd"`
-	TestCmd          string     `json:"test_cmd"`
-	E2ECmd           string     `json:"e2e_cmd"`
-	StartCmd         string     `json:"start_cmd"`
-	AppPort          int        `json:"app_port"`
-	HealthPath       string     `json:"health_path"`
-	DockerfileMode   string     `json:"dockerfile_mode"`
-	CodingGuidelines string     `json:"coding_guidelines"`
-	AgentMode        string     `json:"agent_mode"`
-	AgentCLIDriver   string     `json:"agent_cli_driver,omitempty"`
-	LLMProviderID    string     `json:"llm_provider_id,omitempty"`
-	LLMModelOverride string     `json:"llm_model_override,omitempty"`
-	CommitSpark      []int      `json:"commit_spark,omitempty"`
-	CreatedAt        time.Time  `json:"created_at"`
-	UpdatedAt        time.Time  `json:"updated_at"`
+	ID               string              `json:"id"`
+	OrganizationID   string              `json:"organization_id"`
+	Slug             string              `json:"slug"`
+	Name             string              `json:"name"`
+	Description      string              `json:"description"`
+	AvatarColor      string              `json:"avatar_color"`
+	TechStack        []string            `json:"tech_stack"`
+	RepoProvider     string              `json:"repo_provider"`
+	Repositories     []ProjectRepository `json:"repositories"`
+	DefaultBranch    string              `json:"default_branch"`
+	BranchPrefix     string              `json:"branch_prefix"`
+	RepoAuthType     string              `json:"repo_auth_type"`
+	GitSecretID      string              `json:"git_secret_id,omitempty"`
+	LastCommitSHA    string              `json:"last_commit_sha"`
+	LastSyncedAt     *time.Time          `json:"last_synced_at,omitempty"`
+	RuntimeImage     string              `json:"runtime_image"`
+	InstallCmd       string              `json:"install_cmd"`
+	BuildCmd         string              `json:"build_cmd"`
+	TestCmd          string              `json:"test_cmd"`
+	E2ECmd           string              `json:"e2e_cmd"`
+	StartCmd         string              `json:"start_cmd"`
+	AppPort          int                 `json:"app_port"`
+	HealthPath       string              `json:"health_path"`
+	DockerfileMode   string              `json:"dockerfile_mode"`
+	CodingGuidelines string              `json:"coding_guidelines"`
+	ManagedMode      bool                `json:"managed_mode"`
+	TemplateID       string              `json:"template_id,omitempty"`
+	DetectedSummary  string              `json:"detected_summary,omitempty"`
+	PlanFirstDefault bool                `json:"plan_first_default"`
+	AgentMode        string              `json:"agent_mode"`
+	AgentCLIDriver   string              `json:"agent_cli_driver,omitempty"`
+	LLMProviderID    string              `json:"llm_provider_id,omitempty"`
+	LLMModelOverride string              `json:"llm_model_override,omitempty"`
+	CommitSpark      []int               `json:"commit_spark,omitempty"`
+	TokenInput       int64               `json:"token_input"`
+	TokenOutput      int64               `json:"token_output"`
+	TokenTotal       int64               `json:"token_total"`
+	CreatedAt        time.Time           `json:"created_at"`
+	UpdatedAt        time.Time           `json:"updated_at"`
+}
+
+// PrimaryRepository 返回项目的主仓库（若未显式标记则取第一个仓库）。
+func (p Project) PrimaryRepository() (ProjectRepository, bool) {
+	if len(p.Repositories) == 0 {
+		return ProjectRepository{}, false
+	}
+	for _, r := range p.Repositories {
+		if r.IsPrimary {
+			return r, true
+		}
+	}
+	return p.Repositories[0], true
 }
 
 // ProjectEnvironment 表示项目的运行环境（preview / staging / production）。
@@ -160,14 +246,14 @@ type ProjectResource struct {
 	CreatedAt      time.Time      `json:"created_at"`
 }
 
-// ProjectDeployTarget 表示项目的受控部署目标（Blue-Green Deployer / Docker 本地 / Docker SSH）。
+// ProjectDeployTarget 表示项目的受控部署目标（Docker 本地 / Docker SSH）。
 type ProjectDeployTarget struct {
 	ID             string         `json:"id"`
 	OrganizationID string         `json:"organization_id"`
 	ProjectID      string         `json:"project_id"`
 	EnvironmentID  string         `json:"environment_id"`
 	Name           string         `json:"name"`
-	Provider       string         `json:"provider"` // deployer_bluegreen | docker_local | docker_ssh
+	Provider       string         `json:"provider"` // docker_local | docker_ssh
 	Config         map[string]any `json:"config"`
 	SecretID       string         `json:"secret_id,omitempty"`
 	IsActive       bool           `json:"is_active"`
@@ -214,10 +300,19 @@ type Requirement struct {
 	PRNumber          int               `json:"pr_number,omitempty"`
 	PRURL             string            `json:"pr_url,omitempty"`
 	PlanMarkdown      string            `json:"plan_markdown"`
+	ClarifiedPRD      string            `json:"clarified_prd,omitempty"`
+	BusinessSummary   string            `json:"business_summary,omitempty"`
+	PlanFirst         bool              `json:"plan_first"`
+	ActiveSessionID   string            `json:"active_session_id,omitempty"`
 	CurrentRound      int               `json:"current_round"`
 	AgentModeOverride string            `json:"agent_mode_override,omitempty"`
 	ActiveSandboxID   string            `json:"active_sandbox_id,omitempty"`
 	LatestCommitSHA   string            `json:"latest_commit_sha"`
+	ReleaseTag        string            `json:"release_tag,omitempty"`
+	MergedCommitSHA   string            `json:"merged_commit_sha,omitempty"`
+	TokenInput        int64             `json:"token_input"`
+	TokenOutput       int64             `json:"token_output"`
+	TokenTotal        int64             `json:"token_total"`
 	AcceptedAt        *time.Time        `json:"accepted_at,omitempty"`
 	DeployedAt        *time.Time        `json:"deployed_at,omitempty"`
 	CreatedAt         time.Time         `json:"created_at"`
@@ -267,17 +362,17 @@ type FileChange struct {
 
 // TestRun 表示一次自动化门禁测试执行结果。
 type TestRun struct {
-	ID            string         `json:"id"`
-	RequirementID string         `json:"requirement_id"`
-	RunID         string         `json:"run_id"`
-	Attempt       int            `json:"attempt"`
-	Status        string         `json:"status"`
-	Passed        int            `json:"passed"`
-	Failed        int            `json:"failed"`
-	Total         int            `json:"total"`
+	ID            string           `json:"id"`
+	RequirementID string           `json:"requirement_id"`
+	RunID         string           `json:"run_id"`
+	Attempt       int              `json:"attempt"`
+	Status        string           `json:"status"`
+	Passed        int              `json:"passed"`
+	Failed        int              `json:"failed"`
+	Total         int              `json:"total"`
 	Suites        []map[string]any `json:"suites"`
-	DurationMS    int64          `json:"duration_ms"`
-	CreatedAt     time.Time      `json:"created_at"`
+	DurationMS    int64            `json:"duration_ms"`
+	CreatedAt     time.Time        `json:"created_at"`
 }
 
 // AcceptanceReport 表示每轮门禁通过后生成的不可变验收快照。
@@ -347,6 +442,7 @@ type Deployment struct {
 	Steps                []DeploymentStep `json:"steps"`
 	DurationMS           int64            `json:"duration_ms"`
 	JobID                string           `json:"job_id,omitempty"`
+	ActiveSessionID      string           `json:"active_session_id,omitempty"`
 	StartedAt            *time.Time       `json:"started_at,omitempty"`
 	FinishedAt           *time.Time       `json:"finished_at,omitempty"`
 	CreatedAt            time.Time        `json:"created_at"`
@@ -379,20 +475,42 @@ type JobLog struct {
 	Meta  map[string]any `json:"meta,omitempty"`
 }
 
-// ProjectManifest 定义项目声明式资源配置导出/导入契约。
-type ProjectManifest struct {
-	Slug             string            `json:"slug"`
-	Name             string            `json:"name"`
-	RepoURL          string            `json:"repo_url"`
-	DefaultBranch    string            `json:"default_branch"`
-	RuntimeImage     string            `json:"runtime_image"`
-	InstallCmd       string            `json:"install_cmd"`
-	BuildCmd         string            `json:"build_cmd"`
-	TestCmd          string            `json:"test_cmd"`
-	StartCmd         string            `json:"start_cmd"`
-	AppPort          int               `json:"app_port"`
-	HealthPath       string            `json:"health_path"`
-	Environments     []ProjectEnvironment `json:"environments"`
-	Resources        []ProjectResource    `json:"resources"`
-	DeployTargets    []ProjectDeployTarget `json:"deploy_targets"`
+// AgentTodo 表示由模型通过 update_plan 实时维护的一条结构化子任务进度。
+type AgentTodo struct {
+	ID     string `json:"id"`
+	Title  string `json:"title"`
+	Status string `json:"status"` // pending | in_progress | done | failed | skipped
+	Note   string `json:"note,omitempty"`
+}
+
+// AgentInteraction 表示模型挂起会话等待人工响应的交互载荷（方案审批或澄清提问）。
+type AgentInteraction struct {
+	Kind      string   `json:"kind,omitempty"`       // approval | question
+	Question  string   `json:"question,omitempty"`   // ask_user 提出的问题
+	Options   []string `json:"options,omitempty"`    // 可选建议选项
+	PlanTitle string   `json:"plan_title,omitempty"` // request_plan_review 方案标题
+	Context   string   `json:"context,omitempty"`    // 补充背景说明
+}
+
+// AgentSession 表示通用的 AI Agent 会话与持久化检查点（Coding、Deploy 及未来任务共用）。
+type AgentSession struct {
+	ID                 string            `json:"id"`
+	OrganizationID     string            `json:"organization_id"`
+	ProjectID          string            `json:"project_id"`
+	ScopeType          string            `json:"scope_type"` // requirement | deployment | custom
+	ScopeID            string            `json:"scope_id"`
+	Profile            string            `json:"profile"` // coding | deploy | custom
+	SandboxID          string            `json:"sandbox_id,omitempty"`
+	JobID              string            `json:"job_id,omitempty"`
+	Status             string            `json:"status"` // running | waiting_approval | waiting_answer | paused | completed | failed | stopped
+	PlanMarkdown       string            `json:"plan_markdown,omitempty"`
+	PendingInteraction *AgentInteraction `json:"pending_interaction,omitempty"`
+	Todos              []AgentTodo       `json:"todos,omitempty"`
+	MessagesJSON       []byte            `json:"-"` // 持久化消息历史 JSON（不直接暴露给前端，避免大载荷）
+	SummaryMarkdown    string            `json:"summary_markdown,omitempty"`
+	LastInputTokens    int64             `json:"last_input_tokens"`
+	TotalInputTokens   int64             `json:"total_input_tokens"`
+	TotalOutputTokens  int64             `json:"total_output_tokens"`
+	CreatedAt          time.Time         `json:"created_at"`
+	UpdatedAt          time.Time         `json:"updated_at"`
 }
