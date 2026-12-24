@@ -604,8 +604,8 @@ export class MxResourcesView extends LitElement {
   }
 
   override render() {
-    // 高级设置包含部署目标、存储中间件、构建命令与环境变量等技术配置，默认仅对研发模式开放。
-    if (!appState.devMode) {
+    // 高级设置涉及仓库、部署目标、存储与环境变量，由资源管理权限控制可读性。
+    if (!appState.can('project:manage')) {
       return html`
         <div class="page-header">
           <div>
@@ -613,10 +613,9 @@ export class MxResourcesView extends LitElement {
           </div>
         </div>
         <mx-empty-state
-          icon="sliders"
-          title="高级设置需开启研发模式"
-          actionLabel="开启研发模式"
-          @action=${() => appState.setDevMode(true)}
+          icon="lock"
+          title="当前角色无权管理高级设置"
+          description="需要组织管理员或所有者授予「管理资源与交付配置」权限"
         ></mx-empty-state>
       `;
     }

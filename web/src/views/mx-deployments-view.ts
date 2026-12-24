@@ -379,7 +379,7 @@ export class MxDeploymentsView extends LitElement {
           <h1 class="page-title">上线发布</h1>
         </div>
         <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
-          ${appState.devMode
+          ${appState.can('project:manage')
             ? html`
                 <button
                   class="btn btn-outline"

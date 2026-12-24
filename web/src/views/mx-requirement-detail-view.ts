@@ -1722,7 +1722,6 @@ export class MxRequirementDetailView extends LitElement {
                         .generalSummary=${generalVer}
                         .trialResult=${this.trialResult}
                         .busy=${this.trialBusy}
-                        .devMode=${appState.devMode}
                         @run-trial=${this.handleRunTrial}
                         @export-source=${this.handleExportSource}
                       ></mx-nonweb-acceptance>

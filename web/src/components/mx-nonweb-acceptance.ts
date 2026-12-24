@@ -84,8 +84,6 @@ export class MxNonWebAcceptance extends LitElement {
   @property({ type: Object }) generalSummary: GeneralDeliverableInfo | null = null;
   @property({ type: Object }) trialResult: NonWebTrialOutput | null = null;
   @property({ type: Boolean }) busy = false;
-  /** 是否处于研发模式（展示原始命令 / HTTP 方法、路径与 JSON Body 输入）。 */
-  @property({ type: Boolean }) devMode = false;
 
   @state() private cmdInput = '';
   @state() private httpMethod: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE' = 'GET';
@@ -264,7 +262,7 @@ export class MxNonWebAcceptance extends LitElement {
             <span class="badge ${this.trialResult.passed ? 'st-ok' : 'st-err'}">
               ${this.trialResult.passed ? '执行通过' : `执行失败（退出码 ${this.trialResult.exit_code}）`}
             </span>
-            ${this.devMode ? html`<code class="mono" style="font-size:12px;">${this.trialResult.command}</code>` : null}
+            <code class="mono" style="font-size:12px;">${this.trialResult.command}</code>
           </div>
           <span class="muted tnum" style="font-size:11.5px;">${this.trialResult.duration_ms}ms</span>
         </div>
@@ -314,7 +312,7 @@ export class MxNonWebAcceptance extends LitElement {
               `}
         </div>
 
-        ${this.samples.length === 0 && !this.devMode
+        ${this.samples.length === 0
           ? html`<mx-empty-state compact icon="terminal" title="暂无可展示的预设场景"></mx-empty-state>`
           : this.samples.map(
               (sc) => html`
@@ -325,9 +323,7 @@ export class MxNonWebAcceptance extends LitElement {
                         ${sc.passed ? '运行正常' : `退出码 ${sc.exit_code}`}
                       </span>
                       <strong style="font-size:13px;">${sc.label}</strong>
-                      ${this.devMode
-                        ? html`<code class="mono muted" style="font-size:12px;">$ ${sc.command}</code>`
-                        : null}
+                      <code class="mono muted" style="font-size:12px;">$ ${sc.command}</code>
                     </div>
                     <span class="muted tnum" style="font-size:11.5px;">${sc.duration_ms}ms</span>
                   </div>
@@ -336,39 +332,35 @@ export class MxNonWebAcceptance extends LitElement {
               `
             )}
 
-        ${this.devMode
-          ? html`
-              <details class="dev-fold">
-                <summary>研发模式 · 自定义命令试跑</summary>
-                <div class="dev-fold-body">
-                  <form
-                    class="trial-bar"
-                    @submit=${(e: Event) => {
-                      e.preventDefault();
-                      const cmd = this.cmdInput.trim() || primaryScenario?.command || '';
-                      if (cmd) this.emitTrial({ mode: 'command', command: cmd });
-                    }}
-                  >
-                    <input
-                      class="input mono"
-                      placeholder="输入命令试跑，例如：go run . --help"
-                      .value=${this.cmdInput}
-                      @input=${(e: Event) => {
-                        this.cmdInput = (e.target as HTMLInputElement).value;
-                      }}
-                    />
-                    <button
-                      type="submit"
-                      class="btn btn-primary btn-sm"
-                      ?disabled=${this.busy || (!this.cmdInput.trim() && !primaryScenario?.command)}
-                    >
-                      ${mxIcon('terminal', 13)} ${this.busy ? '运行中...' : '运行命令'}
-                    </button>
-                  </form>
-                </div>
-              </details>
-            `
-          : null}
+        <details class="dev-fold">
+          <summary>自定义命令试跑</summary>
+          <div class="dev-fold-body">
+            <form
+              class="trial-bar"
+              @submit=${(e: Event) => {
+                e.preventDefault();
+                const cmd = this.cmdInput.trim() || primaryScenario?.command || '';
+                if (cmd) this.emitTrial({ mode: 'command', command: cmd });
+              }}
+            >
+              <input
+                class="input mono"
+                placeholder="输入命令试跑，例如：go run . --help"
+                .value=${this.cmdInput}
+                @input=${(e: Event) => {
+                  this.cmdInput = (e.target as HTMLInputElement).value;
+                }}
+              />
+              <button
+                type="submit"
+                class="btn btn-primary btn-sm"
+                ?disabled=${this.busy || (!this.cmdInput.trim() && !primaryScenario?.command)}
+              >
+                ${mxIcon('terminal', 13)} ${this.busy ? '运行中...' : '运行命令'}
+              </button>
+            </form>
+          </div>
+        </details>
         ${this.renderTrialResult()}
       </div>
     `;
@@ -421,15 +413,11 @@ export class MxNonWebAcceptance extends LitElement {
               >
                 <div style="display:flex;align-items:center;gap:8px;min-width:0;flex:1;">
                   <span class="ep-title truncate">${ep.description || `业务场景 ${idx + 1}`}</span>
-                  ${this.devMode
-                    ? html`
-                        <span class="badge ${this.methodTone(ep.method)} mono">${ep.method}</span>
-                        <code class="mono truncate muted" style="font-size:12px;">${ep.path}</code>
-                      `
-                    : null}
+                  <span class="badge ${this.methodTone(ep.method)} mono">${ep.method}</span>
+                  <code class="mono truncate muted" style="font-size:12px;">${ep.path}</code>
                 </div>
                 <div style="display:flex;align-items:center;gap:8px;flex-shrink:0;">
-                  ${this.devMode && ep.status_code
+                  ${ep.status_code
                     ? html`<span class="mono muted tnum" style="font-size:11.5px;">HTTP ${ep.status_code}</span>`
                     : null}
                   <span class="badge ${ep.passed ? 'st-ok' : 'st-info'}">
@@ -441,68 +429,64 @@ export class MxNonWebAcceptance extends LitElement {
           )}
         </div>
 
-        ${this.devMode
-          ? html`
-              <details class="dev-fold">
-                <summary>研发模式 · 自定义 HTTP 调试</summary>
-                <div class="dev-fold-body">
-                  <form
-                    @submit=${(e: Event) => {
-                      e.preventDefault();
-                      if (!this.httpPath.trim()) return;
-                      this.emitTrial({
-                        mode: 'http',
-                        method: this.httpMethod,
-                        path: this.httpPath.trim(),
-                        body: this.httpMethod === 'GET' ? '' : this.httpBody.trim(),
-                      });
-                    }}
-                  >
-                    <div class="trial-bar">
-                      <select
-                        class="select mono"
-                        style="width:110px;"
-                        .value=${this.httpMethod}
-                        @change=${(e: Event) => {
-                          this.httpMethod = (e.target as HTMLSelectElement).value as typeof this.httpMethod;
-                        }}
-                      >
-                        <option value="GET">GET</option>
-                        <option value="POST">POST</option>
-                        <option value="PUT">PUT</option>
-                        <option value="PATCH">PATCH</option>
-                        <option value="DELETE">DELETE</option>
-                      </select>
-                      <input
-                        class="input mono"
-                        placeholder="/api/v1/..."
-                        .value=${this.httpPath}
-                        @input=${(e: Event) => {
-                          this.httpPath = (e.target as HTMLInputElement).value;
-                        }}
-                      />
-                      <button type="submit" class="btn btn-primary btn-sm" ?disabled=${this.busy || !this.httpPath.trim()}>
-                        ${mxIcon('zap', 13)} ${this.busy ? '请求中...' : '发送测试请求'}
-                      </button>
-                    </div>
-                    ${this.httpMethod !== 'GET'
-                      ? html`
-                          <textarea
-                            class="textarea mono"
-                            style="margin-top:8px;min-height:68px;"
-                            placeholder='{"key": "value"}'
-                            .value=${this.httpBody}
-                            @input=${(e: Event) => {
-                              this.httpBody = (e.target as HTMLTextAreaElement).value;
-                            }}
-                          ></textarea>
-                        `
-                      : null}
-                  </form>
-                </div>
-              </details>
-            `
-          : null}
+        <details class="dev-fold">
+          <summary>自定义 HTTP 调试</summary>
+          <div class="dev-fold-body">
+            <form
+              @submit=${(e: Event) => {
+                e.preventDefault();
+                if (!this.httpPath.trim()) return;
+                this.emitTrial({
+                  mode: 'http',
+                  method: this.httpMethod,
+                  path: this.httpPath.trim(),
+                  body: this.httpMethod === 'GET' ? '' : this.httpBody.trim(),
+                });
+              }}
+            >
+              <div class="trial-bar">
+                <select
+                  class="select mono"
+                  style="width:110px;"
+                  .value=${this.httpMethod}
+                  @change=${(e: Event) => {
+                    this.httpMethod = (e.target as HTMLSelectElement).value as typeof this.httpMethod;
+                  }}
+                >
+                  <option value="GET">GET</option>
+                  <option value="POST">POST</option>
+                  <option value="PUT">PUT</option>
+                  <option value="PATCH">PATCH</option>
+                  <option value="DELETE">DELETE</option>
+                </select>
+                <input
+                  class="input mono"
+                  placeholder="/api/v1/..."
+                  .value=${this.httpPath}
+                  @input=${(e: Event) => {
+                    this.httpPath = (e.target as HTMLInputElement).value;
+                  }}
+                />
+                <button type="submit" class="btn btn-primary btn-sm" ?disabled=${this.busy || !this.httpPath.trim()}>
+                  ${mxIcon('zap', 13)} ${this.busy ? '请求中...' : '发送测试请求'}
+                </button>
+              </div>
+              ${this.httpMethod !== 'GET'
+                ? html`
+                    <textarea
+                      class="textarea mono"
+                      style="margin-top:8px;min-height:68px;"
+                      placeholder='{"key": "value"}'
+                      .value=${this.httpBody}
+                      @input=${(e: Event) => {
+                        this.httpBody = (e.target as HTMLTextAreaElement).value;
+                      }}
+                    ></textarea>
+                  `
+                : null}
+            </form>
+          </div>
+        </details>
         ${this.renderTrialResult()}
       </div>
     `;
@@ -594,34 +578,30 @@ export class MxNonWebAcceptance extends LitElement {
           </button>
         </div>
 
-        ${this.devMode
-          ? html`
-              <details class="dev-fold">
-                <summary>研发模式 · 自定义命令验证</summary>
-                <div class="dev-fold-body">
-                  <form
-                    class="trial-bar"
-                    @submit=${(e: Event) => {
-                      e.preventDefault();
-                      if (this.cmdInput.trim()) this.emitTrial({ mode: 'command', command: this.cmdInput.trim() });
-                    }}
-                  >
-                    <input
-                      class="input mono"
-                      placeholder="输入命令试跑（可选）"
-                      .value=${this.cmdInput}
-                      @input=${(e: Event) => {
-                        this.cmdInput = (e.target as HTMLInputElement).value;
-                      }}
-                    />
-                    <button type="submit" class="btn btn-primary btn-sm" ?disabled=${this.busy || !this.cmdInput.trim()}>
-                      ${mxIcon('terminal', 13)} ${this.busy ? '运行中...' : '运行验证'}
-                    </button>
-                  </form>
-                </div>
-              </details>
-            `
-          : null}
+        <details class="dev-fold">
+          <summary>自定义命令验证</summary>
+          <div class="dev-fold-body">
+            <form
+              class="trial-bar"
+              @submit=${(e: Event) => {
+                e.preventDefault();
+                if (this.cmdInput.trim()) this.emitTrial({ mode: 'command', command: this.cmdInput.trim() });
+              }}
+            >
+              <input
+                class="input mono"
+                placeholder="输入命令试跑（可选）"
+                .value=${this.cmdInput}
+                @input=${(e: Event) => {
+                  this.cmdInput = (e.target as HTMLInputElement).value;
+                }}
+              />
+              <button type="submit" class="btn btn-primary btn-sm" ?disabled=${this.busy || !this.cmdInput.trim()}>
+                ${mxIcon('terminal', 13)} ${this.busy ? '运行中...' : '运行验证'}
+              </button>
+            </form>
+          </div>
+        </details>
         ${this.renderTrialResult()}
       </div>
     `;

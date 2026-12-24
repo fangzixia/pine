@@ -55,15 +55,12 @@ export interface RouteMatch {
 }
 
 const THEME_KEY = 'matrix_theme';
-const DEV_MODE_KEY = 'matrix_dev_mode';
 
 /**
  * 全局应用状态管理器：负责 URL 路由、主题、认证会话、套餐用量、项目缓存、Toast 与命令面板状态。
  */
 class AppState extends EventTarget {
   theme: ThemeMode = 'light';
-  /** 研发模式开关（默认关闭，仅持久化于本机浏览器，用于隔离面向非技术用户的技术细节）。 */
-  devMode = false;
   route: RouteMatch = { view: 'dashboard' };
   user: OrgContext | null = null;
   billing: BillingSummary | null = null;
@@ -87,7 +84,6 @@ class AppState extends EventTarget {
     super();
     const saved = localStorage.getItem(THEME_KEY);
     this.theme = saved === 'dark' ? 'dark' : 'light';
-    this.devMode = localStorage.getItem(DEV_MODE_KEY) === '1';
     document.documentElement.dataset.theme = this.theme;
     this.route = this.parsePath(window.location.pathname);
     window.addEventListener('popstate', () => {
@@ -183,19 +179,6 @@ class AppState extends EventTarget {
     localStorage.setItem(THEME_KEY, this.theme);
     document.documentElement.dataset.theme = this.theme;
     this.emit('change');
-  }
-
-  /** 设置研发模式开关并持久化到本机浏览器。 */
-  setDevMode(enabled: boolean): void {
-    if (this.devMode === enabled) return;
-    this.devMode = enabled;
-    localStorage.setItem(DEV_MODE_KEY, enabled ? '1' : '0');
-    this.emit('change');
-  }
-
-  /** 切换研发模式。 */
-  toggleDevMode(): void {
-    this.setDevMode(!this.devMode);
   }
 
   setCommandMenuOpen(open: boolean): void {

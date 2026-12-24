@@ -1,8 +1,7 @@
-# Go build & test outputs
+# Go build outputs
 /bin/
 *.exe
 *.out
-coverage.out
 
 # Frontend dependencies & build outputs
 web/node_modules/

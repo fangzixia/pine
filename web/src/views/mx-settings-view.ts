@@ -233,34 +233,6 @@ export class MxSettingsView extends LitElement {
         background: var(--mx-bg-subtle);
         border: 1px solid var(--mx-line);
       }
-      .biz-grid {
-        display: grid;
-        grid-template-columns: repeat(3, minmax(0, 1fr));
-        gap: 14px;
-      }
-      .biz-card {
-        padding: 16px;
-        border-radius: var(--mx-radius-md);
-        background: var(--mx-bg-subtle);
-        border: 1px solid var(--mx-line);
-        min-width: 0;
-      }
-      .biz-label {
-        font-size: 12.5px;
-        color: var(--mx-text-muted);
-      }
-      .biz-value {
-        font-size: 20px;
-        font-weight: 700;
-        margin: 6px 0 4px;
-        color: var(--mx-text);
-        overflow-wrap: anywhere;
-      }
-      .biz-sub {
-        font-size: 12.5px;
-        color: var(--mx-text-secondary);
-        overflow-wrap: anywhere;
-      }
       button.select-card {
         width: 100%;
         font-family: inherit;
@@ -341,8 +313,7 @@ export class MxSettingsView extends LitElement {
           flex-direction: row;
           flex-wrap: wrap;
         }
-        .usage-grid,
-        .biz-grid {
+        .usage-grid {
           grid-template-columns: 1fr;
         }
       }
@@ -350,10 +321,6 @@ export class MxSettingsView extends LitElement {
   ];
 
   private readonly onAppStateChange = (): void => {
-    // 关闭研发模式时退出仅研发模式可见的分类，避免停留在已隐藏的设置页。
-    if (!appState.devMode && this.section !== 'engine' && this.section !== 'appearance') {
-      this.section = 'engine';
-    }
     this.requestUpdate();
   };
 
@@ -366,46 +333,6 @@ export class MxSettingsView extends LitElement {
   override disconnectedCallback(): void {
     super.disconnectedCallback();
     appState.removeEventListener('change', this.onAppStateChange);
-  }
-
-  /**
-   * 非研发模式下的业务化 AI 服务概览：仅展示组织、AI 可用性与本期用量，
-   * 具体引擎、模型渠道、运行环境与权限矩阵统一收纳进研发模式。
-   */
-  private renderBusinessOverview(aiReady: boolean, aiKnown: boolean, readyCount: number) {
-    const statusText = aiReady ? '可使用' : aiKnown ? '尚未就绪' : '平台托管';
-    const statusTone = aiReady ? 'st-ok' : aiKnown ? 'st-warn' : 'st-info';
-    return html`
-      <div class="card card-pad">
-        <div class="section-head">
-          <h2>AI 服务</h2>
-          <span class="badge ${statusTone}">${statusText}</span>
-        </div>
-        <div class="biz-grid">
-          <div class="biz-card">
-            <div class="biz-label">当前组织</div>
-            <div class="biz-value">${appState.user?.org_name || '—'}</div>
-            <div class="biz-sub">
-              ${appState.user?.display_name ?? ''}${appState.user?.display_name ? ' · ' : ''}${this.roleLabel(appState.user?.role ?? '')}
-            </div>
-          </div>
-          <div class="biz-card">
-            <div class="biz-label">AI 生成与验收</div>
-            <div class="biz-value">${aiReady ? 'AI 服务可用' : 'AI 服务暂不可用'}</div>
-            <div class="biz-sub">
-              ${aiReady ? `已启用 ${readyCount} 项 AI 能力` : aiKnown ? '请联系组织管理员开通' : '由平台统一提供'}
-            </div>
-          </div>
-          <div class="biz-card">
-            <div class="biz-label">本期 AI 用量</div>
-            <div class="biz-value tnum">${this.billing ? formatYuan(this.billing.used_micros) : '—'}</div>
-            <div class="biz-sub">
-              ${this.billing ? `包含额度 ${formatYuan(this.billing.included_micros)}` : '暂无用量数据'}
-            </div>
-          </div>
-        </div>
-      </div>
-    `;
   }
 
   private async load(): Promise<void> {
@@ -969,16 +896,9 @@ export class MxSettingsView extends LitElement {
     const canBillingManage = appState.can('billing:manage');
     const canMemberManage = appState.can('member:manage');
     const canMemberAccount = appState.can('member:account');
-    const devMode = appState.devMode;
 
-    // AI 引擎可用性：平台引擎目录仅具备计费查看权限时可见，普通成员按自有渠道推断。
-    const engines = this.catalog.engines ?? [];
-    const readyCount = engines.filter((e) => e.enabled && e.configured).length + this.providers.length;
-    const aiKnown = engines.length > 0 || this.providers.length > 0;
-    const aiReady = readyCount > 0;
-
-    const allNavItems: Array<{ k: SettingsSection; l: string; icon: MxIconName }> = [
-      { k: 'engine', l: devMode ? 'AI 引擎' : 'AI 服务', icon: 'cpu' },
+    const navItems: Array<{ k: SettingsSection; l: string; icon: MxIconName }> = [
+      { k: 'engine', l: 'AI 引擎', icon: 'cpu' },
       { k: 'llm', l: '内置引擎与 BYOK', icon: 'sparkles' },
       { k: 'runtime', l: '运行环境', icon: 'box' },
       { k: 'secrets', l: '密钥库', icon: 'key' },
@@ -988,12 +908,6 @@ export class MxSettingsView extends LitElement {
       { k: 'mcp', l: 'MCP 外部工具', icon: 'globe' },
       { k: 'appearance', l: '外观', icon: 'sun' },
     ];
-    // 默认仅保留业务化 AI 服务与外观；模型渠道、密钥、通知、MCP、成员与审计仅在研发模式可见。
-    const navItems = devMode
-      ? allNavItems
-      : allNavItems.filter((n) => n.k === 'engine' || n.k === 'appearance');
-    const active: SettingsSection =
-      devMode || this.section === 'engine' || this.section === 'appearance' ? this.section : 'engine';
 
     return html`
       <div class="page-header">
@@ -1007,7 +921,7 @@ export class MxSettingsView extends LitElement {
           ${navItems.map(
             (n) => html`
               <button
-                class="side-item ${active === n.k ? 'active' : ''}"
+                class="side-item ${this.section === n.k ? 'active' : ''}"
                 @click=${() => {
                   this.section = n.k;
                 }}
@@ -1020,9 +934,8 @@ export class MxSettingsView extends LitElement {
         </nav>
 
         <div class="content-stack">
-          ${active === 'engine'
-            ? devMode
-              ? html`
+          ${this.section === 'engine'
+            ? html`
                 <div class="card card-pad">
                   <div class="section-head">
                     <h2>AI 编码引擎</h2>
@@ -1211,10 +1124,9 @@ export class MxSettingsView extends LitElement {
                   </div>
                 </div>
               `
-              : this.renderBusinessOverview(aiReady, aiKnown, readyCount)
             : null}
 
-          ${active === 'llm'
+          ${this.section === 'llm'
             ? html`
                 <div class="card card-pad">
                   <div class="section-head">
@@ -1460,7 +1372,7 @@ export class MxSettingsView extends LitElement {
               `
             : null}
 
-          ${active === 'runtime'
+          ${this.section === 'runtime'
             ? html`
                 <div class="card card-pad">
                   <div class="section-head">
@@ -1490,7 +1402,7 @@ export class MxSettingsView extends LitElement {
               `
             : null}
 
-          ${active === 'secrets'
+          ${this.section === 'secrets'
             ? html`
                 <div class="card card-pad">
                   <div class="section-head">
@@ -1557,7 +1469,7 @@ export class MxSettingsView extends LitElement {
               `
             : null}
 
-          ${active === 'team'
+          ${this.section === 'team'
             ? html`
                 <div class="card card-pad">
                   <div class="section-head">
@@ -1860,19 +1772,19 @@ export class MxSettingsView extends LitElement {
               `
             : null}
 
-          ${active === 'notifications'
+          ${this.section === 'notifications'
             ? html`<mx-settings-integrations-panel mode="notifications"></mx-settings-integrations-panel>`
             : null}
 
-          ${active === 'governance'
+          ${this.section === 'governance'
             ? html`<mx-settings-integrations-panel mode="governance"></mx-settings-integrations-panel>`
             : null}
 
-          ${active === 'mcp'
+          ${this.section === 'mcp'
             ? html`<mx-settings-integrations-panel mode="mcp"></mx-settings-integrations-panel>`
             : null}
 
-          ${active === 'appearance'
+          ${this.section === 'appearance'
             ? html`
                 <div class="card card-pad">
                   <div class="section-head">

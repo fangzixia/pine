@@ -33,6 +33,7 @@
 - **目标驱动 Agent，禁止限制具体行为与编造假场景**：非必要安全红线外，禁止在 Prompt 或工具层硬性规定死板的工作步骤、手把手操作清单或不必要的行为/命令限制；提示词与任务上下文必须以目标为驱动，只陈述**客观现实与期望达成的最终结果**，严禁编造虚构或假设的具体业务场景举例，由智能体自主选择达成目标的路径。
 
 ## 6. 交付前必检
-- **代码与构建必检**：`gofmt -l cmd internal tests`（须为空）、`go vet ./cmd/... ./internal/... ./tests/...`、`go fix -diff ./cmd/... ./internal/... ./tests/...`、`go test -race ./cmd/... ./internal/... ./tests/...`（无 CGO 的 Windows 用 `go test`）、`npm --prefix web run lint`、`npm --prefix web run typecheck`、`npm --prefix web run build`（避免 `./...` 误扫 `web/node_modules/`）。
+- **不保留单元测试文件**：本仓库不保留任何单元测试文件（`*_test.go`、`*.test.ts`、`*.spec.ts` 等）。确需临时编写测试或验证脚本时，只用于验证过程，验证完成后必须立即删除，不得提交或遗留在仓库中。
+- **代码与构建必检**：`gofmt -l cmd internal`（须为空）、`go vet ./cmd/... ./internal/...`、`go fix -diff ./cmd/... ./internal/...`、`npm --prefix web run lint`、`npm --prefix web run typecheck`、`npm --prefix web run build`（避免 `./...` 误扫 `web/node_modules/`）。
 - **视觉效果验收**：涉及新增/重构页面或组件、布局与样式调整、主题/动效变更或多方案视觉对比（或用户明确要求时），智能体必须先在真实渲染环境中完成 UI 复核测试（核查布局样式、亮/暗主题、关键交互与控制台无报错，发现问题先修复闭环），再提供真实渲染后的截图/图像证据交由用户验收，严禁仅凭代码推断或口头宣称视觉正常（验收图像放系统 scratch/artifact 目录，不遗留进仓库）。仅改文案或纯逻辑等无视觉变化的改动可跳过。
 - **独立审查复核**：跨模块功能/重构、底层机制与框架变更、安全/鉴权/密钥/租户隔离、SQL 迁移、并发与核心链路改动（或用户明确要求时），必须由独立子 Agent 独立完成审查与复核，禁止主 Agent 仅靠自审自证；主 Agent 拿到审查报告后须对照实际代码与运行证据逐项客观核实（不漏改真实问题，也不盲从误报），核实闭环后再交付。纯文档、文案或低风险单文件小修可跳过。

@@ -337,34 +337,6 @@ export class MxAppShell extends LitElement {
         filter: brightness(0.96);
       }
 
-      .dev-toggle {
-        display: inline-flex;
-        align-items: center;
-        gap: 6px;
-        height: 32px;
-        padding: 0 10px;
-        border-radius: 8px;
-        border: 1px solid var(--mx-border);
-        background: var(--mx-surface);
-        color: var(--mx-text-secondary);
-        font-family: var(--mx-font-sans);
-        font-size: 12.5px;
-        font-weight: 500;
-        cursor: pointer;
-        white-space: nowrap;
-      }
-
-      .dev-toggle:hover {
-        border-color: var(--mx-border-strong);
-        color: var(--mx-text);
-      }
-
-      .dev-toggle[aria-pressed='true'] {
-        border-color: var(--mx-primary-border);
-        background: var(--mx-primary-soft);
-        color: var(--mx-primary);
-      }
-
       .icon-btn {
         position: relative;
         width: 32px;
@@ -534,9 +506,6 @@ export class MxAppShell extends LitElement {
         .sidebar { display: none; }
         .cmd-trigger { width: 140px; }
       }
-      @media (max-width: 640px) {
-        .dev-toggle span { display: none; }
-      }
     `,
   ];
 
@@ -639,13 +608,12 @@ export class MxAppShell extends LitElement {
     const activeProj = appState.projects.find((p) => p.id === this.projectId);
     const inProject = Boolean(this.projectId);
     const showFab = route.view !== 'auth';
-    // 研发模式关闭时隐藏面向开发者的技术配置入口；上线发布仅对 Web / 后端服务项目开放。
-    const devMode = appState.devMode;
+    // 上线发布仅对 Web / 后端服务项目开放；高级设置入口由资源管理权限控制。
     const canDeploy =
-      devMode ||
       !activeProj ||
       activeProj.project_type === 'web' ||
       activeProj.project_type === 'backend';
+    const canManageProject = appState.can('project:manage');
 
     return html`
       <div class="shell">
@@ -748,7 +716,7 @@ export class MxAppShell extends LitElement {
                         </button>
                       `
                     : null}
-                  ${devMode
+                  ${canManageProject
                     ? html`
                         <button
                           class="nav-item ${route.view === 'project-resources' ? 'active' : ''}"
@@ -776,7 +744,7 @@ export class MxAppShell extends LitElement {
                       ? html`<span class="nav-count">${appState.projects.length}</span>`
                       : null}
                   </button>
-                  ${appState.isSystemAdmin() && devMode
+                  ${appState.isSystemAdmin()
                     ? html`
                         <div class="nav-group-label" style="margin-top:22px;">平台管理</div>
                         <button
@@ -946,17 +914,6 @@ export class MxAppShell extends LitElement {
                   }}
                 ></mx-notifications-popover>
               </div>
-
-              <button
-                type="button"
-                class="dev-toggle"
-                aria-pressed=${devMode ? 'true' : 'false'}
-                aria-label="研发模式"
-                title="研发模式"
-                @click=${() => appState.toggleDevMode()}
-              >
-                ${mxIcon('terminal', 14)}<span>研发模式</span>
-              </button>
 
               <button
                 class="icon-btn"
