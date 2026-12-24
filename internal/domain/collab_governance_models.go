@@ -170,6 +170,7 @@ type MCPServer struct {
 type ProjectTemplate struct {
 	ID          string   `json:"id"`
 	Name        string   `json:"name"`
+	ProjectType string   `json:"project_type"`
 	Description string   `json:"description"`
 	TechStack   []string `json:"tech_stack"`
 	AppPort     int      `json:"app_port"`

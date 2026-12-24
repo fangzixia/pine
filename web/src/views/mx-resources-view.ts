@@ -18,6 +18,7 @@ import {
   mxFormStyles,
 } from '../styles/primitives';
 import { mxIcon, type MxIconName } from '../components/mx-icons';
+import '../components/mx-empty-state';
 import '../components/repo';
 import type { RepoAuthType, RepoProvider, RepoUrlItem } from '../components/repo';
 
@@ -163,7 +164,7 @@ export class MxResourcesView extends LitElement {
         position: fixed;
         inset: 0;
         z-index: 80;
-        background: rgba(15, 23, 42, 0.45);
+        background: var(--mx-overlay);
         backdrop-filter: blur(4px);
         display: flex;
         align-items: center;
@@ -190,8 +191,34 @@ export class MxResourcesView extends LitElement {
           grid-template-columns: 1fr;
         }
       }
+      button.select-card {
+        display: block;
+        width: 100%;
+        font-family: inherit;
+        font-size: inherit;
+        color: inherit;
+        text-align: left;
+      }
+      button.select-card:focus-visible {
+        outline: 2px solid var(--mx-primary);
+        outline-offset: 2px;
+      }
     `,
   ];
+
+  private readonly onAppStateChange = (): void => {
+    this.requestUpdate();
+  };
+
+  override connectedCallback(): void {
+    super.connectedCallback();
+    appState.addEventListener('change', this.onAppStateChange);
+  }
+
+  override disconnectedCallback(): void {
+    super.disconnectedCallback();
+    appState.removeEventListener('change', this.onAppStateChange);
+  }
 
   override updated(changed: Map<string, unknown>): void {
     if (changed.has('projectId') && this.projectId) {
@@ -577,6 +604,22 @@ export class MxResourcesView extends LitElement {
   }
 
   override render() {
+    // 高级设置包含部署目标、存储中间件、构建命令与环境变量等技术配置，默认仅对研发模式开放。
+    if (!appState.devMode) {
+      return html`
+        <div class="page-header">
+          <div>
+            <h1 class="page-title">高级设置</h1>
+          </div>
+        </div>
+        <mx-empty-state
+          icon="sliders"
+          title="高级设置需开启研发模式"
+          actionLabel="开启研发模式"
+          @action=${() => appState.setDevMode(true)}
+        ></mx-empty-state>
+      `;
+    }
     const d = this.detail;
     if (!d) return html`<div class="card card-pad muted">正在加载配置...</div>`;
     const activeTarget = d.deploy_targets?.find((t) => t.is_active) ?? d.deploy_targets?.[0];
@@ -755,8 +798,10 @@ export class MxResourcesView extends LitElement {
             ] as const
           ).map(
             (item) => html`
-              <div
+              <button
+                type="button"
                 class="select-card ${activeProvider === item.id ? 'selected' : ''}"
+                aria-pressed=${activeProvider === item.id}
                 @click=${() => {
                   if (activeProvider !== item.id) void this.setDeployTarget(item.id);
                 }}
@@ -773,7 +818,7 @@ export class MxResourcesView extends LitElement {
                     : null}
                 </div>
                 <div style="font-weight:600;font-size:13.5px;">${item.title}</div>
-              </div>
+              </button>
             `
           )}
         </div>

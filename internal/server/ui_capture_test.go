@@ -112,7 +112,9 @@ func TestUIAcceptanceCapture(t *testing.T) {
 	previewDir := t.TempDir()
 	previewHTML := `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>客户在线预约</title><style>body{margin:0;font-family:-apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif;background:#f8fafc;color:#0f172a;padding:28px}.card{max-width:520px;margin:0 auto;background:#fff;border:1px solid #e2e8f0;border-radius:14px;padding:24px;box-shadow:0 8px 24px -12px rgba(15,23,42,.12)}h1{margin:0 0 16px;font-size:20px}.grid{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-bottom:14px}.slot{padding:10px;border:1px solid #cbd5e1;border-radius:9px;text-align:center;font-size:13px;background:#fff}.slot.on{border-color:#4f46e5;background:#eef2ff;color:#4f46e5;font-weight:600}.btn{width:100%;height:40px;border:none;border-radius:9px;background:#4f46e5;color:#fff;font-weight:600;font-size:14px}</style></head><body><div class="card"><h1>客户到店预约</h1><div class="grid"><div class="slot on">明天 10:00</div><div class="slot">明天 14:00</div><div class="slot">后天 10:00</div><div class="slot">后天 16:00</div></div><button class="btn">确认提交预约</button></div></body></html>`
 	_ = os.WriteFile(filepath.Join(previewDir, "index.html"), []byte(previewHTML), 0o644)
-	px.RegisterStaticDir(req1ID, previewDir)
+	if err := px.RegisterStaticDir(t.Context(), orgID, req1ID, previewDir); err != nil {
+		t.Fatalf("RegisterStaticDir: %v", err)
+	}
 
 	ctx := context.Background()
 	_ = mem.UpdateRequirementRuntime(ctx, orgID, req1ID, domain.StatusReviewing, "a1b2c3d4", "sbx-demo-1")

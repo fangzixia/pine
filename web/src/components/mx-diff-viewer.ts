@@ -58,12 +58,12 @@ export class MxDiffViewer extends LitElement {
     }
 
     .line-add {
-      background: rgba(5, 150, 105, 0.12);
+      background: var(--mx-success-soft);
       color: var(--mx-success);
     }
 
     .line-del {
-      background: rgba(225, 29, 72, 0.1);
+      background: var(--mx-danger-soft);
       color: var(--mx-danger);
     }
 

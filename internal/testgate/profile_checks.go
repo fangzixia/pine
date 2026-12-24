@@ -1,9 +1,17 @@
 package testgate
 
 import (
+	"context"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
+	"slices"
+	"sort"
 	"strings"
 	"time"
 )
@@ -25,52 +33,96 @@ type BackendVerifyResult struct {
 	Endpoints []APIEndpointSample `json:"endpoints,omitempty"`
 }
 
-// DesktopDeliverable 表示桌面端项目产出的单个安装包或可执行产物信息。
-type DesktopDeliverable struct {
-	Name      string `json:"name"`
-	RelPath   string `json:"rel_path"`
-	SizeBytes int64  `json:"size_bytes"`
-	Platform  string `json:"platform"`
+var (
+	// ginRouteRe 匹配 Gin 风格路由声明：r.GET("/x", handler)。
+	ginRouteRe = regexp.MustCompile(`\b([A-Za-z_]\w*)\s*\.\s*(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\s*\(\s*["\x60]([^"\x60\s]+)["\x60]`)
+	// ginGroupRe 匹配 Gin 路由分组：group := r.Group("/api")。
+	ginGroupRe = regexp.MustCompile(`\b([A-Za-z_]\w*)\s*:?=\s*([A-Za-z_]\w*)\s*\.\s*Group\s*\(\s*["\x60]([^"\x60]+)["\x60]`)
+	// expressRouteRe 匹配 Express/Koa/Hono 风格路由声明：app.get('/x', handler)；
+	// 前缀排除 @ 符号，避免把 Python 装饰器 @app.get(...) 重复识别为非前缀路径。
+	expressRouteRe = regexp.MustCompile(`(?:^|[^\w@$])[A-Za-z_$][\w$]*\s*\.\s*(get|post|put|patch|delete)\s*\(\s*['"\x60](/[^'"\x60\s]*)['"\x60]`)
+	// pyRouteRe 匹配 FastAPI 等装饰器路由：@app.get("/x")。
+	pyRouteRe = regexp.MustCompile(`@\s*([A-Za-z_]\w*)\s*\.\s*(get|post|put|patch|delete)\s*\(\s*['"]([^'"]+)['"]`)
+	// pyFlaskRouteRe 匹配 Flask 装饰器路由：@app.route("/x", methods=[...])。
+	pyFlaskRouteRe = regexp.MustCompile(`@\s*([A-Za-z_]\w*)\s*\.\s*route\s*\(\s*['"]([^'"]+)['"]([^)]*)\)`)
+	pyMethodsRe    = regexp.MustCompile(`(?i)methods\s*=\s*\[([^\]]*)\]`)
+	pyMethodRe     = regexp.MustCompile(`['"](\w+)['"]`)
+	// pyPrefixRe 匹配 FastAPI APIRouter / Flask Blueprint 的路由前缀声明。
+	pyPrefixRe = regexp.MustCompile(`\b([A-Za-z_]\w*)\s*=\s*(?:APIRouter|Blueprint)\s*\([^)]*(?:url_)?prefix\s*=\s*['"]([^'"]+)['"]`)
+	// muxHandleRe 匹配 Go 标准库 mux/http 路由注册：mux.HandleFunc("/x", handler)、r.Handle("GET /x", handler)。
+	muxHandleRe = regexp.MustCompile(`\b(?:[A-Za-z_]\w*\s*\.\s*)?(?:HandleFunc|Handle)\s*\(\s*["\x60]([^"\x60]+)["\x60]`)
+)
+
+// staticAssetExts 为静态资源扩展名集合，带这些扩展名的路径不会被当作业务接口路由。
+var staticAssetExts = map[string]struct{}{
+	".js": {}, ".mjs": {}, ".cjs": {}, ".css": {}, ".map": {},
+	".png": {}, ".jpg": {}, ".jpeg": {}, ".gif": {}, ".svg": {}, ".ico": {}, ".webp": {}, ".avif": {}, ".bmp": {},
+	".woff": {}, ".woff2": {}, ".ttf": {}, ".otf": {}, ".eot": {},
+	".html": {}, ".htm": {}, ".mp4": {}, ".mp3": {}, ".webm": {}, ".wasm": {},
 }
 
-// DesktopVerifyResult 汇总桌面端项目的框架识别与构建产物检查结果。
-type DesktopVerifyResult struct {
-	Check     GateCheck            `json:"check"`
-	Framework string               `json:"framework"`
-	Artifacts []DesktopDeliverable `json:"artifacts,omitempty"`
+func isHTTPMethod(method string) bool {
+	switch method {
+	case http.MethodGet, http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete, http.MethodHead, http.MethodOptions:
+		return true
+	default:
+		return false
+	}
 }
 
-// GeneralDeliverableSummary 描述通用软件项目的文档、测试与交付产物概览。
-type GeneralDeliverableSummary struct {
-	HasReadme     bool     `json:"has_readme"`
-	TestFileCount int      `json:"test_file_count"`
-	DocFiles      []string `json:"doc_files,omitempty"`
-	OutputFiles   []string `json:"output_files,omitempty"`
+func isStaticAssetPath(p string) bool {
+	trimmed := p
+	if i := strings.IndexAny(trimmed, "?#"); i >= 0 {
+		trimmed = trimmed[:i]
+	}
+	last := trimmed
+	if i := strings.LastIndex(last, "/"); i >= 0 {
+		last = last[i+1:]
+	}
+	ext := strings.ToLower(path.Ext(last))
+	if ext == "" {
+		return false
+	}
+	_, ok := staticAssetExts[ext]
+	return ok
 }
 
-// GeneralVerifyResult 汇总通用软件项目的交付物完整性检查结果。
-type GeneralVerifyResult struct {
-	Check   GateCheck                 `json:"check"`
-	Summary GeneralDeliverableSummary `json:"summary"`
-}
-
-var routeDeclRe = regexp.MustCompile(`(?i)\b(GET|POST|PUT|PATCH|DELETE)\s+(/[a-zA-Z0-9_/{}:.-]+)`)
-
-// RunBackendSmokeCheck 扫描后端项目路由声明与测试健康状态，生成供「接口能力验收台」展示的接口清单与结论。
+// RunBackendSmokeCheck 兼容旧调用：仅静态识别接口清单并记录单测状态，不发送任何真实请求。
+// 由于未提供运行中的服务地址，所有接口 Passed 均为 false 且结论为 skipped，不会复制 testOK 作为接口通过。
 func RunBackendSmokeCheck(workDir string, testOK bool) BackendVerifyResult {
+	return RunBackendProbeCheck(context.Background(), workDir, "", testOK)
+}
+
+// RunBackendProbeCheck 扫描后端项目路由声明，并在提供运行中服务地址时对 GET 路由发起真实 HTTP 探测：
+//   - 状态码小于 500 且非连接失败视为可达（2xx/3xx/400/401/403/405 等说明路由真实存在）；
+//   - 404 记为不可达/未通过，5xx 记为服务端错误/未通过；
+//   - 非 GET 路由不自动探测，Passed 保持 false 并标注需人工或专项验证；
+//   - baseURL 为空时不发请求，所有接口 Passed=false，结论为 skipped 并明确说明未执行真实接口探测。
+//
+// testOK 仅作为自动化测试背景记录在 Output 中，绝不作为接口可达或契约正确的替代证据。
+func RunBackendProbeCheck(ctx context.Context, workDir, baseURL string, testOK bool) BackendVerifyResult {
 	started := time.Now()
 	endpoints := discoverBackendEndpoints(workDir)
-	dur := time.Since(started).Milliseconds()
 	for i := range endpoints {
-		endpoints[i].Passed = testOK
+		if strings.EqualFold(endpoints[i].Method, http.MethodGet) {
+			continue
+		}
+		endpoints[i].Passed = false
+		endpoints[i].Description = "非 GET 路由，未自动探测，需人工或专项验证"
 	}
+	testNote := "自动化测试：未运行或未通过（仅作背景，不替代真实接口探测）"
+	if testOK {
+		testNote = "自动化测试：已通过（仅作背景，不替代真实接口探测）"
+	}
+	baseURL = strings.TrimSpace(baseURL)
 
-	if len(endpoints) == 0 {
+	// 未提供服务地址：不发送请求，所有接口保持未通过并明确说明未探测。
+	if baseURL == "" {
+		dur := time.Since(started).Milliseconds()
+		summary := "未提供运行中服务地址，未执行真实接口探测，请在服务运行时于接口验收台手动试调验证。"
 		status := "skipped"
-		summary := "未在源码中自动识别到 HTTP 路由声明，请在下方接口验收台手动填写路径试调。"
-		if testOK {
-			status = "passed"
-			summary = "后端自动化测试已全部通过，可在下方接口验收台输入路径试调验证。"
+		if len(endpoints) == 0 {
+			summary = "未提供运行中服务地址，且未在源码中识别到 HTTP 路由声明，未执行真实接口探测。"
 		}
 		return BackendVerifyResult{
 			Check: GateCheck{
@@ -80,15 +132,147 @@ func RunBackendSmokeCheck(workDir string, testOK bool) BackendVerifyResult {
 				Status:     status,
 				Summary:    summary,
 				DurationMS: dur,
+				Output:     fmt.Sprintf("%s；已识别 %d 条路由声明，所有接口均未发送真实请求，不能作为可达性证据。", testNote, len(endpoints)),
+			},
+			Endpoints: endpoints,
+		}
+	}
+
+	if len(endpoints) == 0 {
+		return BackendVerifyResult{
+			Check: GateCheck{
+				ID:         "api_smoke",
+				Title:      "后端接口契约与服务体检",
+				Category:   "quality",
+				Status:     "skipped",
+				Summary:    "未在源码中自动识别到 HTTP 路由声明，未执行真实接口探测，请在接口验收台手动填写路径试调。",
+				DurationMS: time.Since(started).Milliseconds(),
+				Output:     testNote,
 			},
 		}
 	}
 
+	parsed, err := url.Parse(baseURL)
+	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
+		return BackendVerifyResult{
+			Check: GateCheck{
+				ID:         "api_smoke",
+				Title:      "后端接口契约与服务体检",
+				Category:   "quality",
+				Status:     "failed",
+				Summary:    "运行中服务地址无效，无法执行真实接口探测，请提供服务启动后的 HTTP 地址。",
+				DurationMS: time.Since(started).Milliseconds(),
+				Output:     fmt.Sprintf("baseURL=%q 无法解析为 http/https 地址；%s", baseURL, testNote),
+			},
+			Endpoints: endpoints,
+		}
+	}
+
+	var probeOrder []int
+	for i := range endpoints {
+		if strings.EqualFold(endpoints[i].Method, http.MethodGet) {
+			probeOrder = append(probeOrder, i)
+		}
+	}
+	if len(probeOrder) == 0 {
+		return BackendVerifyResult{
+			Check: GateCheck{
+				ID:         "api_smoke",
+				Title:      "后端接口契约与服务体检",
+				Category:   "quality",
+				Status:     "skipped",
+				Summary:    "仅识别到非 GET 接口，未自动执行探测，需人工或专项验证。",
+				DurationMS: time.Since(started).Milliseconds(),
+				Output:     fmt.Sprintf("%s；共识别 %d 条非 GET 路由，未发送真实请求。", testNote, len(endpoints)),
+			},
+			Endpoints: endpoints,
+		}
+	}
+	// 根路径与健康检查接口优先探测，便于快速判断服务是否已启动。
+	slices.SortStableFunc(probeOrder, func(a, b int) int {
+		return probePriority(endpoints[a].Path) - probePriority(endpoints[b].Path)
+	})
+
+	client := &http.Client{
+		// 不跟随重定向，保留 3xx 原始状态码作为路由存在的证据。
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+	defer client.CloseIdleConnections()
+
+	base := strings.TrimRight(baseURL, "/")
+	reachable, notFound, serverErrors := 0, 0, 0
+	var outputLines []string
+	for _, idx := range probeOrder {
+		ep := &endpoints[idx]
+		target := base + concretizeProbePath(ep.Path)
+		probeCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		req, reqErr := http.NewRequestWithContext(probeCtx, http.MethodGet, target, nil)
+		if reqErr != nil {
+			cancel()
+			ep.Passed = false
+			ep.Description = "请求构造失败: " + reqErr.Error()
+			outputLines = append(outputLines, fmt.Sprintf("GET %s -> 请求构造失败: %v", ep.Path, reqErr))
+			continue
+		}
+		startedAt := time.Now()
+		resp, doErr := client.Do(req)
+		latency := time.Since(startedAt).Milliseconds()
+		ep.LatencyMS = latency
+		if doErr != nil {
+			cancel()
+			ep.Passed = false
+			ep.Description = "连接失败: " + trimForLine(doErr.Error(), 160)
+			outputLines = append(outputLines, fmt.Sprintf("GET %s -> 连接失败: %s", ep.Path, trimForLine(doErr.Error(), 160)))
+			continue
+		}
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		_ = resp.Body.Close()
+		cancel()
+		ep.StatusCode = resp.StatusCode
+		ep.ResponsePreview = truncateRunes(string(body), 200)
+		switch {
+		case resp.StatusCode >= 500:
+			ep.Passed = false
+			serverErrors++
+			ep.Description = fmt.Sprintf("服务端错误（HTTP %d）", resp.StatusCode)
+			outputLines = append(outputLines, fmt.Sprintf("GET %s -> %d（%dms）服务端错误", ep.Path, resp.StatusCode, latency))
+		case resp.StatusCode == http.StatusNotFound:
+			ep.Passed = false
+			notFound++
+			ep.Description = "路由未命中（HTTP 404）"
+			outputLines = append(outputLines, fmt.Sprintf("GET %s -> 404（%dms）路由未命中", ep.Path, latency))
+		default:
+			ep.Passed = true
+			reachable++
+			ep.Description = fmt.Sprintf("HTTP %d，路由可达", resp.StatusCode)
+			outputLines = append(outputLines, fmt.Sprintf("GET %s -> %d（%dms）可达", ep.Path, resp.StatusCode, latency))
+		}
+	}
+	for _, ep := range endpoints {
+		if strings.EqualFold(ep.Method, http.MethodGet) {
+			continue
+		}
+		outputLines = append(outputLines, fmt.Sprintf("%s %s -> 非 GET，未自动探测，需人工或专项验证", ep.Method, ep.Path))
+	}
+	outputLines = append(outputLines, testNote)
+
+	dur := time.Since(started).Milliseconds()
 	status := "passed"
-	summary := "已识别业务接口并完成后端自动化测试校验，可在下方接口验收台逐项试调。"
-	if !testOK {
-		status = "skipped"
-		summary = "已自动识别项目接口清单，当前未运行自动化测试，请在下方接口验收台发起试调验证。"
+	summary := ""
+	switch {
+	case serverErrors > 0:
+		status = "failed"
+		summary = fmt.Sprintf("真实接口探测发现 %d 个 GET 接口返回 5xx 服务端错误（共探测 %d 个），需要修复后再验收。", serverErrors, len(probeOrder))
+	case reachable > 0:
+		status = "passed"
+		summary = fmt.Sprintf("已对 %d 个 GET 接口发起真实 HTTP 探测，其中 %d 个可达且无 5xx 异常。", len(probeOrder), reachable)
+	default:
+		status = "failed"
+		summary = fmt.Sprintf("真实接口探测未发现可达接口（共探测 %d 个，全部 404 或连接失败），请确认服务已启动且路由前缀正确。", len(probeOrder))
+	}
+	nonGET := len(endpoints) - len(probeOrder)
+	if nonGET > 0 {
+		summary += fmt.Sprintf(" 另有 %d 个非 GET 接口需人工或专项验证。", nonGET)
 	}
 	return BackendVerifyResult{
 		Check: GateCheck{
@@ -98,216 +282,425 @@ func RunBackendSmokeCheck(workDir string, testOK bool) BackendVerifyResult {
 			Status:     status,
 			Summary:    summary,
 			DurationMS: dur,
+			Output:     strings.Join(outputLines, "\n"),
 		},
 		Endpoints: endpoints,
 	}
 }
 
+func probePriority(route string) int {
+	lower := strings.ToLower(route)
+	if route == "/" || strings.Contains(lower, "health") || strings.Contains(lower, "ping") ||
+		strings.Contains(lower, "ready") || strings.Contains(lower, "status") {
+		return 0
+	}
+	return 1
+}
+
+// concretizeProbePath 把路由参数占位符（:id、{id}、<id>、*）替换为探测样例值，避免请求到字面量参数路径。
+func concretizeProbePath(route string) string {
+	segs := strings.Split(route, "/")
+	for i, s := range segs {
+		if s == "" {
+			continue
+		}
+		switch {
+		case strings.HasPrefix(s, ":"):
+			segs[i] = "1"
+		case strings.HasPrefix(s, "{") && strings.HasSuffix(s, "}"):
+			segs[i] = "1"
+		case strings.HasPrefix(s, "<") && strings.HasSuffix(s, ">"):
+			segs[i] = "1"
+		case strings.HasPrefix(s, "*"):
+			trimmed := strings.TrimPrefix(s, "*")
+			if trimmed == "" {
+				trimmed = "1"
+			}
+			segs[i] = trimmed
+		}
+	}
+	out := strings.Join(segs, "/")
+	if !strings.HasPrefix(out, "/") {
+		out = "/" + out
+	}
+	return out
+}
+
+func trimForLine(s string, max int) string {
+	s = strings.ReplaceAll(strings.TrimSpace(s), "\n", " ")
+	r := []rune(s)
+	if len(r) <= max {
+		return s
+	}
+	return string(r[:max]) + "…"
+}
+
+func truncateRunes(s string, max int) string {
+	s = strings.TrimSpace(s)
+	r := []rune(s)
+	if len(r) <= max {
+		return s
+	}
+	return string(r[:max]) + "…"
+}
+
+// endpointCollector 收集去重后的接口清单，最多保留 12 条。
+type endpointCollector struct {
+	seen map[string]struct{}
+	out  []APIEndpointSample
+}
+
+func (c *endpointCollector) full() bool { return len(c.out) >= 12 }
+
+func (c *endpointCollector) add(method, route string) {
+	if c.full() {
+		return
+	}
+	method = strings.ToUpper(strings.TrimSpace(method))
+	route = strings.TrimSpace(route)
+	if method == "" || !strings.HasPrefix(route, "/") || !isHTTPMethod(method) {
+		return
+	}
+	if route != "/" && isStaticAssetPath(route) {
+		return
+	}
+	key := method + " " + route
+	if _, ok := c.seen[key]; ok {
+		return
+	}
+	c.seen[key] = struct{}{}
+	c.out = append(c.out, APIEndpointSample{Method: method, Path: route})
+}
+
+func skipBackendDir(name string) bool {
+	if strings.HasPrefix(name, ".") {
+		return true
+	}
+	switch strings.ToLower(name) {
+	case "node_modules", "vendor", "dist", "build", "coverage", "__pycache__", "venv",
+		"testdata", "tests", "test", "__tests__", "e2e":
+		return true
+	}
+	return false
+}
+
+func isBackendSourceFile(name string) bool {
+	if strings.HasPrefix(name, ".") {
+		return false
+	}
+	lower := strings.ToLower(name)
+	if strings.HasSuffix(lower, "_test.go") || strings.Contains(lower, ".test.") || strings.Contains(lower, ".spec.") ||
+		strings.HasPrefix(lower, "test_") || strings.HasSuffix(lower, "_test.py") || strings.HasSuffix(lower, ".d.ts") {
+		return false
+	}
+	switch strings.ToLower(filepath.Ext(name)) {
+	case ".go", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".py":
+		return true
+	default:
+		return false
+	}
+}
+
+// discoverBackendEndpoints 静态扫描后端源码，识别 Gin、Go mux、Express、FastAPI、Flask 等框架的路由声明。
+// 会跳过注释行、字符串示例、测试文件与静态资源路径，并按方法与路径去重，最多返回 12 条。
 func discoverBackendEndpoints(workDir string) []APIEndpointSample {
 	if strings.TrimSpace(workDir) == "" {
 		return nil
 	}
-	seen := make(map[string]struct{})
-	var out []APIEndpointSample
+	collector := &endpointCollector{seen: map[string]struct{}{}}
 	_ = filepath.WalkDir(workDir, func(p string, d os.DirEntry, err error) error {
-		if err != nil || len(out) >= 12 {
+		if err != nil {
 			return nil
 		}
+		if collector.full() {
+			return filepath.SkipAll
+		}
 		if d.IsDir() {
-			name := d.Name()
-			if name == ".git" || name == "node_modules" || name == "vendor" || name == "dist" {
+			if p != workDir && skipBackendDir(d.Name()) {
 				return filepath.SkipDir
 			}
 			return nil
 		}
-		ext := strings.ToLower(filepath.Ext(d.Name()))
-		if ext != ".go" && ext != ".ts" && ext != ".js" && ext != ".py" {
+		if !isBackendSourceFile(d.Name()) {
 			return nil
 		}
-		info, err := d.Info()
-		if err != nil || info.Size() > 256*1024 {
+		info, infoErr := d.Info()
+		if infoErr != nil || info.Size() > 256*1024 {
 			return nil
 		}
-		raw, err := os.ReadFile(p)
-		if err != nil {
+		raw, readErr := os.ReadFile(p)
+		if readErr != nil {
 			return nil
 		}
-		for _, m := range routeDeclRe.FindAllStringSubmatch(string(raw), 8) {
-			if len(m) < 3 {
-				continue
-			}
-			method := strings.ToUpper(m[1])
-			route := m[2]
-			key := method + " " + route
-			if _, ok := seen[key]; ok {
-				continue
-			}
-			seen[key] = struct{}{}
-			out = append(out, APIEndpointSample{
-				Method: method,
-				Path:   route,
-			})
-			if len(out) >= 12 {
-				break
-			}
-		}
+		collectEndpointsFromSource(collector, string(raw), strings.ToLower(filepath.Ext(d.Name())))
 		return nil
 	})
-	return out
+	return collector.out
 }
 
-// RunDesktopArtifactCheck 识别桌面端框架（Electron/Tauri/Wails/通用）并检查构建安装包与可执行产物。
-func RunDesktopArtifactCheck(workDir string) DesktopVerifyResult {
-	started := time.Now()
-	framework := detectDesktopFramework(workDir)
-	artifacts := discoverDesktopDeliverables(workDir)
-	dur := time.Since(started).Milliseconds()
+// collectEndpointsFromSource 从单个源码文件中提取路由声明，按框架模式匹配并过滤注释与字符串示例中的伪路由。
+func collectEndpointsFromSource(c *endpointCollector, src, ext string) {
+	python := ext == ".py"
+	masked, spans := sanitizeSource(src, python)
 
-	if len(artifacts) == 0 {
-		return DesktopVerifyResult{
-			Framework: framework,
-			Check: GateCheck{
-				ID:         "desktop_artifact",
-				Title:      "桌面端构建产物与安装包体检",
-				Category:   "quality",
-				Status:     "skipped",
-				Summary:    "未检测到已打包的桌面端安装文件，请先完成打包构建或导出源码在本地运行验收。",
-				DurationMS: dur,
-			},
-		}
-	}
-
-	return DesktopVerifyResult{
-		Framework: framework,
-		Artifacts: artifacts,
-		Check: GateCheck{
-			ID:         "desktop_artifact",
-			Title:      "桌面端构建产物与安装包体检",
-			Category:   "quality",
-			Status:     "passed",
-			Summary:    "已检测到可用的桌面端可执行/安装包产物，可下载或在本地桌面环境验收。",
-			DurationMS: dur,
-		},
-	}
-}
-
-func detectDesktopFramework(workDir string) string {
-	if strings.TrimSpace(workDir) == "" {
-		return "桌面端应用"
-	}
-	if _, err := os.Stat(filepath.Join(workDir, "src-tauri")); err == nil {
-		return "Tauri"
-	}
-	if _, err := os.Stat(filepath.Join(workDir, "wails.json")); err == nil {
-		return "Wails"
-	}
-	if raw, err := os.ReadFile(filepath.Join(workDir, "package.json")); err == nil {
-		if strings.Contains(strings.ToLower(string(raw)), "electron") {
-			return "Electron"
-		}
-	}
-	return "桌面端应用"
-}
-
-func discoverDesktopDeliverables(workDir string) []DesktopDeliverable {
-	if strings.TrimSpace(workDir) == "" {
-		return nil
-	}
-	platformByExt := map[string]string{
-		".exe":      "Windows",
-		".msi":      "Windows",
-		".dmg":      "macOS",
-		".appimage": "Linux",
-		".deb":      "Linux",
-	}
-	var out []DesktopDeliverable
-	_ = filepath.WalkDir(workDir, func(p string, d os.DirEntry, err error) error {
-		if err != nil || len(out) >= 8 {
-			return nil
-		}
-		if d.IsDir() {
-			name := d.Name()
-			if name == ".git" || name == "node_modules" {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		ext := strings.ToLower(filepath.Ext(d.Name()))
-		plat, ok := platformByExt[ext]
-		if !ok {
-			return nil
-		}
-		info, err := d.Info()
-		if err != nil {
-			return nil
-		}
-		rel, _ := filepath.Rel(workDir, p)
-		out = append(out, DesktopDeliverable{
-			Name:      d.Name(),
-			RelPath:   filepath.ToSlash(rel),
-			SizeBytes: info.Size(),
-			Platform:  plat,
-		})
-		return nil
+	// 1. 解析 Gin / FastAPI 路由分组前缀，支持基于父分组的多层前缀拼接。
+	var groupDefs []groupDef
+	eachCodeMatch(ginGroupRe, masked, spans, func(g []string) {
+		groupDefs = append(groupDefs, groupDef{name: g[1], parent: g[2], prefix: g[3]})
 	})
-	return out
+	ginGroups := resolveGroupPrefixes(groupDefs)
+	var pyDefs []groupDef
+	eachCodeMatch(pyPrefixRe, masked, spans, func(g []string) {
+		pyDefs = append(pyDefs, groupDef{name: g[1], prefix: g[2]})
+	})
+	pyPrefixes := resolveGroupPrefixes(pyDefs)
+
+	// 2. Gin：r.GET("/x")、group.GET("/x")。
+	eachCodeMatch(ginRouteRe, masked, spans, func(g []string) {
+		route := g[3]
+		if prefix, ok := ginGroups[g[1]]; ok {
+			route = joinRoutePath(prefix, route)
+		}
+		c.add(strings.ToUpper(g[2]), route)
+	})
+
+	// 3. Go 标准库 mux：mux.HandleFunc("/x", h) 默认 GET；兼容 r.Handle("GET /x", h) 的显式方法写法。
+	eachCodeMatch(muxHandleRe, masked, spans, func(g []string) {
+		raw := strings.TrimSpace(g[1])
+		if raw == "" {
+			return
+		}
+		if method, route, ok := splitMethodPrefixedRoute(raw); ok {
+			c.add(method, route)
+			return
+		}
+		c.add(http.MethodGet, raw)
+	})
+
+	// 4. Express / Koa / Hono：app.get('/x', handler)。
+	eachCodeMatch(expressRouteRe, masked, spans, func(g []string) {
+		c.add(strings.ToUpper(g[1]), g[2])
+	})
+
+	// 5. FastAPI 风格装饰器：@app.get("/x")。
+	eachCodeMatch(pyRouteRe, masked, spans, func(g []string) {
+		route := ensureLeadingSlash(g[3])
+		if prefix, ok := pyPrefixes[g[1]]; ok {
+			route = joinRoutePath(prefix, route)
+		}
+		c.add(strings.ToUpper(g[2]), route)
+	})
+
+	// 6. Flask：@app.route("/x", methods=['GET', 'POST'])；未声明 methods 时默认 GET。
+	eachCodeMatch(pyFlaskRouteRe, masked, spans, func(g []string) {
+		route := ensureLeadingSlash(g[2])
+		if prefix, ok := pyPrefixes[g[1]]; ok {
+			route = joinRoutePath(prefix, route)
+		}
+		methods := []string{http.MethodGet}
+		if m := pyMethodsRe.FindStringSubmatch(g[3]); len(m) >= 2 {
+			var parsed []string
+			for _, mm := range pyMethodRe.FindAllStringSubmatch(m[1], -1) {
+				if len(mm) >= 2 {
+					up := strings.ToUpper(mm[1])
+					if isHTTPMethod(up) {
+						parsed = appendUnique(parsed, up)
+					}
+				}
+			}
+			if len(parsed) > 0 {
+				methods = parsed
+			}
+		}
+		for _, method := range methods {
+			c.add(method, route)
+		}
+	})
 }
 
-// RunGeneralDeliverableCheck 检查通用软件项目的说明文档、测试覆盖文件与产物完整性。
-func RunGeneralDeliverableCheck(workDir string) GeneralVerifyResult {
-	started := time.Now()
-	summary := GeneralDeliverableSummary{}
-	if strings.TrimSpace(workDir) != "" {
-		_ = filepath.WalkDir(workDir, func(p string, d os.DirEntry, err error) error {
-			if err != nil {
-				return nil
-			}
-			if d.IsDir() {
-				name := d.Name()
-				if name == ".git" || name == "node_modules" || name == "vendor" {
-					return filepath.SkipDir
-				}
-				return nil
-			}
-			rel, _ := filepath.Rel(workDir, p)
-			relSlash := filepath.ToSlash(rel)
-			lower := strings.ToLower(d.Name())
-			if lower == "readme.md" || strings.HasSuffix(lower, ".md") {
-				if lower == "readme.md" {
-					summary.HasReadme = true
-				}
-				if len(summary.DocFiles) < 6 {
-					summary.DocFiles = append(summary.DocFiles, relSlash)
-				}
-			}
-			if strings.Contains(lower, "_test.") || strings.Contains(lower, ".test.") || strings.Contains(lower, ".spec.") || strings.HasPrefix(lower, "test_") {
-				summary.TestFileCount++
-			}
-			if strings.HasPrefix(relSlash, "dist/") || strings.HasPrefix(relSlash, "bin/") || strings.HasPrefix(relSlash, "build/") {
-				if len(summary.OutputFiles) < 8 {
-					summary.OutputFiles = append(summary.OutputFiles, relSlash)
-				}
-			}
-			return nil
-		})
+func ensureLeadingSlash(p string) string {
+	p = strings.TrimSpace(p)
+	if p == "" {
+		return "/"
 	}
-	dur := time.Since(started).Milliseconds()
+	if !strings.HasPrefix(p, "/") {
+		return "/" + p
+	}
+	return p
+}
 
-	status := "passed"
-	msg := "交付物结构完整，包含使用说明与自动化测试文件。"
-	if !summary.HasReadme && summary.TestFileCount == 0 && len(summary.OutputFiles) == 0 {
-		status = "skipped"
-		msg = "未检测到 README 文档或自动化测试文件，建议核对交付清单或导出源码确认。"
+func splitMethodPrefixedRoute(raw string) (string, string, bool) {
+	fields := strings.Fields(raw)
+	if len(fields) != 2 {
+		return "", "", false
 	}
-	return GeneralVerifyResult{
-		Summary: summary,
-		Check: GateCheck{
-			ID:         "general_deliverable",
-			Title:      "通用软件交付物与文档完整性体检",
-			Category:   "quality",
-			Status:     status,
-			Summary:    msg,
-			DurationMS: dur,
-		},
+	method := strings.ToUpper(fields[0])
+	if !isHTTPMethod(method) || !strings.HasPrefix(fields[1], "/") {
+		return "", "", false
+	}
+	return method, fields[1], true
+}
+
+type groupDef struct {
+	name   string
+	parent string
+	prefix string
+}
+
+// resolveGroupPrefixes 迭代解析路由分组前缀，支持子分组引用父分组（如 api.Group("/v1")）。
+func resolveGroupPrefixes(defs []groupDef) map[string]string {
+	nameSet := map[string]struct{}{}
+	for _, d := range defs {
+		nameSet[d.name] = struct{}{}
+	}
+	resolved := map[string]string{}
+	for range len(defs) + 1 {
+		changed := false
+		for _, d := range defs {
+			if _, ok := resolved[d.name]; ok || d.name == "" {
+				continue
+			}
+			if _, parentIsGroup := nameSet[d.parent]; parentIsGroup {
+				parentPrefix, ok := resolved[d.parent]
+				if !ok {
+					continue
+				}
+				resolved[d.name] = joinRoutePath(parentPrefix, d.prefix)
+			} else {
+				resolved[d.name] = d.prefix
+			}
+			changed = true
+		}
+		if !changed {
+			break
+		}
+	}
+	return resolved
+}
+
+func joinRoutePath(prefix, route string) string {
+	prefix = strings.TrimRight(strings.TrimSpace(prefix), "/")
+	route = ensureLeadingSlash(route)
+	if prefix == "" {
+		return route
+	}
+	if route == "/" {
+		return prefix
+	}
+	return prefix + route
+}
+
+// sanitizeSource 把注释替换为等长空格（保留字符偏移），并返回字符串字面量的区间（含引号）。
+// 路由正则匹配时会跳过起始位置落在字符串区间内的结果，从而过滤掉文档字符串、示例字符串中的伪路由。
+func sanitizeSource(src string, python bool) (string, [][2]int) {
+	b := []byte(src)
+	n := len(b)
+	var spans [][2]int
+	var quote byte
+	triple := false
+	spanStart := -1
+	for i := 0; i < n; {
+		c := b[i]
+		if quote != 0 {
+			if triple {
+				if c == quote && i+2 < n && b[i+1] == quote && b[i+2] == quote {
+					i += 3
+					spans = append(spans, [2]int{spanStart, i})
+					spanStart = -1
+					quote = 0
+					triple = false
+					continue
+				}
+				i++
+				continue
+			}
+			if c == '\\' && quote != '`' && i+1 < n {
+				i += 2
+				continue
+			}
+			if c == quote {
+				i++
+				spans = append(spans, [2]int{spanStart, i})
+				spanStart = -1
+				quote = 0
+				continue
+			}
+			i++
+			continue
+		}
+		// 注释：替换为空格以保持偏移不变（Python 中 // 是整除运算符，不能按行注释处理）。
+		if c == '/' && i+1 < n && b[i+1] == '/' && !python {
+			for i < n && b[i] != '\n' {
+				b[i] = ' '
+				i++
+			}
+			continue
+		}
+		if c == '/' && i+1 < n && b[i+1] == '*' && !python {
+			b[i], b[i+1] = ' ', ' '
+			i += 2
+			for i < n {
+				if b[i] == '*' && i+1 < n && b[i+1] == '/' {
+					b[i], b[i+1] = ' ', ' '
+					i += 2
+					break
+				}
+				if b[i] != '\n' {
+					b[i] = ' '
+				}
+				i++
+			}
+			continue
+		}
+		if c == '#' && python {
+			for i < n && b[i] != '\n' {
+				b[i] = ' '
+				i++
+			}
+			continue
+		}
+		if c == '"' || c == '\'' || c == '`' {
+			if c == '`' && python {
+				i++
+				continue
+			}
+			spanStart = i
+			quote = c
+			triple = python && (c == '"' || c == '\'') && i+2 < n && b[i+1] == c && b[i+2] == c
+			if triple {
+				i += 3
+			} else {
+				i++
+			}
+			continue
+		}
+		i++
+	}
+	if spanStart >= 0 {
+		spans = append(spans, [2]int{spanStart, n})
+	}
+	return string(b), spans
+}
+
+func insideSpans(pos int, spans [][2]int) bool {
+	if len(spans) == 0 {
+		return false
+	}
+	i := sort.Search(len(spans), func(i int) bool { return spans[i][1] > pos })
+	return i < len(spans) && spans[i][0] <= pos && pos < spans[i][1]
+}
+
+func eachCodeMatch(re *regexp.Regexp, text string, spans [][2]int, fn func(groups []string)) {
+	for _, loc := range re.FindAllStringSubmatchIndex(text, -1) {
+		if len(loc) < 2 || insideSpans(loc[0], spans) {
+			continue
+		}
+		groups := make([]string, len(loc)/2)
+		for i := 0; i+1 < len(loc); i += 2 {
+			if loc[i] >= 0 && loc[i+1] >= 0 {
+				groups[i/2] = text[loc[i]:loc[i+1]]
+			}
+		}
+		fn(groups)
 	}
 }

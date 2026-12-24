@@ -372,7 +372,21 @@ func (d *Driver) StartApp(ctx context.Context, id string, spec sandbox.StartAppS
 	if err := cli.ContainerExecStart(ctx, execResp.ID, container.ExecStartOptions{Detach: true}); err != nil {
 		return "", err
 	}
-	return fmt.Sprintf("http://%s:%d", containerName, port), nil
+	// 返回容器在隔离网络中的可达 IP，确保控制面预览代理可直接访问（容器名仅容器内可解析）。
+	inspect, ierr := cli.ContainerInspect(ctx, containerName)
+	endpointHost := containerName
+	if ierr == nil && inspect.NetworkSettings != nil {
+		if ip := strings.TrimSpace(inspect.NetworkSettings.IPAddress); ip != "" {
+			endpointHost = ip
+		}
+		for _, netw := range inspect.NetworkSettings.Networks {
+			if netw != nil && strings.TrimSpace(netw.IPAddress) != "" {
+				endpointHost = netw.IPAddress
+				break
+			}
+		}
+	}
+	return fmt.Sprintf("http://%s:%d", endpointHost, port), nil
 }
 
 // Destroy 删除沙箱容器、关联 Sidecar 与专属网络。

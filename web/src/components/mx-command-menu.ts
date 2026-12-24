@@ -23,7 +23,7 @@ export class MxCommandMenu extends LitElement {
       position: fixed;
       inset: 0;
       z-index: 100;
-      background: rgba(12, 12, 16, 0.45);
+      background: var(--mx-overlay);
       backdrop-filter: blur(4px);
       display: flex;
       align-items: flex-start;

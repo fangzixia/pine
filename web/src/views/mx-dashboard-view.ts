@@ -5,6 +5,7 @@ import {
   ApiClientError,
   type DashboardSummary,
   type Project,
+  type ProjectType,
   type RequirementDraftClarifyResult,
 } from '../api/client';
 import { appState, formatRelativeTime, requirementStatusMeta } from '../state/app-state';
@@ -18,7 +19,6 @@ import {
 import { mxIcon } from '../components/mx-icons';
 import { projectAvatarClass } from '../components/mx-app-shell';
 import '../components/mx-empty-state';
-import '../components/mx-ai-process-bar';
 
 /**
  * 面向非技术用户的网页版 Codex 研发首页：
@@ -34,6 +34,7 @@ export class MxDashboardView extends LitElement {
   // 顶部 Codex 式快速需求对齐工作台状态
   @state() private selectedProjectId = '';
   @state() private quickAppName = '';
+  @state() private quickAppType: ProjectType = 'web';
   @state() private ideaTitle = '';
   @state() private ideaDesc = '';
   @state() private clarifying = false;
@@ -145,6 +146,11 @@ export class MxDashboardView extends LitElement {
       .metric-cell:hover {
         background: var(--mx-surface-subtle);
       }
+      .metric-cell:focus-visible,
+      .row-list > li:focus-visible {
+        outline: 2px solid var(--mx-primary);
+        outline-offset: -2px;
+      }
       @media (max-width: 780px) {
         .metrics-strip {
           grid-template-columns: 1fr;
@@ -234,21 +240,36 @@ export class MxDashboardView extends LitElement {
     return this.projects.find((p) => p.id === id);
   }
 
+  private defaultTemplateForType(pt: ProjectType): string {
+    switch (pt) {
+      case 'cli':
+        return 'cli-tool';
+      case 'backend':
+        return 'backend-api';
+      case 'desktop':
+        return 'desktop-app';
+      case 'general':
+        return 'general-tool';
+      default:
+        return 'crm';
+    }
+  }
+
   private async ensureTargetProject(): Promise<string | null> {
     if (this.selectedProjectId) return this.selectedProjectId;
     const appName = this.quickAppName.trim() || this.ideaTitle.trim().slice(0, 16) || '我的新应用';
     const created = await api.createProject({
       name: appName,
       description: this.ideaDesc.trim() || `${appName} 应用工作空间`,
-      project_type: 'web',
+      project_type: this.quickAppType,
       managed_mode: true,
-      template_id: 'crm',
+      template_id: this.defaultTemplateForType(this.quickAppType),
       deploy_provider: 'docker_local',
     });
     this.projects = [created, ...this.projects];
     appState.projects = this.projects;
     this.selectedProjectId = created.id;
-    appState.showToast(`已自动创建应用空间「${created.name}」`, 'success');
+    appState.showToast(`已创建应用空间「${created.name}」`, 'success');
     return created.id;
   }
 
@@ -373,14 +394,30 @@ export class MxDashboardView extends LitElement {
                 </select>
               `
             : html`
-                <input
-                  class="input"
-                  placeholder="给新应用起个名字..."
-                  .value=${this.quickAppName}
-                  @input=${(e: Event) => {
-                    this.quickAppName = (e.target as HTMLInputElement).value;
-                  }}
-                />
+                <div style="display:flex;flex-direction:column;gap:6px;min-width:0;">
+                  <input
+                    class="input"
+                    placeholder="给新应用起个名字..."
+                    .value=${this.quickAppName}
+                    @input=${(e: Event) => {
+                      this.quickAppName = (e.target as HTMLInputElement).value;
+                    }}
+                  />
+                  <select
+                    class="select"
+                    aria-label="要做成什么形态"
+                    .value=${this.quickAppType}
+                    @change=${(e: Event) => {
+                      this.quickAppType = (e.target as HTMLSelectElement).value as ProjectType;
+                    }}
+                  >
+                    <option value="web">网页 / 手机能打开的页面</option>
+                    <option value="cli">电脑上运行的小工具</option>
+                    <option value="backend">后台服务 / 接口</option>
+                    <option value="desktop">桌面软件</option>
+                    <option value="general">其他工具</option>
+                  </select>
+                </div>
               `}
           <input
             class="input"
@@ -404,17 +441,9 @@ export class MxDashboardView extends LitElement {
 
         ${this.clarifying
           ? html`
-              <div style="margin-top:12px;">
-                <mx-ai-process-bar
-                  active
-                  compact
-                  title="AI 产品助手正在梳理需求细节与验收清单"
-                  .steps=${[
-                    { label: '理解业务场景', status: 'done' },
-                    { label: '检查产品歧义与边界', status: 'active' },
-                    { label: '生成可验证验收标准', status: 'pending' },
-                  ]}
-                ></mx-ai-process-bar>
+              <div style="margin-top:12px;display:flex;align-items:center;gap:8px;" class="muted">
+                <span class="dot pulse" style="background:var(--mx-primary);"></span>
+                <span style="font-size:13px;">正在梳理需求与验收标准...</span>
               </div>
             `
           : null}
@@ -503,12 +532,25 @@ export class MxDashboardView extends LitElement {
               <section class="card metrics-strip">
                 <div
                   class="metric-cell"
+                  role="button"
+                  tabindex="0"
                   @click=${() => {
                     const firstPending = pendingItems[0];
                     if (firstPending) {
                       appState.navigate(`/projects/${firstPending.project_id}/requirements/${firstPending.id}`);
                     } else {
                       appState.navigate('/projects');
+                    }
+                  }}
+                  @keydown=${(e: KeyboardEvent) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault();
+                      const firstPending = pendingItems[0];
+                      if (firstPending) {
+                        appState.navigate(`/projects/${firstPending.project_id}/requirements/${firstPending.id}`);
+                      } else {
+                        appState.navigate('/projects');
+                      }
                     }
                   }}
                 >
@@ -519,7 +561,18 @@ export class MxDashboardView extends LitElement {
                   </div>
                 </div>
 
-                <div class="metric-cell" @click=${() => appState.navigate('/projects')}>
+                <div
+                  class="metric-cell"
+                  role="button"
+                  tabindex="0"
+                  @click=${() => appState.navigate('/projects')}
+                  @keydown=${(e: KeyboardEvent) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault();
+                      appState.navigate('/projects');
+                    }
+                  }}
+                >
                   <span class="tile tile-violet">${mxIcon('sparkles', 18)}</span>
                   <div>
                     <div class="metric-val tnum">${d.active_req_count}</div>
@@ -527,7 +580,18 @@ export class MxDashboardView extends LitElement {
                   </div>
                 </div>
 
-                <div class="metric-cell" @click=${() => appState.navigate('/projects')}>
+                <div
+                  class="metric-cell"
+                  role="button"
+                  tabindex="0"
+                  @click=${() => appState.navigate('/projects')}
+                  @keydown=${(e: KeyboardEvent) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault();
+                      appState.navigate('/projects');
+                    }
+                  }}
+                >
                   <span class="tile tile-indigo">${mxIcon('projects', 18)}</span>
                   <div>
                     <div class="metric-val tnum">${d.project_count}</div>
@@ -556,7 +620,16 @@ export class MxDashboardView extends LitElement {
                         ${pendingItems.map((r) => {
                           const proj = this.projectById(r.project_id);
                           return html`
-                            <li @click=${() => appState.navigate(`/projects/${r.project_id}/requirements/${r.id}`)}>
+                            <li
+                              role="link"
+                              tabindex="0"
+                              @click=${() => appState.navigate(`/projects/${r.project_id}/requirements/${r.id}`)}
+                              @keydown=${(e: KeyboardEvent) => {
+                                if (e.key === 'Enter') {
+                                  appState.navigate(`/projects/${r.project_id}/requirements/${r.id}`);
+                                }
+                              }}
+                            >
                               <span class="tile tile-amber">${mxIcon('eye', 16)}</span>
                               <div style="min-width:0;flex:1;">
                                 <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
@@ -592,14 +665,23 @@ export class MxDashboardView extends LitElement {
                     <span class="badge st-ai tnum">${inProgress.length}</span>
                   </div>
                   ${inProgress.length === 0
-                    ? html`<div class="muted" style="padding:28px 20px;text-align:center;font-size:13px;">当前没有进行中的需求</div>`
+                    ? html`<mx-empty-state compact icon="sparkles" title="当前没有进行中的需求"></mx-empty-state>`
                     : html`
                         <ul class="row-list">
                           ${inProgress.map((r) => {
                             const proj = this.projectById(r.project_id);
                             const meta = requirementStatusMeta(r.status);
                             return html`
-                              <li @click=${() => appState.navigate(`/projects/${r.project_id}/requirements/${r.id}`)}>
+                              <li
+                              role="link"
+                              tabindex="0"
+                              @click=${() => appState.navigate(`/projects/${r.project_id}/requirements/${r.id}`)}
+                              @keydown=${(e: KeyboardEvent) => {
+                                if (e.key === 'Enter') {
+                                  appState.navigate(`/projects/${r.project_id}/requirements/${r.id}`);
+                                }
+                              }}
+                            >
                                 <div style="min-width:0;flex:1;">
                                   <div style="font-weight:500;" class="truncate">${r.title}</div>
                                   <div class="muted" style="font-size:12px;margin-top:2px;">
@@ -642,7 +724,16 @@ export class MxDashboardView extends LitElement {
                         <ul class="row-list">
                           ${this.projects.slice(0, 6).map(
                             (p, idx) => html`
-                              <li @click=${() => appState.navigate(`/projects/${p.id}/requirements`)}>
+                              <li
+                                role="link"
+                                tabindex="0"
+                                @click=${() => appState.navigate(`/projects/${p.id}/requirements`)}
+                                @keydown=${(e: KeyboardEvent) => {
+                                  if (e.key === 'Enter') {
+                                    appState.navigate(`/projects/${p.id}/requirements`);
+                                  }
+                                }}
+                              >
                                 <span
                                   class="avatar ${projectAvatarClass(p, idx)}"
                                   style="width:32px;height:32px;border-radius:9px;font-size:13px;"

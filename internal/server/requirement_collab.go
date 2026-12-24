@@ -7,8 +7,10 @@ import (
 	"fmt"
 	"html"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -20,6 +22,7 @@ import (
 	"matrix/internal/llm"
 	"matrix/internal/onboarding"
 	"matrix/internal/preview"
+	"matrix/internal/store"
 )
 
 func (s *Server) registerRequirementCollabRoutes() {
@@ -34,6 +37,8 @@ func (s *Server) registerRequirementCollabRoutes() {
 	s.api("DELETE /api/v1/requirements/{id}/attachments/{attId}", authz.PermProjectWrite, s.handleDeleteRequirementAttachment)
 	s.api("POST /api/v1/requirements/{id}/clarify", authz.PermProjectWrite, s.handleClarifyRequirement)
 	s.api("POST /api/v1/requirements/{id}/confirm-prd", authz.PermProjectWrite, s.handleConfirmRequirementPRD)
+	s.api("PUT /api/v1/requirements/{id}/acceptance-items", authz.PermProjectWrite, s.handleReplaceAcceptanceItems)
+	s.api("POST /api/v1/requirements/{id}/acceptance-items/{itemId}/signoff", authz.PermRequirementAccept, s.handleSignOffAcceptanceItem)
 	s.api("POST /api/v1/requirements/{id}/retest", authz.PermProjectWrite, s.handleRetestRequirement)
 	s.api("POST /api/v1/requirements/{id}/try-accept", authz.PermProjectWrite, s.handleTryAcceptRequirement)
 
@@ -373,23 +378,24 @@ func (s *Server) handleClarifyRequirement(w http.ResponseWriter, r *http.Request
 		}
 	}
 
-	// 离线/未配置 LLM 时的确定性 PRD 模板兜底。
-	prd := fmt.Sprintf("## 需求目标\n%s\n\n## 背景说明\n%s\n\n## 核心页面与交互清单\n- 主列表/工作台视图：支持筛选、搜索与状态展示\n- 创建与编辑表单：支持基础字段校验与友好错误提示\n- 响应式布局：同时适配桌面端与移动端预览\n", det.Requirement.Title, det.Requirement.Description)
+	// 离线/未配置 LLM 时的确定性 PRD 模板兜底：必须按项目形态给出对应的问题与验收标准，不得一律套用 Web/移动端模板。
+	projectType := "general"
+	if projDet != nil {
+		projectType = projDet.Project.ProjectType
+	}
+	profile := domain.ProfileForProjectType(projectType)
+	questions := make([]string, 0, len(profile.FallbackQuestions))
+	for _, q := range profile.FallbackQuestions {
+		questions = append(questions, q.Question)
+	}
+	prd := fmt.Sprintf("## 需求目标\n%s\n\n## 背景说明\n%s\n\n## 验收关注点（%s）\n%s\n", det.Requirement.Title, det.Requirement.Description, profile.Label, profile.ClarifyFocus)
 	if strings.TrimSpace(body.Answers) != "" {
 		prd += "\n## 已确认的业务补充规则\n" + strings.TrimSpace(body.Answers) + "\n"
 	}
 	fallback := clarifyResp{
-		ClarifyingQuestions: []string{
-			"该功能主要面向哪类角色使用（内部员工 / 外部客户 / 管理员）？",
-			"是否需要数据持久化存储或导出报表？",
-			"在移动端访问时有哪些核心操作必须保留？",
-		},
-		ClarifiedPRD: prd,
-		SuggestedCriteria: []string{
-			"核心页面在桌面端与移动端均能正常渲染且无报错",
-			"主流程创建、编辑与状态流转符合需求描述",
-			"空数据、异常输入场景有清晰的中文引导提示",
-		},
+		ClarifyingQuestions: questions,
+		ClarifiedPRD:        prd,
+		SuggestedCriteria:   profile.DefaultCriteria(det.Requirement.Title),
 	}
 	writeJSON(w, http.StatusOK, fallback, reqID)
 	return nil
@@ -405,9 +411,32 @@ func (s *Server) handleConfirmRequirementPRD(w http.ResponseWriter, r *http.Requ
 	if err := decodeJSON(r, &body); err != nil {
 		return err
 	}
+	// 验收标准采用整表替换语义：未传 criteria 时不改动，传入时复用同名条目 ID，避免反复保存造成重复追加与签核丢失。
+	if len(body.Criteria) > 0 {
+		det, derr := s.repo.GetRequirementDetail(r.Context(), org.OrganizationID, reqIDPath)
+		if derr != nil {
+			return derr
+		}
+		byTitle := make(map[string]string, len(det.CheckItems))
+		for _, ci := range det.CheckItems {
+			if _, exists := byTitle[ci.Title]; !exists {
+				byTitle[ci.Title] = ci.ID
+			}
+		}
+		items := make([]domain.AcceptanceCheckItem, 0, len(body.Criteria))
+		for _, raw := range body.Criteria {
+			title := strings.TrimSpace(raw)
+			if title == "" {
+				continue
+			}
+			items = append(items, domain.AcceptanceCheckItem{ID: byTitle[title], Title: title})
+		}
+		if _, err := s.repo.ReplaceCheckItems(r.Context(), org.OrganizationID, reqIDPath, items); err != nil {
+			return err
+		}
+	}
 	updated, err := s.repo.UpdateRequirementMeta(r.Context(), org.OrganizationID, reqIDPath, map[string]any{
 		"clarified_prd": body.ClarifiedPRD,
-		"criteria":      body.Criteria,
 	})
 	if err != nil {
 		return err
@@ -424,6 +453,120 @@ func (s *Server) handleConfirmRequirementPRD(w http.ResponseWriter, r *http.Requ
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"requirement": updated, "job_id": jobID}, reqID)
 	return nil
+}
+
+// acceptanceItemsEditable 判断需求当前状态是否允许修改验收标准：已验收、上线中与已上线的需求保持冻结，避免改变验收依据。
+func acceptanceItemsEditable(status domain.RequirementStatus) bool {
+	switch status {
+	case domain.StatusAccepted, domain.StatusDeploying, domain.StatusDeployed:
+		return false
+	}
+	return true
+}
+
+// handleReplaceAcceptanceItems 以整表替换方式保存用户编辑后的验收标准（支持新增、修改、删除与排序）。
+func (s *Server) handleReplaceAcceptanceItems(w http.ResponseWriter, r *http.Request, org *auth.OrgContext, reqID string) error {
+	reqIDPath := r.PathValue("id")
+	var body struct {
+		Items []struct {
+			ID    string `json:"id"`
+			Title string `json:"title"`
+		} `json:"items"`
+	}
+	if err := decodeJSON(r, &body); err != nil {
+		return err
+	}
+	det, err := s.repo.GetRequirementDetail(r.Context(), org.OrganizationID, reqIDPath)
+	if err != nil {
+		return err
+	}
+	if !acceptanceItemsEditable(det.Requirement.Status) {
+		return apperr.Conflict("ACCEPTANCE_FROZEN", "需求已验收或上线中，验收标准已冻结；如需调整请先驳回修改或新建需求")
+	}
+	seen := make(map[string]struct{}, len(body.Items))
+	items := make([]domain.AcceptanceCheckItem, 0, len(body.Items))
+	for _, raw := range body.Items {
+		title := strings.TrimSpace(raw.Title)
+		if title == "" {
+			continue
+		}
+		if len([]rune(title)) > 300 {
+			return apperr.Validation("单条验收标准不能超过 300 字", map[string]string{"items": "标题过长"})
+		}
+		if _, dup := seen[title]; dup {
+			return apperr.Validation("验收标准存在重复条目", map[string]string{"items": "存在重复：" + title})
+		}
+		seen[title] = struct{}{}
+		items = append(items, domain.AcceptanceCheckItem{ID: strings.TrimSpace(raw.ID), Title: title})
+	}
+	if len(items) == 0 {
+		return apperr.Validation("至少保留 1 条验收标准", map[string]string{"items": "至少 1 条"})
+	}
+	if len(items) > 50 {
+		return apperr.Validation("验收标准最多 50 条", map[string]string{"items": "数量超出上限"})
+	}
+	saved, err := s.repo.ReplaceCheckItems(r.Context(), org.OrganizationID, reqIDPath, items)
+	if err != nil {
+		return err
+	}
+	s.recordAudit(r.Context(), org, "requirement.acceptance_items_update", "requirement", reqID,
+		fmt.Sprintf("更新需求 #%d 的验收标准（共 %d 条）", det.Requirement.SeqNumber, len(saved)),
+		map[string]any{"count": len(saved)})
+	writeJSON(w, http.StatusOK, map[string]any{"check_items": saved}, reqID)
+	return nil
+}
+
+// handleSignOffAcceptanceItem 记录真人对某条验收标准的逐条签核结论（通过 / 不通过 / 撤销签核）。
+func (s *Server) handleSignOffAcceptanceItem(w http.ResponseWriter, r *http.Request, org *auth.OrgContext, reqID string) error {
+	reqIDPath := r.PathValue("id")
+	itemID := r.PathValue("itemId")
+	var body struct {
+		Verdict string `json:"verdict"`
+		Note    string `json:"note"`
+	}
+	if err := decodeJSON(r, &body); err != nil {
+		return err
+	}
+	verdict := strings.ToLower(strings.TrimSpace(body.Verdict))
+	switch verdict {
+	case "passed", "failed", "pending":
+	default:
+		return apperr.Validation("无效的签核结论，仅支持 passed / failed / pending", map[string]string{"verdict": "无效"})
+	}
+	if verdict == "failed" && strings.TrimSpace(body.Note) == "" {
+		return apperr.Validation("标记不通过时请填写具体原因", map[string]string{"note": "必填"})
+	}
+	det, err := s.repo.GetRequirementDetail(r.Context(), org.OrganizationID, reqIDPath)
+	if err != nil {
+		return err
+	}
+	if det.Requirement.Status != domain.StatusReviewing {
+		return apperr.Conflict("SIGNOFF_NOT_AVAILABLE", "仅待验收的需求可以逐条签核验收标准")
+	}
+	signedBy := strings.TrimSpace(org.Email)
+	if signedBy == "" {
+		signedBy = org.UserID
+	}
+	item, err := s.repo.SignOffCheckItem(r.Context(), org.OrganizationID, reqIDPath, itemID, verdict, body.Note, signedBy, time.Now())
+	if err != nil {
+		return err
+	}
+	s.recordAudit(r.Context(), org, "requirement.acceptance_item_signoff", "requirement", reqID,
+		fmt.Sprintf("对需求 #%d 的验收标准「%s」签核：%s", det.Requirement.SeqNumber, item.Title, signOffVerdictLabel(verdict)),
+		map[string]any{"item_id": item.ID, "verdict": verdict, "note": item.SignNote})
+	writeJSON(w, http.StatusOK, map[string]any{"item": item}, reqID)
+	return nil
+}
+
+func signOffVerdictLabel(v string) string {
+	switch v {
+	case "passed":
+		return "通过"
+	case "failed":
+		return "不通过"
+	default:
+		return "撤销签核"
+	}
 }
 
 // handleRetestRequirement 允许在制作与自测阶段重新触发自动化门禁与独立验收智能体复检。
@@ -514,15 +657,31 @@ func (s *Server) handleTryAcceptRequirement(w http.ResponseWriter, r *http.Reque
 		if epPath == "" || !strings.HasPrefix(epPath, "/") || strings.ContainsAny(epPath, " \t\r\n'\"`$;|&<>") {
 			return apperr.Validation("请输入以 / 开头的合法接口路径", map[string]string{"path": "无效路径"})
 		}
-		targetURL := "http://127.0.0.1:8080" + epPath
-		if len(projDet.Environments) > 0 && projDet.Environments[0].Port > 0 {
-			targetURL = fmt.Sprintf("http://127.0.0.1:%d%s", projDet.Environments[0].Port, epPath)
+		// 优先使用本轮真实启动的应用服务端口（沙箱内通过本机回环访问），避免探测未监听端口。
+		probePort := 8080
+		if len(det.Reports) > 0 {
+			if u, perr := url.Parse(strings.TrimSpace(det.Reports[0].PreviewURL)); perr == nil && u.Port() != "" {
+				if p, cerr := strconv.Atoi(u.Port()); cerr == nil && p > 0 {
+					probePort = p
+				}
+			}
 		}
+		if probePort == 8080 && len(projDet.Environments) > 0 && projDet.Environments[0].Port > 0 {
+			probePort = projDet.Environments[0].Port
+		}
+		targetURL := fmt.Sprintf("http://127.0.0.1:%d%s", probePort, epPath)
 		if strings.TrimSpace(body.Body) != "" && method != "GET" {
 			safePayload := strings.ReplaceAll(strings.TrimSpace(body.Body), "'", `'\''`)
-			cmd = fmt.Sprintf("curl -sS -i -X %s -H 'Content-Type: application/json' -d '%s' %s", method, safePayload, targetURL)
+			cmd = fmt.Sprintf("curl -sS -i -X %s -H 'Content-Type: application/json' -d '%s' '%s'", method, safePayload, targetURL)
 		} else {
-			cmd = fmt.Sprintf("curl -sS -i -X %s %s", method, targetURL)
+			cmd = fmt.Sprintf("curl -sS -i -X %s '%s'", method, targetURL)
+		}
+	} else {
+		if len([]rune(cmd)) > 400 {
+			return apperr.Validation("单次试跑命令不能超过 400 个字符", map[string]string{"command": "命令过长"})
+		}
+		if strings.ContainsAny(cmd, "\r\n") {
+			return apperr.Validation("试跑命令仅支持单行输入", map[string]string{"command": "不支持多行命令"})
 		}
 	}
 	if cmd == "" {
@@ -542,6 +701,13 @@ func (s *Server) handleTryAcceptRequirement(w http.ResponseWriter, r *http.Reque
 	if err != nil {
 		return apperr.BadRequest("TRIAL_EXEC_FAILED", err.Error())
 	}
+	auditCmd := cmd
+	if len([]rune(auditCmd)) > 200 {
+		auditCmd = string([]rune(auditCmd)[:200]) + "…"
+	}
+	s.recordAudit(r.Context(), org, "requirement.try_accept", "requirement", reqIDPath,
+		fmt.Sprintf("在验收环境试跑需求 #%d：%s", det.Requirement.SeqNumber, auditCmd),
+		map[string]any{"mode": body.Mode, "command": auditCmd, "exit_code": res.ExitCode, "passed": res.Passed})
 	writeJSON(w, http.StatusOK, res, reqID)
 	return nil
 }
@@ -655,6 +821,27 @@ func (s *Server) handleCreatePreviewShareLink(w http.ResponseWriter, r *http.Req
 		ExpiresHours  int    `json:"expires_hours"`
 	}
 	_ = decodeJSON(r, &body)
+	targetReqID := strings.TrimSpace(body.RequirementID)
+	targetSbxID := strings.TrimSpace(body.SandboxID)
+	// 校验需求与沙箱归属当前组织与项目，防止跨租户或跨需求保活他人沙箱、把他人预览挂到本组织分享链接。
+	if targetReqID != "" {
+		det, derr := s.repo.GetRequirementDetail(r.Context(), org.OrganizationID, targetReqID)
+		if derr != nil {
+			return derr
+		}
+		if det.Requirement.ProjectID != projID {
+			return apperr.NotFound("需求不存在或不属于当前项目")
+		}
+		// 兼容前端在无活跃沙箱时以需求 ID 作为沙箱路由键的既有行为；其余沙箱必须确实服务过该需求。
+		if targetSbxID != "" && targetSbxID != targetReqID && !requirementHasSandbox(det, targetSbxID) {
+			return apperr.New(http.StatusForbidden, "SANDBOX_NOT_OWNED", "指定沙箱不属于当前需求或组织，拒绝保活")
+		}
+	} else if targetSbxID != "" {
+		// 未显式关联需求时，仅允许当前组织持久化预览路由中登记过的沙箱，杜绝跨租户保活。
+		if s.preview == nil || s.preview.RouteOrganization(r.Context(), targetSbxID) != org.OrganizationID {
+			return apperr.New(http.StatusForbidden, "SANDBOX_NOT_OWNED", "指定沙箱不属于当前组织，拒绝保活")
+		}
+	}
 	hours := body.ExpiresHours
 	if hours <= 0 || hours > 720 {
 		hours = 72
@@ -666,8 +853,8 @@ func (s *Server) handleCreatePreviewShareLink(w http.ResponseWriter, r *http.Req
 	link, err := s.repo.CreatePreviewShareLink(r.Context(), domain.PreviewShareLink{
 		OrganizationID: org.OrganizationID,
 		ProjectID:      projID,
-		RequirementID:  body.RequirementID,
-		SandboxID:      body.SandboxID,
+		RequirementID:  targetReqID,
+		SandboxID:      targetSbxID,
 		Token:          token,
 		Label:          strings.TrimSpace(body.Label),
 		ExpiresAt:      time.Now().Add(time.Duration(hours) * time.Hour),
@@ -677,8 +864,8 @@ func (s *Server) handleCreatePreviewShareLink(w http.ResponseWriter, r *http.Req
 		return err
 	}
 	// 分享链接有效期与沙箱保活绑定：创建链接时即把对应沙箱保活至链接过期，避免中途被空闲 GC 回收。
-	if body.SandboxID != "" && s.worker != nil {
-		s.worker.RetainSandbox(body.SandboxID, time.Duration(hours)*time.Hour)
+	if targetSbxID != "" && targetReqID != "" && s.worker != nil {
+		s.worker.RetainSandbox(r.Context(), org.OrganizationID, targetReqID, targetSbxID, time.Duration(hours)*time.Hour)
 	}
 	writeJSON(w, http.StatusCreated, map[string]any{
 		"link":      link,
@@ -687,9 +874,49 @@ func (s *Server) handleCreatePreviewShareLink(w http.ResponseWriter, r *http.Req
 	return nil
 }
 
+// requirementHasSandbox 判断指定沙箱是否确实服务过该需求（当前活跃沙箱、历史运行轮次或验收快照记录了归属），
+// 用于创建分享链接前校验沙箱归属，避免跨租户/跨需求保活。
+func requirementHasSandbox(det *store.RequirementDetail, sbxID string) bool {
+	if det == nil || sbxID == "" {
+		return false
+	}
+	if strings.TrimSpace(det.Requirement.ActiveSandboxID) == sbxID {
+		return true
+	}
+	for _, run := range det.Runs {
+		if strings.TrimSpace(run.SandboxID) == sbxID {
+			return true
+		}
+	}
+	for _, report := range det.Reports {
+		if strings.TrimSpace(report.SandboxID) == sbxID {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *Server) handleDeletePreviewShareLink(w http.ResponseWriter, r *http.Request, org *auth.OrgContext, _ string) error {
-	if err := s.repo.DeletePreviewShareLink(r.Context(), org.OrganizationID, r.PathValue("id")); err != nil {
+	linkID := r.PathValue("id")
+	var token string
+	if s.preview != nil {
+		// 删除前取出令牌以便同步清理进程内临时分享路由（列表接口 projectID 为空时返回组织全部分享链接）。
+		if links, lerr := s.repo.ListPreviewShareLinks(r.Context(), org.OrganizationID, ""); lerr == nil {
+			for _, l := range links {
+				if l.ID == linkID {
+					token = l.Token
+					break
+				}
+			}
+		}
+	}
+	if err := s.repo.DeletePreviewShareLink(r.Context(), org.OrganizationID, linkID); err != nil {
 		return err
+	}
+	if s.preview != nil && token != "" {
+		if uerr := s.preview.Unregister(r.Context(), org.OrganizationID, "share:"+token); uerr != nil && s.logger != nil {
+			s.logger.WarnContext(r.Context(), "清理分享预览路由失败", "error", uerr)
+		}
 	}
 	w.WriteHeader(http.StatusNoContent)
 	return nil
@@ -700,6 +927,10 @@ func (s *Server) handlePublicSharePreview(w http.ResponseWriter, r *http.Request
 	token := r.PathValue("token")
 	link, err := s.repo.GetPreviewShareLinkByToken(r.Context(), token)
 	if err != nil || time.Now().After(link.ExpiresAt) {
+		if s.preview != nil {
+			// 令牌失效或已过期时顺手清理进程内临时分享路由缓存（不涉及持久化删除）。
+			_ = s.preview.Unregister(r.Context(), "", "share:"+token)
+		}
 		setHTMLSecurityHeaders(w)
 		w.WriteHeader(http.StatusNotFound)
 		_, _ = w.Write([]byte(`<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="theme-color" content="#183426"><title>预览链接已失效</title><link rel="icon" href="/favicon.ico"><link rel="icon" type="image/png" sizes="32x32" href="/favicon-32x32.png"></head><body style="font-family:sans-serif;display:grid;place-items:center;min-height:100vh;background:#f8fafc;color:#334155"><div style="text-align:center"><img src="/matrix-icon.png" alt="" style="width:44px;height:44px;border-radius:12px;margin-bottom:14px"><h2>该外部预览链接不存在或已过期</h2><p>请联系项目负责人重新生成分享链接。</p></div></body></html>`))
@@ -724,8 +955,12 @@ func (s *Server) handlePublicSharePreview(w http.ResponseWriter, r *http.Request
 			if dirOK {
 				if info, serr := os.Stat(filepath.Join(liveDir, "index.html")); serr == nil && !info.IsDir() {
 					key := "share:" + link.Token
-					s.preview.RegisterStaticDir(key, liveDir)
-					if s.preview.ServeByKey(w, r, key, "/"+rest) {
+					// 分享令牌路由仅在进程内按令牌缓存并绑定分享链接过期时间，不落持久化路由表，避免一次性令牌无限累积。
+					if rerr := s.preview.RegisterLiveDirUntil(r.Context(), link.OrganizationID, key, liveDir, link.ExpiresAt); rerr != nil {
+						if s.logger != nil {
+							s.logger.WarnContext(r.Context(), "登记分享预览临时路由失败", "error", rerr)
+						}
+					} else if s.preview.ServeByKey(w, r, key, "/"+rest) {
 						return
 					}
 				}

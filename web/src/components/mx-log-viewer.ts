@@ -49,7 +49,7 @@ export class MxLogViewer extends LitElement {
         gap: 8px;
         font-size: 12.5px;
         font-weight: 600;
-        color: #f4f4f5;
+        color: var(--mx-terminal-text-bright);
       }
 
       .term-controls {
@@ -60,9 +60,9 @@ export class MxLogViewer extends LitElement {
       }
 
       .filter-pill {
-        background: #1f1f27;
-        color: #a1a1aa;
-        border: 1px solid #2e2e3a;
+        background: var(--mx-terminal-bg-elevated);
+        color: var(--mx-terminal-muted);
+        border: 1px solid var(--mx-terminal-border-strong);
         border-radius: 9999px;
         font-size: 11px;
         padding: 3px 9px;
@@ -71,15 +71,15 @@ export class MxLogViewer extends LitElement {
 
       .filter-pill.active {
         background: var(--mx-primary-solid);
-        color: #ffffff;
+        color: var(--mx-on-primary);
         border-color: var(--mx-primary);
       }
 
       .term-search {
-        background: #1b1b22;
-        border: 1px solid #2e2e3a;
+        background: var(--mx-terminal-bg-input);
+        border: 1px solid var(--mx-terminal-border-strong);
         border-radius: 6px;
-        color: #e4e4e7;
+        color: var(--mx-terminal-text);
         font-size: 11.5px;
         padding: 4px 8px;
         width: 140px;
@@ -104,11 +104,11 @@ export class MxLogViewer extends LitElement {
       }
 
       .log-row:hover {
-        background: rgba(255, 255, 255, 0.04);
+        background: var(--mx-terminal-row-hover);
       }
 
       .seq {
-        color: #52525b;
+        color: var(--mx-terminal-faint);
         text-align: right;
         user-select: none;
       }
@@ -124,23 +124,23 @@ export class MxLogViewer extends LitElement {
       }
       .lvl-read,
       .lvl-search {
-        color: #a1a1aa;
+        color: var(--mx-terminal-muted);
       }
       .lvl-edit,
       .lvl-create {
-        color: #fbbf24;
+        color: var(--mx-terminal-flag);
       }
       .lvl-ok {
-        color: #34d399;
+        color: var(--mx-terminal-ok);
       }
       .lvl-cmd {
-        color: #38bdf8;
+        color: var(--mx-terminal-info);
       }
       .lvl-err {
-        color: #fb7185;
+        color: var(--mx-terminal-err);
       }
       .lvl-dim {
-        color: #71717a;
+        color: var(--mx-terminal-dim);
       }
 
       .msg {
@@ -153,20 +153,20 @@ export class MxLogViewer extends LitElement {
         right: 16px;
         bottom: 14px;
         background: var(--mx-primary-solid);
-        color: #ffffff;
+        color: var(--mx-on-primary);
         border: none;
         border-radius: 9999px;
         padding: 5px 12px;
         font-size: 11.5px;
         font-weight: 500;
         cursor: pointer;
-        box-shadow: 0 4px 12px rgba(0, 0, 0, 0.45);
+        box-shadow: var(--mx-terminal-shadow);
       }
 
       .empty {
         padding: 36px 16px;
         text-align: center;
-        color: #71717a;
+        color: var(--mx-terminal-dim);
       }
     `,
   ];

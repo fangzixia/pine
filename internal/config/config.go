@@ -2,11 +2,14 @@
 package config
 
 import (
+	"context"
 	"encoding/hex"
 	"fmt"
 	"os"
 	"strconv"
 	"strings"
+
+	"matrix/internal/storage"
 )
 
 // Config 定义服务运行所需的全部配置项。
@@ -36,8 +39,8 @@ func (c Config) IsProduction() bool {
 	return !strings.EqualFold(strings.TrimSpace(c.Environment), "development")
 }
 
-// Load 从环境变量读取并校验服务配置。
-func Load() (Config, error) {
+// Load 从环境变量读取并校验服务配置，同时初始化业务持久化数据目录（MATRIX_DATA_DIR / 平台默认根目录）。
+func Load(ctx context.Context) (Config, error) {
 	cfg := Config{
 		Version:           envOr("MATRIX_VERSION", "v0.1.0"),
 		Slot:              envOr("MATRIX_SLOT", "blue"),
@@ -91,6 +94,11 @@ func Load() (Config, error) {
 	}
 	if cfg.SandboxDriver == "local" && cfg.IsProduction() {
 		return Config{}, fmt.Errorf("生产环境禁止使用 local 沙箱驱动（AI 生成的命令会直接在控制面宿主机执行）；请改用 docker，或仅在开发环境显式设置 MATRIX_ENV=development")
+	}
+
+	// 持久化数据目录必须可创建且可写：启动前校验失败直接终止，避免运行期业务数据无落盘位置。
+	if err := storage.Ensure(ctx); err != nil {
+		return Config{}, fmt.Errorf("初始化持久化数据目录（MATRIX_DATA_DIR）失败: %w", err)
 	}
 
 	return cfg, nil

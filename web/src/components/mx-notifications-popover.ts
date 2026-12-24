@@ -34,7 +34,7 @@ export class MxNotificationsPopover extends LitElement {
         background: var(--mx-surface);
         border: 1px solid var(--mx-border);
         border-radius: 12px;
-        box-shadow: var(--mx-shadow-lg, 0 18px 40px rgba(15, 23, 42, 0.16));
+        box-shadow: var(--mx-shadow-lg);
         display: flex;
         flex-direction: column;
         overflow: hidden;
@@ -62,6 +62,10 @@ export class MxNotificationsPopover extends LitElement {
       }
       .pop-item:hover {
         background: var(--mx-bg-subtle);
+      }
+      .pop-item:focus-visible {
+        outline: 2px solid var(--mx-primary);
+        outline-offset: -2px;
       }
       .pop-item.unread {
         background: var(--mx-accent-soft);
@@ -124,7 +128,18 @@ export class MxNotificationsPopover extends LitElement {
               `
             : this.items.map(
                 (item) => html`
-                  <div class="pop-item ${item.is_read ? '' : 'unread'}" @click=${() => this.handleItemClick(item)}>
+                  <div
+                    class="pop-item ${item.is_read ? '' : 'unread'}"
+                    role="button"
+                    tabindex="0"
+                    @click=${() => this.handleItemClick(item)}
+                    @keydown=${(e: KeyboardEvent) => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault();
+                        this.handleItemClick(item);
+                      }
+                    }}
+                  >
                     <div class="pop-title">${item.title}</div>
                     <div class="pop-body">${item.body}</div>
                   </div>

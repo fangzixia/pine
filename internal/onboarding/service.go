@@ -9,13 +9,13 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"slices"
 	"strings"
 
 	"matrix/internal/domain"
 	"matrix/internal/gitops"
 	"matrix/internal/llm"
+	"matrix/internal/storage"
 )
 
 // DetectResult 表示对外部 Git 仓库自动扫描与 AI 分析后得到的技术栈与运行配置。
@@ -32,28 +32,22 @@ type DetectResult struct {
 	TopFiles        []string `json:"top_files"`
 }
 
-// BuiltinTemplates 返回从 0 创建全托管项目时可选的内置业务模板。
+// BuiltinTemplates 返回从 0 创建全托管项目时可选的内置业务模板，按项目形态分组，不同形态提供不同的真实起步工程。
 func BuiltinTemplates() []domain.ProjectTemplate {
-	return []domain.ProjectTemplate{
-		{
-			ID:          "blank",
-			Name:        "空白全托管 Web 应用",
-			Description: "极简 HTML/CSS/JS 或轻量前端起步，适合用自然语言从 0 快速生成交互原型与工具页。",
-			TechStack:   []string{"HTML5", "CSS3", "TypeScript"},
-			AppPort:     8080,
-			HealthPath:  "/",
-		},
+	web := []domain.ProjectTemplate{
 		{
 			ID:          "crm",
 			Name:        "客户跟进与业务看板",
+			ProjectType: "web",
 			Description: "内置仪表盘、筛选表格与详情抽屉骨架，适合 CRM、工单、销售线索与运营后台。",
-			TechStack:   []string{"HTML5", "Tailwind-style CSS", "TypeScript"},
+			TechStack:   []string{"HTML5", "CSS3", "JavaScript"},
 			AppPort:     8080,
 			HealthPath:  "/",
 		},
 		{
 			ID:          "portal",
 			Name:        "内部协作与审批门户",
+			ProjectType: "web",
 			Description: "适合表单申报、流程审批、数据汇总与部门协作工具，内置响应式侧边栏布局。",
 			TechStack:   []string{"HTML5", "CSS3", "JavaScript"},
 			AppPort:     8080,
@@ -62,53 +56,131 @@ func BuiltinTemplates() []domain.ProjectTemplate {
 		{
 			ID:          "landing",
 			Name:        "品牌官网与活动落地页",
+			ProjectType: "web",
 			Description: "包含 Hero 区、特性卡片、定价表与留资表单结构，适合产品发布与营销活动页。",
 			TechStack:   []string{"HTML5", "CSS3", "JavaScript"},
 			AppPort:     8080,
 			HealthPath:  "/",
 		},
+		{
+			ID:          "blank",
+			Name:        "空白 Web 应用",
+			ProjectType: "web",
+			Description: "极简起点页，适合用自然语言从 0 快速生成交互原型与工具页。",
+			TechStack:   []string{"HTML5", "CSS3", "JavaScript"},
+			AppPort:     8080,
+			HealthPath:  "/",
+		},
 	}
+	return append(web, []domain.ProjectTemplate{
+		{
+			ID:          "cli-tool",
+			Name:        "命令行工具起步工程",
+			ProjectType: "cli",
+			Description: "Go 单文件命令行工具，内置 --help、清晰中文报错与单元测试，可立即构建运行。",
+			TechStack:   []string{"Go"},
+			AppPort:     0,
+			HealthPath:  "",
+		},
+		{
+			ID:          "backend-api",
+			Name:        "后端接口服务起步工程",
+			ProjectType: "backend",
+			Description: "Go 标准库 HTTP 服务，内置健康检查接口与可运行测试，启动即可联调试跑。",
+			TechStack:   []string{"Go"},
+			AppPort:     8080,
+			HealthPath:  "/api/health",
+		},
+		{
+			ID:          "desktop-app",
+			Name:        "桌面应用起步工程",
+			ProjectType: "desktop",
+			Description: "Electron 桌面应用骨架，包含主进程窗口入口、页面与打包说明。",
+			TechStack:   []string{"Electron", "JavaScript"},
+			AppPort:     0,
+			HealthPath:  "",
+		},
+		{
+			ID:          "general-tool",
+			Name:        "通用脚本工具起步工程",
+			ProjectType: "general",
+			Description: "Python 脚本工具，内置命令行入口、异常提示与标准库单元测试。",
+			TechStack:   []string{"Python"},
+			AppPort:     0,
+			HealthPath:  "",
+		},
+	}...)
 }
 
 // InitManagedRepository 为零配置全托管项目在本地创建独立 Git 仓库与起步模板文件，返回本地仓库路径。
-// managedSlugPattern 约束托管仓库目录名，杜绝 ../、绝对路径或非法字符造成的路径穿越。
-// managedOrgPattern 约束租户目录（组织 ID）格式，所有托管仓库按租户分目录隔离，避免跨租户同名覆盖。
-var (
-	managedSlugPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,40}$`)
-	managedOrgPattern  = regexp.MustCompile(`^[a-zA-Z0-9-]{8,64}$`)
-)
-
-func InitManagedRepository(ctx context.Context, orgID, baseDir, slug, name, description, templateID string) (string, error) {
-	if strings.TrimSpace(baseDir) == "" {
-		baseDir = filepath.Join(os.TempDir(), "matrix-managed-repos")
+// 目录解析与路径段校验统一复用 storage 包（组织、slug 白名单与越界防护），避免与存储层校验规则出现双轨。
+func InitManagedRepository(ctx context.Context, orgID, baseDir, slug, name, description, projectType, templateID string) (string, error) {
+	baseDir = strings.TrimSpace(baseDir)
+	if baseDir == "" {
+		// 默认落盘到持久化数据根目录（MATRIX_DATA_DIR），不再使用操作系统临时目录。
+		baseDir = storage.RepositoriesDir()
 	}
-	safeOrg := strings.TrimSpace(orgID)
-	if !managedOrgPattern.MatchString(safeOrg) {
-		return "", fmt.Errorf("组织标识不合法，拒绝创建托管仓库目录")
-	}
-	safeSlug := strings.TrimSpace(slug)
-	if safeSlug == "" {
-		safeSlug = "app"
-	}
-	if !managedSlugPattern.MatchString(safeSlug) {
-		return "", fmt.Errorf("项目标识（slug）不合法，拒绝创建托管仓库目录")
-	}
-	tenantDir := filepath.Join(baseDir, safeOrg)
-	repoDir := filepath.Join(tenantDir, safeSlug)
-	if rel, err := filepath.Rel(tenantDir, repoDir); err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-		return "", fmt.Errorf("托管仓库目录越界，拒绝创建")
+	repoDir, err := storage.RepositoryDirIn(baseDir, orgID, slug)
+	if err != nil {
+		return "", err
 	}
 	if err := os.MkdirAll(repoDir, 0o755); err != nil {
 		return "", fmt.Errorf("创建托管仓库目录失败: %w", err)
 	}
 
-	indexHTML := buildStarterHTML(name, description, templateID)
-	readme := fmt.Sprintf("# %s\n\n%s\n\n- 模板：`%s`\n- 模式：平台零配置全托管\n", name, description, templateID)
-	if err := os.WriteFile(filepath.Join(repoDir, "index.html"), []byte(indexHTML), 0o644); err != nil {
-		return "", fmt.Errorf("写入起步页面失败: %w", err)
+	projectType = domain.NormalizeProjectType(projectType)
+	readme := fmt.Sprintf("# %s\n\n%s\n\n- 模板：`%s`\n- 模式：平台零配置全托管\n- 项目形态：%s\n", name, description, templateID, projectType)
+	writeFile := func(rel, content string) error {
+		if err := os.WriteFile(filepath.Join(repoDir, filepath.FromSlash(rel)), []byte(content), 0o644); err != nil {
+			return fmt.Errorf("写入起步工程文件 %s 失败: %w", rel, err)
+		}
+		return nil
 	}
-	if err := os.WriteFile(filepath.Join(repoDir, "README.md"), []byte(readme), 0o644); err != nil {
-		return "", fmt.Errorf("写入 README 失败: %w", err)
+	switch projectType {
+	case "cli":
+		if err := writeFile("go.mod", "module app\n\ngo 1.27\n"); err != nil {
+			return "", err
+		}
+		if err := writeFile("main.go", buildStarterCLIMain(name, description)); err != nil {
+			return "", err
+		}
+		if err := writeFile("main_test.go", buildStarterCLITest()); err != nil {
+			return "", err
+		}
+	case "backend":
+		if err := writeFile("go.mod", "module app\n\ngo 1.27\n"); err != nil {
+			return "", err
+		}
+		if err := writeFile("main.go", buildStarterBackendMain(name, description)); err != nil {
+			return "", err
+		}
+		if err := writeFile("main_test.go", buildStarterBackendTest()); err != nil {
+			return "", err
+		}
+	case "desktop":
+		if err := writeFile("package.json", buildStarterDesktopPackage(name)); err != nil {
+			return "", err
+		}
+		if err := writeFile("main.js", buildStarterDesktopMain()); err != nil {
+			return "", err
+		}
+		if err := writeFile("index.html", buildStarterHTML(name, description, templateID)); err != nil {
+			return "", err
+		}
+	case "general":
+		if err := writeFile("main.py", buildStarterGeneralPython(name, description)); err != nil {
+			return "", err
+		}
+		if err := writeFile("test_main.py", buildStarterGeneralTest()); err != nil {
+			return "", err
+		}
+	default:
+		if err := writeFile("index.html", buildStarterHTML(name, description, templateID)); err != nil {
+			return "", err
+		}
+	}
+	if err := writeFile("README.md", readme); err != nil {
+		return "", err
 	}
 
 	// 初始化 Git 仓库并完成首次提交，以便后续复用统一 Git 分支与验收流。
@@ -294,6 +366,189 @@ func truncateText(s string, maxLen int) string {
 		return s
 	}
 	return s[:maxLen] + "\n... (已截断)"
+}
+
+// buildStarterCLIMain 生成可立即构建运行的命令行工具起步代码（含 --help 与友好中文错误提示）。
+func buildStarterCLIMain(name, description string) string {
+	if strings.TrimSpace(description) == "" {
+		description = "由平台创建的命令行工具，可通过自然语言需求持续迭代。"
+	}
+	return fmt.Sprintf(`package main
+
+import (
+	"fmt"
+	"os"
+)
+
+const appName = %q
+
+func main() {
+	args := os.Args[1:]
+	if len(args) > 0 && (args[0] == "-h" || args[0] == "--help") {
+		fmt.Printf("%%s\n\n用法：\n  %%s [参数]\n\n功能：%%s\n", appName, appName, %q)
+		return
+	}
+	if len(args) > 0 && args[0] == "--version" {
+		fmt.Println(appName + " 0.1.0")
+		return
+	}
+	if len(args) == 0 {
+		fmt.Fprintln(os.Stderr, "缺少参数：请使用 --help 查看用法")
+		os.Exit(2)
+	}
+	fmt.Printf("%%s 已处理：%%s\n", appName, args[0])
+}
+`, name, description)
+}
+
+func buildStarterCLITest() string {
+	return `package main
+
+import "testing"
+
+func TestHelpFlagConstant(t *testing.T) {
+	if appName == "" {
+		t.Fatal("appName should not be empty")
+	}
+}
+`
+}
+
+// buildStarterBackendMain 生成带健康检查与基础接口的可运行 HTTP 服务。
+func buildStarterBackendMain(name, description string) string {
+	if strings.TrimSpace(description) == "" {
+		description = "由平台创建的后端服务，可通过自然语言需求持续迭代。"
+	}
+	return fmt.Sprintf(`package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"log"
+	"net/http"
+	"os"
+)
+
+const appName = %q
+const appDescription = %q
+
+func newMux() *http.ServeMux {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/health", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "app": appName})
+	})
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]any{"app": appName, "description": appDescription})
+	})
+	return mux
+}
+
+func writeJSON(w http.ResponseWriter, status int, payload any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(payload)
+}
+
+func main() {
+	port := os.Getenv("PORT")
+	if port == "" {
+		port = "8080"
+	}
+	addr := ":" + port
+	fmt.Printf("%%s 已启动：http://127.0.0.1%%s\n", appName, addr)
+	if err := http.ListenAndServe(addr, newMux()); err != nil {
+		log.Fatal(err)
+	}
+}
+`, name, description)
+}
+
+func buildStarterBackendTest() string {
+	return `package main
+
+import (
+	"net/http"
+	"net/http/httptest"
+	"testing"
+)
+
+func TestHealthEndpoint(t *testing.T) {
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/api/health", nil)
+	newMux().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d", rec.Code)
+	}
+}
+`
+}
+
+func buildStarterDesktopPackage(name string) string {
+	return fmt.Sprintf(`{
+  "name": "matrix-desktop-app",
+  "version": "0.1.0",
+  "description": %q,
+  "main": "main.js",
+  "scripts": {
+    "start": "electron ."
+  },
+  "devDependencies": {
+    "electron": "^33.0.0"
+  }
+}
+`, name)
+}
+
+func buildStarterDesktopMain() string {
+	return `const { app, BrowserWindow } = require('electron');
+const path = require('path');
+
+function createWindow() {
+  const win = new BrowserWindow({ width: 1080, height: 720, title: '桌面应用' });
+  win.loadFile(path.join(__dirname, 'index.html'));
+}
+
+app.whenReady().then(() => {
+  createWindow();
+  app.on('activate', () => {
+    if (BrowserWindow.getAllWindows().length === 0) createWindow();
+  });
+});
+
+app.on('window-all-closed', () => {
+  if (process.platform !== 'darwin') app.quit();
+});
+`
+}
+
+func buildStarterGeneralPython(name, description string) string {
+	if strings.TrimSpace(description) == "" {
+		description = "由平台创建的通用工具，可通过自然语言需求持续迭代。"
+	}
+	return fmt.Sprintf(`"""%s - %s"""
+import sys
+
+
+def main(argv: list[str]) -> int:
+    if not argv or argv[0] in ("-h", "--help"):
+        print("%s\n用法：python main.py <输入>")
+        return 0
+    print(f"已处理：{argv[0]}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
+`, name, description, name)
+}
+
+func buildStarterGeneralTest() string {
+	return `import main
+
+
+def test_help_exits_zero():
+    assert main.main(["--help"]) == 0
+`
 }
 
 func buildStarterHTML(name, description, templateID string) string {

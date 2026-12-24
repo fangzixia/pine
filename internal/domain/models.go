@@ -400,6 +400,7 @@ type AcceptanceReport struct {
 }
 
 // AcceptanceCheckItem 表示可独立核验与勾选的验收标准条目。
+// AIStatus 记录独立验收智能体的建议结论，Verdict 记录真人对该条标准的签核结论，两者互不覆盖。
 type AcceptanceCheckItem struct {
 	ID            string     `json:"id"`
 	RequirementID string     `json:"requirement_id"`
@@ -408,6 +409,9 @@ type AcceptanceCheckItem struct {
 	Title         string     `json:"title"`
 	AIStatus      string     `json:"ai_status"`
 	Evidence      string     `json:"evidence,omitempty"`
+	Verdict       string     `json:"verdict"` // pending | passed | failed
+	SignNote      string     `json:"sign_note,omitempty"`
+	SignedBy      string     `json:"signed_by,omitempty"`
 	Confirmed     bool       `json:"confirmed"`
 	FixedInRound  *int       `json:"fixed_in_round,omitempty"`
 	CheckedAt     *time.Time `json:"checked_at,omitempty"`

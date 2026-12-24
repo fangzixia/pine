@@ -37,6 +37,7 @@ import (
 	"matrix/internal/notify"
 	"matrix/internal/onboarding"
 	"matrix/internal/preview"
+	"matrix/internal/storage"
 	"matrix/internal/store"
 	"matrix/internal/worker"
 )
@@ -74,6 +75,10 @@ func New(
 	px *preview.Proxy,
 	spaFS fs.FS,
 ) *Server {
+	if px != nil && repo != nil {
+		// 注入预览路由持久化仓储，保证控制面与 Worker 注册的路由在重启与多副本下可恢复。
+		px.SetRouteStore(repo)
+	}
 	s := &Server{
 		cfg:             cfg,
 		logger:          logger,
@@ -577,6 +582,21 @@ func (s *Server) handleCreateProject(w http.ResponseWriter, r *http.Request, org
 			})
 		}
 	}
+	projectType := strings.TrimSpace(body.ProjectType)
+	if projectType == "" && strings.TrimSpace(body.TemplateID) != "" {
+		// 未显式指定项目类型时按所选模板的形态推断，避免合法模板被误归为通用项目。
+		for _, tpl := range onboarding.BuiltinTemplates() {
+			if tpl.ID == strings.TrimSpace(body.TemplateID) && tpl.ProjectType != "" {
+				projectType = tpl.ProjectType
+				break
+			}
+		}
+	}
+	switch projectType {
+	case "web", "backend", "desktop", "cli", "general":
+	default:
+		projectType = "general"
+	}
 	slugChecked := false
 	if len(repos) == 0 && body.ManagedMode {
 		name := strings.TrimSpace(body.Name)
@@ -601,7 +621,13 @@ func (s *Server) handleCreateProject(w http.ResponseWriter, r *http.Request, org
 		}
 		slugChecked = true
 		body.Slug = slug
-		localRepo, initErr := onboarding.InitManagedRepository(r.Context(), org.OrganizationID, "", slug, name, body.Description, body.TemplateID)
+		// 校验模板与项目形态一致，避免 Web 模板被套用到 CLI/后端/桌面项目上。
+		for _, tpl := range onboarding.BuiltinTemplates() {
+			if tpl.ID == body.TemplateID && tpl.ProjectType != "" && tpl.ProjectType != projectType {
+				return apperr.Validation("所选模板与项目类型不匹配，请重新选择", map[string]string{"template_id": "模板与项目类型不匹配"})
+			}
+		}
+		localRepo, initErr := onboarding.InitManagedRepository(r.Context(), org.OrganizationID, "", slug, name, body.Description, projectType, body.TemplateID)
 		if initErr != nil {
 			return fmt.Errorf("初始化全托管仓库失败: %w", initErr)
 		}
@@ -637,12 +663,6 @@ func (s *Server) handleCreateProject(w http.ResponseWriter, r *http.Request, org
 	name := strings.TrimSpace(body.Name)
 	if name == "" {
 		name = deriveProjectNameFromRepo(repos[0].RepoURL)
-	}
-	projectType := strings.TrimSpace(body.ProjectType)
-	switch projectType {
-	case "web", "backend", "desktop", "cli", "general":
-	default:
-		projectType = "general"
 	}
 	if body.AvatarColor == "" {
 		body.AvatarColor = "indigo"
@@ -1058,6 +1078,14 @@ func (s *Server) handleCreateRequirement(w http.ResponseWriter, r *http.Request,
 	if body.Priority == "" {
 		body.Priority = "P1"
 	}
+	criteria := body.Criteria
+	if len(criteria) == 0 {
+		projectType := "general"
+		if projDet, perr := s.repo.GetProjectDetail(r.Context(), org.OrganizationID, r.PathValue("id")); perr == nil {
+			projectType = projDet.Project.ProjectType
+		}
+		criteria = domain.ProfileForProjectType(projectType).DefaultCriteria(body.Title)
+	}
 	req, jobID, err := s.repo.CreateRequirement(r.Context(), domain.Requirement{
 		OrganizationID: org.OrganizationID,
 		ProjectID:      r.PathValue("id"),
@@ -1065,7 +1093,7 @@ func (s *Server) handleCreateRequirement(w http.ResponseWriter, r *http.Request,
 		Title:          body.Title,
 		Description:    body.Description,
 		Priority:       body.Priority,
-	}, body.Criteria, body.StartNow)
+	}, criteria, body.StartNow)
 	if err != nil {
 		return err
 	}
@@ -1117,16 +1145,24 @@ func (s *Server) handleTransitionRequirement(w http.ResponseWriter, r *http.Requ
 	if body.TargetStatus == domain.StatusDeploying && !s.authz.Can(org.Role, org.OrganizationID, authz.PermProjectDeploy) {
 		return apperr.Forbidden("上线发布需要 project:deploy 权限")
 	}
+	curDet, detErr := s.repo.GetRequirementDetail(r.Context(), org.OrganizationID, r.PathValue("id"))
+	if detErr != nil {
+		return detErr
+	}
 	// 职责分离：多人组织中，验收人不能是需求提交人本人；单人工作区允许自验（并在审计元数据中标注）。
 	selfAccepted := false
 	if body.TargetStatus == domain.StatusAccepted {
-		if cur, derr := s.repo.GetRequirementDetail(r.Context(), org.OrganizationID, r.PathValue("id")); derr == nil {
-			if cur.Requirement.CreatedBy != "" && cur.Requirement.CreatedBy == org.UserID {
-				members, merr := s.repo.ListOrgMembers(r.Context(), org.OrganizationID)
-				if merr == nil && len(members) > 1 {
-					return apperr.Forbidden("需求提交人不能验收自己提交的需求，请由其他管理员执行验收")
-				}
-				selfAccepted = true
+		if curDet.Requirement.CreatedBy != "" && curDet.Requirement.CreatedBy == org.UserID {
+			members, merr := s.repo.ListOrgMembers(r.Context(), org.OrganizationID)
+			if merr == nil && len(members) > 1 {
+				return apperr.Forbidden("需求提交人不能验收自己提交的需求，请由其他管理员执行验收")
+			}
+			selfAccepted = true
+		}
+		// 逐条签核中明确标记为「不通过」的验收标准未解决前，不允许整体验收通过。
+		for _, ci := range curDet.CheckItems {
+			if ci.Verdict == "failed" {
+				return apperr.BadRequest("ACCEPTANCE_ITEMS_FAILED", fmt.Sprintf("验收标准「%s」已标记为不通过，请先退回修改或撤销该签核后再通过验收", ci.Title))
 			}
 		}
 	}
@@ -1139,6 +1175,16 @@ func (s *Server) handleTransitionRequirement(w http.ResponseWriter, r *http.Requ
 	updated, jobID, err := s.repo.TransitionRequirement(r.Context(), org.OrganizationID, r.PathValue("id"), body.TargetStatus, body.Note)
 	if err != nil {
 		return err
+	}
+
+	// 驳回修改进入新一轮开发时：先清空上一轮签核，再把本轮验收结论记录为 rejected，确保新一轮验收重新确认且结论可追溯。
+	if body.TargetStatus == domain.StatusDeveloping && curDet.Requirement.Status == domain.StatusReviewing {
+		if rerr := s.repo.ResetAcceptanceSignOffs(r.Context(), org.OrganizationID, updated.ID); rerr != nil {
+			return fmt.Errorf("重置上一轮验收签核失败: %w", rerr)
+		}
+		if derr := s.repo.RecordAcceptanceDecision(r.Context(), org.OrganizationID, updated.ID, "rejected", body.Note, time.Now()); derr != nil {
+			s.logger.WarnContext(r.Context(), "记录验收驳回结论失败", "requirement_id", updated.ID, "error", derr)
+		}
 	}
 
 	// 人工验收通过（accepted）时自动执行代码合并至主分支与不可变版本标签（Tag）操作，与后续纯发布部署解耦。
@@ -1183,6 +1229,13 @@ func (s *Server) handleTransitionRequirement(w http.ResponseWriter, r *http.Requ
 			updated = refreshed
 		} else {
 			return fmt.Errorf("保存发布标签信息失败: %w", uerr)
+		}
+		acceptNote := strings.TrimSpace(body.Note)
+		if acceptNote == "" {
+			acceptNote = "验收通过"
+		}
+		if derr := s.repo.RecordAcceptanceDecision(r.Context(), org.OrganizationID, updated.ID, "accepted", acceptNote, time.Now()); derr != nil {
+			s.logger.WarnContext(r.Context(), "记录验收通过结论失败", "requirement_id", updated.ID, "error", derr)
 		}
 		s.recordAudit(r.Context(), org, "requirement.accept_release", "requirement", updated.ID,
 			fmt.Sprintf("需求 #%d 验收通过，已合并主分支并打版本标签 %s", updated.SeqNumber, releaseTag),
@@ -1856,7 +1909,10 @@ func (s *Server) hydrateStaticPreview(ctx context.Context, r *http.Request, reqI
 	if err != nil {
 		return false
 	}
-	previewDir := filepath.Join(os.TempDir(), "matrix-sandboxes", "preview-"+reqID)
+	previewDir, dirErr := storage.PreviewDir(reqID)
+	if dirErr != nil {
+		return false
+	}
 	findStatic := func(base string) string {
 		for _, sub := range []string{"dist", "build", "public", "."} {
 			cand := filepath.Join(base, sub)
@@ -1867,7 +1923,9 @@ func (s *Server) hydrateStaticPreview(ctx context.Context, r *http.Request, reqI
 		return ""
 	}
 	if dir := findStatic(previewDir); dir != "" {
-		s.preview.RegisterStaticDir(reqID, dir)
+		if rerr := s.preview.RegisterStaticDir(ctx, org.OrganizationID, reqID, dir); rerr != nil {
+			return false
+		}
 		return true
 	}
 
@@ -1905,7 +1963,9 @@ func (s *Server) hydrateStaticPreview(ctx context.Context, r *http.Request, reqI
 		}
 	}
 	if dir := findStatic(previewDir); dir != "" {
-		s.preview.RegisterStaticDir(reqID, dir)
+		if rerr := s.preview.RegisterStaticDir(ctx, org.OrganizationID, reqID, dir); rerr != nil {
+			return false
+		}
 		return true
 	}
 	return false
@@ -1938,10 +1998,16 @@ func (s *Server) handleHostedAppRoute(w http.ResponseWriter, r *http.Request) {
 	if s.preview != nil && s.preview.ServeByKey(w, r, key, "/"+rest) {
 		return
 	}
-	// 容器重启后自动从持久化卷恢复已发布的静态应用目录。
+	// 容器重启或路由表缓存缺失时，自动从持久化托管目录恢复已发布的静态应用。
 	if info, err := os.Stat(filepath.Join(liveDir, "index.html")); err == nil && !info.IsDir() {
 		if s.preview != nil {
-			s.preview.RegisterStaticDir(key, liveDir)
+			if rerr := s.preview.RegisterLiveDir(r.Context(), proj.OrganizationID, key, liveDir); rerr != nil {
+				if s.logger != nil {
+					s.logger.WarnContext(r.Context(), "恢复托管应用预览路由失败", "slug", slug, "error", rerr)
+				}
+				s.handlePreviewNotReady(w, "app/"+slug)
+				return
+			}
 			if s.preview.ServeByKey(w, r, key, "/"+rest) {
 				return
 			}

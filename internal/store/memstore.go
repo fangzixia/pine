@@ -115,6 +115,8 @@ type MemStore struct {
 	authzDirect    map[string][]string
 	authzVersion   int
 	authzRevisions []domain.AuthzRevision
+	previewRoutes  map[string]domain.PreviewRoute
+	sandboxLeases  map[string]domain.SandboxLease
 }
 
 // NewMemStore 初始化内存仓储并写入与设计稿一致的演示种子数据。
@@ -169,6 +171,8 @@ func NewMemStore(runner pipeline.JobRunner) *MemStore {
 		nextLogID:     1,
 		platformRoles: make(map[string]string),
 		authzDirect:   make(map[string][]string),
+		previewRoutes: make(map[string]domain.PreviewRoute),
+		sandboxLeases: make(map[string]domain.SandboxLease),
 	}
 	m.seed()
 	// 内存存储仅用于单测/本地演示：预置演示账号为系统管理员，便于联调平台管理端。
@@ -1124,14 +1128,26 @@ func (m *MemStore) UpsertCheckItems(_ context.Context, orgID, reqID string, item
 		if strings.TrimSpace(it.AIStatus) == "" {
 			it.AIStatus = "pending"
 		}
+		// 独立验收智能体只更新自检结论与证据，不得覆盖人工签核字段。
+		it.Verdict = ""
+		it.SignNote = ""
+		it.SignedBy = ""
+		it.CheckedAt = nil
 		it.RequirementID = reqID
 		if idx, found := byID[it.ID]; found {
 			if it.Evidence == "" {
 				it.Evidence = existing[idx].Evidence
 			}
 			it.Confirmed = existing[idx].Confirmed
+			it.Verdict = existing[idx].Verdict
+			it.SignNote = existing[idx].SignNote
+			it.SignedBy = existing[idx].SignedBy
+			it.CheckedAt = existing[idx].CheckedAt
 			existing[idx] = it
 		} else {
+			if it.Verdict == "" {
+				it.Verdict = "pending"
+			}
 			byID[it.ID] = len(existing)
 			existing = append(existing, it)
 		}
@@ -1139,6 +1155,123 @@ func (m *MemStore) UpsertCheckItems(_ context.Context, orgID, reqID string, item
 	}
 	m.checkItems[reqID] = existing
 	return out, nil
+}
+
+// ReplaceCheckItems 以给定顺序整表替换需求验收标准：已有条目保留 AI 证据与人工签核记录，未出现条目被删除。
+func (m *MemStore) ReplaceCheckItems(_ context.Context, orgID, reqID string, items []domain.AcceptanceCheckItem) ([]domain.AcceptanceCheckItem, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	req, ok := m.requirements[reqID]
+	if !ok || req.OrganizationID != orgID {
+		return nil, apperr.NotFound("需求不存在")
+	}
+	old := m.checkItems[reqID]
+	byID := make(map[string]domain.AcceptanceCheckItem, len(old))
+	for _, it := range old {
+		byID[it.ID] = it
+	}
+	next := make([]domain.AcceptanceCheckItem, 0, len(items))
+	for _, it := range items {
+		title := strings.TrimSpace(it.Title)
+		if title == "" {
+			continue
+		}
+		var item domain.AcceptanceCheckItem
+		if prev, found := byID[it.ID]; found && it.ID != "" {
+			item = prev
+		} else {
+			item = domain.AcceptanceCheckItem{
+				ID:       db.NewUUIDv7(),
+				AIStatus: "pending",
+				Verdict:  "pending",
+			}
+		}
+		item.RequirementID = reqID
+		item.Title = title
+		item.SortOrder = len(next) + 1
+		next = append(next, item)
+	}
+	m.checkItems[reqID] = next
+	return slices.Clone(next), nil
+}
+
+// SignOffCheckItem 记录真人对某条验收标准的签核结论与说明，AI 自检状态保持不变。
+func (m *MemStore) SignOffCheckItem(_ context.Context, orgID, reqID, itemID, verdict, note, signedBy string, checkedAt time.Time) (domain.AcceptanceCheckItem, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	req, ok := m.requirements[reqID]
+	if !ok || req.OrganizationID != orgID {
+		return domain.AcceptanceCheckItem{}, apperr.NotFound("需求不存在")
+	}
+	items := m.checkItems[reqID]
+	for i := range items {
+		if items[i].ID != itemID {
+			continue
+		}
+		items[i].Verdict = verdict
+		items[i].SignNote = strings.TrimSpace(note)
+		if verdict == "pending" {
+			items[i].Confirmed = false
+			items[i].CheckedAt = nil
+			items[i].SignedBy = ""
+			items[i].SignNote = ""
+		} else {
+			items[i].Confirmed = verdict == "passed"
+			t := checkedAt
+			items[i].CheckedAt = &t
+			items[i].SignedBy = signedBy
+		}
+		m.checkItems[reqID] = items
+		return items[i], nil
+	}
+	return domain.AcceptanceCheckItem{}, apperr.NotFound("验收标准不存在")
+}
+
+// RecordAcceptanceDecision 将结论写入该需求最新一轮验收报告；尚未产出报告时保持无操作。
+func (m *MemStore) RecordAcceptanceDecision(_ context.Context, orgID, reqID, decision, note string, reviewedAt time.Time) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	req, ok := m.requirements[reqID]
+	if !ok || req.OrganizationID != orgID {
+		return apperr.NotFound("需求不存在")
+	}
+	reports := m.reports[reqID]
+	if len(reports) == 0 {
+		return nil
+	}
+	t := reviewedAt
+	reports[0].Decision = decision
+	reports[0].ReviewNote = strings.TrimSpace(note)
+	reports[0].ReviewedAt = &t
+	m.reports[reqID] = reports
+	return nil
+}
+
+// ResetAcceptanceSignOffs 清空上一轮人工签核与报告结论，用于开始新一轮开发时重置验收状态。
+func (m *MemStore) ResetAcceptanceSignOffs(_ context.Context, orgID, reqID string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	req, ok := m.requirements[reqID]
+	if !ok || req.OrganizationID != orgID {
+		return apperr.NotFound("需求不存在")
+	}
+	items := m.checkItems[reqID]
+	for i := range items {
+		items[i].Verdict = "pending"
+		items[i].SignNote = ""
+		items[i].SignedBy = ""
+		items[i].Confirmed = false
+		items[i].CheckedAt = nil
+	}
+	m.checkItems[reqID] = items
+	reports := m.reports[reqID]
+	if len(reports) > 0 {
+		reports[0].Decision = "pending"
+		reports[0].ReviewNote = ""
+		reports[0].ReviewedAt = nil
+		m.reports[reqID] = reports
+	}
+	return nil
 }
 
 func (m *MemStore) TransitionRequirement(_ context.Context, orgID, reqID string, target domain.RequirementStatus, note string) (domain.Requirement, string, error) {

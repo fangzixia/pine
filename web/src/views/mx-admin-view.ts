@@ -21,6 +21,7 @@ import {
   mxCardStyles,
   mxFormStyles,
 } from '../styles/primitives';
+import '../components/mx-empty-state';
 
 type AdminTab = 'overview' | 'orgs' | 'users' | 'authz' | 'audit';
 
@@ -815,7 +816,7 @@ export class MxAdminView extends LitElement {
 
   private renderOverview() {
     const o = this.overview;
-    if (!o) return html`<div class="card card-pad muted">暂无平台统计数据</div>`;
+    if (!o) return html`<mx-empty-state compact icon="layers" title="暂无平台统计数据"></mx-empty-state>`;
     const stats: Array<{ label: string; value: number; tone?: string }> = [
       { label: '组织总数', value: o.organization_count },
       { label: '活跃组织', value: o.active_orgs },
@@ -1044,7 +1045,7 @@ export class MxAdminView extends LitElement {
               `
             : html`
                 <div class="field" style="margin-bottom:10px;">
-                  <label class="field-label" style="color:var(--mx-danger,#dc2626);">删除原因（必填）</label>
+                  <label class="field-label" style="color:var(--mx-danger);">删除原因（必填）</label>
                   <input
                     class="input"
                     placeholder="例如：测试数据清理 / 客户退订归档"
@@ -1168,7 +1169,7 @@ export class MxAdminView extends LitElement {
                             <button class="btn btn-outline btn-sm" @click=${() => this.openOrgEdit(o)}>编辑</button>
                             <button
                               class="btn btn-ghost btn-sm"
-                              style="color:var(--mx-danger,#dc2626);"
+                              style="color:var(--mx-danger);"
                               @click=${() => this.openOrgEdit(o, undefined, true)}
                             >
                               删除
@@ -1382,7 +1383,7 @@ export class MxAdminView extends LitElement {
               `
             : html`
                 <div class="field" style="margin-bottom:10px;">
-                  <label class="field-label" style="color:var(--mx-danger,#dc2626);">删除原因（必填）</label>
+                  <label class="field-label" style="color:var(--mx-danger);">删除原因（必填）</label>
                   <input
                     class="input"
                     placeholder="例如：员工离职 / 测试账号清理"
@@ -1487,7 +1488,7 @@ export class MxAdminView extends LitElement {
                               ? html`
                                   <button
                                     class="btn btn-ghost btn-sm"
-                                    style="color:${isSelf ? 'var(--mx-text-muted)' : 'var(--mx-danger,#dc2626)'};"
+                                    style="color:${isSelf ? 'var(--mx-text-muted)' : 'var(--mx-danger)'};"
                                     ?disabled=${isSelf}
                                     @click=${() => this.openUserEdit(u, true)}
                                   >
@@ -1505,7 +1506,7 @@ export class MxAdminView extends LitElement {
                                   <button class="btn btn-outline btn-sm" @click=${() => this.openUserEdit(u)}>编辑</button>
                                   <button
                                     class="btn btn-ghost btn-sm"
-                                    style="color:${isSelf ? 'var(--mx-text-muted)' : 'var(--mx-danger,#dc2626)'};"
+                                    style="color:${isSelf ? 'var(--mx-text-muted)' : 'var(--mx-danger)'};"
                                     ?disabled=${isSelf}
                                     @click=${() => this.openUserEdit(u, true)}
                                   >
@@ -1527,7 +1528,7 @@ export class MxAdminView extends LitElement {
   private renderAuthz() {
     const m = this.matrix;
     if (!m) {
-      return html`<div class="card card-pad muted">暂无权限矩阵数据，请先刷新</div>`;
+      return html`<mx-empty-state compact icon="lock" title="暂无权限矩阵数据"></mx-empty-state>`;
     }
     const roleOrder = [...m.roles].sort((a, b) => a.rank - b.rank);
     const perms: AuthzPermission[] = [...m.permissions].sort((a, b) => a.sort_order - b.sort_order);

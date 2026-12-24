@@ -39,9 +39,9 @@
 
 ## 3. UI 视觉与交互规范
 
-- **品牌与图标资产**：平台品牌图标统一来自 `web/public/`（`favicon.ico`、各尺寸 `favicon-*.png`、`apple-touch-icon.png`、`maskable-512x512.png` 与 `matrix-icon.png`），`index.html` 绑定 favicon、Apple Touch Icon 与 `site.webmanifest`；应用内品牌标识统一通过 `mxIcon('logo', size)` 渲染 `/matrix-icon.png`，禁止另画或硬编码旧版 Logo；主题色 `theme-color` 为品牌墨绿 `#183426`。
+- **品牌与图标资产**：平台品牌图标统一来自 `web/public/`（`favicon.ico`、各尺寸 `favicon-*.png`、`apple-touch-icon.png`、`maskable-512x512.png` 与 `matrix-icon.png`），`index.html` 绑定 favicon、Apple Touch Icon 与 `site.webmanifest`；应用内品牌标识统一通过 `mxIcon('logo', size)` 渲染 `/matrix-icon.png`，禁止另画或硬编码旧版 Logo；主题色 `theme-color` 为品牌深海蓝 `#0d2237`。
 - **视觉基准**：严格以根目录 `design-system.md` 与 `web/src/styles/tokens.css`（Studio Light / Dark 双主题）为唯一权威基准：
-  - 品牌强调色为靛蓝（`--mx-primary`），AI 运行态使用紫罗兰（`--mx-ai`），状态语义使用 `--mx-success` / `--mx-warning` / `--mx-info` / `--mx-danger`。
+  - 品牌主色为深海蓝（`--mx-primary`，`#1f5a8a`），品牌点缀为暖金（`--mx-gold`），松青用于 AI 运行态（`--mx-ai`，`#1a6b60`），状态语义使用 `--mx-success` / `--mx-warning` / `--mx-info` / `--mx-danger`；与 `design-system.md` 和 `tokens.css` 保持单一权威一致。
   - 严禁硬编码散落色值；严禁在页面上出现无意义的说明性信息（如解释产品理念、教用户怎么操作、重复标题含义的副标题或宽慰式长提示），界面必须通过结构、控件标签与真实数据自解释。
   - 高对比深色 `LogViewer`（`--mx-terminal-bg`）在亮/暗主题下均保持深色；`mx-self-test-card`、`mx-status-stepper` 与 `mx-device-preview` 全站复用。
   - 全局 `tabular-nums`，命令/路径/版本/耗时使用 `--mx-font-mono`。

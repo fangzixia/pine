@@ -489,6 +489,10 @@ export interface AcceptanceCheckItem {
   title: string;
   ai_status: string;
   evidence?: string;
+  /** 人工签核结论：pending 未签核 / passed 认可通过 / failed 不认可 */
+  verdict: 'pending' | 'passed' | 'failed' | string;
+  sign_note?: string;
+  signed_by?: string;
   confirmed: boolean;
   fixed_in_round?: number;
   checked_at?: string;
@@ -670,6 +674,7 @@ export interface ProjectDetail {
 export interface ProjectTemplate {
   id: string;
   name: string;
+  project_type: ProjectType | string;
   description: string;
   tech_stack: string[];
   app_port: number;
@@ -1545,6 +1550,24 @@ export const api = {
   ) =>
     request<{ requirement: Requirement; job_id: string }>(
       `/api/v1/requirements/${encodeURIComponent(reqId)}/confirm-prd`,
+      { method: 'POST', body: JSON.stringify(payload) }
+    ),
+
+  /** 整表保存用户编辑后的验收标准（新增 / 修改 / 删除 / 排序） */
+  replaceAcceptanceItems: (reqId: string, items: Array<{ id?: string; title: string }>) =>
+    request<{ check_items: AcceptanceCheckItem[] }>(
+      `/api/v1/requirements/${encodeURIComponent(reqId)}/acceptance-items`,
+      { method: 'PUT', body: JSON.stringify({ items }) }
+    ),
+
+  /** 对单条验收标准做人工签核（通过 / 不通过 / 撤销签核） */
+  signOffAcceptanceItem: (
+    reqId: string,
+    itemId: string,
+    payload: { verdict: 'pending' | 'passed' | 'failed'; note?: string }
+  ) =>
+    request<{ item: AcceptanceCheckItem }>(
+      `/api/v1/requirements/${encodeURIComponent(reqId)}/acceptance-items/${encodeURIComponent(itemId)}/signoff`,
       { method: 'POST', body: JSON.stringify(payload) }
     ),
 

@@ -11,6 +11,7 @@ import {
   mxLogStyles,
 } from '../styles/primitives';
 import { mxIcon, type MxIconName } from '../components/mx-icons';
+import '../components/mx-empty-state';
 
 type JobFilter = 'all' | 'running' | 'queued' | 'failed';
 
@@ -88,6 +89,10 @@ export class MxJobsView extends LitElement {
       }
       .job-row:hover {
         background: var(--mx-bg-subtle);
+      }
+      .job-row:focus-visible {
+        outline: 2px solid var(--mx-primary);
+        outline-offset: -2px;
       }
       .job-row.active {
         background: var(--mx-primary-soft);
@@ -268,6 +273,14 @@ export class MxJobsView extends LitElement {
   }
 
   private async cancel(job: Job): Promise<void> {
+    const ok = await appState.confirm({
+      title: `确认中止任务「${job.title || job.kind}」？`,
+      message: '中止后当前任务将立即停止执行，已产生的日志与产物会保留。',
+      confirmText: '确认中止',
+      cancelText: '取消',
+      tone: 'danger',
+    });
+    if (!ok) return;
     try {
       await api.cancelJob(job.id);
       appState.showToast('任务已中止', 'warning');
@@ -433,8 +446,8 @@ export class MxJobsView extends LitElement {
 
           ${filtered.length === 0
             ? html`
-                <div style="padding:48px 20px;text-align:center;color:var(--mx-text-muted);font-size:13px;">
-                  当前筛选条件下暂无任务记录
+                <div style="padding:16px;">
+                  <mx-empty-state compact icon="terminal" title="当前筛选条件下暂无任务记录"></mx-empty-state>
                 </div>
               `
             : filtered.map((j) => {
@@ -442,7 +455,15 @@ export class MxJobsView extends LitElement {
                 return html`
                   <div
                     class="job-row ${job?.id === j.id ? 'active' : ''}"
+                    role="button"
+                    tabindex="0"
                     @click=${() => this.selectJob(j)}
+                    @keydown=${(e: KeyboardEvent) => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault();
+                        this.selectJob(j);
+                      }
+                    }}
                   >
                     <div class="tile ${km.tile}">${mxIcon(km.icon, 16)}</div>
                     <div class="job-main">

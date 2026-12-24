@@ -20,6 +20,7 @@ import {
 } from '../styles/primitives';
 import { mxIcon } from '../components/mx-icons';
 import '../components/mx-agent-panel';
+import '../components/mx-empty-state';
 import './mx-project-ops-panel';
 
 /**
@@ -107,7 +108,7 @@ export class MxDeploymentsView extends LitElement {
         position: fixed;
         inset: 0;
         z-index: 80;
-        background: rgba(15, 23, 42, 0.45);
+        background: var(--mx-overlay);
         backdrop-filter: blur(4px);
         display: flex;
         align-items: center;
@@ -131,8 +132,18 @@ export class MxDeploymentsView extends LitElement {
     `,
   ];
 
+  private readonly onAppStateChange = (): void => {
+    this.requestUpdate();
+  };
+
+  override connectedCallback(): void {
+    super.connectedCallback();
+    appState.addEventListener('change', this.onAppStateChange);
+  }
+
   override disconnectedCallback(): void {
     super.disconnectedCallback();
+    appState.removeEventListener('change', this.onAppStateChange);
     this.stopSSE?.();
     this.stopSSE = null;
   }
@@ -273,6 +284,14 @@ export class MxDeploymentsView extends LitElement {
     e.preventDefault();
     const envId = this.defaultEnvId();
     if (!this.versionTag.trim()) return;
+    const ok = await appState.confirm({
+      title: `确认发布版本 ${this.versionTag.trim()}？`,
+      message: '提交后将立即构建并部署到生产环境，请确认当前线上业务可接受本次更新。',
+      confirmText: '确认发布',
+      cancelText: '取消',
+      tone: 'danger',
+    });
+    if (!ok) return;
     this.deploying = true;
     try {
       const dep = await api.triggerDeployment(this.projectId, {
@@ -360,12 +379,16 @@ export class MxDeploymentsView extends LitElement {
           <h1 class="page-title">上线发布</h1>
         </div>
         <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
-          <button
-            class="btn btn-outline"
-            @click=${() => appState.navigate(`/projects/${this.projectId}/resources`)}
-          >
-            ${mxIcon('sliders', 14)} 高级设置
-          </button>
+          ${appState.devMode
+            ? html`
+                <button
+                  class="btn btn-outline"
+                  @click=${() => appState.navigate(`/projects/${this.projectId}/resources`)}
+                >
+                  ${mxIcon('sliders', 14)} 高级设置
+                </button>
+              `
+            : null}
           <button
             class="btn btn-primary"
             @click=${() => {
@@ -444,8 +467,8 @@ export class MxDeploymentsView extends LitElement {
               ${deps.length === 0
                 ? html`
                     <tr>
-                      <td colspan="6" class="muted" style="text-align:center;padding:36px;">
-                        暂无发布记录，需求验收通过后即可点击右上角「发布新版本」
+                      <td colspan="6" style="padding:16px;">
+                        <mx-empty-state compact icon="rocket" title="暂无发布记录"></mx-empty-state>
                       </td>
                     </tr>
                   `
@@ -459,11 +482,18 @@ export class MxDeploymentsView extends LitElement {
                     const provLabel = rawProv === 'docker_ssh' ? '自定义服务器' : '平台全托管';
                     return html`
                       <tr
+                        tabindex="0"
                         style="cursor:pointer;"
                         @click=${() => {
                           this.expandedDepId = isExpanded ? '' : dep.id;
                           if (!isExpanded) {
                             void this.loadLogsFor(dep);
+                          }
+                        }}
+                        @keydown=${(e: KeyboardEvent) => {
+                          if (e.key === 'Enter' || e.key === ' ') {
+                            e.preventDefault();
+                            (e.currentTarget as HTMLElement).click();
                           }
                         }}
                       >

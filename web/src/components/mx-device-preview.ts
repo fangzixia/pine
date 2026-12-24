@@ -53,6 +53,15 @@ export class MxDevicePreview extends LitElement {
         height: 11px;
         border-radius: 9999px;
       }
+      .light-red {
+        background: var(--mx-traffic-red);
+      }
+      .light-yellow {
+        background: var(--mx-traffic-yellow);
+      }
+      .light-green {
+        background: var(--mx-traffic-green);
+      }
 
       .url-bar {
         flex: 1;
@@ -100,7 +109,7 @@ export class MxDevicePreview extends LitElement {
       .frame-desktop {
         width: 100%;
         height: 460px;
-        background: #ffffff;
+        background: var(--mx-device-surface);
         border: 1px solid var(--mx-border-strong);
         border-radius: 10px;
         box-shadow: var(--mx-shadow-md);
@@ -115,10 +124,10 @@ export class MxDevicePreview extends LitElement {
         width: 768px;
         max-width: 100%;
         height: 480px;
-        background: #ffffff;
-        border: 8px solid #18181b;
+        background: var(--mx-device-surface);
+        border: 8px solid var(--mx-device-frame);
         border-radius: 24px;
-        box-shadow: 0 20px 40px -12px rgba(24, 24, 27, 0.25);
+        box-shadow: var(--mx-device-shadow);
         overflow: hidden;
       }
 
@@ -130,10 +139,10 @@ export class MxDevicePreview extends LitElement {
         width: 340px;
         max-width: 100%;
         height: 540px;
-        background: #ffffff;
-        border: 10px solid #18181b;
+        background: var(--mx-device-surface);
+        border: 10px solid var(--mx-device-frame);
         border-radius: 38px;
-        box-shadow: 0 24px 48px -12px rgba(24, 24, 27, 0.28);
+        box-shadow: var(--mx-device-shadow-lg);
         overflow: hidden;
         display: flex;
         flex-direction: column;
@@ -150,14 +159,14 @@ export class MxDevicePreview extends LitElement {
         padding: 10px 22px 6px;
         font-size: 11px;
         font-weight: 600;
-        color: #18181b;
+        color: var(--mx-device-frame);
       }
 
       .notch {
         width: 76px;
         height: 18px;
         border-radius: 9999px;
-        background: #18181b;
+        background: var(--mx-device-frame);
       }
 
       iframe {
@@ -197,10 +206,10 @@ export class MxDevicePreview extends LitElement {
     return html`
       <div class="preview-wrap">
         <div class="toolbar">
-          <span class="lights">
-            <span class="light" style="background:#ff5f57;"></span>
-            <span class="light" style="background:#febc2e;"></span>
-            <span class="light" style="background:#28c840;"></span>
+          <span class="lights" aria-hidden="true">
+            <span class="light light-red"></span>
+            <span class="light light-yellow"></span>
+            <span class="light light-green"></span>
           </span>
 
           <button

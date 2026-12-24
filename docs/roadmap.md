@@ -19,7 +19,7 @@ Matrix 是面向**非技术产品与业务用户**的 SaaS 化软件研发平台
 ## 已交付核心能力
 
 ### 1. 网页版 Codex 需求对齐工作台
-- 首页与需求页原位支持自然语言提需求、多轮产品维度选择题澄清（`clarify-draft` / `clarify`）、参考图与文档上传、业务验收标准清单实时维护（`PUT /api/v1/requirements/{id}/check-items`）。
+- 首页与需求页原位支持自然语言提需求、多轮产品维度选择题澄清（`clarify-draft` / `clarify`）、参考图与文档上传、业务验收标准清单实时维护（`PUT /api/v1/requirements/{id}/acceptance-items` 与逐条签核 `POST /api/v1/requirements/{id}/acceptance-items/{itemId}/signoff`）。
 
 ### 2. 自动化自测与用户真实验收台
 - **零配置自测引擎**：自动探测 Node / Go / Python / Rust / 纯静态 Web 项目并执行构建与测试，输出面向业务用户的中文结构化自测体检报告，支持一键重新自测（`POST /api/v1/requirements/{id}/retest`）。

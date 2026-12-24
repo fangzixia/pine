@@ -16,8 +16,8 @@ import {
   mxFormStyles,
 } from '../styles/primitives';
 import { mxIcon } from '../components/mx-icons';
+import '../components/mx-empty-state';
 import './mx-project-style-panel';
-import '../components/mx-ai-process-bar';
 
 /**
  * 项目级托管与知识资产面板（对齐 Studio Light/Dark 设计系统）：
@@ -374,17 +374,9 @@ export class MxProjectOpsPanel extends LitElement {
 
         ${this.busy && this.tab === 'diagnose'
           ? html`
-              <div style="margin-bottom:12px;">
-                <mx-ai-process-bar
-                  active
-                  compact
-                  title="AI 正在诊断线上运行报错日志"
-                  .steps=${[
-                    { label: '读取容器日志', status: 'done' },
-                    { label: '定位根因与修复方案', status: 'active' },
-                    { label: '生成诊断报告', status: 'pending' },
-                  ]}
-                ></mx-ai-process-bar>
+              <div class="muted" style="display:flex;align-items:center;gap:8px;font-size:12.5px;margin-bottom:12px;">
+                <span class="dot pulse" style="background:var(--mx-ai);"></span>
+                <span>AI 正在诊断线上运行报错日志...</span>
               </div>
             `
           : null}
@@ -432,7 +424,7 @@ export class MxProjectOpsPanel extends LitElement {
                 </button>
               </div>
               ${this.memories.length === 0
-                ? html`<div class="empty-box">暂无项目记忆</div>`
+                ? html`<mx-empty-state compact icon="layers" title="暂无项目记忆"></mx-empty-state>`
                 : html`
                     <div class="list">
                       ${this.memories.map(
@@ -471,7 +463,7 @@ export class MxProjectOpsPanel extends LitElement {
                 </button>
               </div>
               ${this.shareLinks.length === 0
-                ? html`<div class="empty-box">暂无外部预览链接</div>`
+                ? html`<mx-empty-state compact icon="external" title="暂无外部预览链接"></mx-empty-state>`
                 : html`
                     <div class="list">
                       ${this.shareLinks.map((l) => {
@@ -529,7 +521,7 @@ export class MxProjectOpsPanel extends LitElement {
                 : null}
               <div style="margin-top:12px;">
                 ${this.domains.length === 0
-                  ? html`<div class="empty-box">暂未绑定自定义域名</div>`
+                  ? html`<mx-empty-state compact icon="globe" title="暂未绑定自定义域名"></mx-empty-state>`
                   : html`
                       <div class="list">
                         ${this.domains.map(

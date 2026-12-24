@@ -140,7 +140,7 @@ export const mxBaseStyles = css`
       var(--mx-primary-border) 38%,
       var(--mx-primary-border) 100%
     );
-    -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+    -webkit-mask: linear-gradient(black 0 0) content-box, linear-gradient(black 0 0);
     -webkit-mask-composite: xor;
     mask-composite: exclude;
     animation: mxFlow 3.2s linear infinite;
@@ -412,7 +412,7 @@ export const mxCardStyles = css`
     border-radius: 10px;
     border: 1px solid var(--mx-border);
     background: linear-gradient(180deg, var(--mx-surface), var(--mx-bg));
-    box-shadow: 0 1px 2px rgba(16, 24, 40, 0.05);
+    box-shadow: var(--mx-shadow-control);
     flex-shrink: 0;
   }
 
@@ -445,7 +445,7 @@ export const mxCardStyles = css`
     height: 20px;
     border-radius: 9999px;
     background: var(--mx-primary);
-    color: #ffffff;
+    color: var(--mx-on-primary);
     display: grid;
     place-items: center;
   }
@@ -454,26 +454,26 @@ export const mxCardStyles = css`
   .avatar {
     display: grid;
     place-items: center;
-    color: #ffffff;
+    color: var(--mx-on-primary);
     font-weight: 600;
     flex-shrink: 0;
-    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.25), 0 1px 2px rgba(16, 24, 40, 0.12);
+    box-shadow: var(--mx-shadow-avatar);
   }
 
   .av-indigo {
-    background: linear-gradient(135deg, #3a7fb5, #1f5a8a);
+    background: linear-gradient(135deg, var(--mx-primary), var(--mx-primary-solid-hover));
   }
   .av-emerald {
-    background: linear-gradient(135deg, #34d399, #059669);
+    background: linear-gradient(135deg, var(--mx-success), var(--mx-ai));
   }
   .av-amber {
-    background: linear-gradient(135deg, #fbbf24, #ea580c);
+    background: linear-gradient(135deg, var(--mx-gold), var(--mx-warning));
   }
   .av-zinc {
-    background: linear-gradient(135deg, #52525b, #18181b);
+    background: linear-gradient(135deg, var(--mx-text-secondary), var(--mx-text));
   }
   .av-sky {
-    background: linear-gradient(135deg, #38bdf8, #2563eb);
+    background: linear-gradient(135deg, var(--mx-info), var(--mx-primary));
   }
 `;
 
@@ -517,10 +517,10 @@ export const mxButtonStyles = css`
   }
 
   .btn-primary {
-    color: #ffffff;
+    color: var(--mx-on-primary);
     background: var(--mx-primary-solid);
     border-color: var(--mx-primary-solid);
-    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.14), 0 4px 12px -2px rgba(10, 28, 48, 0.28);
+    box-shadow: var(--mx-shadow-btn-primary);
   }
 
   .btn-primary:hover:not(:disabled) {
@@ -529,9 +529,9 @@ export const mxButtonStyles = css`
   }
 
   .btn-ai {
-    color: #ffffff;
+    color: var(--mx-on-primary);
     background: linear-gradient(135deg, var(--mx-primary-solid), var(--mx-ai));
-    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.16), 0 4px 12px -2px rgba(10, 28, 48, 0.3);
+    box-shadow: var(--mx-shadow-btn-ai);
   }
 
   .btn-ai:hover:not(:disabled) {
@@ -616,7 +616,7 @@ export const mxButtonStyles = css`
   .seg-tab.active {
     background: var(--mx-surface);
     color: var(--mx-text);
-    box-shadow: 0 1px 2px rgba(16, 24, 40, 0.08), 0 0 0 1px var(--mx-border);
+    box-shadow: var(--mx-shadow-seg-active);
   }
 
   /* 下划线标签页 .tabs */
@@ -816,8 +816,8 @@ export const mxBadgeStyles = css`
     width: 16px;
     height: 16px;
     border-radius: 9999px;
-    background: #ffffff;
-    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.2);
+    background: var(--mx-on-primary);
+    box-shadow: var(--mx-shadow-switch);
     transition: transform 150ms;
   }
 
@@ -838,7 +838,7 @@ export const mxBadgeStyles = css`
     border: 1px solid var(--mx-border-strong);
     background: var(--mx-surface);
     flex-shrink: 0;
-    color: #ffffff;
+    color: var(--mx-on-primary);
     cursor: pointer;
     padding: 0;
   }
@@ -846,7 +846,7 @@ export const mxBadgeStyles = css`
   .cb.checked {
     background: var(--mx-primary);
     border-color: var(--mx-primary);
-    color: #ffffff;
+    color: var(--mx-on-primary);
     font-size: 11px;
     font-weight: 700;
   }
@@ -999,23 +999,23 @@ export const mxLogStyles = css`
     word-break: break-word;
   }
   .log-ts {
-    color: #71717a;
+    color: var(--mx-terminal-dim);
     flex-shrink: 0;
     user-select: none;
   }
   .log-dim {
-    color: #a1a1aa;
+    color: var(--mx-terminal-muted);
   }
   .log-ok {
-    color: #34d399;
+    color: var(--mx-terminal-ok);
   }
   .log-err {
-    color: #fb7185;
+    color: var(--mx-terminal-err);
   }
   .log-tool {
-    color: #c4b5fd;
+    color: var(--mx-terminal-tool);
   }
   .log-cmd {
-    color: #38bdf8;
+    color: var(--mx-terminal-info);
   }
 `;

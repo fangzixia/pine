@@ -170,6 +170,14 @@ type Repository interface {
 	GetProjectStyle(ctx context.Context, orgID, projectID string) (*domain.ProjectStyle, error)
 	UpsertProjectStyle(ctx context.Context, style domain.ProjectStyle) (domain.ProjectStyle, error)
 	UpsertCheckItems(ctx context.Context, orgID, reqID string, items []domain.AcceptanceCheckItem) ([]domain.AcceptanceCheckItem, error)
+	// ReplaceCheckItems 以给定顺序整表替换需求的验收标准：保留已有条目的 AI 证据与签核记录，删除缺失条目。
+	ReplaceCheckItems(ctx context.Context, orgID, reqID string, items []domain.AcceptanceCheckItem) ([]domain.AcceptanceCheckItem, error)
+	// SignOffCheckItem 记录真人对某条验收标准的签核结论（pending / passed / failed）与说明。
+	SignOffCheckItem(ctx context.Context, orgID, reqID, itemID, verdict, note, signedBy string, checkedAt time.Time) (domain.AcceptanceCheckItem, error)
+	// RecordAcceptanceDecision 将本轮验收报告的结论（accepted / rejected）与评语落库，报告无记录时忽略。
+	RecordAcceptanceDecision(ctx context.Context, orgID, reqID, decision, note string, reviewedAt time.Time) error
+	// ResetAcceptanceSignOffs 在开启新一轮开发时清空上一轮的人工签核结论与报告结论，避免旧签核被误当成新一轮确认。
+	ResetAcceptanceSignOffs(ctx context.Context, orgID, reqID string) error
 
 	RecordAIUsage(ctx context.Context, ev domain.AIUsageEvent) error
 	GetRequirementTokenTotal(ctx context.Context, orgID, reqID string) (tokIn, tokOut int64, err error)
@@ -197,6 +205,15 @@ type Repository interface {
 	SaveAuthzPolicy(ctx context.Context, expectedVersion int, direct map[string][]string, actorID, actorEmail, reason, action, summary string) (newVersion int, err error)
 	ListAuthzRevisions(ctx context.Context, limit int) ([]domain.AuthzRevision, error)
 	GetAuthzRevision(ctx context.Context, revisionID string) (*domain.AuthzRevision, error)
+
+	// 预览路由与沙箱保活租约持久化：内存缓存之外落库，保证重启与多副本下预览可用、保活不丢。
+	UpsertPreviewRoute(ctx context.Context, orgID, key, kind, target string) error
+	GetPreviewRoute(ctx context.Context, key string) (domain.PreviewRoute, error)
+	DeletePreviewRoute(ctx context.Context, orgID, key string) error
+	ListPreviewRoutes(ctx context.Context, orgID string) ([]domain.PreviewRoute, error)
+	UpsertSandboxLease(ctx context.Context, lease domain.SandboxLease) error
+	ListSandboxLeases(ctx context.Context) ([]domain.SandboxLease, error)
+	DeleteSandboxLease(ctx context.Context, sandboxID string) error
 
 	// AdvanceMockJobs 用于在无后台常驻循环时惰性推进模拟任务日志并触发状态机跃迁。
 	AdvanceMockJobs(ctx context.Context, now time.Time) error

@@ -72,7 +72,13 @@ export class MxSparkline extends LitElement {
     const last = pts[pts.length - 1] ?? [w, h / 2];
 
     return html`
-      <svg viewBox="0 0 ${w} ${h}" preserveAspectRatio="none" style="height:${h}px">
+      <svg
+        role="img"
+        aria-label=${`趋势图：最高 ${Math.max(...vals)}，最低 ${Math.min(...vals)}，共 ${vals.length} 个数据点`}
+        viewBox="0 0 ${w} ${h}"
+        preserveAspectRatio="none"
+        style="height:${h}px"
+      >
         ${svg`
           <defs>
             <linearGradient id="${this.gradId}" x1="0" y1="0" x2="0" y2="1">
@@ -112,7 +118,12 @@ export class MxMiniBars extends LitElement {
     const gap = 3;
     const bw = (w - gap * Math.max(0, this.values.length - 1)) / Math.max(1, this.values.length);
     return html`
-      <svg viewBox="0 0 ${w} ${h}" style="width:100%;height:${h}px;display:block">
+      <svg
+        role="img"
+        aria-label=${`柱状图：${this.values.length} 个数据点，最高 ${max}`}
+        viewBox="0 0 ${w} ${h}"
+        style="width:100%;height:${h}px;display:block"
+      >
         ${this.values.map((v, i) => {
           const bh = Math.max(2, (v / max) * h);
           const op = i === this.values.length - 1 ? 1 : 0.35 + (0.4 * i) / this.values.length;
@@ -163,7 +174,12 @@ export class MxAreaTrend extends LitElement {
     const max = Math.max(4, Math.ceil((Math.max(...all, 1) * 1.2) / 4) * 4);
 
     return html`
-      <svg viewBox="0 0 ${w} ${h}" style="width:100%;height:${h}px;display:block">
+      <svg
+        role="img"
+        aria-label=${`面积趋势图：${this.series.length} 组序列，横轴 ${this.labels.length} 个时间点`}
+        viewBox="0 0 ${w} ${h}"
+        style="width:100%;height:${h}px;display:block"
+      >
         ${svg`
           <defs>
             ${this.series.map(
@@ -220,7 +236,10 @@ export interface DonutSegment {
  */
 @customElement('mx-donut-chart')
 export class MxDonutChart extends LitElement {
-  @property({ type: Array }) segments: DonutSegment[] = [{ value: 96, color: '#10B981' }, { value: 4, color: '#EF4444' }];
+  @property({ type: Array }) segments: DonutSegment[] = [
+    { value: 96, color: 'var(--mx-success)' },
+    { value: 4, color: 'var(--mx-danger)' },
+  ];
   @property({ type: Number }) size = 148;
   @property({ type: Number }) stroke = 14;
 
@@ -247,7 +266,13 @@ export class MxDonutChart extends LitElement {
 
     return html`
       <div style="position:relative;width:${this.size}px;height:${this.size}px;">
-        <svg width="${this.size}" height="${this.size}" style="transform:rotate(-90deg);display:block">
+        <svg
+          role="img"
+          aria-label=${`环形占比图：${this.segments.map((s) => `${s.value}`).join(' / ')}`}
+          width="${this.size}"
+          height="${this.size}"
+          style="transform:rotate(-90deg);display:block"
+        >
           ${svg`
             <circle cx="${this.size / 2}" cy="${this.size / 2}" r="${r}" fill="none" stroke="var(--mx-surface-muted)" stroke-width="${this.stroke}" />
             ${this.segments.map((s) => {
@@ -308,7 +333,12 @@ export class MxGroupedBars extends LitElement {
     const barW = Math.min(14, (groupW * 0.6) / Math.max(1, this.series.length));
 
     return html`
-      <svg viewBox="0 0 ${w} ${h}" style="width:100%;height:${h}px;display:block">
+      <svg
+        role="img"
+        aria-label=${`分组柱状图：${this.series.length} 组序列，${this.labels.length} 个分组`}
+        viewBox="0 0 ${w} ${h}"
+        style="width:100%;height:${h}px;display:block"
+      >
         ${[0, 1, 2, 3, 4].map((i) => {
           const y = top + ((h - top - bottom) * i) / 4;
           return svg`

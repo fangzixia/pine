@@ -44,7 +44,8 @@ func (d *Driver) Name() string { return "local" }
 
 // WorkDir 返回指定本机沙箱实例的工作目录；实例尚未加载但磁盘目录仍存在时同样返回真实路径。
 func (d *Driver) WorkDir(id string) (string, bool) {
-	if id == "" {
+	workDir, err := d.sandboxDir(id)
+	if err != nil {
 		return "", false
 	}
 	d.mu.Lock()
@@ -52,16 +53,33 @@ func (d *Driver) WorkDir(id string) (string, bool) {
 	if inst, ok := d.instances[id]; ok && inst.meta.WorkDir != "" {
 		return inst.meta.WorkDir, true
 	}
-	workDir := filepath.Join(d.rootDir, id)
-	if info, err := os.Stat(workDir); err == nil && info.IsDir() {
+	if info, statErr := os.Stat(workDir); statErr == nil && info.IsDir() {
 		return workDir, true
 	}
 	return "", false
 }
 
+// sandboxDir 将沙箱标识安全拼接到根目录下：标识必须是单一合法路径段且结果不得越出根目录，杜绝路径穿越。
+func (d *Driver) sandboxDir(id string) (string, error) {
+	id = strings.TrimSpace(id)
+	if id == "" || id == "." || id == ".." || strings.ContainsAny(id, `/\`) || filepath.IsAbs(id) || filepath.VolumeName(id) != "" {
+		return "", fmt.Errorf("非法沙箱标识: %q", id)
+	}
+	base := filepath.Clean(d.rootDir)
+	workDir := filepath.Join(base, id)
+	rel, err := filepath.Rel(base, workDir)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return "", fmt.Errorf("沙箱工作目录越界，拒绝使用")
+	}
+	return workDir, nil
+}
+
 // Create 为目标需求创建独立工作目录。
 func (d *Driver) Create(_ context.Context, spec sandbox.CreateSpec) (*sandbox.Instance, error) {
-	workDir := filepath.Join(d.rootDir, spec.SandboxID)
+	workDir, err := d.sandboxDir(spec.SandboxID)
+	if err != nil {
+		return nil, err
+	}
 	if err := os.MkdirAll(workDir, 0o755); err != nil {
 		return nil, fmt.Errorf("创建本机沙箱目录失败: %w", err)
 	}
@@ -89,7 +107,10 @@ func (d *Driver) Exists(_ context.Context, id string) (bool, error) {
 	d.mu.Unlock()
 	if !ok {
 		// 兼容服务重启后同目录仍存在的情况：若磁盘目录存在则重新挂载实例。
-		workDir := filepath.Join(d.rootDir, id)
+		workDir, dirErr := d.sandboxDir(id)
+		if dirErr != nil {
+			return false, nil
+		}
 		if info, err := os.Stat(workDir); err == nil && info.IsDir() {
 			d.mu.Lock()
 			d.instances[id] = &localInstance{

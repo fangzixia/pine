@@ -143,3 +143,31 @@ func TestVerifyAgentReadOnlyIsolationAndAutoFixSignal(t *testing.T) {
 		t.Fatalf("expected UIReview present with score=62, got %+v", res.UIReview)
 	}
 }
+
+func TestMockVerifyNeverFakesPassedEvidence(t *testing.T) {
+	va := NewVerifyAgent(nil)
+	res, err := va.Execute(t.Context(), VerifyRequest{
+		CheckItems: []domain.AcceptanceCheckItem{
+			{ID: "ci-1", Title: "核心功能可用"},
+			{ID: "ci-2", Title: "异常提示清晰"},
+		},
+		LLMRequest: llm.ChatRequest{ProviderType: "mock"},
+	})
+	if err != nil {
+		t.Fatalf("Execute mock verify: %v", err)
+	}
+	if res.CriteriaReport == nil {
+		t.Fatalf("expected criteria report")
+	}
+	if res.HasFailedCriteria || res.HasHighVisualIssue {
+		t.Fatalf("mock verify must not trigger failed/visual signals")
+	}
+	if !strings.Contains(res.CriteriaReport.Summary, "未核验") && !strings.Contains(res.CriteriaReport.Summary, "未调用") {
+		t.Fatalf("mock summary must clearly state unverified, got %q", res.CriteriaReport.Summary)
+	}
+	for _, item := range res.CriteriaReport.Items {
+		if item.AIStatus == "passed" {
+			t.Fatalf("mock verify must never mark criteria passed: %+v", item)
+		}
+	}
+}

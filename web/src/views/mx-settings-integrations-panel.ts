@@ -317,7 +317,7 @@ export class MxSettingsIntegrationsPanel extends LitElement {
               `}
           <div style="margin-top:14px;">
             ${this.channels.length === 0
-              ? html`<div class="empty-box">暂未配置外部通知渠道。</div>`
+              ? html`<mx-empty-state compact icon="bell" title="暂未配置外部通知渠道"></mx-empty-state>`
               : this.channels.map(
                   (ch) => html`
                     <div class="item-row">
@@ -337,7 +337,7 @@ export class MxSettingsIntegrationsPanel extends LitElement {
                           : html`<span class="badge st-muted" style="margin-left:6px;">尚未推送</span>`}
                         <div class="sub mono">${ch.webhook_url}</div>
                         ${ch.last_delivery_status === 'failed' && ch.last_delivery_error
-                          ? html`<div class="sub" style="color: var(--mx-danger, #dc2626);">${ch.last_delivery_error}</div>`
+                          ? html`<div class="sub" style="color: var(--mx-danger);">${ch.last_delivery_error}</div>`
                           : null}
                       </div>
                       <div style="display:flex; gap:6px;">
@@ -490,7 +490,7 @@ export class MxSettingsIntegrationsPanel extends LitElement {
           ${!canAudit
             ? html`<div class="empty-box">当前角色缺少 audit:read 权限，无法查看组织操作审计日志。</div>`
             : this.auditLogs.length === 0
-            ? html`<div class="empty-box">暂无操作审计记录</div>`
+            ? html`<mx-empty-state compact icon="layers" title="暂无操作审计记录"></mx-empty-state>`
             : this.auditLogs.slice(0, 20).map(
                 (log) => html`
                   <div class="item-row">
@@ -581,7 +581,7 @@ export class MxSettingsIntegrationsPanel extends LitElement {
             `}
         <div style="margin-top:14px;">
           ${this.mcpServers.length === 0
-            ? html`<div class="empty-box">暂未接入外部 MCP 服务。</div>`
+            ? html`<mx-empty-state compact icon="zap" title="暂未接入外部 MCP 服务"></mx-empty-state>`
             : this.mcpServers.map(
                 (srv) => html`
                   <div class="item-row">

@@ -6,6 +6,7 @@ import { mxBadgeStyles, mxBaseStyles, mxButtonStyles, mxCardStyles, mxFormStyles
 import { mxIcon } from '../components/mx-icons';
 import { projectAvatarClass } from '../components/mx-app-shell';
 import '../components/mx-charts';
+import '../components/mx-empty-state';
 
 /**
  * 1:1 对齐 design/projects.html 的项目管理视图：
@@ -82,6 +83,30 @@ export class MxProjectsView extends LitElement {
       .dashed-new:hover {
         border-color: var(--mx-primary-border);
         background: var(--mx-primary-soft);
+      }
+
+      button.project-card,
+      button.dashed-new {
+        font-family: inherit;
+        font-size: inherit;
+        color: inherit;
+      }
+
+      button.project-card {
+        display: block;
+        width: 100%;
+        text-align: left;
+      }
+
+      button.dashed-new {
+        width: 100%;
+      }
+
+      button.project-card:focus-visible,
+      button.dashed-new:focus-visible,
+      .mx-table tbody tr:focus-visible {
+        outline: 2px solid var(--mx-primary);
+        outline-offset: 2px;
       }
     `,
   ];
@@ -204,7 +229,16 @@ export class MxProjectsView extends LitElement {
 
       ${this.loading && this.projects.length === 0
         ? html`<div class="card card-pad muted">正在加载项目...</div>`
-        : this.viewMode === 'list'
+        : list.length === 0
+          ? html`
+              <mx-empty-state
+                icon="projects"
+                title=${this.keyword.trim() ? '没有匹配的项目' : '暂无项目'}
+                actionLabel=${this.keyword.trim() ? '' : '新建项目'}
+                @action=${() => appState.navigate('/projects/new')}
+              ></mx-empty-state>
+            `
+          : this.viewMode === 'list'
           ? html`
               <div class="card">
                 <div class="table-wrap">
@@ -223,8 +257,15 @@ export class MxProjectsView extends LitElement {
                       ${list.map(
                         (p, idx) => html`
                           <tr
+                            tabindex="0"
                             style="cursor:pointer;"
                             @click=${() => appState.navigate(`/projects/${p.id}/overview`)}
+                            @keydown=${(e: KeyboardEvent) => {
+                              if (e.key === 'Enter' || e.key === ' ') {
+                                e.preventDefault();
+                                appState.navigate(`/projects/${p.id}/overview`);
+                              }
+                            }}
                           >
                             <td>
                               <div style="display:flex;align-items:center;gap:10px;">
@@ -264,8 +305,9 @@ export class MxProjectsView extends LitElement {
               <div class="grid-3">
                 ${list.map(
                   (p, idx) => html`
-                    <div
-                      class="card card-hover"
+                    <button
+                      type="button"
+                      class="card card-hover project-card"
                       style="padding:20px;"
                       @click=${() => appState.navigate(`/projects/${p.id}/requirements`)}
                     >
@@ -297,19 +339,19 @@ export class MxProjectsView extends LitElement {
                         <span style="color:var(--mx-text-faint);">更新于 ${formatRelativeTime(p.updated_at)}</span>
                         <span style="color:var(--mx-primary);font-weight:500;">需求与验收 →</span>
                       </div>
-                    </div>
+                    </button>
                   `
                 )}
 
                 <!-- 1:1 虚线新建项目卡 -->
-                <div class="dashed-new" @click=${() => appState.navigate('/projects/new')}>
+                <button type="button" class="dashed-new" @click=${() => appState.navigate('/projects/new')}>
                   <span class="tile tile-indigo tile-lg">${mxIcon('plus', 20)}</span>
                   <div style="margin-top:14px;font-weight:600;font-size:15px;">新建项目</div>
                   <div style="margin-top:14px;display:flex;gap:8px;">
                     <span class="btn btn-outline btn-sm">${mxIcon('git', 13)} 接入仓库</span>
                     <span class="btn btn-outline btn-sm">${mxIcon('sparkles', 13)} AI 创建</span>
                   </div>
-                </div>
+                </button>
               </div>
             `}
     `;

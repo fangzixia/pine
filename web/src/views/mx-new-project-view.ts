@@ -17,7 +17,6 @@ import {
   mxFormStyles,
 } from '../styles/primitives';
 import { mxIcon } from '../components/mx-icons';
-import '../components/mx-ai-process-bar';
 import '../components/repo';
 import type { RepoAuthType, RepoProvider, RepoUrlItem } from '../components/repo';
 
@@ -40,7 +39,7 @@ export class MxNewProjectView extends LitElement {
   @state() private templates: ProjectTemplate[] = [];
   @state() private projectType: ProjectType = 'general';
   @state() private constraintNote = '';
-  @state() private selectedTemplate = 'crm';
+  @state() private selectedTemplate = '';
   @state() private managedDesc = '';
   @state() private detectingAI = false;
   @state() private detectedSummary = '';
@@ -86,18 +85,50 @@ export class MxNewProjectView extends LitElement {
   @state() private minio: StorageOptionState = { enabled: false, mode: 'platform', externalUrl: '' };
 
   @state() private submitting = false;
+  /** 外部项目向导中的高级配置（部署平台/存储中间件）是否展开，需开启研发模式。 */
+  @state() private advancedOpen = false;
+
+  private readonly onAppStateChange = (): void => {
+    if (!appState.devMode && this.advancedOpen) {
+      this.advancedOpen = false;
+    }
+    this.requestUpdate();
+  };
 
   override connectedCallback(): void {
     super.connectedCallback();
+    appState.addEventListener('change', this.onAppStateChange);
     void this.loadTemplates();
+  }
+
+  override disconnectedCallback(): void {
+    super.disconnectedCallback();
+    appState.removeEventListener('change', this.onAppStateChange);
   }
 
   private async loadTemplates(): Promise<void> {
     try {
       this.templates = await api.listProjectTemplates();
+      this.ensureTemplateForType();
     } catch {
       // 忽略静默加载失败
     }
+  }
+
+  private filteredTemplates(): ProjectTemplate[] {
+    return this.templates.filter((t) => (t.project_type || 'web') === this.projectType);
+  }
+
+  private ensureTemplateForType(): void {
+    const list = this.filteredTemplates();
+    if (!list.some((t) => t.id === this.selectedTemplate)) {
+      this.selectedTemplate = list[0]?.id ?? '';
+    }
+  }
+
+  private selectProjectType(next: ProjectType): void {
+    this.projectType = next;
+    this.ensureTemplateForType();
   }
 
   private async handleCreateManaged(): Promise<void> {
@@ -109,13 +140,21 @@ export class MxNewProjectView extends LitElement {
     this.submitting = true;
     try {
       const tpl = this.templates.find((t) => t.id === this.selectedTemplate);
+      const fallbackStack =
+        this.projectType === 'cli' || this.projectType === 'backend'
+          ? ['Go']
+          : this.projectType === 'desktop'
+            ? ['Electron', 'JavaScript']
+            : this.projectType === 'general'
+              ? ['Python']
+              : ['HTML5', 'CSS3', 'JavaScript'];
       const created = await api.createProject({
         name,
         description: this.managedDesc.trim(),
         project_type: this.projectType,
         managed_mode: true,
         template_id: this.selectedTemplate,
-        tech_stack: tpl?.tech_stack ?? ['HTML5', 'TypeScript'],
+        tech_stack: tpl?.tech_stack ?? fallbackStack,
         deploy_provider: 'docker_local',
         style_preference_note: this.constraintNote.trim() || undefined,
       });
@@ -212,12 +251,12 @@ export class MxNewProjectView extends LitElement {
       .step-btn.done .step-num {
         background: var(--mx-success);
         border-color: var(--mx-success);
-        color: #ffffff;
+        color: var(--mx-on-primary);
       }
       .step-btn.current .step-num {
         background: var(--mx-primary);
         border-color: var(--mx-primary);
-        color: #ffffff;
+        color: var(--mx-on-primary);
         box-shadow: 0 0 0 4px var(--mx-primary-soft);
       }
       .step-label {
@@ -310,6 +349,40 @@ export class MxNewProjectView extends LitElement {
         align-items: center;
         gap: 10px;
       }
+      .advanced-config {
+        margin-top: 16px;
+        border: 1px solid var(--mx-border);
+        border-radius: var(--mx-radius-lg);
+        background: var(--mx-surface-subtle);
+        overflow: hidden;
+      }
+      .advanced-config > summary {
+        padding: 10px 14px;
+        cursor: pointer;
+        font-size: 12.5px;
+        font-weight: 600;
+        color: var(--mx-text-secondary);
+        user-select: none;
+      }
+      .advanced-config > summary:hover {
+        color: var(--mx-text);
+      }
+      .advanced-config .advanced-body {
+        padding: 14px;
+        border-top: 1px solid var(--mx-border-subtle);
+      }
+      button.select-card {
+        display: block;
+        width: 100%;
+        font-family: inherit;
+        font-size: inherit;
+        color: inherit;
+        text-align: left;
+      }
+      button.select-card:focus-visible {
+        outline: 2px solid var(--mx-primary);
+        outline-offset: 2px;
+      }
       @media (max-width: 900px) {
         .bottom-bar {
           left: 0;
@@ -317,6 +390,18 @@ export class MxNewProjectView extends LitElement {
       }
     `,
   ];
+
+  /** 当前有效部署方式文案：非研发模式固定平台托管。 */
+  private deployTargetLabel(): string {
+    return appState.devMode && this.deployProvider === 'docker_ssh' ? '远程 SSH' : '平台托管';
+  }
+
+  /** 当前有效存储资源文案：非研发模式固定平台托管数据库，研发模式下随外部实例选择变化。 */
+  private storageTargetLabel(): string {
+    if (!appState.devMode) return '平台托管';
+    const active = [this.pg, this.redis, this.minio].filter((s) => s.enabled);
+    return active.some((s) => s.mode === 'external') ? '含外部实例' : '平台托管';
+  }
 
   private derivedName(): string {
     if (this.customName.trim()) return this.customName.trim();
@@ -425,7 +510,8 @@ export class MxNewProjectView extends LitElement {
       appState.showToast('请从仓库实际分支中选择默认分支', 'warning');
       return;
     }
-    if (this.deployProvider === 'docker_ssh' && !this.sshHost.trim()) {
+    const devMode = appState.devMode;
+    if (devMode && this.deployProvider === 'docker_ssh' && !this.sshHost.trim()) {
       this.step = 2;
       appState.showToast('选择外部 SSH 部署时请填写目标服务器地址', 'warning');
       return;
@@ -433,46 +519,58 @@ export class MxNewProjectView extends LitElement {
 
     this.submitting = true;
     try {
-      const resources: Array<{
+      // 未开启研发模式时固定使用平台托管部署与平台 PostgreSQL，不读取高级配置中的任何残留状态。
+      let effectiveResources: Array<{
         resource_type: 'database' | 'object_storage' | 'cache';
         name: string;
         engine: string;
         provision_mode: 'platform' | 'external';
         env_inject_key: string;
         external_url?: string;
-      }> = [];
-
-      if (this.pg.enabled) {
-        resources.push({
+      }> = [
+        {
           resource_type: 'database',
-          name: this.pg.mode === 'platform' ? '平台托管 PostgreSQL' : '外部 PostgreSQL',
+          name: '平台托管 PostgreSQL',
           engine: 'postgres',
-          provision_mode: this.pg.mode,
+          provision_mode: 'platform',
           env_inject_key: 'DATABASE_URL',
-          external_url: this.pg.mode === 'external' ? this.pg.externalUrl.trim() : undefined,
-        });
-      }
-      if (this.redis.enabled) {
-        resources.push({
-          resource_type: 'cache',
-          name: this.redis.mode === 'platform' ? '平台托管 Redis' : '外部 Redis',
-          engine: 'redis',
-          provision_mode: this.redis.mode,
-          env_inject_key: 'REDIS_URL',
-          external_url: this.redis.mode === 'external' ? this.redis.externalUrl.trim() : undefined,
-        });
-      }
-      if (this.minio.enabled) {
-        resources.push({
-          resource_type: 'object_storage',
-          name: this.minio.mode === 'platform' ? '平台托管对象存储 (MinIO)' : '外部 S3 / 对象存储',
-          engine: 'minio',
-          provision_mode: this.minio.mode,
-          env_inject_key: 'S3_ENDPOINT',
-          external_url: this.minio.mode === 'external' ? this.minio.externalUrl.trim() : undefined,
-        });
+        },
+      ];
+      if (devMode) {
+        effectiveResources = [];
+        if (this.pg.enabled) {
+          effectiveResources.push({
+            resource_type: 'database',
+            name: this.pg.mode === 'platform' ? '平台托管 PostgreSQL' : '外部 PostgreSQL',
+            engine: 'postgres',
+            provision_mode: this.pg.mode,
+            env_inject_key: 'DATABASE_URL',
+            external_url: this.pg.mode === 'external' ? this.pg.externalUrl.trim() : undefined,
+          });
+        }
+        if (this.redis.enabled) {
+          effectiveResources.push({
+            resource_type: 'cache',
+            name: this.redis.mode === 'platform' ? '平台托管 Redis' : '外部 Redis',
+            engine: 'redis',
+            provision_mode: this.redis.mode,
+            env_inject_key: 'REDIS_URL',
+            external_url: this.redis.mode === 'external' ? this.redis.externalUrl.trim() : undefined,
+          });
+        }
+        if (this.minio.enabled) {
+          effectiveResources.push({
+            resource_type: 'object_storage',
+            name: this.minio.mode === 'platform' ? '平台托管对象存储 (MinIO)' : '外部 S3 / 对象存储',
+            engine: 'minio',
+            provision_mode: this.minio.mode,
+            env_inject_key: 'S3_ENDPOINT',
+            external_url: this.minio.mode === 'external' ? this.minio.externalUrl.trim() : undefined,
+          });
+        }
       }
 
+      const effectiveDeployProvider = devMode ? this.deployProvider : 'docker_local';
       const created = await api.createProject({
         name: this.customName.trim() || undefined,
         project_type: this.projectType,
@@ -485,10 +583,10 @@ export class MxNewProjectView extends LitElement {
         install_cmd: this.repoStatus.installCmd,
         build_cmd: this.repoStatus.buildCmd,
         test_cmd: this.repoStatus.testCmd,
-        deploy_provider: this.deployProvider,
+        deploy_provider: effectiveDeployProvider,
         style_preference_note: this.constraintNote.trim() || undefined,
         deploy_config:
-          this.deployProvider === 'docker_ssh'
+          devMode && this.deployProvider === 'docker_ssh'
             ? {
                 host: this.sshHost.trim(),
                 port: Number(this.sshPort) || 22,
@@ -496,7 +594,7 @@ export class MxNewProjectView extends LitElement {
                 credential: this.sshKey.trim(),
               }
             : undefined,
-        resources,
+        resources: effectiveResources,
       });
       appState.projects = [...appState.projects, created];
       appState.showToast(`项目「${created.name}」已创建，AI 已接管构建与运行配置`, 'success');
@@ -628,7 +726,7 @@ export class MxNewProjectView extends LitElement {
             <section class="card" style="padding:24px 28px;">
               <h2 style="margin:0 0 16px;font-size:17px;">零配置从 0 创建全托管应用</h2>
               <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:10px;margin-bottom:16px;">
-                ${this.templates.map(
+                ${this.filteredTemplates().map(
                   (t) => html`
                     <button
                       type="button"
@@ -671,7 +769,7 @@ export class MxNewProjectView extends LitElement {
                       <button
                         type="button"
                         class="${this.projectType === opt.value ? 'active' : ''}"
-                        @click=${() => (this.projectType = opt.value)}
+                        @click=${() => this.selectProjectType(opt.value)}
                       >
                         ${opt.label}
                       </button>
@@ -684,7 +782,7 @@ export class MxNewProjectView extends LitElement {
                 <textarea
                   class="textarea"
                   rows="2"
-                  placeholder="例如：界面克制简洁、或后端接口统一返回 { data, error }、或 CLI 支持 --json 输出..."
+                  placeholder="例如：界面风格偏好、必须保留的操作习惯、需要优先考虑的业务规则等"
                   .value=${this.constraintNote}
                   @input=${(e: Event) => (this.constraintNote = (e.target as HTMLTextAreaElement).value)}
                 ></textarea>
@@ -724,17 +822,9 @@ export class MxNewProjectView extends LitElement {
             </div>
             ${this.detectingAI
               ? html`
-                  <div style="margin-bottom:14px;">
-                    <mx-ai-process-bar
-                      active
-                      compact
-                      title="AI 正在克隆并自动探测外部仓库"
-                      .steps=${[
-                        { label: '拉取仓库目录结构', status: 'done' },
-                        { label: '识别技术栈与构建命令', status: 'active' },
-                        { label: '自动填充运行配置', status: 'pending' },
-                      ]}
-                    ></mx-ai-process-bar>
+                  <div class="muted" style="display:flex;align-items:center;gap:8px;font-size:12.5px;margin-bottom:14px;">
+                    <span class="dot pulse" style="background:var(--mx-ai);"></span>
+                    <span>AI 正在拉取仓库并探测技术栈与运行方式...</span>
                   </div>
                 `
               : null}
@@ -820,7 +910,7 @@ export class MxNewProjectView extends LitElement {
                               <button
                                 type="button"
                                 class="${this.projectType === opt.value ? 'active' : ''}"
-                                @click=${() => (this.projectType = opt.value)}
+                                @click=${() => this.selectProjectType(opt.value)}
                               >
                                 ${opt.label}
                               </button>
@@ -848,186 +938,237 @@ export class MxNewProjectView extends LitElement {
               `
             : null}
 
-          <!-- Step 2: 部署平台 -->
+          <!-- Step 2: 部署方式（默认平台托管，技术配置收纳进研发模式） -->
           ${this.step === 2
             ? html`
                 <section class="card" style="margin-top:20px;">
                   <div class="section-head">
                     <div style="display:flex;align-items:center;gap:12px;">
-                      <span class="tile tile-emerald">${mxIcon('rocket', 16)}</span>
-                      <div>
-                        <h2 class="section-title">部署平台</h2>
-                      </div>
+                      <span class="tile tile-sky">${mxIcon('rocket', 16)}</span>
+                      <h2 class="section-title">部署方式</h2>
                     </div>
+                    <span class="badge ${this.deployTargetLabel() === '平台托管' ? 'st-ok' : 'st-info'}">${this.deployTargetLabel()}</span>
                   </div>
                   <div class="card-body">
-                    <div class="grid-2" style="gap:12px;">
-                      ${(
-                        [
-                          {
-                            id: 'docker_local' as const,
-                            tile: 'tile-sky',
-                            icon: 'box' as const,
-                            badge: '使用本平台资源',
-                            title: '本平台 Docker 容器',
-                          },
-                          {
-                            id: 'docker_ssh' as const,
-                            tile: 'tile-indigo',
-                            icon: 'server' as const,
-                            badge: '外部自有服务器',
-                            title: '远程服务器 SSH',
-                          },
-                        ] as const
-                      ).map(
-                        (dp) => html`
-                          <div
-                            class="select-card ${this.deployProvider === dp.id ? 'selected' : ''}"
-                            @click=${() => {
-                              this.deployProvider = dp.id;
-                            }}
-                          >
-                            ${this.deployProvider === dp.id
-                              ? html`<span class="check-mark">${mxIcon('check', 12)}</span>`
-                              : null}
-                            <div style="display:flex;align-items:center;gap:8px;margin-bottom:10px;">
-                              <span class="tile tile-sm ${dp.tile}">${mxIcon(dp.icon, 14)}</span>
-                              <span class="badge ${dp.id === 'docker_ssh' ? 'badge-neutral' : 'badge-primary'}">
-                                ${dp.badge}
-                              </span>
-                            </div>
-                            <div style="font-weight:600;font-size:13.5px;">${dp.title}</div>
-                          </div>
-                        `
-                      )}
+                    <div class="platform-chip">
+                      ${mxIcon('check', 14)}
+                      <span>${this.deployTargetLabel() === '平台托管' ? '本平台托管运行与发布' : '远程服务器 SSH 部署'}</span>
                     </div>
+                    <details
+                      class="advanced-config"
+                      ?open=${this.advancedOpen && appState.devMode}
+                      @toggle=${(e: Event) => {
+                        this.advancedOpen = (e.target as HTMLDetailsElement).open && appState.devMode;
+                      }}
+                    >
+                      <summary
+                        @click=${(e: Event) => {
+                          if (!appState.devMode) {
+                            e.preventDefault();
+                            appState.showToast('开启研发模式后可配置部署平台与远程服务器', 'info');
+                          }
+                        }}
+                      >
+                        高级配置（需研发模式）
+                      </summary>
+                      <div class="advanced-body">
+                        ${appState.devMode
+                          ? html`
+                              <div class="grid-2" style="gap:12px;">
+                                ${(
+                                  [
+                                    {
+                                      id: 'docker_local' as const,
+                                      tile: 'tile-sky',
+                                      icon: 'box' as const,
+                                      badge: '使用本平台资源',
+                                      title: '本平台 Docker 容器',
+                                    },
+                                    {
+                                      id: 'docker_ssh' as const,
+                                      tile: 'tile-indigo',
+                                      icon: 'server' as const,
+                                      badge: '外部自有服务器',
+                                      title: '远程服务器 SSH',
+                                    },
+                                  ] as const
+                                ).map(
+                                  (dp) => html`
+                                    <button
+                                      type="button"
+                                      class="select-card ${this.deployProvider === dp.id ? 'selected' : ''}"
+                                      aria-pressed=${this.deployProvider === dp.id}
+                                      @click=${() => {
+                                        this.deployProvider = dp.id;
+                                      }}
+                                    >
+                                      ${this.deployProvider === dp.id
+                                        ? html`<span class="check-mark">${mxIcon('check', 12)}</span>`
+                                        : null}
+                                      <div style="display:flex;align-items:center;gap:8px;margin-bottom:10px;">
+                                        <span class="tile tile-sm ${dp.tile}">${mxIcon(dp.icon, 14)}</span>
+                                        <span class="badge ${dp.id === 'docker_ssh' ? 'badge-neutral' : 'badge-primary'}">
+                                          ${dp.badge}
+                                        </span>
+                                      </div>
+                                      <div style="font-weight:600;font-size:13.5px;">${dp.title}</div>
+                                    </button>
+                                  `
+                                )}
+                              </div>
 
-                    ${this.deployProvider === 'docker_ssh'
-                      ? html`
-                          <div
-                            style="margin-top:18px;padding:16px;border-radius:10px;background:var(--mx-surface-subtle);border:1px solid var(--mx-border);"
-                          >
-                            <div style="font-weight:600;font-size:13px;margin-bottom:12px;">远程主机连接信息</div>
-                            <div class="grid-3">
-                              <div class="field">
-                                <label class="label">主机 IP / 域名 *</label>
-                                <input
-                                  class="input mono"
-                                  placeholder="10.0.0.12"
-                                  .value=${this.sshHost}
-                                  @input=${(e: Event) => {
-                                    this.sshHost = (e.target as HTMLInputElement).value;
-                                  }}
-                                />
-                              </div>
-                              <div class="field">
-                                <label class="label">SSH 端口</label>
-                                <input
-                                  class="input mono"
-                                  type="number"
-                                  .value=${String(this.sshPort)}
-                                  @input=${(e: Event) => {
-                                    this.sshPort = Number((e.target as HTMLInputElement).value);
-                                  }}
-                                />
-                              </div>
-                              <div class="field">
-                                <label class="label">用户名</label>
-                                <input
-                                  class="input mono"
-                                  .value=${this.sshUser}
-                                  @input=${(e: Event) => {
-                                    this.sshUser = (e.target as HTMLInputElement).value;
-                                  }}
-                                />
-                              </div>
-                            </div>
-                            <div class="field" style="margin-bottom:10px;">
-                              <label class="label">SSH 私钥 / 凭证</label>
-                              <textarea
-                                class="textarea mono"
-                                placeholder="-----BEGIN OPENSSH PRIVATE KEY-----"
-                                .value=${this.sshKey}
-                                @input=${(e: Event) => {
-                                  this.sshKey = (e.target as HTMLTextAreaElement).value;
-                                }}
-                              ></textarea>
-                            </div>
-                            <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
-                              <div style="font-size:12.5px;flex:1;min-width:0;">
-                                ${this.sshTestResult
-                                  ? html`
-                                      <span style="color:${this.sshTestResult.ok ? 'var(--mx-success)' : 'var(--mx-danger)'};">
-                                        ${this.sshTestResult.ok ? '✓' : '✕'} ${this.sshTestResult.msg}
-                                      </span>
-                                    `
-                                  : null}
-                              </div>
-                              <button
-                                type="button"
-                                class="btn btn-outline btn-sm"
-                                ?disabled=${this.testingSSH}
-                                @click=${this.testSSHConnection}
-                              >
-                                ${mxIcon('refresh', 13)} ${this.testingSSH ? '测试中...' : '测试 SSH 连接'}
-                              </button>
-                            </div>
-                          </div>
-                        `
-                      : html`
-                          <div class="platform-chip" style="margin-top:16px;">
-                            ${mxIcon('check', 14)}
-                            <span>使用本平台托管部署</span>
-                          </div>
-                        `}
+                              ${this.deployProvider === 'docker_ssh'
+                                ? html`
+                                    <div
+                                      style="margin-top:14px;padding:14px;border-radius:10px;background:var(--mx-surface);border:1px solid var(--mx-border);"
+                                    >
+                                      <div style="font-weight:600;font-size:13px;margin-bottom:12px;">远程主机连接信息</div>
+                                      <div class="grid-3">
+                                        <div class="field">
+                                          <label class="label">主机 IP / 域名 *</label>
+                                          <input
+                                            class="input mono"
+                                            placeholder="10.0.0.12"
+                                            .value=${this.sshHost}
+                                            @input=${(e: Event) => {
+                                              this.sshHost = (e.target as HTMLInputElement).value;
+                                            }}
+                                          />
+                                        </div>
+                                        <div class="field">
+                                          <label class="label">SSH 端口</label>
+                                          <input
+                                            class="input mono"
+                                            type="number"
+                                            .value=${String(this.sshPort)}
+                                            @input=${(e: Event) => {
+                                              this.sshPort = Number((e.target as HTMLInputElement).value);
+                                            }}
+                                          />
+                                        </div>
+                                        <div class="field">
+                                          <label class="label">用户名</label>
+                                          <input
+                                            class="input mono"
+                                            .value=${this.sshUser}
+                                            @input=${(e: Event) => {
+                                              this.sshUser = (e.target as HTMLInputElement).value;
+                                            }}
+                                          />
+                                        </div>
+                                      </div>
+                                      <div class="field" style="margin-bottom:10px;">
+                                        <label class="label">SSH 私钥 / 凭证</label>
+                                        <textarea
+                                          class="textarea mono"
+                                          placeholder="-----BEGIN OPENSSH PRIVATE KEY-----"
+                                          .value=${this.sshKey}
+                                          @input=${(e: Event) => {
+                                            this.sshKey = (e.target as HTMLTextAreaElement).value;
+                                          }}
+                                        ></textarea>
+                                      </div>
+                                      <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
+                                        <div style="font-size:12.5px;flex:1;min-width:0;">
+                                          ${this.sshTestResult
+                                            ? html`
+                                                <span style="color:${this.sshTestResult.ok ? 'var(--mx-success)' : 'var(--mx-danger)'};">
+                                                  ${this.sshTestResult.ok ? '✓' : '✕'} ${this.sshTestResult.msg}
+                                                </span>
+                                              `
+                                            : null}
+                                        </div>
+                                        <button
+                                          type="button"
+                                          class="btn btn-outline btn-sm"
+                                          ?disabled=${this.testingSSH}
+                                          @click=${this.testSSHConnection}
+                                        >
+                                          ${mxIcon('refresh', 13)} ${this.testingSSH ? '测试中...' : '测试 SSH 连接'}
+                                        </button>
+                                      </div>
+                                    </div>
+                                  `
+                                : null}
+                            `
+                          : null}
+                      </div>
+                    </details>
                   </div>
                 </section>
               `
             : null}
 
-          <!-- Step 3: 存储资源 -->
+          <!-- Step 3: 存储资源（默认平台托管，中间件配置收纳进研发模式） -->
           ${this.step === 3
             ? html`
                 <section class="card" style="margin-top:20px;">
                   <div class="section-head">
                     <div style="display:flex;align-items:center;gap:12px;">
-                      <span class="tile tile-indigo">${mxIcon('database', 16)}</span>
-                      <div>
-                        <h2 class="section-title">存储与中间件资源</h2>
-                      </div>
+                      <span class="tile tile-emerald">${mxIcon('database', 16)}</span>
+                      <h2 class="section-title">数据存储</h2>
                     </div>
+                    <span class="badge ${this.storageTargetLabel() === '平台托管' ? 'st-ok' : 'st-info'}">${this.storageTargetLabel()}</span>
                   </div>
-                  <div class="card-body" style="display:flex;flex-direction:column;gap:12px;">
-                    ${this.renderStorageCard(
-                      'PostgreSQL 17 关系数据库',
-                      'DATABASE_URL',
-                      'database',
-                      'tile-indigo',
-                      this.pg,
-                      (next) => {
-                        this.pg = next;
-                      }
-                    )}
-                    ${this.renderStorageCard(
-                      'Redis 7 内存缓存',
-                      'REDIS_URL',
-                      'zap',
-                      'tile-rose',
-                      this.redis,
-                      (next) => {
-                        this.redis = next;
-                      }
-                    )}
-                    ${this.renderStorageCard(
-                      'MinIO / S3 对象存储',
-                      'S3_ENDPOINT',
-                      'hard-drive',
-                      'tile-sky',
-                      this.minio,
-                      (next) => {
-                        this.minio = next;
-                      }
-                    )}
+                  <div class="card-body">
+                    <div class="platform-chip">
+                      ${mxIcon('check', 14)}
+                      <span>${this.storageTargetLabel() === '平台托管' ? '平台托管数据库' : '含外部存储实例'}</span>
+                    </div>
+                    <details
+                      class="advanced-config"
+                      ?open=${this.advancedOpen && appState.devMode}
+                      @toggle=${(e: Event) => {
+                        this.advancedOpen = (e.target as HTMLDetailsElement).open && appState.devMode;
+                      }}
+                    >
+                      <summary
+                        @click=${(e: Event) => {
+                          if (!appState.devMode) {
+                            e.preventDefault();
+                            appState.showToast('开启研发模式后可配置存储与中间件', 'info');
+                          }
+                        }}
+                      >
+                        高级配置（需研发模式）
+                      </summary>
+                      <div class="advanced-body" style="display:flex;flex-direction:column;gap:12px;">
+                        ${appState.devMode
+                          ? html`
+                              ${this.renderStorageCard(
+                                'PostgreSQL 17 关系数据库',
+                                'DATABASE_URL',
+                                'database',
+                                'tile-indigo',
+                                this.pg,
+                                (next) => {
+                                  this.pg = next;
+                                }
+                              )}
+                              ${this.renderStorageCard(
+                                'Redis 7 内存缓存',
+                                'REDIS_URL',
+                                'zap',
+                                'tile-rose',
+                                this.redis,
+                                (next) => {
+                                  this.redis = next;
+                                }
+                              )}
+                              ${this.renderStorageCard(
+                                'MinIO / S3 对象存储',
+                                'S3_ENDPOINT',
+                                'hard-drive',
+                                'tile-sky',
+                                this.minio,
+                                (next) => {
+                                  this.minio = next;
+                                }
+                              )}
+                            `
+                          : null}
+                      </div>
+                    </details>
                   </div>
                 </section>
               `
@@ -1055,30 +1196,34 @@ export class MxNewProjectView extends LitElement {
             </div>
             <div class="ai-kv">
               <span class="muted">部署目标</span>
-              <span class="badge ${this.deployProvider === 'docker_ssh' ? 'badge-neutral' : 'badge-primary'}">
-                ${this.deployProvider === 'docker_local' ? '平台 Docker' : '远程 SSH'}
+              <span class="badge ${this.deployTargetLabel() === '平台托管' ? 'badge-primary' : 'badge-neutral'}">
+                ${this.deployTargetLabel()}
               </span>
             </div>
             <div class="ai-kv">
               <span class="muted">已选存储</span>
-              <span class="tnum">${enabledStorageCount} 项</span>
+              <span class="tnum">${appState.devMode ? enabledStorageCount : 1} 项</span>
             </div>
-            <div class="ai-kv">
-              <span class="muted">技术栈识别</span>
-              <span>
-                ${this.repoStatus.techStack?.length
-                  ? this.repoStatus.techStack.join(' / ')
-                  : html`<span style="color:var(--mx-ai);">AI 自动识别</span>`}
-              </span>
-            </div>
-            <div class="ai-kv">
-              <span class="muted">构建 / 测试 / 启动</span>
-              <span style="color:var(--mx-ai);">${this.repoStatus.tested && this.repoStatus.ok ? '已探测' : 'AI 自动推导'}</span>
-            </div>
-            <div class="ai-kv">
-              <span class="muted">Dockerfile / 端口</span>
-              <span style="color:var(--mx-ai);">AI 自动维护</span>
-            </div>
+            ${appState.devMode
+              ? html`
+                  <div class="ai-kv">
+                    <span class="muted">技术栈识别</span>
+                    <span>
+                      ${this.repoStatus.techStack?.length
+                        ? this.repoStatus.techStack.join(' / ')
+                        : html`<span style="color:var(--mx-ai);">AI 自动识别</span>`}
+                    </span>
+                  </div>
+                  <div class="ai-kv">
+                    <span class="muted">构建 / 测试 / 启动</span>
+                    <span style="color:var(--mx-ai);">${this.repoStatus.tested && this.repoStatus.ok ? '已探测' : 'AI 自动推导'}</span>
+                  </div>
+                  <div class="ai-kv">
+                    <span class="muted">Dockerfile / 端口</span>
+                    <span style="color:var(--mx-ai);">AI 自动维护</span>
+                  </div>
+                `
+              : null}
           </div>
 
         </aside>

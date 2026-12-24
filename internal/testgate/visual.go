@@ -5,12 +5,15 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/chromedp/cdproto/network"
 	"github.com/chromedp/cdproto/runtime"
 	"github.com/chromedp/chromedp"
 	"matrix/internal/domain"
@@ -23,9 +26,232 @@ type VisualVerifyResult struct {
 	ScreenshotPaths []string
 }
 
+// visualContentMetrics 表示页面可见内容规模与视口几何信息。
+type visualContentMetrics struct {
+	TextLen     int `json:"textLen"`
+	Interactive int `json:"interactive"`
+	ScrollWidth int `json:"scrollWidth"`
+	InnerWidth  int `json:"innerWidth"`
+}
+
+// visualEventSnapshot 保存监听到的页面运行期异常快照。
+type visualEventSnapshot struct {
+	jsErrors      []string
+	consoleErrors []string
+	httpErrors    []string
+	netErrors     []string
+}
+
+// visualMetricsJS 采集页面可见文本长度、交互元素数量与视口滚动宽度。
+const visualMetricsJS = `(() => {
+  const bodyText = ((document.body && document.body.innerText) || '').trim();
+  return {
+    textLen: bodyText.length,
+    interactive: document.querySelectorAll('button,a,input,form,select,textarea,[role="button"]').length,
+    scrollWidth: (document.documentElement && document.documentElement.scrollWidth) || 0,
+    innerWidth: window.innerWidth || 0
+  };
+})()`
+
+// scrollToBottomJS 滚动到页面底部以触发懒加载内容。
+const scrollToBottomJS = `(() => {
+  const h = Math.max((document.body && document.body.scrollHeight) || 0, (document.documentElement && document.documentElement.scrollHeight) || 0);
+  window.scrollTo(0, h);
+  return true;
+})()`
+
+// scrollToTopJS 滚动回页面顶部，保证截图从首屏开始。
+const scrollToTopJS = `(() => { window.scrollTo(0, 0); return true; })()`
+
+// evaluateVisualContent 判断页面是否存在有效可见内容：
+// 可见文本长度 >= 10 或存在按钮/链接/表单等交互元素才视为非空白；极短占位文本（如「加载中…」）会被判定为疑似空白/占位页。
+func evaluateVisualContent(m visualContentMetrics) (bool, string) {
+	if m.TextLen >= 10 || m.Interactive > 0 {
+		return true, ""
+	}
+	return false, fmt.Sprintf("疑似空白/占位页（可见文本 %d 个字符，交互元素 %d 个）", m.TextLen, m.Interactive)
+}
+
+// evaluateMobileOverflow 判断移动端视口是否出现明显横向溢出（滚动宽度超过视口宽度 2px 以上）。
+func evaluateMobileOverflow(m visualContentMetrics) (bool, string) {
+	if m.InnerWidth > 0 && m.ScrollWidth > m.InnerWidth+2 {
+		return true, fmt.Sprintf("移动端存在横向溢出：页面滚动宽度 %dpx 超过视口宽度 %dpx", m.ScrollWidth, m.InnerWidth)
+	}
+	return false, ""
+}
+
+// isFaviconURL 判断请求是否为浏览器自动发起的 favicon.ico，此类 404/失败不计入页面资源异常。
+func isFaviconURL(rawURL string) bool {
+	if rawURL == "" {
+		return false
+	}
+	if u, err := url.Parse(rawURL); err == nil && u.Path != "" {
+		return strings.EqualFold(u.Path, "/favicon.ico")
+	}
+	return strings.HasSuffix(strings.ToLower(rawURL), "/favicon.ico")
+}
+
+// classifyNetworkResponse 把 HTTP 响应事件归类为页面异常；状态码 < 400 或 favicon 返回空字符串表示忽略。
+func classifyNetworkResponse(status int, rawURL string) string {
+	if status < 400 || status == 0 {
+		return ""
+	}
+	if isFaviconURL(rawURL) {
+		return ""
+	}
+	if rawURL == "" {
+		return fmt.Sprintf("HTTP %d（未知地址）", status)
+	}
+	return fmt.Sprintf("HTTP %d %s", status, rawURL)
+}
+
+// classifyLoadingFailed 把网络加载失败事件归类为页面异常；favicon 失败忽略，其余资源失败均记录。
+func classifyLoadingFailed(rawURL, errorText string) string {
+	if isFaviconURL(rawURL) {
+		return ""
+	}
+	target := rawURL
+	if target == "" {
+		target = "未知资源"
+	}
+	detail := strings.TrimSpace(errorText)
+	if detail == "" {
+		detail = "加载失败"
+	}
+	return fmt.Sprintf("资源加载失败: %s（%s）", target, detail)
+}
+
+// exceptionMessage 从运行时异常事件中提取可读的错误描述。
+func exceptionMessage(ev *runtime.EventExceptionThrown) string {
+	if ev == nil || ev.ExceptionDetails == nil {
+		return ""
+	}
+	msg := strings.TrimSpace(ev.ExceptionDetails.Text)
+	if ex := ev.ExceptionDetails.Exception; ex != nil && ex.Description != "" {
+		msg = ex.Description
+	}
+	return strings.TrimSpace(msg)
+}
+
+// remoteObjectText 把控制台参数对象转换为可读文本（优先描述，其次 JSON 字面量解引用）。
+func remoteObjectText(arg *runtime.RemoteObject) string {
+	if arg == nil {
+		return ""
+	}
+	if arg.Description != "" {
+		return arg.Description
+	}
+	if len(arg.Value) > 0 {
+		raw := strings.TrimSpace(string(arg.Value))
+		if unquoted, err := strconv.Unquote(raw); err == nil {
+			return unquoted
+		}
+		return raw
+	}
+	return string(arg.Type)
+}
+
+// consoleErrorText 仅对 type=error 的控制台调用生成可读描述，其余日志级别返回空字符串。
+func consoleErrorText(ev *runtime.EventConsoleAPICalled) string {
+	if ev == nil || ev.Type != runtime.ConsoleAPICalledTypeError {
+		return ""
+	}
+	parts := make([]string, 0, len(ev.Args))
+	for _, arg := range ev.Args {
+		if t := remoteObjectText(arg); t != "" {
+			parts = append(parts, t)
+		}
+	}
+	if len(parts) == 0 {
+		return "console.error（无参数）"
+	}
+	return "console.error: " + strings.Join(parts, " ")
+}
+
+// visualDiagnostics 汇总无头浏览器监听期间捕获的脚本异常、控制台错误、HTTP 异常响应与资源加载失败。
+type visualDiagnostics struct {
+	mu            sync.Mutex
+	requests      map[network.RequestID]string
+	jsErrors      []string
+	consoleErrors []string
+	httpErrors    []string
+	netErrors     []string
+}
+
+func newVisualDiagnostics() *visualDiagnostics {
+	return &visualDiagnostics{requests: map[network.RequestID]string{}}
+}
+
+func (d *visualDiagnostics) lookupRequest(id network.RequestID) string {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.requests[id]
+}
+
+// handleEvent 处理单条 CDP 事件并按类别归档，纯数据逻辑可脱离真实浏览器单测。
+func (d *visualDiagnostics) handleEvent(ev any) {
+	switch e := ev.(type) {
+	case *runtime.EventExceptionThrown:
+		if msg := exceptionMessage(e); msg != "" {
+			d.mu.Lock()
+			d.jsErrors = append(d.jsErrors, msg)
+			d.mu.Unlock()
+		}
+	case *runtime.EventConsoleAPICalled:
+		if msg := consoleErrorText(e); msg != "" {
+			d.mu.Lock()
+			d.consoleErrors = append(d.consoleErrors, msg)
+			d.mu.Unlock()
+		}
+	case *network.EventRequestWillBeSent:
+		if e.Request != nil && e.Request.URL != "" {
+			d.mu.Lock()
+			d.requests[e.RequestID] = e.Request.URL
+			d.mu.Unlock()
+		}
+	case *network.EventResponseReceived:
+		if e.Response == nil {
+			return
+		}
+		rawURL := e.Response.URL
+		if rawURL == "" {
+			rawURL = d.lookupRequest(e.RequestID)
+		}
+		if msg := classifyNetworkResponse(int(e.Response.Status), rawURL); msg != "" {
+			d.mu.Lock()
+			d.httpErrors = append(d.httpErrors, msg)
+			d.mu.Unlock()
+		}
+	case *network.EventLoadingFailed:
+		// 页面跳转导致的浏览器取消请求不算页面资源故障。
+		if e.Canceled {
+			return
+		}
+		rawURL := d.lookupRequest(e.RequestID)
+		if msg := classifyLoadingFailed(rawURL, e.ErrorText); msg != "" {
+			d.mu.Lock()
+			d.netErrors = append(d.netErrors, msg)
+			d.mu.Unlock()
+		}
+	}
+}
+
+func (d *visualDiagnostics) snapshot() visualEventSnapshot {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return visualEventSnapshot{
+		jsErrors:      append([]string(nil), d.jsErrors...),
+		consoleErrors: append([]string(nil), d.consoleErrors...),
+		httpErrors:    append([]string(nil), d.httpErrors...),
+		netErrors:     append([]string(nil), d.netErrors...),
+	}
+}
+
 // RunVisualSmokeCheck 使用官方 chromedp 对静态站点目录或目标预览地址执行真实无头浏览器体检：
-// 1. 检测页面是否能真实渲染（非空白）且无未捕获的前端运行异常；
-// 2. 自动采集桌面端（1280×800）与移动端（390×844）两张真实截图，作为验收证据产物。
+//  1. 监听未捕获脚本异常、console.error、资源加载失败与 HTTP >= 400 响应；
+//  2. 页面就绪后滚动到底部触发懒加载再回到顶部，采集桌面端（1280×800）与移动端（390×844）两张真实截图；
+//  3. 校验页面存在有效可见内容（文本长度 >= 10 或存在交互元素），并检测移动端视口横向溢出。
+//
 // 若宿主机未安装 Chrome/Chromium/Edge，则优雅降级为 skipped，不阻断主流程。
 func RunVisualSmokeCheck(ctx context.Context, targetURL, staticDir, artifactDir, requirementID string) VisualVerifyResult {
 	started := time.Now()
@@ -51,7 +277,7 @@ func RunVisualSmokeCheck(ctx context.Context, targetURL, staticDir, artifactDir,
 		return skippedVisualCheck("当前非可预览 Web 界面，已跳过浏览器界面截图体检", "")
 	}
 
-	runCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
+	runCtx, cancel := context.WithTimeout(ctx, 35*time.Second)
 	defer cancel()
 
 	allocOpts := append(chromedp.DefaultExecAllocatorOptions[:],
@@ -65,37 +291,37 @@ func RunVisualSmokeCheck(ctx context.Context, targetURL, staticDir, artifactDir,
 	browserCtx, browserCancel := chromedp.NewContext(allocCtx)
 	defer browserCancel()
 
-	var (
-		errMu    sync.Mutex
-		jsErrors []string
-	)
-	_ = chromedp.Listen(browserCtx, func(ev any) {
-		if ex, ok := ev.(*runtime.EventExceptionThrown); ok && ex.ExceptionDetails != nil {
-			msg := strings.TrimSpace(ex.ExceptionDetails.Text)
-			if ex.ExceptionDetails.Exception != nil && ex.ExceptionDetails.Exception.Description != "" {
-				msg = ex.ExceptionDetails.Exception.Description
-			}
-			if msg != "" {
-				errMu.Lock()
-				jsErrors = append(jsErrors, msg)
-				errMu.Unlock()
-			}
-		}
-	})
+	diag := newVisualDiagnostics()
+	_ = chromedp.Listen(browserCtx, diag.handleEvent)
 
 	err := chromedp.Do(browserCtx,
 		chromedp.EmulateViewport(1280, 800),
 		chromedp.Navigate(urlToVisit),
 		chromedp.WaitReady("body"),
-		chromedp.Sleep(500*time.Millisecond),
+		chromedp.Sleep(600*time.Millisecond),
 	)
+
 	var (
-		bodyTextLen int
-		desktopPNG  []byte
-		mobilePNG   []byte
+		desktopMetrics visualContentMetrics
+		mobileMetrics  visualContentMetrics
+		desktopPNG     []byte
+		mobilePNG      []byte
 	)
+	// 滚动到底部触发懒加载，再回到顶部等待布局稳定后采集桌面端指标与截图。
 	if err == nil {
-		bodyTextLen, err = chromedp.Run(browserCtx, chromedp.Evaluate[int](`(document.body && document.body.innerText || '').trim().length`))
+		_, err = chromedp.Run(browserCtx, chromedp.Evaluate[bool](scrollToBottomJS))
+	}
+	if err == nil {
+		err = chromedp.Do(browserCtx, chromedp.Sleep(400*time.Millisecond))
+	}
+	if err == nil {
+		_, err = chromedp.Run(browserCtx, chromedp.Evaluate[bool](scrollToTopJS))
+	}
+	if err == nil {
+		err = chromedp.Do(browserCtx, chromedp.Sleep(250*time.Millisecond))
+	}
+	if err == nil {
+		desktopMetrics, err = chromedp.Run(browserCtx, chromedp.Evaluate[visualContentMetrics](visualMetricsJS))
 	}
 	if err == nil {
 		desktopPNG, err = chromedp.Run(browserCtx, chromedp.CaptureScreenshot())
@@ -103,8 +329,11 @@ func RunVisualSmokeCheck(ctx context.Context, targetURL, staticDir, artifactDir,
 	if err == nil {
 		err = chromedp.Do(browserCtx,
 			chromedp.EmulateViewport(390, 844),
-			chromedp.Sleep(300*time.Millisecond),
+			chromedp.Sleep(500*time.Millisecond),
 		)
+	}
+	if err == nil {
+		mobileMetrics, err = chromedp.Run(browserCtx, chromedp.Evaluate[visualContentMetrics](visualMetricsJS))
 	}
 	if err == nil {
 		mobilePNG, err = chromedp.Run(browserCtx, chromedp.CaptureScreenshot())
@@ -153,35 +382,64 @@ func RunVisualSmokeCheck(ctx context.Context, targetURL, staticDir, artifactDir,
 		saveShot("mobile", "移动端预览截图 (390×844)", mobilePNG)
 	}
 
-	errMu.Lock()
-	capturedErrors := append([]string(nil), jsErrors...)
-	errMu.Unlock()
+	snap := diag.snapshot()
+	issues := make([]string, 0, len(snap.jsErrors)+len(snap.consoleErrors)+len(snap.netErrors)+len(snap.httpErrors))
+	for _, e := range snap.jsErrors {
+		issues = append(issues, "脚本异常: "+e)
+	}
+	for _, e := range snap.consoleErrors {
+		issues = append(issues, e)
+	}
+	for _, e := range snap.netErrors {
+		issues = append(issues, e)
+	}
+	for _, e := range snap.httpErrors {
+		issues = append(issues, e)
+	}
 
-	if len(capturedErrors) > 0 {
+	if len(issues) > 0 {
 		return VisualVerifyResult{
 			Check: GateCheck{
-				ID:         "visual_runtime",
-				Title:      "真实浏览器打开与渲染体检",
-				Category:   "quality",
-				Status:     "failed",
-				Summary:    fmt.Sprintf("页面打开时检测到 %d 处前端运行报错，已采集截图并记录异常供 AI 修复。", len(capturedErrors)),
+				ID:       "visual_runtime",
+				Title:    "真实浏览器打开与渲染体检",
+				Category: "quality",
+				Status:   "failed",
+				Summary: fmt.Sprintf("页面运行期检测到 %d 处异常（脚本异常 %d、控制台错误 %d、资源加载失败 %d、HTTP 异常响应 %d），已采集截图并记录明细供 AI 修复。",
+					len(issues), len(snap.jsErrors), len(snap.consoleErrors), len(snap.netErrors), len(snap.httpErrors)),
 				DurationMS: dur,
-				Output:     strings.Join(capturedErrors, "\n"),
+				Output:     limitVisualIssues(issues),
 			},
 			Artifacts:       artifacts,
 			ScreenshotPaths: savedPaths,
 		}
 	}
 
-	if bodyTextLen == 0 {
+	if ok, reason := evaluateVisualContent(desktopMetrics); !ok {
 		return VisualVerifyResult{
 			Check: GateCheck{
 				ID:         "visual_runtime",
 				Title:      "真实浏览器打开与渲染体检",
 				Category:   "quality",
 				Status:     "failed",
-				Summary:    "页面打开后疑似白屏（未检测到可见内容），请检查页面渲染逻辑。",
+				Summary:    "页面打开后" + reason + "，请检查页面渲染逻辑。",
 				DurationMS: dur,
+				Output:     fmt.Sprintf("可见文本 %d 字符，交互元素 %d 个，页面尺寸 %d×%d", desktopMetrics.TextLen, desktopMetrics.Interactive, desktopMetrics.InnerWidth, 800),
+			},
+			Artifacts:       artifacts,
+			ScreenshotPaths: savedPaths,
+		}
+	}
+
+	if overflow, detail := evaluateMobileOverflow(mobileMetrics); overflow {
+		return VisualVerifyResult{
+			Check: GateCheck{
+				ID:         "visual_runtime",
+				Title:      "真实浏览器打开与渲染体检",
+				Category:   "quality",
+				Status:     "failed",
+				Summary:    "页面在移动端视口（390×844）存在横向溢出，请修复响应式布局后重新验收。",
+				DurationMS: dur,
+				Output:     detail,
 			},
 			Artifacts:       artifacts,
 			ScreenshotPaths: savedPaths,
@@ -194,12 +452,25 @@ func RunVisualSmokeCheck(ctx context.Context, targetURL, staticDir, artifactDir,
 			Title:      "真实浏览器打开与渲染体检",
 			Category:   "quality",
 			Status:     "passed",
-			Summary:    "桌面端与移动端均可正常渲染打开，无脚本报错，已自动采集真实界面快照供您核对。",
+			Summary:    "桌面端与移动端均可正常渲染打开，无脚本报错、无失败请求、无移动端横向溢出，已自动采集真实界面快照供您核对。",
 			DurationMS: dur,
 		},
 		Artifacts:       artifacts,
 		ScreenshotPaths: savedPaths,
 	}
+}
+
+func limitVisualIssues(issues []string) string {
+	const maxIssues = 50
+	if len(issues) > maxIssues {
+		issues = issues[:maxIssues]
+	}
+	out := strings.Join(issues, "\n")
+	runes := []rune(out)
+	if len(runes) > 4000 {
+		return string(runes[:4000]) + "…"
+	}
+	return out
 }
 
 func skippedVisualCheck(summary, output string) VisualVerifyResult {

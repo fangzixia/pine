@@ -275,13 +275,15 @@ func NewSSHRunner(host, port, user, credential string) (*SSHRunner, error) {
 		}
 	}
 
-	// 若运维配置了已知主机公钥文件（MATRIX_SSH_KNOWN_HOSTS），启用严格的主机密钥校验以防止中间人攻击；
-	// 未配置时保持兼容模式并允许部署侧在首次连接后固定主机指纹。
-	hostKeyCallback := ssh.InsecureIgnoreHostKey()
-	if khPath := strings.TrimSpace(os.Getenv("MATRIX_SSH_KNOWN_HOSTS")); khPath != "" {
-		if cb, kerr := knownhosts.New(khPath); kerr == nil {
-			hostKeyCallback = cb
-		}
+	// 强制校验远程主机身份：必须配置 MATRIX_SSH_KNOWN_HOSTS 指向 known_hosts 文件，
+	// 未配置或文件不可读时直接拒绝建连，绝不退回 InsecureIgnoreHostKey 导致中间人攻击风险。
+	khPath := strings.TrimSpace(os.Getenv("MATRIX_SSH_KNOWN_HOSTS"))
+	if khPath == "" {
+		return nil, fmt.Errorf("未配置 MATRIX_SSH_KNOWN_HOSTS（known_hosts 文件），无法校验远程主机身份，已拒绝建立 SSH 连接")
+	}
+	hostKeyCallback, kerr := knownhosts.New(khPath)
+	if kerr != nil {
+		return nil, fmt.Errorf("加载 SSH known_hosts 文件失败: %w", kerr)
 	}
 
 	return &SSHRunner{

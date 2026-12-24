@@ -3,8 +3,8 @@
 <img src="web/public/favicon-192x192.png" alt="" width="72" align="right" />
 
 Matrix 是一个 SaaS 化的软件研发 Web 工作台（面向软件研发领域深度优化的网页版 Codex），核心聚焦**需求对齐**与**自动化自测 + 真实验收**：
-- **产品维度需求对齐**：支持首页与需求页多轮产品维度澄清、业务验收标准清单实时维护（`PUT /api/v1/requirements/{id}/check-items`），屏蔽底层技术参数。
-- **自动化自测与真实验收**：零配置自动探测常见技术栈（Node/Go/Python/Rust/静态 Web）执行构建与自测，集成官方 `chromedp` 无头浏览器运行时体检与桌面/移动双端截图采集、AI 界面一致性体检、三端实时试玩、「指哪改哪」点选标注、免登录分享链接与一键重新自测（`POST /api/v1/requirements/{id}/retest`）。
+- **产品维度需求对齐**：支持首页与需求页多轮产品维度澄清、业务验收标准清单实时维护（`PUT /api/v1/requirements/{id}/acceptance-items` 与逐条签核 `POST /api/v1/requirements/{id}/acceptance-items/{itemId}/signoff`），屏蔽底层技术参数。
+- **自动化自测与真实验收**：零配置自动探测常见技术栈（Node/Go/Python/Rust/静态 Web）执行构建与自测，按项目形态生成差异化起步工程、在隔离沙箱中启动真实应用服务进行预览与接口试跑，集成官方 `chromedp` 无头浏览器运行时体检与桌面/移动双端截图采集、AI 界面一致性体检（作为人工签核建议，不替代人工确认）、「指哪改哪」点选标注、免登录分享链接与一键重新自测（`POST /api/v1/requirements/{id}/retest`）。未配置真实 AI 模型时不会生成代码或伪造验收通过结论。
 
 ## 技术架构
 
@@ -43,6 +43,7 @@ go run ./cmd/matrix
 | `MATRIX_MASTER_KEY` | 必填，64 位十六进制（32 字节）AES-256-GCM 主密钥；缺失时启动失败 |
 | `MATRIX_ENV` | `production`（默认）或 `development`；生产环境禁止 `local` 沙箱驱动 |
 | `MATRIX_SANDBOX_DRIVER` | `docker`（默认）或 `local`（仅开发环境允许） |
+| `MATRIX_DATA_DIR` | 业务持久化数据根目录（托管仓库、已发布静态应用、验收产物、沙箱工作区）；默认 Unix `/var/lib/matrix`、Windows `%ProgramData%\Matrix`，默认位置不可创建时回退用户主目录 `.matrix` |
 | `MATRIX_ENGINE_STANDARD_API_KEY` | 平台内置标准引擎（standard）密钥，可选 |
 | `MATRIX_ENGINE_ENHANCED_API_KEY` | 平台内置增强引擎（enhanced）密钥，可选 |
 | `MATRIX_ENGINE_<CODE>_BASE_URL` / `_MODEL` | 覆盖对应内置引擎的接入地址或模型名，可选 |
@@ -90,6 +91,8 @@ go run ./cmd/matrix admin revoke --email admin@example.com
 ```bash
 docker compose -f deploy/docker-compose.yml up --build -d
 ```
+
+`deploy/docker-compose.yml` 为 matrix 服务设置 `MATRIX_DATA_DIR=/var/lib/matrix` 并挂载持久卷 `matrixdata:/var/lib/matrix`，托管仓库、已发布静态应用、验收产物与沙箱工作区不再落入容器临时目录；预览路由与沙箱保活租约持久化在 PostgreSQL（迁移 `0020_preview_routes.sql`、`0021_sandbox_leases.sql`），容器重启后仍可恢复。
 
 ## 质量校验命令
 

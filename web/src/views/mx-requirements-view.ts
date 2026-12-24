@@ -15,7 +15,7 @@ import {
   mxFormStyles,
 } from '../styles/primitives';
 import { mxIcon } from '../components/mx-icons';
-import '../components/mx-ai-process-bar';
+import '../components/mx-empty-state';
 
 interface KanbanColumn {
   key: string;
@@ -78,7 +78,7 @@ export class MxRequirementsView extends LitElement {
   @state() private reqTitle = '';
   @state() private description = '';
   @state() private priority: 'P0' | 'P1' | 'P2' = 'P1';
-  @state() private criteriaText = '核心功能按描述正常使用，点击与提交反馈清晰\n在电脑与手机端均可完整展示，无错位与异常提示';
+  @state() private criteriaText = '';
   @state() private startNow = true;
   @state() private creating = false;
   @state() private aiDrafting = false;
@@ -191,6 +191,11 @@ export class MxRequirementsView extends LitElement {
         box-shadow: var(--mx-shadow-hover);
         border-color: var(--mx-line-strong);
       }
+      .k-card:focus-visible,
+      .mx-table tbody tr:focus-visible {
+        outline: 2px solid var(--mx-primary);
+        outline-offset: 2px;
+      }
       .k-card-top {
         display: flex;
         align-items: center;
@@ -243,7 +248,7 @@ export class MxRequirementsView extends LitElement {
         position: fixed;
         inset: 0;
         z-index: 80;
-        background: rgba(15, 23, 42, 0.45);
+        background: var(--mx-overlay);
         backdrop-filter: blur(4px);
         display: flex;
         align-items: center;
@@ -358,6 +363,14 @@ export class MxRequirementsView extends LitElement {
 
   private async quickDeploy(e: Event, req: Requirement): Promise<void> {
     e.stopPropagation();
+    const ok = await appState.confirm({
+      title: `确认发布需求 #${req.seq_number} 到生产环境？`,
+      message: `「${req.title}」将通过上线发布流程部署到生产环境。`,
+      confirmText: '确认发布',
+      cancelText: '取消',
+      tone: 'primary',
+    });
+    if (!ok) return;
     try {
       await api.transitionRequirement(req.id, 'deploying', '看板一键部署到生产');
       appState.showToast(`需求 #${req.seq_number} 已进入生产部署`, 'success');
@@ -591,13 +604,22 @@ export class MxRequirementsView extends LitElement {
                     </div>
 
                     ${colItems.length === 0
-                      ? html`<div class="muted" style="font-size:12px;text-align:center;padding:24px 8px;">暂无需求</div>`
+                      ? html`<mx-empty-state compact icon="layers" title="暂无需求"></mx-empty-state>`
                       : colItems.map((r) => {
                           const isDev = r.status === 'developing';
                           return html`
                             <div
                               class="k-card ${isDev ? 'ai-flow' : ''}"
+                              role="link"
+                              tabindex="0"
+                              aria-label=${`查看需求：${r.title}`}
                               @click=${() => appState.navigate(`/projects/${this.projectId}/requirements/${r.id}`)}
+                              @keydown=${(e: KeyboardEvent) => {
+                                if (e.key === 'Enter' || e.key === ' ') {
+                                  e.preventDefault();
+                                  appState.navigate(`/projects/${this.projectId}/requirements/${r.id}`);
+                                }
+                              }}
                             >
                               <div class="k-card-top">
                                 <span class="mono muted" style="font-size:11.5px;">#${r.seq_number}</span>
@@ -674,13 +696,27 @@ export class MxRequirementsView extends LitElement {
                   </thead>
                   <tbody>
                     ${filtered.length === 0
-                      ? html`<tr><td colspan="6" class="muted" style="text-align:center;padding:36px;">暂无需求记录</td></tr>`
+                      ? html`
+                          <tr>
+                            <td colspan="6" style="padding:16px;">
+                              <mx-empty-state compact icon="list" title="暂无需求记录"></mx-empty-state>
+                            </td>
+                          </tr>
+                        `
                       : filtered.map((r) => {
                           const meta = requirementStatusMeta(r.status);
                           return html`
                             <tr
+                              tabindex="0"
                               style="cursor:pointer;"
+                              aria-label=${`查看需求：${r.title}`}
                               @click=${() => appState.navigate(`/projects/${this.projectId}/requirements/${r.id}`)}
+                              @keydown=${(e: KeyboardEvent) => {
+                                if (e.key === 'Enter' || e.key === ' ') {
+                                  e.preventDefault();
+                                  appState.navigate(`/projects/${this.projectId}/requirements/${r.id}`);
+                                }
+                              }}
                             >
                               <td class="mono muted">#${r.seq_number}</td>
                               <td>
@@ -749,17 +785,9 @@ export class MxRequirementsView extends LitElement {
 
                 ${this.aiDrafting
                   ? html`
-                      <div style="margin-bottom:14px;">
-                        <mx-ai-process-bar
-                          active
-                          compact
-                          title="AI 正在分析需求并检查是否有待确认细节"
-                          .steps=${[
-                            { label: '读取需求标题与说明', status: 'done' },
-                            { label: '识别歧义、缺失信息与验收标准', status: 'active' },
-                            { label: '生成确认清单', status: 'pending' },
-                          ]}
-                        ></mx-ai-process-bar>
+                      <div class="muted" style="display:flex;align-items:center;gap:8px;font-size:12.5px;margin-bottom:14px;">
+                        <span class="dot pulse" style="background:var(--mx-ai);"></span>
+                        <span>AI 正在分析需求并识别待确认细节...</span>
                       </div>
                     `
                   : null}
@@ -934,7 +962,7 @@ export class MxRequirementsView extends LitElement {
                         <label class="field-label">验收标准</label>
                         <textarea
                           class="textarea"
-                          placeholder="每行一条"
+                          placeholder="每行一条；留空则由系统按项目类型生成建议验收标准"
                           .value=${this.criteriaText}
                           @input=${(e: Event) => {
                             this.criteriaText = (e.target as HTMLTextAreaElement).value;

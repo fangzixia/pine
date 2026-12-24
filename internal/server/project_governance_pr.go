@@ -23,6 +23,7 @@ import (
 	"matrix/internal/llm"
 	"matrix/internal/mcp"
 	"matrix/internal/sandbox/docker"
+	"matrix/internal/storage"
 )
 
 func (s *Server) registerProjectGovernanceAndPRRoutes() {
@@ -76,7 +77,7 @@ func (s *Server) handleServeArtifactFile(w http.ResponseWriter, r *http.Request,
 	if name == "" || name == "." || name == ".." {
 		return apperr.NotFound("验收产物不存在")
 	}
-	// 租户隔离：必须存在归属于当前组织的产物记录，且仅允许读取 matrix-artifacts/<orgID>/ 目录下的文件。
+	// 租户隔离：必须存在归属于当前组织的产物记录，且仅允许读取持久化产物目录 artifacts/<orgID>/ 下的文件。
 	art, err := s.repo.GetAcceptanceArtifact(r.Context(), org.OrganizationID, name)
 	if err != nil {
 		return apperr.NotFound("验收产物不存在")
@@ -85,7 +86,10 @@ func (s *Server) handleServeArtifactFile(w http.ResponseWriter, r *http.Request,
 	if baseName == "" || baseName == "." || baseName == ".." {
 		return apperr.NotFound("验收产物不存在")
 	}
-	root := filepath.Join(os.TempDir(), "matrix-artifacts", org.OrganizationID)
+	root, dirErr := storage.ArtifactDir(org.OrganizationID)
+	if dirErr != nil {
+		return apperr.NotFound("验收产物不存在")
+	}
 	fullPath := filepath.Join(root, baseName)
 	if rel, rerr := filepath.Rel(root, fullPath); rerr != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 		return apperr.NotFound("验收产物不存在")
@@ -769,17 +773,26 @@ func (s *Server) handleCreateRequirementPR(w http.ResponseWriter, r *http.Reques
 			if mp == "" {
 				mp = domain.DeriveRepoMountPath(primary.RepoURL, primary.Name)
 			}
-			localRepoDir := filepath.Join(os.TempDir(), "matrix-sandboxes", sbxID, filepath.FromSlash(mp))
-			if st, serr := os.Stat(filepath.Join(localRepoDir, ".git")); serr == nil && st.IsDir() {
-				pushCtx, pushCancel := context.WithTimeout(r.Context(), 20*time.Second)
-				if perr := gc.Push(pushCtx, localRepoDir, det.Requirement.BranchName, token); perr == nil {
-					pushed = true
-				} else {
-					pushCancel()
-					return apperr.BadRequest("REMOTE_BRANCH_PUSH_FAILED",
-						fmt.Sprintf("远端仓库尚不存在分支 %s，自动补推也失败（请检查 Git 令牌是否具备 write_repository 写权限）: %v", det.Requirement.BranchName, perr))
+			// 沙箱工作目录已迁移至持久化数据根目录（<root>/work/<sandboxID>），并校验挂载子路径不越界。
+			localRepoDir := ""
+			if sbxDir, baseErr := storage.SandboxDir(sbxID); baseErr == nil {
+				candidate := filepath.Join(sbxDir, filepath.FromSlash(mp))
+				if rel, relErr := filepath.Rel(sbxDir, candidate); relErr == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+					localRepoDir = candidate
 				}
-				pushCancel()
+			}
+			if localRepoDir != "" {
+				if st, serr := os.Stat(filepath.Join(localRepoDir, ".git")); serr == nil && st.IsDir() {
+					pushCtx, pushCancel := context.WithTimeout(r.Context(), 20*time.Second)
+					if perr := gc.Push(pushCtx, localRepoDir, det.Requirement.BranchName, token); perr == nil {
+						pushed = true
+					} else {
+						pushCancel()
+						return apperr.BadRequest("REMOTE_BRANCH_PUSH_FAILED",
+							fmt.Sprintf("远端仓库尚不存在分支 %s，自动补推也失败（请检查 Git 令牌是否具备 write_repository 写权限）: %v", det.Requirement.BranchName, perr))
+					}
+					pushCancel()
+				}
 			}
 		}
 		if !pushed {
@@ -845,16 +858,12 @@ func (s *Server) handleExportProjectZip(w http.ResponseWriter, r *http.Request, 
 	srcDir := ""
 	// 仅允许导出平台受管仓库目录，或把受信任的远端仓库临时克隆后打包；
 	// 禁止把项目仓库地址当作本机任意目录直接打包，避免越权读取服务器文件。
-	managedRoot := filepath.Join(os.TempDir(), "matrix-managed-repos")
-	// 托管仓库按租户分目录隔离（<root>/<orgID>/<slug>）；兼容早期未分租户的历史目录（<root>/<slug>）。
-	candidates := []string{filepath.Join(managedRoot, org.OrganizationID, det.Project.Slug), filepath.Join(managedRoot, det.Project.Slug)}
-	if isValidProjectSlug(det.Project.Slug) {
-		for _, candidate := range candidates {
-			if st, serr := os.Stat(candidate); serr == nil && st.IsDir() {
-				if rel, rerr := filepath.Rel(managedRoot, candidate); rerr == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-					srcDir = candidate
-					break
-				}
+	// 托管仓库按租户分目录隔离持久化在 <root>/repositories/<orgID>/<slug>。
+	managedRoot := storage.RepositoriesDir()
+	if repoDir, rerr := storage.RepositoryDir(org.OrganizationID, det.Project.Slug); rerr == nil {
+		if st, serr := os.Stat(repoDir); serr == nil && st.IsDir() {
+			if rel, relErr := filepath.Rel(managedRoot, repoDir); relErr == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+				srcDir = repoDir
 			}
 		}
 	}

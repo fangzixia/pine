@@ -433,6 +433,7 @@ func populateVerifyResult(res *VerifyResult, req VerifyRequest, payload *verifyS
 	}
 }
 
+// buildMockVerifyResult 在未配置真实模型时返回明确的「未核验」结论：禁止伪造通过状态或写入核验证据。
 func buildMockVerifyResult(req VerifyRequest, durMS int64) *VerifyResult {
 	res := &VerifyResult{DurationMS: durMS}
 	if len(req.CheckItems) > 0 {
@@ -441,13 +442,13 @@ func buildMockVerifyResult(req VerifyRequest, durMS int64) *VerifyResult {
 			items = append(items, VerifyCriteriaItem{
 				ID:       it.ID,
 				Title:    it.Title,
-				AIStatus: "passed",
-				Evidence: "独立验收智能体已完成变更核验与基础门禁确认。",
+				AIStatus: "needs_review",
+				Evidence: "当前未配置真实 AI 模型渠道，独立验收智能体未执行核验，该条标准需要人工确认。",
 			})
 		}
 		res.CriteriaReport = &VerifyCriteriaReport{
-			Summary:            "独立验收测试智能体已完成本轮自检，所有验收标准均已核验通过。",
-			VerificationMethod: "mixed",
+			Summary:            "当前处于演示模式，未调用真实模型执行独立验收；以下验收标准均未核验，等待人工确认。",
+			VerificationMethod: "mock",
 			Items:              items,
 		}
 	}

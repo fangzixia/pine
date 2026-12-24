@@ -6,7 +6,6 @@ import { mxBadgeStyles, mxBaseStyles, mxButtonStyles, mxCardStyles } from '../st
 import { mxIcon } from './mx-icons';
 import './mx-command-menu';
 import './mx-confirm-dialog';
-import './mx-ai-process-bar';
 import './mx-markdown';
 import './mx-notifications-popover';
 
@@ -93,6 +92,48 @@ export class MxAppShell extends LitElement {
         gap: 10px;
         cursor: pointer;
       }
+      button.brand {
+        width: 100%;
+        border: none;
+        background: transparent;
+        color: inherit;
+        font-family: inherit;
+        text-align: left;
+      }
+      .account-link {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        width: 100%;
+        padding: 8px 10px 2px;
+        border: none;
+        border-radius: var(--mx-radius-md);
+        background: transparent;
+        color: inherit;
+        font-family: inherit;
+        text-align: left;
+        cursor: pointer;
+      }
+      .account-link:hover {
+        background: var(--mx-surface-subtle);
+      }
+      .crumb-link {
+        padding: 0;
+        border: none;
+        background: transparent;
+        color: inherit;
+        font: inherit;
+        cursor: pointer;
+      }
+      .crumb-link:hover {
+        color: var(--mx-primary);
+      }
+      .brand:focus-visible,
+      .account-link:focus-visible,
+      .crumb-link:focus-visible {
+        outline: 2px solid var(--mx-primary);
+        outline-offset: 2px;
+      }
 
       .brand-mark {
         width: 32px;
@@ -101,7 +142,7 @@ export class MxAppShell extends LitElement {
         display: block;
         border-radius: 9px;
         overflow: hidden;
-        box-shadow: 0 0 0 1px var(--mx-gold-border), 0 2px 6px -1px rgba(6, 18, 31, 0.25);
+        box-shadow: var(--mx-shadow-brand);
       }
 
       .brand-mark img {
@@ -155,7 +196,7 @@ export class MxAppShell extends LitElement {
       .nav-item.active {
         background: var(--mx-surface);
         color: var(--mx-primary);
-        box-shadow: 0 1px 2px rgba(16, 24, 40, 0.06), 0 0 0 1px var(--mx-border);
+        box-shadow: var(--mx-shadow-nav-active);
       }
 
       .nav-count {
@@ -296,6 +337,34 @@ export class MxAppShell extends LitElement {
         filter: brightness(0.96);
       }
 
+      .dev-toggle {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        height: 32px;
+        padding: 0 10px;
+        border-radius: 8px;
+        border: 1px solid var(--mx-border);
+        background: var(--mx-surface);
+        color: var(--mx-text-secondary);
+        font-family: var(--mx-font-sans);
+        font-size: 12.5px;
+        font-weight: 500;
+        cursor: pointer;
+        white-space: nowrap;
+      }
+
+      .dev-toggle:hover {
+        border-color: var(--mx-border-strong);
+        color: var(--mx-text);
+      }
+
+      .dev-toggle[aria-pressed='true'] {
+        border-color: var(--mx-primary-border);
+        background: var(--mx-primary-soft);
+        color: var(--mx-primary);
+      }
+
       .icon-btn {
         position: relative;
         width: 32px;
@@ -360,7 +429,7 @@ export class MxAppShell extends LitElement {
         padding: 0 20px 0 16px;
         border-radius: 9999px;
         border: none;
-        color: #ffffff;
+        color: var(--mx-on-primary);
         font-family: var(--mx-font-sans);
         font-size: 13.5px;
         font-weight: 500;
@@ -369,8 +438,7 @@ export class MxAppShell extends LitElement {
         gap: 8px;
         cursor: pointer;
         background: linear-gradient(135deg, var(--mx-primary-solid), var(--mx-ai));
-        box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.18), 0 0 0 1px var(--mx-primary-border),
-          0 10px 24px -6px rgba(10, 28, 48, 0.42);
+        box-shadow: var(--mx-shadow-fab), 0 0 0 1px var(--mx-primary-border);
       }
 
       .ai-fab:hover {
@@ -465,6 +533,9 @@ export class MxAppShell extends LitElement {
       @media (max-width: 900px) {
         .sidebar { display: none; }
         .cmd-trigger { width: 140px; }
+      }
+      @media (max-width: 640px) {
+        .dev-toggle span { display: none; }
       }
     `,
   ];
@@ -568,16 +639,23 @@ export class MxAppShell extends LitElement {
     const activeProj = appState.projects.find((p) => p.id === this.projectId);
     const inProject = Boolean(this.projectId);
     const showFab = route.view !== 'auth';
+    // 研发模式关闭时隐藏面向开发者的技术配置入口；上线发布仅对 Web / 后端服务项目开放。
+    const devMode = appState.devMode;
+    const canDeploy =
+      devMode ||
+      !activeProj ||
+      activeProj.project_type === 'web' ||
+      activeProj.project_type === 'backend';
 
     return html`
       <div class="shell">
         <aside class="sidebar">
-          <div class="brand" @click=${() => appState.navigate('/dashboard')}>
+          <button type="button" class="brand" @click=${() => appState.navigate('/dashboard')}>
             <span class="brand-mark">${mxIcon('logo', 32)}</span>
             <div style="line-height:1.2;">
               <div style="font-size:15px;font-weight:600;letter-spacing:-0.02em;">AI 研发平台</div>
             </div>
-          </div>
+          </button>
 
           <div class="nav-scroll">
             ${inProject
@@ -660,18 +738,26 @@ export class MxAppShell extends LitElement {
                   >
                     ${mxIcon('dashboard', 16)}<span>项目总览</span>
                   </button>
-                  <button
-                    class="nav-item ${route.view === 'project-deployments' ? 'active' : ''}"
-                    @click=${() => appState.navigate(`/projects/${this.projectId}/deployments`)}
-                  >
-                    ${mxIcon('rocket', 16)}<span>上线发布</span>
-                  </button>
-                  <button
-                    class="nav-item ${route.view === 'project-resources' ? 'active' : ''}"
-                    @click=${() => appState.navigate(`/projects/${this.projectId}/resources`)}
-                  >
-                    ${mxIcon('layers', 16)}<span>高级设置</span>
-                  </button>
+                  ${canDeploy
+                    ? html`
+                        <button
+                          class="nav-item ${route.view === 'project-deployments' ? 'active' : ''}"
+                          @click=${() => appState.navigate(`/projects/${this.projectId}/deployments`)}
+                        >
+                          ${mxIcon('rocket', 16)}<span>上线发布</span>
+                        </button>
+                      `
+                    : null}
+                  ${devMode
+                    ? html`
+                        <button
+                          class="nav-item ${route.view === 'project-resources' ? 'active' : ''}"
+                          @click=${() => appState.navigate(`/projects/${this.projectId}/resources`)}
+                        >
+                          ${mxIcon('layers', 16)}<span>高级设置</span>
+                        </button>
+                      `
+                    : null}
                 `
               : html`
                   <div class="nav-group-label">导航</div>
@@ -690,7 +776,7 @@ export class MxAppShell extends LitElement {
                       ? html`<span class="nav-count">${appState.projects.length}</span>`
                       : null}
                   </button>
-                  ${appState.isSystemAdmin()
+                  ${appState.isSystemAdmin() && devMode
                     ? html`
                         <div class="nav-group-label" style="margin-top:22px;">平台管理</div>
                         <button
@@ -763,8 +849,9 @@ export class MxAppShell extends LitElement {
             >
               ${mxIcon('users', 16)}<span>账号中心</span>
             </button>
-            <div
-              style="display:flex;align-items:center;gap:10px;padding:8px 10px 2px;cursor:pointer;"
+            <button
+              type="button"
+              class="account-link"
               title="打开账号中心：维护个人资料、密码、所属组织与退出登录"
               @click=${() => appState.navigate('/account')}
             >
@@ -785,7 +872,7 @@ export class MxAppShell extends LitElement {
                   ${orgRoleLabel(appState.user?.role)}${appState.isSystemAdmin() ? ' · 系统管理员' : ''}
                 </div>
               </div>
-            </div>
+            </button>
           </div>
         </aside>
 
@@ -794,14 +881,15 @@ export class MxAppShell extends LitElement {
             <div class="crumb">
               ${activeProj
                 ? html`
-                    <span style="cursor:pointer;" @click=${() => appState.navigate('/projects')}>项目</span>
+                    <button type="button" class="crumb-link" @click=${() => appState.navigate('/projects')}>项目</button>
                     ${mxIcon('chevron-right', 14)}
-                    <span
-                      style="cursor:pointer;"
+                    <button
+                      type="button"
+                      class="crumb-link"
                       @click=${() => appState.navigate(`/projects/${activeProj.id}/overview`)}
                     >
                       ${activeProj.name}
-                    </span>
+                    </button>
                     ${mxIcon('chevron-right', 14)}
                   `
                 : null}
@@ -858,6 +946,17 @@ export class MxAppShell extends LitElement {
                   }}
                 ></mx-notifications-popover>
               </div>
+
+              <button
+                type="button"
+                class="dev-toggle"
+                aria-pressed=${devMode ? 'true' : 'false'}
+                aria-label="研发模式"
+                title="研发模式"
+                @click=${() => appState.toggleDevMode()}
+              >
+                ${mxIcon('terminal', 14)}<span>研发模式</span>
+              </button>
 
               <button
                 class="icon-btn"
@@ -919,17 +1018,10 @@ export class MxAppShell extends LitElement {
                 )}
                 ${this.aiBusy
                   ? html`
-                      <mx-ai-process-bar
-                        active
-                        compact
-                        title="AI 智能助手正在处理"
-                        .steps=${[
-                          { label: '理解意图', status: 'done' },
-                          { label: this.aiStatusText ? '调用平台能力' : '思考分析', status: 'active' },
-                          { label: '整理回复', status: 'pending' },
-                        ]}
-                        .detail=${this.aiStatusText || '正在实时生成回复...'}
-                      ></mx-ai-process-bar>
+                      <div class="muted" style="display:flex;align-items:center;gap:8px;font-size:12.5px;">
+                        <span class="dot pulse" style="background:var(--mx-ai);"></span>
+                        <span>${this.aiStatusText || 'AI 正在生成回复...'}</span>
+                      </div>
                     `
                   : null}
               </div>

@@ -88,8 +88,43 @@ export class MxAuthView extends LitElement {
     mxButtonStyles,
     mxFormStyles,
     css`
+      /* 登录容器固定浅色作用域：将语义 Token 重映射到固定浅色色板（tokens.css 中的 --mx-light-*），
+         暗色主题下登录卡片、输入框边界与文字仍保持可读的浅色表面，不随全局主题反转 */
       :host {
         display: block;
+        --mx-surface: var(--mx-light-surface);
+        --mx-surface-subtle: var(--mx-light-surface-subtle);
+        --mx-surface-muted: var(--mx-light-surface-muted);
+        --mx-bg-subtle: var(--mx-light-bg-subtle);
+        --mx-border: var(--mx-light-border);
+        --mx-border-strong: var(--mx-light-border-strong);
+        --mx-border-subtle: var(--mx-light-border-subtle);
+        --mx-text: var(--mx-light-text);
+        --mx-text-secondary: var(--mx-light-text-secondary);
+        --mx-text-muted: var(--mx-light-text-muted);
+        --mx-text-faint: var(--mx-light-text-faint);
+        --mx-primary: var(--mx-light-primary);
+        --mx-primary-solid: var(--mx-light-primary-solid);
+        --mx-primary-solid-hover: var(--mx-light-primary-solid-hover);
+        --mx-primary-soft: var(--mx-light-primary-soft);
+        --mx-primary-border: var(--mx-light-primary-border);
+        --mx-focus-ring: var(--mx-light-focus-ring);
+        --mx-success: var(--mx-light-success);
+        --mx-success-soft: var(--mx-light-success-soft);
+        --mx-success-border: var(--mx-light-success-border);
+        --mx-info: var(--mx-light-info);
+        --mx-info-soft: var(--mx-light-info-soft);
+        --mx-info-border: var(--mx-light-info-border);
+        --mx-warning: var(--mx-light-warning);
+        --mx-warning-soft: var(--mx-light-warning-soft);
+        --mx-warning-border: var(--mx-light-warning-border);
+        --mx-danger: var(--mx-light-danger);
+        --mx-danger-soft: var(--mx-light-danger-soft);
+        --mx-danger-border: var(--mx-light-danger-border);
+        --mx-shadow-xs: var(--mx-light-shadow-xs);
+        --mx-shadow-card: var(--mx-light-shadow-card);
+        --mx-shadow-hover: var(--mx-light-shadow-hover);
+        --mx-shadow-md: var(--mx-light-shadow-md);
       }
 
       /* 登录页固定为深海蓝建筑网格品牌画面 + 白色卡片，不随全局明暗主题反转，保证品牌视觉一致 */
@@ -99,11 +134,11 @@ export class MxAuthView extends LitElement {
         display: flex;
         flex-direction: column;
         overflow-x: hidden;
-        color: #eaf1f8;
+        color: var(--mx-auth-text);
         background:
-          radial-gradient(1100px 760px at 86% 4%, rgba(211, 191, 154, 0.17), transparent 58%),
-          radial-gradient(1000px 760px at 4% 100%, rgba(115, 160, 120, 0.24), transparent 62%),
-          linear-gradient(136deg, #06121f 0%, #0d2237 44%, #1b415e 100%);
+          radial-gradient(1100px 760px at 86% 4%, var(--mx-auth-gold-glow), transparent 58%),
+          radial-gradient(1000px 760px at 4% 100%, var(--mx-auth-sage-glow), transparent 62%),
+          linear-gradient(136deg, var(--mx-auth-bg-start) 0%, var(--mx-auth-bg-mid) 44%, var(--mx-auth-bg-end) 100%);
       }
 
       /* 背景细网格：只在画面中部清晰，向四周渐隐 */
@@ -112,11 +147,11 @@ export class MxAuthView extends LitElement {
         position: absolute;
         inset: 0;
         background-image:
-          linear-gradient(rgba(255, 255, 255, 0.045) 1px, transparent 1px),
-          linear-gradient(90deg, rgba(255, 255, 255, 0.045) 1px, transparent 1px);
+          linear-gradient(var(--mx-auth-grid-line) 1px, transparent 1px),
+          linear-gradient(90deg, var(--mx-auth-grid-line) 1px, transparent 1px);
         background-size: 56px 56px;
-        -webkit-mask-image: radial-gradient(ellipse 95% 85% at 50% 38%, #000 24%, transparent 80%);
-        mask-image: radial-gradient(ellipse 95% 85% at 50% 38%, #000 24%, transparent 80%);
+        -webkit-mask-image: radial-gradient(ellipse 95% 85% at 50% 38%, black 24%, transparent 80%);
+        mask-image: radial-gradient(ellipse 95% 85% at 50% 38%, black 24%, transparent 80%);
         pointer-events: none;
       }
 
@@ -138,22 +173,22 @@ export class MxAuthView extends LitElement {
       .auth-logo {
         display: inline-flex;
         border-radius: 8px;
-        box-shadow: 0 0 0 1px rgba(211, 191, 154, 0.48);
+        box-shadow: var(--mx-auth-logo-ring);
       }
 
       .auth-brand-name {
         font-size: 15px;
         font-weight: 600;
         letter-spacing: 0.02em;
-        color: #ffffff;
+        color: var(--mx-on-primary);
       }
 
       .auth-tag {
         padding: 4px 7px;
         border-radius: 4px;
-        border: 1px solid rgba(211, 191, 154, 0.4);
-        background: rgba(255, 255, 255, 0.05);
-        color: #e6d6b4;
+        border: 1px solid var(--mx-auth-tag-border);
+        background: var(--mx-auth-tag-bg);
+        color: var(--mx-auth-gold);
         font-size: 11px;
         line-height: 1;
       }
@@ -189,7 +224,7 @@ export class MxAuthView extends LitElement {
         font-weight: 600;
         line-height: 1.24;
         letter-spacing: 0.01em;
-        color: #ffffff;
+        color: var(--mx-on-primary);
       }
 
       .auth-hero p {
@@ -197,7 +232,7 @@ export class MxAuthView extends LitElement {
         max-width: 470px;
         font-size: 15px;
         line-height: 1.8;
-        color: rgba(226, 236, 246, 0.78);
+        color: var(--mx-auth-text-muted);
       }
 
       .auth-points {
@@ -214,7 +249,7 @@ export class MxAuthView extends LitElement {
         align-items: center;
         gap: 10px;
         font-size: 14px;
-        color: rgba(232, 240, 250, 0.92);
+        color: var(--mx-auth-text-soft);
       }
 
       .auth-mark {
@@ -224,28 +259,12 @@ export class MxAuthView extends LitElement {
         width: 16px;
         height: 16px;
         border-radius: 50%;
-        border: 1px solid rgba(211, 191, 154, 0.7);
+        border: 1px solid var(--mx-auth-mark-border);
         color: var(--mx-brand-gold);
       }
 
-      /* 卡片固定浅色表面：局部重定义主题变量，避免全局暗色主题把卡片文字与边框反转 */
+      /* 卡片表面、输入框与文字继承 :host 上的固定浅色 Token 作用域，不随全局暗色主题反转 */
       .auth-card {
-        --mx-surface: #ffffff;
-        --mx-bg-subtle: #f2f6fa;
-        --mx-border: #d9dde3;
-        --mx-border-subtle: #eef0f3;
-        --mx-border-strong: #c9ced6;
-        --mx-text: #161a22;
-        --mx-text-secondary: #4e5969;
-        --mx-text-muted: #6b7480;
-        --mx-text-faint: #9aa3af;
-        --mx-primary: var(--mx-brand);
-        --mx-primary-soft: #eaf2f9;
-        --mx-primary-border: #b9d1e4;
-        --mx-danger: #b91c1c;
-        --mx-danger-soft: #fef2f2;
-        --mx-danger-border: #fecaca;
-
         flex: none;
         width: 420px;
         max-width: 100%;
@@ -253,10 +272,7 @@ export class MxAuthView extends LitElement {
         border-radius: 14px;
         background: var(--mx-surface);
         color: var(--mx-text);
-        box-shadow:
-          0 0 0 1px rgba(255, 255, 255, 0.35) inset,
-          0 28px 70px rgba(2, 10, 22, 0.5),
-          0 4px 14px rgba(2, 10, 22, 0.28);
+        box-shadow: var(--mx-auth-shadow);
       }
 
       .auth-card-title {
@@ -298,7 +314,7 @@ export class MxAuthView extends LitElement {
 
       .auth-card .input:focus {
         border-color: var(--mx-brand);
-        box-shadow: 0 0 0 3px rgba(31, 90, 138, 0.16);
+        box-shadow: var(--mx-auth-focus-ring);
       }
 
       .auth-label-row {
@@ -333,7 +349,7 @@ export class MxAuthView extends LitElement {
       }
 
       .auth-eye:hover {
-        background: #f2f4f7;
+        background: var(--mx-auth-eye-hover);
         color: var(--mx-text-secondary);
       }
 
@@ -359,7 +375,7 @@ export class MxAuthView extends LitElement {
         font-size: 15px;
         font-weight: 500;
         letter-spacing: 0.04em;
-        box-shadow: 0 6px 16px rgba(10, 28, 48, 0.34);
+        box-shadow: var(--mx-auth-btn-shadow);
       }
 
       .auth-card .btn-primary:hover:not(:disabled) {
@@ -367,7 +383,7 @@ export class MxAuthView extends LitElement {
       }
 
       .auth-card .btn-primary:focus-visible {
-        outline: 2px solid #9dc0dd;
+        outline: 2px solid var(--mx-auth-outline);
         outline-offset: 2px;
       }
 
@@ -386,9 +402,9 @@ export class MxAuthView extends LitElement {
       }
 
       .auth-alert.info {
-        border: 1px solid #d5e1ec;
+        border: 1px solid var(--mx-auth-info-border);
         background: var(--mx-bg-subtle);
-        color: #214a6b;
+        color: var(--mx-auth-info-text);
       }
 
       .auth-note {
@@ -464,7 +480,7 @@ export class MxAuthView extends LitElement {
         text-align: center;
         font-size: 12px;
         letter-spacing: 0.02em;
-        color: rgba(212, 226, 240, 0.55);
+        color: var(--mx-auth-text-faint);
       }
 
       @media (max-width: 980px) {

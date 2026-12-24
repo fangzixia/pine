@@ -3,39 +3,52 @@ package preview
 
 import (
 	"bytes"
+	"context"
+	"fmt"
+	"net"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
 	"os"
 	"path/filepath"
-	"regexp"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"matrix/internal/apperr"
 	"matrix/internal/crypto"
+	"matrix/internal/domain"
+	"matrix/internal/storage"
 )
 
-var (
-	tenantDirPattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$`)
-	appSlugPattern   = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{1,40}$`)
+const (
+	routeKindTarget = "target"
+	routeKindStatic = "static"
+	routeKindLive   = "live"
+
+	// routeProbeTimeout 是代理命中实时目标前的短超时 TCP 探测上限；
+	// 探测失败仅回退给调用方，不删除可能只是瞬时不可达的路由。
+	routeProbeTimeout = 300 * time.Millisecond
 )
+
+// RouteStore 定义预览路由持久化所需的最小存储契约（由 store.Repository 实现）；
+// 内存 map 仅作为读缓存，未命中时从持久化存储回查并回填，保证重启与多副本下路由可用。
+type RouteStore interface {
+	UpsertPreviewRoute(ctx context.Context, orgID, key, kind, target string) error
+	GetPreviewRoute(ctx context.Context, key string) (domain.PreviewRoute, error)
+	DeletePreviewRoute(ctx context.Context, orgID, key string) error
+}
 
 // HostedAppKey 返回平台托管静态应用的路由键（带组织 ID，避免不同租户同名 slug 共用同一缓存键）。
 func HostedAppKey(orgID, slug string) string {
 	return "app:" + orgID + ":" + slug
 }
 
-// HostedLiveDir 返回按租户隔离的托管静态应用发布目录：<TempDir>/matrix-sandboxes/live/<orgID>/<slug>。
+// HostedLiveDir 返回按租户隔离的托管静态应用发布目录：<数据根>/live-apps/<orgID>/<slug>。
 // orgID 与 slug 都必须通过安全目录段校验，杜绝路径穿越。
 func HostedLiveDir(orgID, slug string) (string, bool) {
-	orgID = strings.TrimSpace(orgID)
-	slug = strings.TrimSpace(slug)
-	if !tenantDirPattern.MatchString(orgID) || !appSlugPattern.MatchString(slug) {
-		return "", false
-	}
-	return filepath.Join(os.TempDir(), "matrix-sandboxes", "live", orgID, slug), true
+	return storage.LiveAppDir(orgID, slug)
 }
 
 // visualInspectorScript 注入到 ?mx_inspect=1 预览页面中的轻量 DOM 点选标注脚本（悬停高亮 + 点击 postMessage 回传）。
@@ -44,7 +57,7 @@ const visualInspectorScript = `<script data-matrix-inspector="1">
   if (window.__mxInspectorLoaded) return;
   window.__mxInspectorLoaded = true;
   var box = document.createElement('div');
-  box.style.cssText = 'position:fixed;pointer-events:none;z-index:2147483647;border:2px solid #4F46E5;background:rgba(79,70,229,0.08);border-radius:4px;display:none;transition:all 60ms ease;';
+  box.style.cssText = 'position:fixed;pointer-events:none;z-index:2147483647;border:2px solid #1f5a8a;background:rgba(31,90,138,0.08);border-radius:4px;display:none;transition:all 60ms ease;';
   document.documentElement.appendChild(box);
   function cssPath(el){
     if (!el || el.nodeType !== 1) return '';
@@ -130,85 +143,349 @@ const previewCookieName = "_matrix_preview_session"
 
 // Proxy 管理泛域名预览路由表、路径级静态目录直出与 HMAC 鉴权反代。
 type Proxy struct {
-	cipher     *crypto.Cipher
-	baseDomain string
-	mu         sync.RWMutex
-	targets    map[string]*url.URL // key (sandboxID / requirementID) -> internal endpoint
-	staticDirs map[string]string   // key (sandboxID / requirementID) -> local static root dir
+	cipher        *crypto.Cipher
+	baseDomain    string
+	mu            sync.RWMutex
+	targets       map[string]*url.URL  // key (sandboxID / requirementID) -> internal endpoint
+	staticDirs    map[string]string    // key (sandboxID / requirementID / 托管应用键) -> local static root dir
+	routeExpiries map[string]time.Time // 可选过期时间（外部分享链接等临时路由），到期后自动清理且不再命中
+	store         RouteStore           // 预览路由持久化存储；未注入时仅使用进程内缓存
 }
 
 // NewProxy 创建预览反向代理实例。
 func NewProxy(cipher *crypto.Cipher, baseDomain string) *Proxy {
 	hostOnly, _, _ := strings.Cut(strings.ToLower(baseDomain), ":")
 	return &Proxy{
-		cipher:     cipher,
-		baseDomain: hostOnly,
-		targets:    make(map[string]*url.URL),
-		staticDirs: make(map[string]string),
+		cipher:        cipher,
+		baseDomain:    hostOnly,
+		targets:       make(map[string]*url.URL),
+		staticDirs:    make(map[string]string),
+		routeExpiries: make(map[string]time.Time),
 	}
 }
 
-// Register 绑定沙箱或需求 ID 到内部预览端点地址。
-func (p *Proxy) Register(key, endpoint string) error {
-	u, err := url.Parse(endpoint)
-	if err != nil {
-		return err
+// SetRouteStore 注入预览路由持久化存储，使注册的路由在进程重启与多副本间可恢复。
+func (p *Proxy) SetRouteStore(store RouteStore) {
+	if p == nil {
+		return
 	}
 	p.mu.Lock()
-	p.targets[key] = u
-	delete(p.staticDirs, key)
+	p.store = store
+	p.mu.Unlock()
+}
+
+// Register 绑定需求、沙箱或托管应用路由键到内部实时服务端点地址；先写入持久化存储，再更新内存缓存。
+func (p *Proxy) Register(ctx context.Context, orgID, key, endpoint string) error {
+	orgID = strings.TrimSpace(orgID)
+	key = strings.TrimSpace(key)
+	endpoint = strings.TrimSpace(endpoint)
+	if orgID == "" || key == "" || endpoint == "" {
+		return fmt.Errorf("预览路由的组织 ID、路由键与端点地址均不能为空")
+	}
+	u, err := url.Parse(endpoint)
+	if err != nil {
+		return fmt.Errorf("解析预览端点失败: %w", err)
+	}
+	if (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return fmt.Errorf("预览端点必须是合法的 http/https 地址")
+	}
+	return p.registerRoute(ctx, orgID, key, routeKindTarget, u.String())
+}
+
+// RegisterStaticDir 绑定需求或沙箱 ID 到本地静态文件目录（适用于纯 HTML/前端构建产物预览）。
+func (p *Proxy) RegisterStaticDir(ctx context.Context, orgID, key, dir string) error {
+	return p.registerDir(ctx, orgID, key, routeKindStatic, dir)
+}
+
+// RegisterLiveDir 绑定平台已发布静态应用的路由键到持久化托管发布目录，便于重启后按库恢复。
+func (p *Proxy) RegisterLiveDir(ctx context.Context, orgID, key, dir string) error {
+	return p.registerDir(ctx, orgID, key, routeKindLive, dir)
+}
+
+// RegisterLiveDirUntil 仅在进程内缓存托管静态目录路由并绑定绝对过期时间，供外部分享链接等按令牌临时生成的入口使用：
+// 每次访问分享链接都会按持久化的分享链接记录重新登记，无需把一次性令牌键写入持久化路由表，避免令牌过期后残留无限增长；
+// 到期后解析与访问均视为未命中并自动清理内存条目。
+func (p *Proxy) RegisterLiveDirUntil(ctx context.Context, orgID, key, dir string, expiresAt time.Time) error {
+	if p == nil {
+		return fmt.Errorf("预览代理未初始化")
+	}
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("登记临时预览路由已取消: %w", err)
+	}
+	orgID = strings.TrimSpace(orgID)
+	key = strings.TrimSpace(key)
+	dir = strings.TrimSpace(dir)
+	if orgID == "" || key == "" || dir == "" {
+		return fmt.Errorf("预览路由的组织 ID、路由键与目录路径均不能为空")
+	}
+	now := time.Now()
+	if !expiresAt.After(now) {
+		return fmt.Errorf("临时预览路由已过期")
+	}
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return fmt.Errorf("解析预览目录失败: %w", err)
+	}
+	p.mu.Lock()
+	p.purgeExpiredRoutesLocked(now)
+	p.staticDirs[key] = abs
+	delete(p.targets, key)
+	p.routeExpiries[key] = expiresAt
 	p.mu.Unlock()
 	return nil
 }
 
-// RegisterStaticDir 绑定需求或沙箱 ID 到本地静态文件目录（适用于纯 HTML/前端构建产物预览）。
-func (p *Proxy) RegisterStaticDir(key, dir string) {
-	p.mu.Lock()
-	p.staticDirs[key] = dir
-	delete(p.targets, key)
-	p.mu.Unlock()
+// purgeExpiredRoutesLocked 清理已到期的临时路由条目；调用方必须持有 p.mu 写锁。
+func (p *Proxy) purgeExpiredRoutesLocked(now time.Time) {
+	for key, until := range p.routeExpiries {
+		if now.Before(until) {
+			continue
+		}
+		delete(p.routeExpiries, key)
+		delete(p.targets, key)
+		delete(p.staticDirs, key)
+	}
 }
 
-// ServeByKey 按路径键（requirementID 或 sandboxID）直接代理实时应用或静态目录，未注册返回 false。
-func (p *Proxy) ServeByKey(w http.ResponseWriter, r *http.Request, key, subPath string) bool {
-	p.mu.RLock()
-	target, hasTarget := p.targets[key]
-	staticDir, hasStatic := p.staticDirs[key]
-	p.mu.RUnlock()
+func (p *Proxy) registerDir(ctx context.Context, orgID, key, kind, dir string) error {
+	orgID = strings.TrimSpace(orgID)
+	key = strings.TrimSpace(key)
+	dir = strings.TrimSpace(dir)
+	if orgID == "" || key == "" || dir == "" {
+		return fmt.Errorf("预览路由的组织 ID、路由键与目录路径均不能为空")
+	}
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return fmt.Errorf("解析预览目录失败: %w", err)
+	}
+	return p.registerRoute(ctx, orgID, key, kind, abs)
+}
 
-	inspect := r.URL.Query().Get("mx_inspect") == "1"
-	if hasTarget {
-		r2 := r.Clone(r.Context())
-		if !strings.HasPrefix(subPath, "/") {
-			subPath = "/" + subPath
+func (p *Proxy) registerRoute(ctx context.Context, orgID, key, kind, target string) error {
+	p.mu.RLock()
+	store := p.store
+	p.mu.RUnlock()
+	if store != nil {
+		if err := store.UpsertPreviewRoute(ctx, orgID, key, kind, target); err != nil {
+			return fmt.Errorf("持久化预览路由 %s 失败: %w", key, err)
 		}
+	}
+	if kind == routeKindTarget {
+		u, err := url.Parse(target)
+		if err != nil {
+			return fmt.Errorf("解析预览端点失败: %w", err)
+		}
+		p.mu.Lock()
+		p.purgeExpiredRoutesLocked(time.Now())
+		delete(p.routeExpiries, key)
+		p.targets[key] = u
+		delete(p.staticDirs, key)
+		p.mu.Unlock()
+		return nil
+	}
+	p.mu.Lock()
+	p.purgeExpiredRoutesLocked(time.Now())
+	delete(p.routeExpiries, key)
+	p.staticDirs[key] = target
+	delete(p.targets, key)
+	p.mu.Unlock()
+	return nil
+}
+
+// Unregister 删除指定路由键的持久化记录与内存缓存，用于沙箱回收或路由失效清理；记录不存在时视为已清理。
+// 先删持久化存储，成功或记录不存在后再清内存缓存；持久化删除失败时保留缓存避免调用方误以为路由已失效。
+func (p *Proxy) Unregister(ctx context.Context, orgID, key string) error {
+	if p == nil {
+		return nil
+	}
+	orgID = strings.TrimSpace(orgID)
+	key = strings.TrimSpace(key)
+	if key == "" {
+		return nil
+	}
+	p.mu.RLock()
+	store := p.store
+	p.mu.RUnlock()
+	if store != nil && orgID != "" {
+		if err := store.DeletePreviewRoute(ctx, orgID, key); err != nil {
+			if appErr, ok := apperr.AsAppError(err); !ok || appErr.Code != "NOT_FOUND" {
+				return fmt.Errorf("删除预览路由 %s 失败: %w", key, err)
+			}
+		}
+	}
+	p.mu.Lock()
+	delete(p.targets, key)
+	delete(p.staticDirs, key)
+	delete(p.routeExpiries, key)
+	p.mu.Unlock()
+	return nil
+}
+
+// RouteOrganization 返回路由键在持久化存储中的归属组织 ID；未注入存储或路由不存在时返回空字符串。
+func (p *Proxy) RouteOrganization(ctx context.Context, key string) string {
+	if p == nil {
+		return ""
+	}
+	key = strings.TrimSpace(key)
+	if key == "" {
+		return ""
+	}
+	p.mu.RLock()
+	store := p.store
+	p.mu.RUnlock()
+	if store == nil {
+		return ""
+	}
+	route, err := store.GetPreviewRoute(ctx, key)
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(route.OrganizationID)
+}
+
+// ResolveTarget 返回路由键当前生效的目标（实时服务端点 URL 或本地静态/托管目录绝对路径），
+// 内存未命中时回查持久化路由表并回填缓存，供试跑台等按路由键解析目标。
+func (p *Proxy) ResolveTarget(ctx context.Context, key string) (string, bool) {
+	_, target, ok := p.resolveRoute(ctx, strings.TrimSpace(key))
+	if !ok {
+		return "", false
+	}
+	return target, true
+}
+
+// resolveRoute 优先从内存缓存解析路由，未命中时从持久化存储加载并回填缓存。
+func (p *Proxy) resolveRoute(ctx context.Context, key string) (kind, target string, ok bool) {
+	if p == nil || key == "" {
+		return "", "", false
+	}
+	now := time.Now()
+	p.mu.RLock()
+	if until, hasExpiry := p.routeExpiries[key]; hasExpiry && !now.Before(until) {
+		p.mu.RUnlock()
+		// 临时路由已过期：清理内存条目并视为未命中，不回退到持久化存储，避免过期令牌入口复活。
+		p.mu.Lock()
+		if cur, exists := p.routeExpiries[key]; exists && !time.Now().Before(cur) {
+			delete(p.routeExpiries, key)
+			delete(p.targets, key)
+			delete(p.staticDirs, key)
+		}
+		p.mu.Unlock()
+		return "", "", false
+	}
+	if u, exists := p.targets[key]; exists {
+		p.mu.RUnlock()
+		return routeKindTarget, u.String(), true
+	}
+	if dir, exists := p.staticDirs[key]; exists {
+		p.mu.RUnlock()
+		return routeKindStatic, dir, true
+	}
+	store := p.store
+	p.mu.RUnlock()
+	if store == nil {
+		return "", "", false
+	}
+	route, err := store.GetPreviewRoute(ctx, key)
+	if err != nil {
+		return "", "", false
+	}
+	switch route.Kind {
+	case routeKindTarget:
+		u, perr := url.Parse(strings.TrimSpace(route.Target))
+		if perr != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			return "", "", false
+		}
+		p.mu.Lock()
+		delete(p.routeExpiries, key)
+		p.targets[key] = u
+		delete(p.staticDirs, key)
+		p.mu.Unlock()
+		return routeKindTarget, u.String(), true
+	case routeKindStatic, routeKindLive:
+		dir := strings.TrimSpace(route.Target)
+		if dir == "" || !filepath.IsAbs(dir) {
+			return "", "", false
+		}
+		info, serr := os.Stat(dir)
+		if serr != nil || !info.IsDir() {
+			return "", "", false
+		}
+		p.mu.Lock()
+		delete(p.routeExpiries, key)
+		p.staticDirs[key] = dir
+		delete(p.targets, key)
+		p.mu.Unlock()
+		return route.Kind, dir, true
+	default:
+		return "", "", false
+	}
+}
+
+// ServeByKey 按路径键（requirementID、sandboxID 或托管应用键）代理实时应用或静态目录，未注册返回 false。
+func (p *Proxy) ServeByKey(w http.ResponseWriter, r *http.Request, key, subPath string) bool {
+	kind, target, ok := p.resolveRoute(r.Context(), strings.TrimSpace(key))
+	if !ok {
+		return false
+	}
+	inspect := r.URL.Query().Get("mx_inspect") == "1"
+	if !strings.HasPrefix(subPath, "/") {
+		subPath = "/" + subPath
+	}
+	if kind == routeKindTarget {
+		u, err := url.Parse(target)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			return false
+		}
+		// 目标瞬时不可达时不删除路由，只返回 false 交由调用方回退（如静态预览接管）。
+		if !hostReachable(r.Context(), u) {
+			return false
+		}
+		r2 := r.Clone(r.Context())
 		r2.URL.Path = subPath
 		if inspect {
 			r2.Header.Del("Accept-Encoding")
 			iw := &htmlInjectWriter{ResponseWriter: w}
-			httputil.NewSingleHostReverseProxy(target).ServeHTTP(iw, r2)
+			httputil.NewSingleHostReverseProxy(u).ServeHTTP(iw, r2)
 			iw.flush()
 			return true
 		}
-		httputil.NewSingleHostReverseProxy(target).ServeHTTP(w, r2)
+		httputil.NewSingleHostReverseProxy(u).ServeHTTP(w, r2)
 		return true
 	}
-	if hasStatic {
-		r2 := r.Clone(r.Context())
-		if !strings.HasPrefix(subPath, "/") {
-			subPath = "/" + subPath
-		}
-		r2.URL.Path = subPath
-		if inspect {
-			iw := &htmlInjectWriter{ResponseWriter: w}
-			http.FileServer(http.Dir(staticDir)).ServeHTTP(iw, r2)
-			iw.flush()
-			return true
-		}
-		http.FileServer(http.Dir(staticDir)).ServeHTTP(w, r2)
+	r2 := r.Clone(r.Context())
+	r2.URL.Path = subPath
+	if inspect {
+		iw := &htmlInjectWriter{ResponseWriter: w}
+		http.FileServer(http.Dir(target)).ServeHTTP(iw, r2)
+		iw.flush()
 		return true
 	}
-	return false
+	http.FileServer(http.Dir(target)).ServeHTTP(w, r2)
+	return true
+}
+
+// hostReachable 在 routeProbeTimeout 内探测目标主机 TCP 端口是否可连接，用于代理回退决策。
+func hostReachable(ctx context.Context, u *url.URL) bool {
+	if u == nil || u.Host == "" {
+		return false
+	}
+	host := u.Host
+	if _, _, err := net.SplitHostPort(host); err != nil {
+		port := "80"
+		if strings.EqualFold(u.Scheme, "https") {
+			port = "443"
+		}
+		host = net.JoinHostPort(strings.Trim(host, "[]"), port)
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, routeProbeTimeout)
+	defer cancel()
+	var dialer net.Dialer
+	conn, err := dialer.DialContext(probeCtx, "tcp", host)
+	if err != nil {
+		return false
+	}
+	_ = conn.Close()
+	return true
 }
 
 // ExtractSandboxID 判断当前请求的 Host 是否属于预览泛域名，并解析出对应的沙箱 ID。
@@ -267,14 +544,20 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	p.mu.RLock()
-	target, exists := p.targets[sandboxID]
-	p.mu.RUnlock()
+	// 内存缓存未命中时回查持久化路由表，容器重启或多副本切换后仍可路由到运行中的预览目标。
+	kind, target, exists := p.resolveRoute(r.Context(), sandboxID)
 	if !exists {
 		http.Error(w, "预览沙箱未运行或已回收", http.StatusBadGateway)
 		return
 	}
-
-	rp := httputil.NewSingleHostReverseProxy(target)
-	rp.ServeHTTP(w, r)
+	if kind == routeKindTarget {
+		u, err := url.Parse(target)
+		if err != nil {
+			http.Error(w, "预览沙箱地址无效", http.StatusBadGateway)
+			return
+		}
+		httputil.NewSingleHostReverseProxy(u).ServeHTTP(w, r)
+		return
+	}
+	http.FileServer(http.Dir(target)).ServeHTTP(w, r)
 }

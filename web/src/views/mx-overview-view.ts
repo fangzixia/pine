@@ -58,6 +58,11 @@ export class MxOverviewView extends LitElement {
         gap: 14px;
         cursor: pointer;
       }
+      .stat-card:focus-visible,
+      .row-list > li:focus-visible {
+        outline: 2px solid var(--mx-primary);
+        outline-offset: 2px;
+      }
       .stat-val {
         font-size: 24px;
         font-weight: 600;
@@ -262,28 +267,72 @@ export class MxOverviewView extends LitElement {
       </div>
 
       <div class="grid-4">
-        <div class="card card-hover stat-card" @click=${() => appState.navigate(`/projects/${p.id}/requirements`)}>
+        <div
+          class="card card-hover stat-card"
+          role="button"
+          tabindex="0"
+          @click=${() => appState.navigate(`/projects/${p.id}/requirements`)}
+          @keydown=${(e: KeyboardEvent) => {
+            if (e.key === 'Enter' || e.key === ' ') {
+              e.preventDefault();
+              appState.navigate(`/projects/${p.id}/requirements`);
+            }
+          }}
+        >
           <span class="tile tile-amber">${mxIcon('eye', 16)}</span>
           <div>
             <div class="stat-val tnum">${reviewCount}</div>
             <div class="stat-label">待我体验验收</div>
           </div>
         </div>
-        <div class="card card-hover stat-card" @click=${() => appState.navigate(`/projects/${p.id}/requirements`)}>
+        <div
+          class="card card-hover stat-card"
+          role="button"
+          tabindex="0"
+          @click=${() => appState.navigate(`/projects/${p.id}/requirements`)}
+          @keydown=${(e: KeyboardEvent) => {
+            if (e.key === 'Enter' || e.key === ' ') {
+              e.preventDefault();
+              appState.navigate(`/projects/${p.id}/requirements`);
+            }
+          }}
+        >
           <span class="tile tile-violet">${mxIcon('sparkles', 16)}</span>
           <div>
             <div class="stat-val tnum">${activeCount}</div>
             <div class="stat-label">AI 制作与自测中</div>
           </div>
         </div>
-        <div class="card card-hover stat-card" @click=${() => appState.navigate(`/projects/${p.id}/requirements`)}>
+        <div
+          class="card card-hover stat-card"
+          role="button"
+          tabindex="0"
+          @click=${() => appState.navigate(`/projects/${p.id}/requirements`)}
+          @keydown=${(e: KeyboardEvent) => {
+            if (e.key === 'Enter' || e.key === ' ') {
+              e.preventDefault();
+              appState.navigate(`/projects/${p.id}/requirements`);
+            }
+          }}
+        >
           <span class="tile tile-indigo">${mxIcon('list', 16)}</span>
           <div>
             <div class="stat-val tnum">${alignCount}</div>
             <div class="stat-label">需求对齐中</div>
           </div>
         </div>
-        <div class="card card-hover stat-card" @click=${() => appState.navigate(`/projects/${p.id}/deployments`)}>
+        <div
+          class="card card-hover stat-card"
+          role="button"
+          tabindex="0"
+          @click=${() => appState.navigate(`/projects/${p.id}/deployments`)}
+          @keydown=${(e: KeyboardEvent) => {
+            if (e.key === 'Enter' || e.key === ' ') {
+              e.preventDefault();
+              appState.navigate(`/projects/${p.id}/deployments`);
+            }
+          }}
+        >
           <span class="tile tile-emerald">${mxIcon('check', 16)}</span>
           <div>
             <div class="stat-val tnum">${doneCount}</div>
@@ -317,7 +366,16 @@ export class MxOverviewView extends LitElement {
                   ${focusReqs.map((r) => {
                     const meta = requirementStatusMeta(r.status);
                     return html`
-                      <li @click=${() => appState.navigate(`/projects/${p.id}/requirements/${r.id}`)}>
+                      <li
+                        role="link"
+                        tabindex="0"
+                        @click=${() => appState.navigate(`/projects/${p.id}/requirements/${r.id}`)}
+                        @keydown=${(e: KeyboardEvent) => {
+                          if (e.key === 'Enter') {
+                            appState.navigate(`/projects/${p.id}/requirements/${r.id}`);
+                          }
+                        }}
+                      >
                         <div style="min-width:0;flex:1;">
                           <div style="font-weight:600;font-size:13.5px;" class="truncate">${r.title}</div>
                           <div class="muted truncate" style="font-size:12px;margin-top:2px;">
@@ -356,7 +414,11 @@ export class MxOverviewView extends LitElement {
             </div>
             <ol class="act-list">
               ${acts.length === 0
-                ? html`<li class="muted" style="font-size:12.5px;">暂无动态记录</li>`
+                ? html`
+                    <li style="list-style:none;">
+                      <mx-empty-state compact icon="file-text" title="暂无动态记录"></mx-empty-state>
+                    </li>
+                  `
                 : acts.slice(0, 6).map((a) => {
                     const at = this.actIcon(a.activity_type);
                     return html`

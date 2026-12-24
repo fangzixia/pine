@@ -6,38 +6,73 @@
   --mx-brand-gold: #d3bf9a;
   --mx-brand-sage: #73a078;
 
+  /* 固定浅色色板：不随 [data-theme='dark'] 覆盖，供登录卡片等固定浅色作用域重映射语义 Token */
+  --mx-light-surface: #ffffff;
+  --mx-light-surface-subtle: #f2f6fa;
+  --mx-light-surface-muted: #eaf0f6;
+  --mx-light-bg-subtle: #f2f6fa;
+  --mx-light-border: #d9e0e8;
+  --mx-light-border-strong: #c2ccd7;
+  --mx-light-border-subtle: #eaf0f5;
+  --mx-light-text: #161a22;
+  --mx-light-text-secondary: #4e5969;
+  --mx-light-text-muted: #6b7480;
+  --mx-light-text-faint: #9aa3af;
+  --mx-light-primary: #1f5a8a;
+  --mx-light-primary-solid: #1f5a8a;
+  --mx-light-primary-solid-hover: #184a73;
+  --mx-light-primary-soft: #eaf2f9;
+  --mx-light-primary-border: #b9d1e4;
+  --mx-light-focus-ring: rgba(31, 90, 138, 0.16);
+  --mx-light-success: #1f7a55;
+  --mx-light-success-soft: #ebf7f1;
+  --mx-light-success-border: #b5dfc9;
+  --mx-light-info: #1d6fa5;
+  --mx-light-info-soft: #ecf5fc;
+  --mx-light-info-border: #bad7ee;
+  --mx-light-warning: #b45309;
+  --mx-light-warning-soft: #fef6e7;
+  --mx-light-warning-border: #f3d49b;
+  --mx-light-danger: #b91c1c;
+  --mx-light-danger-soft: #fef2f2;
+  --mx-light-danger-border: #fecaca;
+  --mx-light-shadow-xs: 0 1px 2px rgba(10, 28, 48, 0.04);
+  --mx-light-shadow-card: 0 1px 2px rgba(10, 28, 48, 0.04);
+  --mx-light-shadow-hover: 0 4px 12px -4px rgba(10, 28, 48, 0.12), 0 1px 3px rgba(10, 28, 48, 0.06);
+  --mx-light-shadow-md: 0 4px 12px rgba(10, 28, 48, 0.08);
+
   /* 表面与工作区通栏素底（明亮模式） */
   --mx-bg: #f4f6f9;
   --mx-sidebar-bg: #f8fafc;
   --mx-topbar-bg: rgba(255, 255, 255, 0.92);
   --mx-sticky-bar-bg: rgba(255, 255, 255, 0.94);
 
-  --mx-surface: #ffffff;
-  --mx-surface-subtle: #f2f6fa;
-  --mx-surface-muted: #eaf0f6;
+  --mx-surface: var(--mx-light-surface);
+  --mx-surface-subtle: var(--mx-light-surface-subtle);
+  --mx-surface-muted: var(--mx-light-surface-muted);
   --mx-table-head-bg: #f5f8fb;
-  --mx-border: #d9e0e8;
-  --mx-border-strong: #c2ccd7;
-  --mx-border-subtle: #eaf0f5;
-  --mx-line: #d9e0e8;
-  --mx-line-soft: #eaf0f5;
-  --mx-line-strong: #c2ccd7;
-  --mx-bg-subtle: #f2f6fa;
-  --mx-text-subtle: #9aa3af;
+  --mx-border: var(--mx-light-border);
+  --mx-border-strong: var(--mx-light-border-strong);
+  --mx-border-subtle: var(--mx-light-border-subtle);
+  --mx-line: var(--mx-light-border);
+  --mx-line-soft: var(--mx-light-border-subtle);
+  --mx-line-strong: var(--mx-light-border-strong);
+  --mx-bg-subtle: var(--mx-light-bg-subtle);
+  --mx-text-subtle: var(--mx-light-text-faint);
 
   /* 文字层级 */
-  --mx-text: #161a22;
-  --mx-text-secondary: #4e5969;
-  --mx-text-muted: #6b7480;
-  --mx-text-faint: #9aa3af;
+  --mx-text: var(--mx-light-text);
+  --mx-text-secondary: var(--mx-light-text-secondary);
+  --mx-text-muted: var(--mx-light-text-muted);
+  --mx-text-faint: var(--mx-light-text-faint);
 
   /* 主品牌交互色与暖金/AI 语义色 */
-  --mx-primary: #1f5a8a;
-  --mx-primary-solid: #1f5a8a;
-  --mx-primary-solid-hover: #184a73;
-  --mx-primary-soft: #eaf2f9;
-  --mx-primary-border: #b9d1e4;
-  --mx-focus-ring: rgba(31, 90, 138, 0.16);
+  --mx-primary: var(--mx-light-primary);
+  --mx-primary-solid: var(--mx-light-primary-solid);
+  --mx-primary-solid-hover: var(--mx-light-primary-solid-hover);
+  --mx-primary-soft: var(--mx-light-primary-soft);
+  --mx-primary-border: var(--mx-light-primary-border);
+  --mx-focus-ring: var(--mx-light-focus-ring);
   --mx-accent: var(--mx-primary);
   --mx-accent-soft: var(--mx-primary-soft);
   --mx-accent-border: var(--mx-primary-border);
@@ -51,21 +86,21 @@
   --mx-ai-border: #b4dcd4;
 
   /* 语义状态 */
-  --mx-success: #1f7a55;
-  --mx-success-soft: #ebf7f1;
-  --mx-success-border: #b5dfc9;
+  --mx-success: var(--mx-light-success);
+  --mx-success-soft: var(--mx-light-success-soft);
+  --mx-success-border: var(--mx-light-success-border);
 
-  --mx-info: #1d6fa5;
-  --mx-info-soft: #ecf5fc;
-  --mx-info-border: #bad7ee;
+  --mx-info: var(--mx-light-info);
+  --mx-info-soft: var(--mx-light-info-soft);
+  --mx-info-border: var(--mx-light-info-border);
 
-  --mx-warning: #b45309;
-  --mx-warning-soft: #fef6e7;
-  --mx-warning-border: #f3d49b;
+  --mx-warning: var(--mx-light-warning);
+  --mx-warning-soft: var(--mx-light-warning-soft);
+  --mx-warning-border: var(--mx-light-warning-border);
 
-  --mx-danger: #b91c1c;
-  --mx-danger-soft: #fef2f2;
-  --mx-danger-border: #fecaca;
+  --mx-danger: var(--mx-light-danger);
+  --mx-danger-soft: var(--mx-light-danger-soft);
+  --mx-danger-border: var(--mx-light-danger-border);
 
   --mx-ok: var(--mx-success);
   --mx-warn: var(--mx-warning);
@@ -80,10 +115,10 @@
   --mx-font-sans: 'Inter', -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Microsoft YaHei', sans-serif;
   --mx-font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
 
-  --mx-shadow-card: 0 1px 2px rgba(10, 28, 48, 0.04);
-  --mx-shadow-hover: 0 4px 12px -4px rgba(10, 28, 48, 0.12), 0 1px 3px rgba(10, 28, 48, 0.06);
-  --mx-shadow-xs: 0 1px 2px rgba(10, 28, 48, 0.04);
-  --mx-shadow-md: 0 4px 12px rgba(10, 28, 48, 0.08);
+  --mx-shadow-card: var(--mx-light-shadow-card);
+  --mx-shadow-hover: var(--mx-light-shadow-hover);
+  --mx-shadow-xs: var(--mx-light-shadow-xs);
+  --mx-shadow-md: var(--mx-light-shadow-md);
   --mx-shadow-lg: 0 14px 34px rgba(10, 28, 48, 0.14);
 
   --mx-radius-md: 8px;
@@ -91,6 +126,71 @@
   --mx-radius-xl: 12px;
 
   --mx-sidebar-w: 240px;
+
+  /* 高对比主色上的文字、遮罩与登录页品牌画面专用 Token */
+  --mx-on-primary: #ffffff;
+  --mx-overlay: rgba(15, 23, 42, 0.56);
+  --mx-overlay-strong: rgba(15, 23, 42, 0.78);
+  --mx-auth-text: #eaf1f8;
+  --mx-auth-text-soft: rgba(232, 240, 250, 0.92);
+  --mx-auth-text-muted: rgba(226, 236, 246, 0.78);
+  --mx-auth-text-faint: rgba(212, 226, 240, 0.55);
+  --mx-auth-gold: #e6d6b4;
+  --mx-auth-bg-start: #06121f;
+  --mx-auth-bg-mid: #0d2237;
+  --mx-auth-bg-end: #1b415e;
+  --mx-auth-gold-glow: rgba(211, 191, 154, 0.17);
+  --mx-auth-sage-glow: rgba(115, 160, 120, 0.24);
+  --mx-auth-grid-line: rgba(255, 255, 255, 0.045);
+  --mx-auth-outline: #9dc0dd;
+  --mx-auth-info-border: #d5e1ec;
+  --mx-auth-info-text: #214a6b;
+  --mx-auth-eye-hover: #f2f4f7;
+  --mx-auth-logo-ring: 0 0 0 1px rgba(211, 191, 154, 0.48);
+  --mx-auth-tag-bg: rgba(255, 255, 255, 0.05);
+  --mx-auth-tag-border: rgba(211, 191, 154, 0.4);
+  --mx-auth-mark-border: rgba(211, 191, 154, 0.7);
+  --mx-auth-focus-ring: 0 0 0 3px rgba(31, 90, 138, 0.16);
+  --mx-auth-shadow: 0 0 0 1px rgba(255, 255, 255, 0.35) inset, 0 28px 70px rgba(2, 10, 22, 0.5),
+    0 4px 14px rgba(2, 10, 22, 0.28);
+  --mx-auth-btn-shadow: 0 6px 16px rgba(10, 28, 48, 0.34);
+
+  /* 终端日志专用高对比色板（明暗主题均保持深色可读） */
+  --mx-terminal-bg-elevated: #1f1f27;
+  --mx-terminal-bg-input: #1b1b22;
+  --mx-terminal-border-strong: #2e2e3a;
+  --mx-terminal-muted: #a1a1aa;
+  --mx-terminal-dim: #71717a;
+  --mx-terminal-faint: #52525b;
+  --mx-terminal-text-bright: #f4f4f5;
+  --mx-terminal-flag: #fbbf24;
+  --mx-terminal-ok: #34d399;
+  --mx-terminal-info: #38bdf8;
+  --mx-terminal-err: #fb7185;
+  --mx-terminal-tool: #c4b5fd;
+  --mx-terminal-row-hover: rgba(255, 255, 255, 0.04);
+  --mx-terminal-shadow: 0 4px 12px rgba(0, 0, 0, 0.45);
+
+  /* 设备预览框与交通灯 */
+  --mx-device-surface: #ffffff;
+  --mx-device-frame: #18181b;
+  --mx-device-shadow: 0 20px 40px -12px rgba(24, 24, 27, 0.25);
+  --mx-device-shadow-lg: 0 24px 48px -12px rgba(24, 24, 27, 0.28);
+  --mx-traffic-red: #ff5f57;
+  --mx-traffic-yellow: #febc2e;
+  --mx-traffic-green: #28c840;
+
+  /* 复合阴影：按钮、头像与悬浮层 */
+  --mx-shadow-nav-active: 0 1px 2px rgba(16, 24, 40, 0.06), 0 0 0 1px var(--mx-border);
+  --mx-shadow-brand: 0 0 0 1px var(--mx-gold-border), 0 2px 6px -1px rgba(6, 18, 31, 0.25);
+  --mx-shadow-avatar: inset 0 1px 0 rgba(255, 255, 255, 0.25), 0 1px 2px rgba(16, 24, 40, 0.12);
+  --mx-shadow-btn-primary: inset 0 1px 0 rgba(255, 255, 255, 0.14), 0 4px 12px -2px rgba(10, 28, 48, 0.28);
+  --mx-shadow-btn-ai: inset 0 1px 0 rgba(255, 255, 255, 0.16), 0 4px 12px -2px rgba(10, 28, 48, 0.3);
+  --mx-shadow-seg-active: 0 1px 2px rgba(16, 24, 40, 0.08), 0 0 0 1px var(--mx-border);
+  --mx-shadow-control: 0 1px 2px rgba(16, 24, 40, 0.05);
+  --mx-shadow-switch: 0 1px 2px rgba(0, 0, 0, 0.2);
+  --mx-shadow-fab: inset 0 1px 0 rgba(255, 255, 255, 0.18), 0 10px 24px -6px rgba(10, 28, 48, 0.42);
+  --mx-shadow-lightbox: 0 24px 60px rgba(0, 0, 0, 0.45);
 }
 
 [data-theme='dark'] {

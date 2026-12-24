@@ -214,13 +214,22 @@ func register() {
 		t.Fatal(err)
 	}
 	beRes := RunBackendSmokeCheck(beDir, true)
-	if beRes.Check.Status != "passed" || len(beRes.Endpoints) != 2 {
+	if beRes.Check.Status != "skipped" || len(beRes.Endpoints) != 2 {
 		t.Fatalf("unexpected backend check: %+v", beRes)
+	}
+	if !strings.Contains(beRes.Check.Summary, "未提供运行中服务地址，未执行真实接口探测") {
+		t.Fatalf("backend smoke check without baseURL must state no real probe: %+v", beRes.Check)
+	}
+	for _, ep := range beRes.Endpoints {
+		if ep.Passed {
+			t.Fatalf("backend smoke check without baseURL must not mark endpoint passed: %+v", ep)
+		}
 	}
 
 	// 2. Desktop framework & installer artifact check
 	dtDir := t.TempDir()
 	_ = os.MkdirAll(filepath.Join(dtDir, "src-tauri", "target", "release"), 0o755)
+	_ = os.WriteFile(filepath.Join(dtDir, "src-tauri", "tauri.conf.json"), []byte(`{"productName":"MatrixApp"}`), 0o644)
 	_ = os.WriteFile(filepath.Join(dtDir, "src-tauri", "target", "release", "MatrixApp.exe"), []byte("MZ-stub"), 0o644)
 	dtRes := RunDesktopArtifactCheck(dtDir)
 	if dtRes.Framework != "Tauri" || dtRes.Check.Status != "passed" || len(dtRes.Artifacts) != 1 {
@@ -229,7 +238,7 @@ func register() {
 
 	// 3. General software deliverable check
 	genDir := t.TempDir()
-	_ = os.WriteFile(filepath.Join(genDir, "README.md"), []byte("# Demo"), 0o644)
+	_ = os.WriteFile(filepath.Join(genDir, "README.md"), []byte("# Demo\n\n这是一个用于验证交付物完整性的示例项目说明文档。"), 0o644)
 	_ = os.WriteFile(filepath.Join(genDir, "core_test.go"), []byte("package core"), 0o644)
 	genRes := RunGeneralDeliverableCheck(genDir)
 	if genRes.Check.Status != "passed" || !genRes.Summary.HasReadme || genRes.Summary.TestFileCount != 1 {

@@ -445,8 +445,14 @@ func (p *PGStore) CreateRequirement(ctx context.Context, r domain.Requirement, c
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
+	// 锁定项目行串行化同项目需求序号分配，避免并发创建命中 uq_requirements_proj_seq 唯一约束报错。
+	if _, err := tx.Exec(ctx, `SELECT id FROM projects WHERE id = $1::uuid FOR UPDATE`, r.ProjectID); err != nil {
+		return domain.Requirement{}, "", err
+	}
 	var maxSeq int
-	_ = tx.QueryRow(ctx, `SELECT COALESCE(MAX(seq_number), 0) FROM requirements WHERE project_id = $1::uuid`, r.ProjectID).Scan(&maxSeq)
+	if err := tx.QueryRow(ctx, `SELECT COALESCE(MAX(seq_number), 0) FROM requirements WHERE project_id = $1::uuid`, r.ProjectID).Scan(&maxSeq); err != nil {
+		return domain.Requirement{}, "", err
+	}
 	r.ID = db.NewUUIDv7()
 	r.SeqNumber = maxSeq + 1
 	r.BranchName = fmt.Sprintf("matrix/req-%d", r.SeqNumber)
@@ -576,14 +582,14 @@ func (p *PGStore) GetRequirementDetail(ctx context.Context, orgID, reqID string)
 	}
 
 	chkRows, err := p.pool.Query(ctx, `
-		SELECT id::text, requirement_id::text, COALESCE(report_id::text, ''), sort_order, title, ai_status, COALESCE(evidence, ''), confirmed, fixed_in_round, checked_at
+		SELECT id::text, requirement_id::text, COALESCE(report_id::text, ''), sort_order, title, ai_status, COALESCE(evidence, ''), confirmed, fixed_in_round, checked_at, verdict, sign_note, signed_by
 		FROM acceptance_check_items WHERE requirement_id = $1::uuid AND organization_id = $2::uuid ORDER BY sort_order
 	`, reqID, orgID)
 	if err == nil {
 		defer chkRows.Close()
 		for chkRows.Next() {
 			var ci domain.AcceptanceCheckItem
-			if chkRows.Scan(&ci.ID, &ci.RequirementID, &ci.ReportID, &ci.SortOrder, &ci.Title, &ci.AIStatus, &ci.Evidence, &ci.Confirmed, &ci.FixedInRound, &ci.CheckedAt) == nil {
+			if chkRows.Scan(&ci.ID, &ci.RequirementID, &ci.ReportID, &ci.SortOrder, &ci.Title, &ci.AIStatus, &ci.Evidence, &ci.Confirmed, &ci.FixedInRound, &ci.CheckedAt, &ci.Verdict, &ci.SignNote, &ci.SignedBy) == nil {
 				det.CheckItems = append(det.CheckItems, ci)
 			}
 		}
@@ -649,6 +655,171 @@ func (p *PGStore) UpsertCheckItems(ctx context.Context, orgID, reqID string, ite
 		out = append(out, it)
 	}
 	return out, nil
+}
+
+// ReplaceCheckItems 以事务方式整表替换需求验收标准：保留已有条目的 AI 证据与人工签核记录，未出现条目被删除。
+func (p *PGStore) ReplaceCheckItems(ctx context.Context, orgID, reqID string, items []domain.AcceptanceCheckItem) ([]domain.AcceptanceCheckItem, error) {
+	tx, err := p.pool.Begin(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("开启验收标准替换事务失败: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	var exists bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM requirements WHERE id = $1::uuid AND organization_id = $2::uuid AND deleted_at IS NULL)`, reqID, orgID).Scan(&exists); err != nil {
+		return nil, err
+	}
+	if !exists {
+		return nil, apperr.NotFound("需求不存在")
+	}
+
+	oldRows, err := tx.Query(ctx, `
+		SELECT id::text, requirement_id::text, COALESCE(report_id::text, ''), sort_order, title, ai_status, COALESCE(evidence, ''), confirmed, fixed_in_round, checked_at, verdict, sign_note, signed_by
+		FROM acceptance_check_items WHERE requirement_id = $1::uuid AND organization_id = $2::uuid
+		FOR UPDATE
+	`, reqID, orgID)
+	if err != nil {
+		return nil, err
+	}
+	existing := make(map[string]domain.AcceptanceCheckItem)
+	for oldRows.Next() {
+		var ci domain.AcceptanceCheckItem
+		if err := oldRows.Scan(&ci.ID, &ci.RequirementID, &ci.ReportID, &ci.SortOrder, &ci.Title, &ci.AIStatus, &ci.Evidence, &ci.Confirmed, &ci.FixedInRound, &ci.CheckedAt, &ci.Verdict, &ci.SignNote, &ci.SignedBy); err != nil {
+			oldRows.Close()
+			return nil, err
+		}
+		existing[ci.ID] = ci
+	}
+	oldRows.Close()
+	if err := oldRows.Err(); err != nil {
+		return nil, err
+	}
+
+	final := make([]domain.AcceptanceCheckItem, 0, len(items))
+	for _, it := range items {
+		title := strings.TrimSpace(it.Title)
+		if title == "" {
+			continue
+		}
+		var item domain.AcceptanceCheckItem
+		if prev, found := existing[it.ID]; found && it.ID != "" {
+			item = prev
+		} else {
+			item = domain.AcceptanceCheckItem{
+				AIStatus: "pending",
+				Verdict:  "pending",
+			}
+		}
+		item.RequirementID = reqID
+		item.Title = title
+		item.SortOrder = len(final) + 1
+		final = append(final, item)
+	}
+
+	if _, err := tx.Exec(ctx, `DELETE FROM acceptance_check_items WHERE requirement_id = $1::uuid AND organization_id = $2::uuid`, reqID, orgID); err != nil {
+		return nil, fmt.Errorf("清理旧验收标准失败: %w", err)
+	}
+	for i := range final {
+		if final[i].ID == "" {
+			final[i].ID = db.NewUUIDv7()
+		}
+		it := final[i]
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO acceptance_check_items
+				(id, organization_id, requirement_id, report_id, sort_order, title, ai_status, evidence, confirmed, fixed_in_round, checked_at, verdict, sign_note, signed_by)
+			VALUES ($1::uuid, $2::uuid, $3::uuid, NULLIF($4, '')::uuid, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+		`, it.ID, orgID, reqID, it.ReportID, it.SortOrder, it.Title, it.AIStatus, it.Evidence, it.Confirmed, it.FixedInRound, it.CheckedAt, it.Verdict, it.SignNote, it.SignedBy); err != nil {
+			return nil, fmt.Errorf("写入验收标准失败: %w", err)
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, fmt.Errorf("提交验收标准替换事务失败: %w", err)
+	}
+	return final, nil
+}
+
+// SignOffCheckItem 记录真人对单条验收标准的签核结论与说明，只更新人工签核字段。
+func (p *PGStore) SignOffCheckItem(ctx context.Context, orgID, reqID, itemID, verdict, note, signedBy string, at time.Time) (domain.AcceptanceCheckItem, error) {
+	signNote := strings.TrimSpace(note)
+	by := signedBy
+	confirmed := verdict == "passed"
+	var checkedAtArg any
+	if verdict == "pending" {
+		confirmed = false
+		signNote = ""
+		by = ""
+	} else {
+		checkedAtArg = at
+	}
+	tag, err := p.pool.Exec(ctx, `
+		UPDATE acceptance_check_items SET
+			verdict = $4,
+			sign_note = $5,
+			signed_by = $6,
+			confirmed = $7,
+			checked_at = $8,
+			updated_at = NOW()
+		WHERE id = $1::uuid AND requirement_id = $2::uuid AND organization_id = $3::uuid
+	`, itemID, reqID, orgID, verdict, signNote, by, confirmed, checkedAtArg)
+	if err != nil {
+		return domain.AcceptanceCheckItem{}, fmt.Errorf("保存验收签核失败: %w", err)
+	}
+	if tag.RowsAffected() == 0 {
+		return domain.AcceptanceCheckItem{}, apperr.NotFound("验收标准不存在")
+	}
+	return p.getCheckItemByID(ctx, orgID, reqID, itemID)
+}
+
+func (p *PGStore) getCheckItemByID(ctx context.Context, orgID, reqID, itemID string) (domain.AcceptanceCheckItem, error) {
+	var ci domain.AcceptanceCheckItem
+	if err := p.pool.QueryRow(ctx, `
+		SELECT id::text, requirement_id::text, COALESCE(report_id::text, ''), sort_order, title, ai_status, COALESCE(evidence, ''), confirmed, fixed_in_round, checked_at, verdict, sign_note, signed_by
+		FROM acceptance_check_items WHERE id = $1::uuid AND requirement_id = $2::uuid AND organization_id = $3::uuid
+	`, itemID, reqID, orgID).Scan(&ci.ID, &ci.RequirementID, &ci.ReportID, &ci.SortOrder, &ci.Title, &ci.AIStatus, &ci.Evidence, &ci.Confirmed, &ci.FixedInRound, &ci.CheckedAt, &ci.Verdict, &ci.SignNote, &ci.SignedBy); err != nil {
+		return domain.AcceptanceCheckItem{}, err
+	}
+	return ci, nil
+}
+
+// RecordAcceptanceDecision 将验收结论与评语写入需求最新一轮验收报告。
+func (p *PGStore) RecordAcceptanceDecision(ctx context.Context, orgID, reqID, decision, note string, reviewedAt time.Time) error {
+	_, err := p.pool.Exec(ctx, `
+		UPDATE acceptance_reports SET decision = $3, review_note = $4, reviewed_at = $5
+		WHERE id = (
+			SELECT id FROM acceptance_reports
+			WHERE requirement_id = $1::uuid AND organization_id = $2::uuid
+			ORDER BY round_no DESC, created_at DESC LIMIT 1
+		)
+	`, reqID, orgID, decision, strings.TrimSpace(note), reviewedAt)
+	if err != nil {
+		return fmt.Errorf("保存验收结论失败: %w", err)
+	}
+	return nil
+}
+
+// ResetAcceptanceSignOffs 清空上一轮人工签核与报告结论，用于开始新一轮开发时重置验收状态。
+func (p *PGStore) ResetAcceptanceSignOffs(ctx context.Context, orgID, reqID string) error {
+	tx, err := p.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := tx.Exec(ctx, `
+		UPDATE acceptance_check_items SET verdict = 'pending', sign_note = '', signed_by = '', confirmed = FALSE, checked_at = NULL, updated_at = NOW()
+		WHERE requirement_id = $1::uuid AND organization_id = $2::uuid
+	`, reqID, orgID); err != nil {
+		return fmt.Errorf("重置验收签核失败: %w", err)
+	}
+	if _, err := tx.Exec(ctx, `
+		UPDATE acceptance_reports SET decision = 'pending', review_note = '', reviewed_at = NULL
+		WHERE id = (
+			SELECT id FROM acceptance_reports WHERE requirement_id = $1::uuid AND organization_id = $2::uuid
+			ORDER BY round_no DESC, created_at DESC LIMIT 1
+		)
+	`, reqID, orgID); err != nil {
+		return fmt.Errorf("重置验收结论失败: %w", err)
+	}
+	return tx.Commit(ctx)
 }
 
 func (p *PGStore) TransitionRequirement(ctx context.Context, orgID, reqID string, target domain.RequirementStatus, note string) (domain.Requirement, string, error) {

@@ -107,7 +107,7 @@ export class MxMarkdown extends LitElement {
     .task-box.checked {
       background: var(--mx-primary);
       border-color: var(--mx-primary);
-      color: #ffffff;
+      color: var(--mx-on-primary);
     }
 
     blockquote {

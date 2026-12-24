@@ -16,6 +16,7 @@ import (
 	"matrix/internal/billing"
 	"matrix/internal/config"
 	"matrix/internal/crypto"
+	"matrix/internal/domain"
 	"matrix/internal/preview"
 	"matrix/internal/store"
 )
@@ -319,5 +320,74 @@ func TestRequirementAlignmentAndRetestFlow(t *testing.T) {
 	}
 	if !strings.Contains(rec.Body.String(), `"status":"testing"`) {
 		t.Fatalf("expected status=testing in retest response, got %s", rec.Body.String())
+	}
+}
+
+// TestCreateShareLinkValidatesSandboxOwnership 验证创建分享链接时校验需求/沙箱归属当前组织与项目，
+// 拒绝跨租户或伪造沙箱的保活请求，同时保留无沙箱及需求 ID 作为沙箱键的历史兼容行为。
+func TestCreateShareLinkValidatesSandboxOwnership(t *testing.T) {
+	t.Setenv("MATRIX_DATA_DIR", t.TempDir())
+	srv, cookie := newCollabGovernanceTestServer(t)
+	ctx := t.Context()
+
+	rec := doJSONReq(t, srv, http.MethodPost, "/api/v1/projects", cookie, `{"name":"分享归属校验","description":"校验分享链接沙箱归属","managed_mode":true,"template_id":"blank"}`)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create project failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var projEnv struct {
+		Data struct {
+			ID string `json:"id"`
+		} `json:"data"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &projEnv)
+	projID := projEnv.Data.ID
+	if projID == "" {
+		t.Fatal("expected project id")
+	}
+
+	rec = doJSONReq(t, srv, http.MethodPost, "/api/v1/projects/"+projID+"/requirements", cookie, `{"title":"分享归属校验需求","description":"校验沙箱归属"}`)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create requirement failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var reqEnv struct {
+		Data struct {
+			Requirement struct {
+				ID             string `json:"id"`
+				OrganizationID string `json:"organization_id"`
+			} `json:"requirement"`
+		} `json:"data"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &reqEnv)
+	reqID := reqEnv.Data.Requirement.ID
+	orgID := reqEnv.Data.Requirement.OrganizationID
+	if reqID == "" || orgID == "" {
+		t.Fatalf("expected requirement id and organization id, got req=%q org=%q", reqID, orgID)
+	}
+
+	// 伪造/不属于当前需求的沙箱必须被拒绝，且不生成分享链接。
+	rec = doJSONReq(t, srv, http.MethodPost, "/api/v1/projects/"+projID+"/share-links", cookie, `{"requirement_id":"`+reqID+`","sandbox_id":"sbx-foreign-999","label":"伪造沙箱","expires_hours":24}`)
+	if rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), "SANDBOX_NOT_OWNED") {
+		t.Fatalf("foreign sandbox share link should be rejected with 403 SANDBOX_NOT_OWNED: %d %s", rec.Code, rec.Body.String())
+	}
+
+	// 不存在的需求 ID 返回 NotFound，不得跨租户查询或建链。
+	rec = doJSONReq(t, srv, http.MethodPost, "/api/v1/projects/"+projID+"/share-links", cookie, `{"requirement_id":"req-not-exist","sandbox_id":"sbx-foreign-999","label":"不存在需求","expires_hours":24}`)
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("missing requirement should return 404: %d %s", rec.Code, rec.Body.String())
+	}
+
+	// 历史兼容：未提供活跃沙箱时前端以需求 ID 作为沙箱路由键，应允许创建。
+	rec = doJSONReq(t, srv, http.MethodPost, "/api/v1/projects/"+projID+"/share-links", cookie, `{"requirement_id":"`+reqID+`","sandbox_id":"`+reqID+`","label":"兼容沙箱键","expires_hours":24}`)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("requirement-id fallback sandbox key should be accepted: %d %s", rec.Code, rec.Body.String())
+	}
+
+	// 当前需求真实运行过的沙箱（由需求运行态记录归属）允许保活并创建分享链接。
+	if err := srv.repo.UpdateRequirementRuntime(ctx, orgID, reqID, domain.StatusTesting, "", "sbx-owned-1"); err != nil {
+		t.Fatalf("UpdateRequirementRuntime() error = %v", err)
+	}
+	rec = doJSONReq(t, srv, http.MethodPost, "/api/v1/projects/"+projID+"/share-links", cookie, `{"requirement_id":"`+reqID+`","sandbox_id":"sbx-owned-1","label":"真实沙箱","expires_hours":24}`)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("owned sandbox share link should be accepted: %d %s", rec.Code, rec.Body.String())
 	}
 }

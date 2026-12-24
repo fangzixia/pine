@@ -8,7 +8,6 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
-	"path/filepath"
 	"syscall"
 	"time"
 
@@ -30,6 +29,7 @@ import (
 	"matrix/internal/sandbox/docker"
 	"matrix/internal/sandbox/local"
 	"matrix/internal/server"
+	"matrix/internal/storage"
 	"matrix/internal/store"
 	"matrix/internal/testgate"
 	"matrix/internal/worker"
@@ -38,7 +38,10 @@ import (
 
 func main() {
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
-	cfg, err := config.Load()
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	// 配置加载阶段统一校验并初始化持久化数据根目录（MATRIX_DATA_DIR / 平台默认根目录）。
+	cfg, err := config.Load(ctx)
 	if err != nil {
 		logger.Error("加载配置失败", "error", err)
 		os.Exit(1)
@@ -51,9 +54,6 @@ func main() {
 		logger.Error("初始化加密器失败", "error", err)
 		os.Exit(1)
 	}
-
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
 
 	pool, err := db.Connect(ctx, cfg.DatabaseURL)
 	if err != nil {
@@ -93,9 +93,11 @@ func main() {
 	// 不再在启动时自动创建硬编码默认管理员账号；首个账号请通过注册接口或运维脚本显式创建。
 	billSvc := billing.NewService(repo)
 	px := preview.NewProxy(cipher, cfg.PreviewBaseDomain)
+	// 预览路由注入持久化仓储：重启或多副本下仍可按路由键恢复实时端点、静态预览与已发布托管应用。
+	px.SetRouteStore(repo)
 	deployReg := deploy.NewRegistry()
 
-	sbxDir := filepath.Join(os.TempDir(), "matrix-sandboxes")
+	sbxDir := storage.SandboxesDir()
 	// 沙箱驱动注册表按运行环境收敛：local 驱动会让 AI 生成的命令直接在控制面宿主机执行，
 	// 仅允许在显式 MATRIX_ENV=development 的开发环境注册；生产环境只注册容器/远程集群驱动。
 	sbxProviders := []sandbox.Provider{docker.NewDriver(), cloud.NewDriver()}

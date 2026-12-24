@@ -16,7 +16,6 @@ import {
 } from '../styles/primitives';
 import { mxIcon } from '../components/mx-icons';
 import '../components/mx-markdown';
-import '../components/mx-ai-process-bar';
 
 /**
  * 通用「项目约束与参考」配置面板（适用于 Web、后端服务、桌面端、CLI 与任意软件项目）：
@@ -102,8 +101,8 @@ export class MxProjectStylePanel extends LitElement {
         height: 22px;
         border-radius: 999px;
         border: none;
-        background: rgba(15, 23, 42, 0.72);
-        color: #fff;
+        background: var(--mx-overlay-strong);
+        color: var(--mx-on-primary);
         cursor: pointer;
         font-size: 12px;
         display: grid;
@@ -263,19 +262,9 @@ export class MxProjectStylePanel extends LitElement {
     return html`
       ${busyAI
         ? html`
-            <div style="margin-bottom:14px;">
-              <mx-ai-process-bar
-                active
-                compact
-                title=${this.extracting
-                  ? 'AI 正在分析代码库并提炼项目约定'
-                  : 'AI 正在整理项目约束与参考规范'}
-                .steps=${[
-                  { label: '读取项目上下文与参考资料', status: 'done' },
-                  { label: '整理通用参考规范', status: 'active' },
-                  { label: '保存至项目上下文', status: 'pending' },
-                ]}
-              ></mx-ai-process-bar>
+            <div class="muted" style="display:flex;align-items:center;gap:8px;font-size:12.5px;margin-bottom:14px;">
+              <span class="dot pulse" style="background:var(--mx-ai);"></span>
+              <span>${this.extracting ? 'AI 正在分析代码库并提炼项目约定...' : 'AI 正在整理项目约束与参考规范...'}</span>
             </div>
           `
         : null}
