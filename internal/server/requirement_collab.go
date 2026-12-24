@@ -5,48 +5,55 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"html"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
 	"matrix/internal/apperr"
 	"matrix/internal/auth"
+	"matrix/internal/authz"
 	"matrix/internal/domain"
 	"matrix/internal/gitops"
 	"matrix/internal/llm"
 	"matrix/internal/onboarding"
+	"matrix/internal/preview"
 )
 
 func (s *Server) registerRequirementCollabRoutes() {
 	// P0.1 双轨项目冷启动：内置模板与外部 Git AI 自动探测
-	s.mux.HandleFunc("GET /api/v1/project-templates", s.requireAuth(s.handleListProjectTemplates))
-	s.mux.HandleFunc("POST /api/v1/projects/detect-repo", s.requireAuth(s.handleDetectExternalRepo))
+	s.api("GET /api/v1/project-templates", authz.PermProjectRead, s.handleListProjectTemplates)
+	s.api("POST /api/v1/projects/detect-repo", authz.PermProjectWrite, s.handleDetectExternalRepo)
 
 	// P0.2 需求多模态附件与 AI 需求澄清共创
-	s.mux.HandleFunc("POST /api/v1/projects/{id}/requirements/clarify-draft", s.requireAuth(s.handleClarifyRequirementDraft))
-	s.mux.HandleFunc("GET /api/v1/requirements/{id}/attachments", s.requireAuth(s.handleListRequirementAttachments))
-	s.mux.HandleFunc("POST /api/v1/requirements/{id}/attachments", s.requireAuth(s.handleCreateRequirementAttachment))
-	s.mux.HandleFunc("DELETE /api/v1/requirements/{id}/attachments/{attId}", s.requireAuth(s.handleDeleteRequirementAttachment))
-	s.mux.HandleFunc("POST /api/v1/requirements/{id}/clarify", s.requireAuth(s.handleClarifyRequirement))
-	s.mux.HandleFunc("POST /api/v1/requirements/{id}/confirm-prd", s.requireAuth(s.handleConfirmRequirementPRD))
+	s.api("POST /api/v1/projects/{id}/requirements/clarify-draft", authz.PermProjectWrite, s.handleClarifyRequirementDraft)
+	s.api("GET /api/v1/requirements/{id}/attachments", authz.PermProjectRead, s.handleListRequirementAttachments)
+	s.api("POST /api/v1/requirements/{id}/attachments", authz.PermProjectWrite, s.handleCreateRequirementAttachment)
+	s.api("DELETE /api/v1/requirements/{id}/attachments/{attId}", authz.PermProjectWrite, s.handleDeleteRequirementAttachment)
+	s.api("POST /api/v1/requirements/{id}/clarify", authz.PermProjectWrite, s.handleClarifyRequirement)
+	s.api("POST /api/v1/requirements/{id}/confirm-prd", authz.PermProjectWrite, s.handleConfirmRequirementPRD)
+	s.api("POST /api/v1/requirements/{id}/retest", authz.PermProjectWrite, s.handleRetestRequirement)
+	s.api("POST /api/v1/requirements/{id}/try-accept", authz.PermProjectWrite, s.handleTryAcceptRequirement)
 
 	// P0.3 可视化预览点选标注与免登录外部分享链接
-	s.mux.HandleFunc("GET /api/v1/requirements/{id}/annotations", s.requireAuth(s.handleListPreviewAnnotations))
-	s.mux.HandleFunc("POST /api/v1/requirements/{id}/annotations", s.requireAuth(s.handleCreatePreviewAnnotation))
-	s.mux.HandleFunc("POST /api/v1/requirements/{id}/annotations/apply", s.requireAuth(s.handleApplyPreviewAnnotations))
-	s.mux.HandleFunc("GET /api/v1/projects/{id}/share-links", s.requireAuth(s.handleListPreviewShareLinks))
-	s.mux.HandleFunc("POST /api/v1/projects/{id}/share-links", s.requireAuth(s.handleCreatePreviewShareLink))
-	s.mux.HandleFunc("DELETE /api/v1/share-links/{id}", s.requireAuth(s.handleDeletePreviewShareLink))
-	s.mux.HandleFunc("GET /share/{token}", s.handlePublicSharePreview)
-	s.mux.HandleFunc("GET /share/{token}/{rest...}", s.handlePublicSharePreview)
+	s.api("GET /api/v1/requirements/{id}/annotations", authz.PermProjectRead, s.handleListPreviewAnnotations)
+	s.api("POST /api/v1/requirements/{id}/annotations", authz.PermProjectWrite, s.handleCreatePreviewAnnotation)
+	s.api("POST /api/v1/requirements/{id}/annotations/apply", authz.PermProjectWrite, s.handleApplyPreviewAnnotations)
+	s.api("GET /api/v1/projects/{id}/share-links", authz.PermProjectRead, s.handleListPreviewShareLinks)
+	s.api("POST /api/v1/projects/{id}/share-links", authz.PermProjectWrite, s.handleCreatePreviewShareLink)
+	s.api("DELETE /api/v1/share-links/{id}", authz.PermProjectWrite, s.handleDeletePreviewShareLink)
+	s.raw("GET /share/{token}", s.handlePublicSharePreview)
+	s.raw("GET /share/{token}/{rest...}", s.handlePublicSharePreview)
 
 	// P0.4 异步站内通知与外部 Webhook 通知渠道
-	s.mux.HandleFunc("GET /api/v1/notifications", s.requireAuth(s.handleListNotifications))
-	s.mux.HandleFunc("POST /api/v1/notifications/read", s.requireAuth(s.handleMarkNotificationsRead))
-	s.mux.HandleFunc("GET /api/v1/org/notification-channels", s.requireAuth(s.handleListNotificationChannels))
-	s.mux.HandleFunc("POST /api/v1/org/notification-channels", s.requireRole("admin", s.handleCreateNotificationChannel))
-	s.mux.HandleFunc("POST /api/v1/org/notification-channels/{id}/test", s.requireRole("admin", s.handleTestNotificationChannel))
-	s.mux.HandleFunc("DELETE /api/v1/org/notification-channels/{id}", s.requireRole("admin", s.handleDeleteNotificationChannel))
+	s.authOnly("GET /api/v1/notifications", s.handleListNotifications)
+	s.authOnly("POST /api/v1/notifications/read", s.handleMarkNotificationsRead)
+	s.api("GET /api/v1/org/notification-channels", authz.PermMemberRead, s.handleListNotificationChannels)
+	s.api("POST /api/v1/org/notification-channels", authz.PermOrgManage, s.handleCreateNotificationChannel)
+	s.api("POST /api/v1/org/notification-channels/{id}/test", authz.PermOrgManage, s.handleTestNotificationChannel)
+	s.api("DELETE /api/v1/org/notification-channels/{id}", authz.PermOrgManage, s.handleDeleteNotificationChannel)
 }
 
 func (s *Server) handleListProjectTemplates(w http.ResponseWriter, _ *http.Request, _ *auth.OrgContext, reqID string) error {
@@ -138,8 +145,9 @@ func (s *Server) handleClarifyRequirementDraft(w http.ResponseWriter, r *http.Re
 		return err
 	}
 	var body struct {
-		Title       string `json:"title"`
-		Description string `json:"description"`
+		Title           string            `json:"title"`
+		Description     string            `json:"description"`
+		PreviousAnswers map[string]string `json:"previous_answers"`
 	}
 	if err := decodeJSON(r, &body); err != nil {
 		return err
@@ -164,19 +172,48 @@ func (s *Server) handleClarifyRequirementDraft(w http.ResponseWriter, r *http.Re
 		SuggestedCriteria  []string        `json:"suggested_criteria"`
 	}
 
-	fallback := draftResult{
-		Ready:              true,
-		Summary:            "已基于你的描述整理了清晰的需求说明与验收标准，确认后即可启动 AI 自治开发，运行期间不再频繁打扰。",
-		Questions:          []draftQuestion{},
-		RefinedDescription: desc,
-		SuggestedCriteria: []string{
-			fmt.Sprintf("「%s」核心功能按预期完成并可正常交互", title),
-			"页面视觉与交互符合项目既定企业级产品风格",
-			"桌面端与移动端均无布局错位或报错",
-		},
+	profile := domain.ProfileForProjectType(projDet.Project.ProjectType)
+
+	// 离线/未配置真实模型时的产品维度智能澄清兜底：
+	// 按项目形态（Web / CLI / 后端 / 桌面 / 通用）提供对应产品维度选择题，避免拿网页问题套 CLI/后端项目。
+	fallbackQuestions := []draftQuestion{}
+	fallbackReady := true
+	if len(body.PreviousAnswers) == 0 && len([]rune(desc)) < 45 {
+		fallbackReady = false
+		for _, q := range profile.FallbackQuestions {
+			fallbackQuestions = append(fallbackQuestions, draftQuestion{
+				ID:          q.ID,
+				Question:    q.Question,
+				Options:     q.Options,
+				Recommended: q.Recommended,
+			})
+		}
 	}
-	if fallback.RefinedDescription == "" {
-		fallback.RefinedDescription = title
+	refinedFallback := desc
+	if refinedFallback == "" {
+		refinedFallback = fmt.Sprintf("围绕「%s」（%s）完成核心产品功能，确保流程清晰、反馈明确。", title, profile.Label)
+	}
+	if len(body.PreviousAnswers) > 0 {
+		var ansLines []string
+		for _, v := range body.PreviousAnswers {
+			if tv := strings.TrimSpace(v); tv != "" {
+				ansLines = append(ansLines, "- "+tv)
+			}
+		}
+		if len(ansLines) > 0 {
+			refinedFallback += "\n\n【已确认的产品细节】\n" + strings.Join(ansLines, "\n")
+		}
+	}
+	fallbackSummary := fmt.Sprintf("已按「%s」整理需求说明与验收标准，确认后即可开始制作。", profile.Label)
+	if !fallbackReady {
+		fallbackSummary = fmt.Sprintf("针对「%s」请先确认下面 %d 个产品细节（已标出推荐项）。", profile.Label, len(fallbackQuestions))
+	}
+	fallback := draftResult{
+		Ready:              fallbackReady,
+		Summary:            fallbackSummary,
+		Questions:          fallbackQuestions,
+		RefinedDescription: refinedFallback,
+		SuggestedCriteria:  profile.DefaultCriteria(title),
 	}
 
 	llmReq := s.resolveOrgLLMRequest(r.Context(), org.OrganizationID)
@@ -186,7 +223,7 @@ func (s *Server) handleClarifyRequirementDraft(w http.ResponseWriter, r *http.Re
 	}
 
 	var ctxSB strings.Builder
-	fmt.Fprintf(&ctxSB, "项目名称：%s\n", projDet.Project.Name)
+	fmt.Fprintf(&ctxSB, "项目名称：%s\n项目形态：%s（%s）\n本形态澄清重点：%s\n", projDet.Project.Name, profile.Label, profile.Type, profile.ClarifyFocus)
 	if strings.TrimSpace(projDet.Project.Description) != "" {
 		fmt.Fprintf(&ctxSB, "项目简介：%s\n", projDet.Project.Description)
 	}
@@ -197,26 +234,33 @@ func (s *Server) handleClarifyRequirementDraft(w http.ResponseWriter, r *http.Re
 	if desc != "" {
 		fmt.Fprintf(&ctxSB, "待创建需求说明：%s\n", desc)
 	}
+	if len(body.PreviousAnswers) > 0 {
+		ctxSB.WriteString("用户已确认的产品澄清选择：\n")
+		for k, v := range body.PreviousAnswers {
+			if tv := strings.TrimSpace(v); tv != "" {
+				fmt.Fprintf(&ctxSB, "- %s: %s\n", k, tv)
+			}
+		}
+	}
 
 	prompt := ctxSB.String() + `
-请站在“资深产品经理”视角，在需求正式创建并交给 AI 自动编码之前，帮非技术用户把关键业务细节一次性确认清楚（以便后续 AI 编码运行期间不再打扰用户）。
-要求：
-1. 若需求本身已经足够明确，questions 返回空数组 []，ready 设为 true；
-2. 若存在影响最终效果的 1~3 个关键业务歧义（例如交互范围、表现形式、是否保留原有功能等），用直白业务语言提出最多 3 个简短选择题（禁止出现技术术语），每题提供 2~3 个选项并标明 recommended 推荐项；
-3. 同时给出整理后的 refined_description（完整简洁的业务说明）和 2~4 条可验证的 suggested_criteria（验收标准）。
+请基于以上项目实际情况与待创建需求，在正式进入开发前对齐关键业务预期，并结合项目现状提供体验与界面优化推荐。
+期望结果：
+- 需求已足够清晰时，questions 返回空数组 []，ready 为 true；若存在影响最终效果的关键业务歧义或值得确认的优化方向，用直白业务语言给出简短选择题并标明 recommended 推荐项。
+- 输出整理后的业务需求说明 refined_description（融入针对本项目的优化推荐）和可验证的只读验收标准 suggested_criteria。
 严格返回合法 JSON：
 {
   "ready": false,
-  "summary": "一句话说明需要确认的重点（或说明需求已清晰可直接开始）",
+  "summary": "一句话总结核心确认点或结论",
   "questions": [
     {
       "id": "q1",
-      "question": "需要确认的业务问题",
-      "options": ["推荐方案", "备选方案 A", "备选方案 B"],
+      "question": "待确认问题",
+      "options": ["推荐方案", "备选方案"],
       "recommended": "推荐方案"
     }
   ],
-  "refined_description": "整理后的需求详细说明",
+  "refined_description": "整理后的需求说明",
   "suggested_criteria": ["验收标准 1", "验收标准 2"]
 }`
 
@@ -301,9 +345,9 @@ func (s *Server) handleClarifyRequirement(w http.ResponseWriter, r *http.Request
 
 	llmReq := s.resolveOrgLLMRequest(r.Context(), org.OrganizationID)
 	if s.gateway != nil && llmReq.ProviderType != "" && llmReq.ProviderType != "mock" {
-		prompt := fmt.Sprintf(`请作为资深产品经理，根据以下需求想法与项目上下文，生成结构化 PRD 草案与验收标准。
-请严格输出 JSON（不要包含 Markdown 代码块围栏），结构如下：
-{"clarifying_questions":["问题1","问题2"],"clarified_prd":"Markdown格式PRD（包含目标用户、核心页面清单、业务规则、边界条件）","suggested_criteria":["验收标准1","验收标准2","验收标准3"]}
+		prompt := fmt.Sprintf(`请基于以下真实需求与项目上下文，整理结构化 PRD 草案与只读验收标准，并结合项目实际情况在草案和问题中给出可落地的体验与界面优化推荐。
+严格输出合法 JSON（不含 Markdown 代码块围栏）：
+{"clarifying_questions":["待确认问题或优化方向"],"clarified_prd":"Markdown 格式需求说明（含结合本项目现状的优化推荐）","suggested_criteria":["验收标准1","验收标准2"]}
 
 需求标题：%s
 需求描述：%s
@@ -379,6 +423,126 @@ func (s *Server) handleConfirmRequirementPRD(w http.ResponseWriter, r *http.Requ
 		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"requirement": updated, "job_id": jobID}, reqID)
+	return nil
+}
+
+// handleRetestRequirement 允许在制作与自测阶段重新触发自动化门禁与独立验收智能体复检。
+func (s *Server) handleRetestRequirement(w http.ResponseWriter, r *http.Request, org *auth.OrgContext, reqID string) error {
+	reqIDPath := r.PathValue("id")
+	det, err := s.repo.GetRequirementDetail(r.Context(), org.OrganizationID, reqIDPath)
+	if err != nil {
+		return err
+	}
+	st := det.Requirement.Status
+	if st == domain.StatusDeveloping || st == domain.StatusTesting || st == domain.StatusDeploying {
+		return apperr.BadRequest("REQUIREMENT_BUSY", "当前需求正在执行中，请等待本轮完成后再重新自测")
+	}
+
+	var runID string
+	if len(det.Runs) > 0 {
+		runID = det.Runs[0].ID
+	}
+	sbxID := det.Requirement.ActiveSandboxID
+	if sbxID == "" && len(det.Reports) > 0 {
+		sbxID = det.Reports[0].SandboxID
+	}
+	summary := det.Requirement.BusinessSummary
+	if summary == "" && len(det.Runs) > 0 {
+		summary = det.Runs[0].Summary
+	}
+
+	_ = s.repo.UpdateRequirementRuntime(r.Context(), org.OrganizationID, reqIDPath, domain.StatusTesting, det.Requirement.LatestCommitSHA, sbxID)
+	job, err := s.repo.CreateJob(r.Context(), domain.Job{
+		OrganizationID: org.OrganizationID,
+		ProjectID:      det.Requirement.ProjectID,
+		RequirementID:  reqIDPath,
+		Kind:           "test",
+		Title:          fmt.Sprintf("重新运行自动化自测 · #%d %s", det.Requirement.SeqNumber, det.Requirement.Title),
+		Payload: map[string]any{
+			"run_id":     runID,
+			"sandbox_id": sbxID,
+			"commit_sha": det.Requirement.LatestCommitSHA,
+			"summary":    summary,
+		},
+	})
+	if err != nil {
+		return err
+	}
+	if s.worker != nil {
+		s.worker.Enqueue(r.Context(), job.ID)
+	}
+	writeJSON(w, http.StatusAccepted, map[string]any{
+		"job_id": job.ID,
+		"status": domain.StatusTesting,
+	}, reqID)
+	return nil
+}
+
+// handleTryAcceptRequirement 为 CLI / 后端 / 桌面端 / 通用软件项目提供验收台交互式试跑能力：
+// - mode="http"（后端服务）：构造安全的本机/沙箱 HTTP 探测命令并返回状态码与响应体；
+// - mode="command"（CLI/通用，默认）：在当前需求的隔离沙箱内执行指定命令，返回退出码、耗时与输出。
+func (s *Server) handleTryAcceptRequirement(w http.ResponseWriter, r *http.Request, org *auth.OrgContext, reqID string) error {
+	reqIDPath := r.PathValue("id")
+	det, err := s.repo.GetRequirementDetail(r.Context(), org.OrganizationID, reqIDPath)
+	if err != nil {
+		return err
+	}
+	projDet, err := s.repo.GetProjectDetail(r.Context(), org.OrganizationID, det.Requirement.ProjectID)
+	if err != nil {
+		return err
+	}
+	var body struct {
+		Mode    string `json:"mode"` // command | http
+		Command string `json:"command"`
+		Method  string `json:"method"`
+		Path    string `json:"path"`
+		Body    string `json:"body"`
+	}
+	if err := decodeJSON(r, &body); err != nil {
+		return err
+	}
+
+	cmd := strings.TrimSpace(body.Command)
+	if strings.EqualFold(strings.TrimSpace(body.Mode), "http") {
+		method := strings.ToUpper(strings.TrimSpace(body.Method))
+		switch method {
+		case "GET", "POST", "PUT", "PATCH", "DELETE":
+		default:
+			method = "GET"
+		}
+		epPath := strings.TrimSpace(body.Path)
+		if epPath == "" || !strings.HasPrefix(epPath, "/") || strings.ContainsAny(epPath, " \t\r\n'\"`$;|&<>") {
+			return apperr.Validation("请输入以 / 开头的合法接口路径", map[string]string{"path": "无效路径"})
+		}
+		targetURL := "http://127.0.0.1:8080" + epPath
+		if len(projDet.Environments) > 0 && projDet.Environments[0].Port > 0 {
+			targetURL = fmt.Sprintf("http://127.0.0.1:%d%s", projDet.Environments[0].Port, epPath)
+		}
+		if strings.TrimSpace(body.Body) != "" && method != "GET" {
+			safePayload := strings.ReplaceAll(strings.TrimSpace(body.Body), "'", `'\''`)
+			cmd = fmt.Sprintf("curl -sS -i -X %s -H 'Content-Type: application/json' -d '%s' %s", method, safePayload, targetURL)
+		} else {
+			cmd = fmt.Sprintf("curl -sS -i -X %s %s", method, targetURL)
+		}
+	}
+	if cmd == "" {
+		cmd = strings.TrimSpace(projDet.Project.TestCmd)
+	}
+	if cmd == "" {
+		return apperr.Validation("请输入需要试跑的命令或接口路径", map[string]string{"command": "必填"})
+	}
+	if s.worker == nil {
+		return apperr.BadRequest("SANDBOX_UNAVAILABLE", "当前暂无运行中的验收环境，请先执行一次制作或重新自测")
+	}
+	sbxID := det.Requirement.ActiveSandboxID
+	if sbxID == "" && len(det.Reports) > 0 {
+		sbxID = det.Reports[0].SandboxID
+	}
+	res, err := s.worker.RunAcceptanceTrial(r.Context(), org.OrganizationID, sbxID, cmd)
+	if err != nil {
+		return apperr.BadRequest("TRIAL_EXEC_FAILED", err.Error())
+	}
+	writeJSON(w, http.StatusOK, res, reqID)
 	return nil
 }
 
@@ -512,6 +676,10 @@ func (s *Server) handleCreatePreviewShareLink(w http.ResponseWriter, r *http.Req
 	if err != nil {
 		return err
 	}
+	// 分享链接有效期与沙箱保活绑定：创建链接时即把对应沙箱保活至链接过期，避免中途被空闲 GC 回收。
+	if body.SandboxID != "" && s.worker != nil {
+		s.worker.RetainSandbox(body.SandboxID, time.Duration(hours)*time.Hour)
+	}
 	writeJSON(w, http.StatusCreated, map[string]any{
 		"link":      link,
 		"share_url": "/share/" + link.Token,
@@ -532,27 +700,42 @@ func (s *Server) handlePublicSharePreview(w http.ResponseWriter, r *http.Request
 	token := r.PathValue("token")
 	link, err := s.repo.GetPreviewShareLinkByToken(r.Context(), token)
 	if err != nil || time.Now().After(link.ExpiresAt) {
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		setHTMLSecurityHeaders(w)
 		w.WriteHeader(http.StatusNotFound)
-		_, _ = w.Write([]byte(`<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>预览链接已失效</title><body style="font-family:sans-serif;display:grid;place-items:center;min-height:100vh;background:#f8fafc;color:#334155"><div><h2>该外部预览链接不存在或已过期</h2><p>请联系项目负责人重新生成分享链接。</p></div></body></html>`))
+		_, _ = w.Write([]byte(`<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="theme-color" content="#183426"><title>预览链接已失效</title><link rel="icon" href="/favicon.ico"><link rel="icon" type="image/png" sizes="32x32" href="/favicon-32x32.png"></head><body style="font-family:sans-serif;display:grid;place-items:center;min-height:100vh;background:#f8fafc;color:#334155"><div style="text-align:center"><img src="/matrix-icon.png" alt="" style="width:44px;height:44px;border-radius:12px;margin-bottom:14px"><h2>该外部预览链接不存在或已过期</h2><p>请联系项目负责人重新生成分享链接。</p></div></body></html>`))
 		return
 	}
 	sbxID := link.SandboxID
-	if sbxID != "" && s.preview != nil {
-		r2 := r.Clone(r.Context())
-		rest := r.PathValue("rest")
-		if rest != "" {
-			r2.URL.Path = "/preview/" + sbxID + "/" + rest
-		} else {
-			r2.URL.Path = "/preview/" + sbxID
+	rest := r.PathValue("rest")
+	if s.preview != nil {
+		// 1) 优先使用保活中的实时沙箱预览（沙箱 ID 或需求 ID 注册的代理/静态目录）。
+		if sbxID != "" {
+			if s.preview.ServeByKey(w, r, sbxID, "/"+rest) {
+				return
+			}
 		}
-		r2.SetPathValue("id", sbxID)
-		r2.SetPathValue("rest", rest)
-		s.handlePreviewRoute(w, r2)
-		return
+		if link.RequirementID != "" && s.preview.ServeByKey(w, r, link.RequirementID, "/"+rest) {
+			return
+		}
+		// 2) 实时沙箱不可用（已归档或服务重启）时，回退到平台托管静态发布目录重放已上线版本，
+		//    保证分享链接在有效期内始终可打开，而不是只显示“暂无实例”的占位页。
+		if det, derr := s.repo.GetProjectDetail(r.Context(), link.OrganizationID, link.ProjectID); derr == nil && isValidProjectSlug(det.Project.Slug) {
+			liveDir, dirOK := preview.HostedLiveDir(link.OrganizationID, det.Project.Slug)
+			if dirOK {
+				if info, serr := os.Stat(filepath.Join(liveDir, "index.html")); serr == nil && !info.IsDir() {
+					key := "share:" + link.Token
+					s.preview.RegisterStaticDir(key, liveDir)
+					if s.preview.ServeByKey(w, r, key, "/"+rest) {
+						return
+					}
+				}
+			}
+		}
 	}
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	_, _ = fmt.Fprintf(w, `<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>%s - Matrix 外部预览</title><body style="font-family:sans-serif;max-width:720px;margin:64px auto;padding:24px;color:#0f172a"><h1>%s</h1><p>该分享链接有效（有效期至 %s），当前暂无运行中的沙箱预览实例，请等待最新一轮门禁构建完成。</p></body></html>`, link.Label, link.Label, link.ExpiresAt.Format("2006-01-02 15:04"))
+	setHTMLSecurityHeaders(w)
+	// 分享链接名称由用户输入，必须转义后再拼入 HTML，避免存储型 XSS。
+	safeLabel := html.EscapeString(link.Label)
+	_, _ = fmt.Fprintf(w, `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="theme-color" content="#183426"><title>%s - 外部预览</title><link rel="icon" href="/favicon.ico"><link rel="icon" type="image/png" sizes="32x32" href="/favicon-32x32.png"></head><body style="font-family:sans-serif;max-width:720px;margin:64px auto;padding:24px;color:#0f172a"><img src="/matrix-icon.png" alt="" style="width:44px;height:44px;border-radius:12px;display:block;margin-bottom:14px"><h1>%s</h1><p>该分享链接有效（有效期至 %s），当前暂无运行中的沙箱预览实例，请等待最新一轮门禁构建完成。</p></body></html>`, safeLabel, safeLabel, link.ExpiresAt.Format("2006-01-02 15:04"))
 }
 
 func (s *Server) handleListNotifications(w http.ResponseWriter, r *http.Request, org *auth.OrgContext, reqID string) error {
@@ -602,7 +785,7 @@ func (s *Server) handleCreateNotificationChannel(w http.ResponseWriter, r *http.
 		return apperr.Validation("渠道名称与 Webhook 地址不能为空", map[string]string{"webhook_url": "必填"})
 	}
 	if len(body.Events) == 0 {
-		body.Events = []string{"ai_waiting", "review_ready", "deploy_succeeded", "deploy_failed"}
+		body.Events = domain.DefaultNotificationEvents()
 	}
 	ch, err := s.repo.CreateNotificationChannel(r.Context(), domain.NotificationChannel{
 		OrganizationID: org.OrganizationID,
@@ -631,9 +814,11 @@ func (s *Server) handleTestNotificationChannel(w http.ResponseWriter, r *http.Re
 			if s.notifier == nil {
 				return apperr.BadRequest("NOTIFIER_UNAVAILABLE", "通知服务未就绪")
 			}
-			if derr := s.notifier.DispatchWebhook(r.Context(), ch, "system", "Matrix 渠道连通性测试", "这是一条来自 Matrix 的测试通知，配置已生效。", "org", org.OrganizationID); derr != nil {
+			if derr := s.notifier.DispatchWebhook(r.Context(), ch, domain.NotifyEventSystem, "渠道连通性测试", "这是一条来自平台的测试通知，配置已生效。", "org", org.OrganizationID); derr != nil {
+				_ = s.repo.UpdateNotificationChannelDelivery(r.Context(), org.OrganizationID, ch.ID, "failed", derr.Error())
 				return apperr.BadRequest("WEBHOOK_TEST_FAILED", derr.Error())
 			}
+			_ = s.repo.UpdateNotificationChannelDelivery(r.Context(), org.OrganizationID, ch.ID, "succeeded", "")
 			writeJSON(w, http.StatusOK, map[string]bool{"ok": true}, reqID)
 			return nil
 		}

@@ -7,14 +7,17 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
 	"matrix/internal/apperr"
 	"matrix/internal/auth"
+	"matrix/internal/authz"
 	"matrix/internal/domain"
 	"matrix/internal/gitops"
 	"matrix/internal/llm"
@@ -24,73 +27,74 @@ import (
 
 func (s *Server) registerProjectGovernanceAndPRRoutes() {
 	// P1.5 项目级长期记忆与设计规范资产
-	s.mux.HandleFunc("GET /api/v1/projects/{id}/memories", s.requireAuth(s.handleListProjectMemories))
-	s.mux.HandleFunc("POST /api/v1/projects/{id}/memories", s.requireAuth(s.handleCreateProjectMemory))
-	s.mux.HandleFunc("PATCH /api/v1/projects/{id}/memories/{memId}", s.requireAuth(s.handleUpdateProjectMemory))
-	s.mux.HandleFunc("DELETE /api/v1/projects/{id}/memories/{memId}", s.requireAuth(s.handleDeleteProjectMemory))
+	s.api("GET /api/v1/projects/{id}/memories", authz.PermProjectRead, s.handleListProjectMemories)
+	s.api("POST /api/v1/projects/{id}/memories", authz.PermProjectWrite, s.handleCreateProjectMemory)
+	s.api("PATCH /api/v1/projects/{id}/memories/{memId}", authz.PermProjectWrite, s.handleUpdateProjectMemory)
+	s.api("DELETE /api/v1/projects/{id}/memories/{memId}", authz.PermProjectWrite, s.handleDeleteProjectMemory)
 
 	// P1.6 生产托管：自定义域名、线上运行日志与 AI 一键诊断
-	s.mux.HandleFunc("GET /api/v1/projects/{id}/domains", s.requireAuth(s.handleListProjectDomains))
-	s.mux.HandleFunc("POST /api/v1/projects/{id}/domains", s.requireRole("admin", s.handleCreateProjectDomain))
-	s.mux.HandleFunc("DELETE /api/v1/projects/{id}/domains/{domainId}", s.requireRole("admin", s.handleDeleteProjectDomain))
-	s.mux.HandleFunc("GET /api/v1/projects/{id}/runtime-logs", s.requireAuth(s.handleGetRuntimeLogs))
-	s.mux.HandleFunc("POST /api/v1/projects/{id}/diagnose", s.requireAuth(s.handleDiagnoseRuntimeError))
+	s.api("GET /api/v1/projects/{id}/domains", authz.PermProjectRead, s.handleListProjectDomains)
+	s.api("POST /api/v1/projects/{id}/domains", authz.PermProjectManage, s.handleCreateProjectDomain)
+	s.api("DELETE /api/v1/projects/{id}/domains/{domainId}", authz.PermProjectManage, s.handleDeleteProjectDomain)
+	s.api("POST /api/v1/projects/{id}/domains/{domainId}/verify", authz.PermProjectManage, s.handleVerifyProjectDomain)
+	s.api("GET /api/v1/projects/{id}/runtime-logs", authz.PermProjectRead, s.handleGetRuntimeLogs)
+	s.api("POST /api/v1/projects/{id}/diagnose", authz.PermProjectWrite, s.handleDiagnoseRuntimeError)
 
 	// P1.7 团队成员邀请、多组织切换、角色管理与审计日志
-	s.mux.HandleFunc("GET /api/v1/auth/orgs", s.requireAuth(s.handleListUserOrgs))
-	s.mux.HandleFunc("POST /api/v1/auth/switch-org", s.requireAuth(s.handleSwitchOrg))
-	s.mux.HandleFunc("GET /api/v1/org/invitations", s.requireAuth(s.handleListOrgInvitations))
-	s.mux.HandleFunc("POST /api/v1/org/invitations", s.requireRole("admin", s.handleCreateOrgInvitation))
-	s.mux.HandleFunc("POST /api/v1/org/invitations/accept", s.requireAuth(s.handleAcceptOrgInvitation))
-	s.mux.HandleFunc("DELETE /api/v1/org/invitations/{id}", s.requireRole("admin", s.handleRevokeOrgInvitation))
-	s.mux.HandleFunc("PATCH /api/v1/org/members/{userId}/role", s.requireRole("owner", s.handleUpdateMemberRole))
-	s.mux.HandleFunc("GET /api/v1/org/audit-logs", s.requireAuth(s.handleListAuditLogs))
+	s.authOnly("GET /api/v1/auth/orgs", s.handleListUserOrgs)
+	s.authOnly("POST /api/v1/auth/switch-org", s.handleSwitchOrg)
+	s.api("GET /api/v1/org/invitations", authz.PermMemberInvite, s.handleListOrgInvitations)
+	s.api("POST /api/v1/org/invitations", authz.PermMemberInvite, s.handleCreateOrgInvitation)
+	s.authOnly("POST /api/v1/org/invitations/accept", s.handleAcceptOrgInvitation)
+	s.api("DELETE /api/v1/org/invitations/{id}", authz.PermMemberInvite, s.handleRevokeOrgInvitation)
+	// 高风险需求技术复核（管理员执行；未复核前禁止验收通过与上线发布）
+	s.api("POST /api/v1/requirements/{id}/tech-review", authz.PermRequirementReview, s.handleTechReviewRequirement)
+	s.api("GET /api/v1/requirements/{id}/tech-review", authz.PermProjectRead, s.handleGetTechReviewStatus)
+	s.api("PATCH /api/v1/org/members/{userId}/role", authz.PermMemberManage, s.handleUpdateMemberRole)
+	s.api("DELETE /api/v1/org/members/{userId}", authz.PermMemberManage, s.handleRemoveOrgMember)
+	// 组织管理员（owner/admin）在本组织内创建与管理普通成员账号（不能创建或管理管理员账号）。
+	// 组织管理员为未注册邮箱开户并建立成员关系（账号待激活，密码由本人设置），以及重发激活邮件。
+	s.api("POST /api/v1/org/members", authz.PermMemberAccount, s.handleCreateOrgMemberAccount)
+	s.api("POST /api/v1/org/members/{userId}/activation", authz.PermMemberAccount, s.handleResendOrgMemberActivation)
+	s.api("GET /api/v1/org/audit-logs", authz.PermAuditRead, s.handleListAuditLogs)
 
 	// P1.8 Git PR 闭环与一键源码导出
-	s.mux.HandleFunc("POST /api/v1/requirements/{id}/pr", s.requireAuth(s.handleCreateRequirementPR))
-	s.mux.HandleFunc("POST /api/v1/requirements/{id}/pr/merge", s.requireRole("admin", s.handleMergeRequirementPR))
-	s.mux.HandleFunc("GET /api/v1/projects/{id}/export.zip", s.requireAuth(s.handleExportProjectZip))
+	s.api("POST /api/v1/requirements/{id}/pr", authz.PermProjectWrite, s.handleCreateRequirementPR)
+	s.api("POST /api/v1/requirements/{id}/pr/merge", authz.PermProjectDeploy, s.handleMergeRequirementPR)
+	s.api("GET /api/v1/projects/{id}/export.zip", authz.PermProjectManage, s.handleExportProjectZip)
 
 	// P2.9 MCP 外部工具与数据源连接 & 门禁截图产物访问
-	s.mux.HandleFunc("GET /api/v1/mcp-servers", s.requireAuth(s.handleListMCPServers))
-	s.mux.HandleFunc("POST /api/v1/mcp-servers", s.requireRole("admin", s.handleCreateMCPServer))
-	s.mux.HandleFunc("POST /api/v1/mcp-servers/{id}/discover", s.requireAuth(s.handleDiscoverMCPServer))
-	s.mux.HandleFunc("DELETE /api/v1/mcp-servers/{id}", s.requireRole("admin", s.handleDeleteMCPServer))
-	s.mux.HandleFunc("GET /api/v1/artifacts/file/{name}", s.requireAuth(s.handleServeArtifactFile))
+	s.api("GET /api/v1/mcp-servers", authz.PermProjectRead, s.handleListMCPServers)
+	s.api("POST /api/v1/mcp-servers", authz.PermOrgManage, s.handleCreateMCPServer)
+	s.api("POST /api/v1/mcp-servers/{id}/discover", authz.PermOrgManage, s.handleDiscoverMCPServer)
+	s.api("DELETE /api/v1/mcp-servers/{id}", authz.PermOrgManage, s.handleDeleteMCPServer)
+	s.api("GET /api/v1/artifacts/file/{name}", authz.PermProjectRead, s.handleServeArtifactFile)
 }
 
-func (s *Server) handleServeArtifactFile(w http.ResponseWriter, r *http.Request, _ *auth.OrgContext, _ string) error {
+func (s *Server) handleServeArtifactFile(w http.ResponseWriter, r *http.Request, org *auth.OrgContext, _ string) error {
 	name := filepath.Base(strings.TrimSpace(r.PathValue("name")))
 	if name == "" || name == "." || name == ".." {
 		return apperr.NotFound("验收产物不存在")
 	}
-	fullPath := filepath.Join(os.TempDir(), "matrix-artifacts", name)
-	if _, err := os.Stat(fullPath); err != nil {
+	// 租户隔离：必须存在归属于当前组织的产物记录，且仅允许读取 matrix-artifacts/<orgID>/ 目录下的文件。
+	art, err := s.repo.GetAcceptanceArtifact(r.Context(), org.OrganizationID, name)
+	if err != nil {
+		return apperr.NotFound("验收产物不存在")
+	}
+	baseName := filepath.Base(strings.TrimSpace(art.StoragePath))
+	if baseName == "" || baseName == "." || baseName == ".." {
+		return apperr.NotFound("验收产物不存在")
+	}
+	root := filepath.Join(os.TempDir(), "matrix-artifacts", org.OrganizationID)
+	fullPath := filepath.Join(root, baseName)
+	if rel, rerr := filepath.Rel(root, fullPath); rerr != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return apperr.NotFound("验收产物不存在")
+	}
+	if st, serr := os.Stat(fullPath); serr != nil || st.IsDir() {
 		return apperr.NotFound("验收产物不存在")
 	}
 	http.ServeFile(w, r, fullPath)
 	return nil
-}
-
-// requireRole 校验当前租户上下文的角色等级（owner > admin > member）。
-func (s *Server) requireRole(minRole string, fn func(http.ResponseWriter, *http.Request, *auth.OrgContext, string) error) http.HandlerFunc {
-	return s.requireAuth(func(w http.ResponseWriter, r *http.Request, org *auth.OrgContext, reqID string) error {
-		if roleRank(org.Role) < roleRank(minRole) {
-			return apperr.Forbidden(fmt.Sprintf("当前角色（%s）无权执行此操作，需要 %s 及以上权限", org.Role, minRole))
-		}
-		return fn(w, r, org, reqID)
-	})
-}
-
-func roleRank(role string) int {
-	switch strings.ToLower(strings.TrimSpace(role)) {
-	case "owner":
-		return 3
-	case "admin":
-		return 2
-	default:
-		return 1
-	}
 }
 
 func (s *Server) recordAudit(ctx context.Context, org *auth.OrgContext, action, resourceType, resourceID, summary string, meta map[string]any) {
@@ -192,8 +196,7 @@ func (s *Server) handleListProjectDomains(w http.ResponseWriter, r *http.Request
 
 func (s *Server) handleCreateProjectDomain(w http.ResponseWriter, r *http.Request, org *auth.OrgContext, reqID string) error {
 	projID := r.PathValue("id")
-	det, err := s.repo.GetProjectDetail(r.Context(), org.OrganizationID, projID)
-	if err != nil {
+	if _, err := s.repo.GetProjectDetail(r.Context(), org.OrganizationID, projID); err != nil {
 		return err
 	}
 	var body struct {
@@ -211,33 +214,117 @@ func (s *Server) handleCreateProjectDomain(w http.ResponseWriter, r *http.Reques
 	}
 	upstream := strings.TrimSpace(body.TargetUpstream)
 	if upstream == "" {
-		port := det.Project.AppPort
-		if port <= 0 {
-			port = 8080
-		}
-		upstream = fmt.Sprintf("127.0.0.1:%d", port)
+		upstream = "127.0.0.1:8080"
 	}
+	tokenRaw := make([]byte, 12)
+	_, _ = rand.Read(tokenRaw)
+	verifyToken := fmt.Sprintf("matrix-verify=%x", tokenRaw)
 	dom, err := s.repo.CreateProjectDomain(r.Context(), domain.ProjectDomain{
-		OrganizationID: org.OrganizationID,
-		ProjectID:      projID,
-		EnvironmentID:  body.EnvironmentID,
-		Hostname:       host,
-		TLSMode:        body.TLSMode,
-		Status:         "active",
-		TargetUpstream: upstream,
+		OrganizationID:    org.OrganizationID,
+		ProjectID:         projID,
+		EnvironmentID:     body.EnvironmentID,
+		Hostname:          host,
+		TLSMode:           body.TLSMode,
+		Status:            "pending_dns",
+		TargetUpstream:    upstream,
+		VerificationToken: verifyToken,
 	})
 	if err != nil {
 		return err
 	}
 	caddySnippet := fmt.Sprintf("%s {\n    reverse_proxy %s\n}\n", dom.Hostname, dom.TargetUpstream)
-	caddySynced := syncRouteToCaddyAdmin(r.Context(), dom.Hostname, dom.TargetUpstream)
-	s.recordAudit(r.Context(), org, "domain.create", "project_domain", dom.ID, "绑定自定义域名 "+dom.Hostname, map[string]any{"caddy_synced": caddySynced})
+	// 未完成归属验证前不推送边缘路由，避免任意用户把他人域名或内网上游接入平台。
+	s.recordAudit(r.Context(), org, "domain.create", "project_domain", dom.ID, "绑定自定义域名 "+dom.Hostname, map[string]any{"caddy_synced": false, "pending_verification": true})
+	cnameTarget := strings.TrimSpace(os.Getenv("MATRIX_DOMAIN_CNAME_TARGET"))
+	if cnameTarget == "" {
+		cnameTarget = "cname.matrix-platform.example"
+	}
 	writeJSON(w, http.StatusCreated, map[string]any{
 		"domain":        dom,
 		"caddy_snippet": caddySnippet,
-		"caddy_synced":  caddySynced,
+		"caddy_synced":  false,
+		"dns_instructions": map[string]any{
+			"verify_txt_name":  "_matrix-verify." + dom.Hostname,
+			"verify_txt_value": dom.VerificationToken,
+			"cname_name":       dom.Hostname,
+			"cname_target":     cnameTarget,
+			"steps":            "1) 添加上述 TXT 记录完成域名归属验证；2) 添加 CNAME 记录指向平台接入域名；3) 调用验证接口，通过后自动签发 HTTPS 并生效。",
+		},
+		"verification_endpoint": "/api/v1/projects/" + projID + "/domains/" + dom.ID + "/verify",
 	}, reqID)
 	return nil
+}
+
+// handleVerifyProjectDomain 校验域名归属（DNS TXT 记录），通过后激活域名并推送 Caddy 自动 HTTPS 路由。
+func (s *Server) handleVerifyProjectDomain(w http.ResponseWriter, r *http.Request, org *auth.OrgContext, reqID string) error {
+	projID := r.PathValue("id")
+	domainID := r.PathValue("domainId")
+	items, err := s.repo.ListProjectDomains(r.Context(), org.OrganizationID, projID)
+	if err != nil {
+		return err
+	}
+	var target *domain.ProjectDomain
+	for i := range items {
+		if items[i].ID == domainID {
+			target = &items[i]
+			break
+		}
+	}
+	if target == nil {
+		return apperr.NotFound("域名绑定不存在")
+	}
+	lookupName := "_matrix-verify." + target.Hostname
+	lookupCtx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+	defer cancel()
+	txts, lerr := net.DefaultResolver.LookupTXT(lookupCtx, lookupName)
+	if lerr != nil {
+		return apperr.New(http.StatusBadRequest, "DOMAIN_VERIFY_FAILED", fmt.Sprintf("未查询到域名验证记录 %s 的 TXT，请确认 DNS 已生效后重试：%v", lookupName, lerr))
+	}
+	verified := slices.Contains(txts, target.VerificationToken)
+	if !verified {
+		for _, txt := range txts {
+			if strings.TrimSpace(txt) == target.VerificationToken {
+				verified = true
+				break
+			}
+		}
+	}
+	if !verified {
+		return apperr.New(http.StatusBadRequest, "DOMAIN_TXT_MISMATCH", fmt.Sprintf("域名 %s 的 TXT 记录 %s 尚未匹配预期验证值，请等待 DNS 解析生效后重试", lookupName, target.VerificationToken))
+	}
+	if err := s.repo.MarkProjectDomainVerified(r.Context(), org.OrganizationID, domainID); err != nil {
+		return err
+	}
+	caddySynced := syncRouteToCaddyAdmin(r.Context(), target.Hostname, target.TargetUpstream)
+	s.recordAudit(r.Context(), org, "domain.verify", "project_domain", domainID, "域名归属验证通过并激活 "+target.Hostname, map[string]any{"caddy_synced": caddySynced})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"domain_id":     domainID,
+		"status":        "active",
+		"verified":      true,
+		"caddy_synced":  caddySynced,
+		"dns_txt_name":  lookupName,
+		"dns_txt_value": target.VerificationToken,
+		"caddy_snippet": fmt.Sprintf("%s {\n    reverse_proxy %s\n}\n", target.Hostname, target.TargetUpstream),
+	}, reqID)
+	return nil
+}
+
+// removeRouteFromCaddyAdmin 删除自定义域名时同步撤销 Caddy Admin API 中按 @id 注册的反向代理路由，避免残留路由继续引流。
+func removeRouteFromCaddyAdmin(ctx context.Context, hostname string) bool {
+	adminURL := strings.TrimRight(strings.TrimSpace(os.Getenv("MATRIX_CADDY_ADMIN_URL")), "/")
+	if adminURL == "" {
+		return false
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, adminURL+"/id/mx-domain-"+hostname, nil)
+	if err != nil {
+		return false
+	}
+	resp, err := (&http.Client{Timeout: 5 * time.Second}).Do(req)
+	if err != nil {
+		return false
+	}
+	defer resp.Body.Close()
+	return resp.StatusCode < 300
 }
 
 // syncRouteToCaddyAdmin 若配置了 MATRIX_CADDY_ADMIN_URL（如 http://127.0.0.1:2019），自动通过 Caddy Admin API 热更新反代与自动 HTTPS 路由。
@@ -271,10 +358,26 @@ func syncRouteToCaddyAdmin(ctx context.Context, hostname, upstream string) bool 
 }
 
 func (s *Server) handleDeleteProjectDomain(w http.ResponseWriter, r *http.Request, org *auth.OrgContext, _ string) error {
-	if err := s.repo.DeleteProjectDomain(r.Context(), org.OrganizationID, r.PathValue("domainId")); err != nil {
+	projID := r.PathValue("id")
+	domainID := r.PathValue("domainId")
+	hostname := ""
+	if items, lerr := s.repo.ListProjectDomains(r.Context(), org.OrganizationID, projID); lerr == nil {
+		for _, item := range items {
+			if item.ID == domainID {
+				hostname = item.Hostname
+				break
+			}
+		}
+	}
+	if err := s.repo.DeleteProjectDomain(r.Context(), org.OrganizationID, domainID); err != nil {
 		return err
 	}
-	s.recordAudit(r.Context(), org, "domain.delete", "project_domain", r.PathValue("domainId"), "解绑自定义域名", nil)
+	// 删除域名后同步撤销边缘反向代理路由，避免残留路由继续把流量引向旧上游或内网地址。
+	routeRemoved := false
+	if hostname != "" {
+		routeRemoved = removeRouteFromCaddyAdmin(r.Context(), hostname)
+	}
+	s.recordAudit(r.Context(), org, "domain.delete", "project_domain", domainID, "解绑自定义域名 "+hostname, map[string]any{"hostname": hostname, "caddy_route_removed": routeRemoved})
 	w.WriteHeader(http.StatusNoContent)
 	return nil
 }
@@ -418,6 +521,10 @@ func (s *Server) handleCreateOrgInvitation(w http.ResponseWriter, r *http.Reques
 	if role != "admin" && role != "member" {
 		role = "member"
 	}
+	// 领域不变量：管理员只能邀请 member，只有所有者可邀请 admin。
+	if !domain.CanInviteRole(org.Role, role) {
+		return apperr.Forbidden("当前角色无权邀请该角色成员")
+	}
 	raw := make([]byte, 12)
 	_, _ = rand.Read(raw)
 	code := "INV-" + strings.ToUpper(base64.RawURLEncoding.EncodeToString(raw))
@@ -457,6 +564,7 @@ func (s *Server) handleRevokeOrgInvitation(w http.ResponseWriter, r *http.Reques
 	if err := s.repo.RevokeOrgInvitation(r.Context(), org.OrganizationID, r.PathValue("id")); err != nil {
 		return err
 	}
+	s.recordAudit(r.Context(), org, "member.invite_revoke", "org_invitation", r.PathValue("id"), "撤销组织成员邀请", nil)
 	w.WriteHeader(http.StatusNoContent)
 	return nil
 }
@@ -473,11 +581,81 @@ func (s *Server) handleUpdateMemberRole(w http.ResponseWriter, r *http.Request, 
 		return apperr.Validation("角色仅支持 owner / admin / member", map[string]string{"role": "非法角色"})
 	}
 	targetUser := r.PathValue("userId")
+	members, err := s.repo.ListOrgMembers(r.Context(), org.OrganizationID)
+	if err != nil {
+		return err
+	}
+	targetRole := ""
+	ownerCount := 0
+	for _, mem := range members {
+		if mem.Role == "owner" {
+			ownerCount++
+		}
+		if mem.UserID == targetUser {
+			targetRole = mem.Role
+		}
+	}
+	if targetRole == "" {
+		return apperr.NotFound("组织成员不存在")
+	}
+	// 领域不变量：目标角色不得高于操作者；管理员只能授予 member，只有所有者可任免 owner/admin。
+	if !domain.CanAssignRole(org.Role, targetRole, role) {
+		return apperr.Forbidden("当前角色无权调整该成员或授予该角色")
+	}
+	// 保护最后一名所有者：不允许把唯一 owner 降级，转让所有权需先将另一名成员提升为 owner。
+	if targetRole == "owner" && role != "owner" && ownerCount <= 1 {
+		return apperr.Validation("组织至少需要保留一名所有者，请先将其他成员设为所有者后再调整", map[string]string{"role": "不能降级最后一名所有者"})
+	}
 	if err := s.repo.UpdateOrgMemberRole(r.Context(), org.OrganizationID, targetUser, role); err != nil {
 		return err
 	}
-	s.recordAudit(r.Context(), org, "member.role_update", "organization_member", targetUser, "调整成员角色为 "+role, nil)
+	action := "member.role_update"
+	summary := "调整成员角色为 " + role
+	if role == "owner" {
+		action = "member.owner_transfer"
+		summary = "将成员提升为所有者（所有权共享/转让）"
+	}
+	s.recordAudit(r.Context(), org, action, "organization_member", targetUser, summary, map[string]any{"role": role})
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true}, reqID)
+	return nil
+}
+
+func (s *Server) handleRemoveOrgMember(w http.ResponseWriter, r *http.Request, org *auth.OrgContext, _ string) error {
+	targetUser := r.PathValue("userId")
+	if targetUser == org.UserID {
+		return apperr.Validation("不能移除当前登录的自己，请由其他所有者操作或先转让所有权", map[string]string{"user_id": "不能移除自己"})
+	}
+	members, err := s.repo.ListOrgMembers(r.Context(), org.OrganizationID)
+	if err != nil {
+		return err
+	}
+	ownerCount := 0
+	targetRole := ""
+	targetEmail := ""
+	for _, mem := range members {
+		if mem.Role == "owner" {
+			ownerCount++
+		}
+		if mem.UserID == targetUser {
+			targetRole = mem.Role
+			targetEmail = mem.Email
+		}
+	}
+	if targetRole == "" {
+		return apperr.NotFound("组织成员不存在")
+	}
+	// 领域不变量：目标成员角色不得高于操作者；管理员只能移除 member，只有所有者可移除 admin/owner。
+	if !domain.CanManageMember(org.Role, targetRole) {
+		return apperr.Forbidden("当前角色无权移除该成员")
+	}
+	if targetRole == "owner" && ownerCount <= 1 {
+		return apperr.Validation("组织至少需要保留一名所有者，无法移除最后一名所有者", map[string]string{"user_id": "最后一名所有者"})
+	}
+	if err := s.repo.RemoveOrgMember(r.Context(), org.OrganizationID, targetUser); err != nil {
+		return err
+	}
+	s.recordAudit(r.Context(), org, "member.remove", "organization_member", targetUser, "移除组织成员 "+targetEmail, map[string]any{"email": targetEmail, "role": targetRole})
+	w.WriteHeader(http.StatusNoContent)
 	return nil
 }
 
@@ -487,6 +665,74 @@ func (s *Server) handleListAuditLogs(w http.ResponseWriter, r *http.Request, org
 		return err
 	}
 	writeJSON(w, http.StatusOK, items, reqID)
+	return nil
+}
+
+// highRiskReviewState 根据审计记录判断需求是否命中高风险以及是否已完成管理员技术复核。
+func (s *Server) highRiskReviewState(ctx context.Context, orgID, reqID string) (highRisk bool, reviewed bool, reasons string) {
+	entries, err := s.repo.ListAuditLogs(ctx, orgID, 200)
+	if err != nil {
+		return false, false, ""
+	}
+	for _, e := range entries {
+		if e.ResourceType != "requirement" || e.ResourceID != reqID {
+			continue
+		}
+		switch e.Action {
+		case "requirement.high_risk_detected":
+			highRisk = true
+			reasons = e.Summary
+		case "requirement.tech_review":
+			reviewed = true
+		}
+	}
+	return highRisk, reviewed, reasons
+}
+
+// handleTechReviewRequirement 由管理员对高风险需求执行上线前技术复核并留痕（支付、认证权限、敏感信息、数据操作等关键路径）。
+func (s *Server) handleTechReviewRequirement(w http.ResponseWriter, r *http.Request, org *auth.OrgContext, reqID string) error {
+	reqId := r.PathValue("id")
+	if _, err := s.repo.GetRequirementDetail(r.Context(), org.OrganizationID, reqId); err != nil {
+		return err
+	}
+	var body struct {
+		Conclusion string `json:"conclusion"`
+		Checklist  string `json:"checklist"`
+	}
+	_ = decodeJSON(r, &body)
+	conclusion := strings.TrimSpace(body.Conclusion)
+	if conclusion == "" {
+		conclusion = "已完成高风险关键路径（支付/认证权限/敏感数据/外部集成/批量数据操作）技术复核，未见阻断性问题"
+	}
+	highRisk, _, reasons := s.highRiskReviewState(r.Context(), org.OrganizationID, reqId)
+	s.recordAudit(r.Context(), org, "requirement.tech_review", "requirement", reqId,
+		fmt.Sprintf("管理员完成高风险需求技术复核：%s", conclusion),
+		map[string]any{"high_risk": highRisk, "risk_reasons": reasons, "checklist": strings.TrimSpace(body.Checklist)})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":          true,
+		"reviewed":    true,
+		"reviewed_by": org.Email,
+		"reviewed_at": time.Now().UTC().Format(time.RFC3339),
+		"high_risk":   highRisk,
+		"conclusion":  conclusion,
+	}, reqID)
+	return nil
+}
+
+// handleGetTechReviewStatus 返回高风险需求技术复核状态，供验收页展示“需技术复核 / 已复核”。
+func (s *Server) handleGetTechReviewStatus(w http.ResponseWriter, r *http.Request, org *auth.OrgContext, reqID string) error {
+	reqId := r.PathValue("id")
+	if _, err := s.repo.GetRequirementDetail(r.Context(), org.OrganizationID, reqId); err != nil {
+		return err
+	}
+	highRisk, reviewed, summary := s.highRiskReviewState(r.Context(), org.OrganizationID, reqId)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"requirement_id": reqId,
+		"high_risk":      highRisk,
+		"reviewed":       reviewed,
+		"summary":        summary,
+		"required":       highRisk && !reviewed,
+	}, reqID)
 	return nil
 }
 
@@ -548,7 +794,7 @@ func (s *Server) handleCreateRequirementPR(w http.ResponseWriter, r *http.Reques
 		primary.RepoURL,
 		det.Requirement.BranchName,
 		projDet.Project.DefaultBranch,
-		fmt.Sprintf("[Matrix #%d] %s", det.Requirement.SeqNumber, det.Requirement.Title),
+		fmt.Sprintf("[#%d] %s", det.Requirement.SeqNumber, det.Requirement.Title),
 		det.Requirement.Description,
 		token,
 	)
@@ -597,29 +843,35 @@ func (s *Server) handleExportProjectZip(w http.ResponseWriter, r *http.Request, 
 		return err
 	}
 	srcDir := ""
-	// 优先导出平台托管仓库目录或最近活跃沙箱目录；否则临时克隆外部主仓库。
-	managedDir := filepath.Join(os.TempDir(), "matrix-managed-repos", det.Project.Slug)
-	if st, serr := os.Stat(managedDir); serr == nil && st.IsDir() {
-		srcDir = managedDir
+	// 仅允许导出平台受管仓库目录，或把受信任的远端仓库临时克隆后打包；
+	// 禁止把项目仓库地址当作本机任意目录直接打包，避免越权读取服务器文件。
+	managedRoot := filepath.Join(os.TempDir(), "matrix-managed-repos")
+	// 托管仓库按租户分目录隔离（<root>/<orgID>/<slug>）；兼容早期未分租户的历史目录（<root>/<slug>）。
+	candidates := []string{filepath.Join(managedRoot, org.OrganizationID, det.Project.Slug), filepath.Join(managedRoot, det.Project.Slug)}
+	if isValidProjectSlug(det.Project.Slug) {
+		for _, candidate := range candidates {
+			if st, serr := os.Stat(candidate); serr == nil && st.IsDir() {
+				if rel, rerr := filepath.Rel(managedRoot, candidate); rerr == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+					srcDir = candidate
+					break
+				}
+			}
+		}
 	}
 	var cleanupDir string
 	if srcDir == "" {
-		if primary, ok := det.Project.PrimaryRepository(); ok && strings.TrimSpace(primary.RepoURL) != "" {
-			if st, serr := os.Stat(primary.RepoURL); serr == nil && st.IsDir() {
-				srcDir = primary.RepoURL
-			} else {
-				tmpDir, terr := os.MkdirTemp("", "matrix-export-*")
-				if terr != nil {
-					return terr
-				}
-				cleanupDir = tmpDir
-				defer func() { _ = os.RemoveAll(cleanupDir) }()
-				token := s.resolveProjectGitToken(r.Context(), org.OrganizationID, projID)
-				if cerr := gitops.NewClient().Clone(r.Context(), primary.RepoURL, det.Project.DefaultBranch, tmpDir, token); cerr != nil {
-					return apperr.BadRequest("EXPORT_CLONE_FAILED", "拉取项目源码失败: "+cerr.Error())
-				}
-				srcDir = tmpDir
+		if primary, ok := det.Project.PrimaryRepository(); ok && isRemoteRepoURL(primary.RepoURL) {
+			tmpDir, terr := os.MkdirTemp("", "matrix-export-*")
+			if terr != nil {
+				return terr
 			}
+			cleanupDir = tmpDir
+			defer func() { _ = os.RemoveAll(cleanupDir) }()
+			token := s.resolveProjectGitToken(r.Context(), org.OrganizationID, projID)
+			if cerr := gitops.NewClient().Clone(r.Context(), primary.RepoURL, det.Project.DefaultBranch, tmpDir, token); cerr != nil {
+				return apperr.BadRequest("EXPORT_CLONE_FAILED", "拉取项目源码失败: "+cerr.Error())
+			}
+			srcDir = tmpDir
 		}
 	}
 	if srcDir == "" {
@@ -630,6 +882,24 @@ func (s *Server) handleExportProjectZip(w http.ResponseWriter, r *http.Request, 
 	w.Header().Set("Content-Type", "application/zip")
 	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", filename))
 	return gitops.ExportDirectoryZip(srcDir, w)
+}
+
+// isRemoteRepoURL 判断仓库地址是否为可克隆的远端 URL（拒绝本地路径与 file:// 协议）。
+func isRemoteRepoURL(raw string) bool {
+	u := strings.TrimSpace(raw)
+	if u == "" {
+		return false
+	}
+	lower := strings.ToLower(u)
+	if strings.HasPrefix(lower, "file://") {
+		return false
+	}
+	for _, prefix := range []string{"https://", "http://", "ssh://", "git://", "git@"} {
+		if strings.HasPrefix(lower, prefix) {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Server) resolveProjectGitToken(ctx context.Context, orgID, projectID string) string {
@@ -720,8 +990,8 @@ func (s *Server) handleCreateMCPServer(w http.ResponseWriter, r *http.Request, o
 			return apperr.Validation("远程 MCP 服务必须提供 Endpoint URL", map[string]string{"endpoint_url": "必填"})
 		}
 	case "stdio":
-		if roleRank(org.Role) < roleRank("owner") {
-			return apperr.Forbidden("Stdio 本地命令模式仅允许组织 Owner 配置")
+		if !s.authz.Can(org.Role, org.OrganizationID, authz.PermMCPStdio) {
+			return apperr.Forbidden("Stdio 本地命令模式需要 mcp:stdio 权限")
 		}
 		if strings.TrimSpace(body.Command) == "" {
 			return apperr.Validation("Stdio 模式必须提供可执行命令 command", map[string]string{"command": "必填"})

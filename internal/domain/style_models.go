@@ -27,13 +27,14 @@ type StyleReferenceImage struct {
 	Summary  string `json:"summary,omitempty"`
 }
 
-// ProjectStyle 表示项目级「产品风格」配置与 AI 自动编译生成的工程设计规范。
+// ProjectStyle 表示项目级「项目约束与参考」配置（自然语言约束、参考图/文档附件与 AI 整理的参考规范摘要）。
+// 字段名与表结构保持向后兼容，PresetID/BrandColor/Density 为历史可选字段，不再强制要求。
 type ProjectStyle struct {
 	ProjectID       string                `json:"project_id"`
 	OrganizationID  string                `json:"organization_id"`
-	PresetID        string                `json:"preset_id"`
-	BrandColor      string                `json:"brand_color"`
-	Density         string                `json:"density"` // compact | balanced | spacious
+	PresetID        string                `json:"preset_id,omitempty"`
+	BrandColor      string                `json:"brand_color,omitempty"`
+	Density         string                `json:"density,omitempty"`
 	PreferenceNote  string                `json:"preference_note"`
 	ReferenceImages []StyleReferenceImage `json:"reference_images"`
 	SourceProjectID string                `json:"source_project_id,omitempty"`
@@ -55,8 +56,7 @@ type UIReviewReport struct {
 	Score       int             `json:"score"`      // 0-100 综合一致性评分
 	Verdict     string          `json:"verdict"`    // 优秀 | 良好 | 建议优化
 	Summary     string          `json:"summary"`    // 一句话业务总结
-	Highlights  []string        `json:"highlights"` // 做得好的地方
-	Issues      []UIReviewIssue `json:"issues"`     // 可改进项
-	FixPrompt   string          `json:"fix_prompt"` // 一键让 AI 按建议优化的完整指令
+	Highlights  []string        `json:"highlights"` // 核验通过要点
+	Issues      []UIReviewIssue `json:"issues"`     // 体检发现项
 	EvaluatedAt time.Time       `json:"evaluated_at"`
 }

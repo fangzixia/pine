@@ -133,6 +133,16 @@ func (d *Driver) Create(ctx context.Context, spec sandbox.CreateSpec) (*sandbox.
 		envSlice = append(envSlice, k+"="+v)
 	}
 
+	// 构建缓存卷按租户隔离，避免多租户共享 mx-cache-* 卷导致依赖缓存投毒或串扰；
+	// 同时设置 CPU 与进程数上限，防止单个沙箱耗尽宿主机资源。
+	cacheSuffix := "shared"
+	if tenant := strings.TrimSpace(spec.OrganizationID); tenant != "" {
+		if len(tenant) > 8 {
+			tenant = tenant[:8]
+		}
+		cacheSuffix = tenant
+	}
+	pidsLimit := int64(512)
 	created, err := cli.ContainerCreate(ctx,
 		&container.Config{
 			Image:      image,
@@ -142,14 +152,18 @@ func (d *Driver) Create(ctx context.Context, spec sandbox.CreateSpec) (*sandbox.
 		},
 		&container.HostConfig{
 			Mounts: []mount.Mount{
-				{Type: mount.TypeVolume, Source: "mx-cache-m2", Target: "/root/.m2"},
-				{Type: mount.TypeVolume, Source: "mx-cache-npm", Target: "/root/.npm"},
-				{Type: mount.TypeVolume, Source: "mx-cache-gomod", Target: "/go/pkg/mod"},
-				{Type: mount.TypeVolume, Source: "mx-cache-pip", Target: "/root/.cache/pip"},
+				{Type: mount.TypeVolume, Source: "mx-cache-m2-" + cacheSuffix, Target: "/root/.m2"},
+				{Type: mount.TypeVolume, Source: "mx-cache-npm-" + cacheSuffix, Target: "/root/.npm"},
+				{Type: mount.TypeVolume, Source: "mx-cache-gomod-" + cacheSuffix, Target: "/go/pkg/mod"},
+				{Type: mount.TypeVolume, Source: "mx-cache-pip-" + cacheSuffix, Target: "/root/.cache/pip"},
 			},
 			Resources: container.Resources{
-				Memory: 3 * 1024 * 1024 * 1024, // 单沙箱 3GB 内存上限，保障 Maven/Vite/Go 编译流畅
+				Memory:    3 * 1024 * 1024 * 1024, // 单沙箱 3GB 内存上限，保障 Maven/Vite/Go 编译流畅
+				NanoCPUs:  2_000_000_000,          // 最多 2 vCPU，防止多沙箱并发时互相拖垮
+				PidsLimit: &pidsLimit,             // 进程数上限，防止 fork 炸弹
 			},
+			// 禁止进程通过 setuid 提权，降低沙箱内 AI 生成代码逃逸风险。
+			SecurityOpt: []string{"no-new-privileges:true"},
 		},
 		&network.NetworkingConfig{
 			EndpointsConfig: map[string]*network.EndpointSettings{netName: {}},
@@ -201,16 +215,38 @@ func (d *Driver) Exec(ctx context.Context, id string, cmdSpec sandbox.ExecCmd, o
 	containerName := "mx-sbx-" + id[:min(12, len(id))]
 	start := time.Now()
 
-	execResp, err := cli.ContainerExecCreate(ctx, containerName, container.ExecOptions{
+	// 尊重调用方传入的超时设置，为超时命令创建独立 ctx，避免长命令无限占用执行槽。
+	execCtx := ctx
+	if cmdSpec.Timeout > 0 {
+		var cancel context.CancelFunc
+		execCtx, cancel = context.WithTimeout(ctx, cmdSpec.Timeout)
+		defer cancel()
+	}
+	workDir := "/workspace"
+	if wd := strings.TrimSpace(cmdSpec.WorkDir); wd != "" {
+		clean := path.Clean(wd)
+		if strings.HasPrefix(clean, "/") && !strings.Contains(clean, "..") {
+			workDir = clean
+		} else if !strings.Contains(clean, "..") {
+			workDir = path.Join("/workspace", clean)
+		}
+	}
+	envSlice := make([]string, 0, len(cmdSpec.Env))
+	for k, v := range cmdSpec.Env {
+		envSlice = append(envSlice, k+"="+v)
+	}
+
+	execResp, err := cli.ContainerExecCreate(execCtx, containerName, container.ExecOptions{
 		Cmd:          []string{"sh", "-c", cmdSpec.Command},
 		AttachStdout: true,
 		AttachStderr: true,
-		WorkingDir:   "/workspace",
+		WorkingDir:   workDir,
+		Env:          envSlice,
 	})
 	if err != nil {
 		return &sandbox.ExecResult{ExitCode: 1, Stderr: err.Error(), Duration: time.Since(start)}, nil
 	}
-	attach, err := cli.ContainerExecAttach(ctx, execResp.ID, container.ExecAttachOptions{})
+	attach, err := cli.ContainerExecAttach(execCtx, execResp.ID, container.ExecAttachOptions{})
 	if err != nil {
 		return &sandbox.ExecResult{ExitCode: 1, Stderr: err.Error(), Duration: time.Since(start)}, nil
 	}
@@ -244,7 +280,9 @@ func (d *Driver) ReadFile(ctx context.Context, id, relPath string) ([]byte, erro
 	if err != nil {
 		return nil, err
 	}
-	res, err := d.Exec(ctx, id, sandbox.ExecCmd{Command: "cat " + safe}, nil)
+	// 使用单引号包裹并对内部单引号转义，避免路径中的空格或 shell 元字符被解释执行。
+	quoted := "'" + strings.ReplaceAll(safe, "'", `'\''`) + "'"
+	res, err := d.Exec(ctx, id, sandbox.ExecCmd{Command: "cat -- " + quoted}, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -311,9 +349,21 @@ func (d *Driver) StartApp(ctx context.Context, id string, spec sandbox.StartAppS
 		return "", err
 	}
 	containerName := "mx-sbx-" + id[:min(12, len(id))]
+	port := spec.AppPort
+	if port <= 0 {
+		port = 8080
+	}
+	// 把应用端口与启动环境变量注入进程，保证应用监听在平台约定端口上。
+	envSlice := []string{fmt.Sprintf("PORT=%d", port), fmt.Sprintf("MATRIX_APP_PORT=%d", port)}
+	for k, v := range spec.Env {
+		if strings.TrimSpace(k) != "" {
+			envSlice = append(envSlice, k+"="+v)
+		}
+	}
 	execResp, err := cli.ContainerExecCreate(ctx, containerName, container.ExecOptions{
 		Cmd:        []string{"sh", "-c", spec.StartCmd},
 		WorkingDir: "/workspace",
+		Env:        envSlice,
 		Detach:     true,
 	})
 	if err != nil {
@@ -321,10 +371,6 @@ func (d *Driver) StartApp(ctx context.Context, id string, spec sandbox.StartAppS
 	}
 	if err := cli.ContainerExecStart(ctx, execResp.ID, container.ExecStartOptions{Detach: true}); err != nil {
 		return "", err
-	}
-	port := spec.AppPort
-	if port <= 0 {
-		port = 8080
 	}
 	return fmt.Sprintf("http://%s:%d", containerName, port), nil
 }

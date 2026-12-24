@@ -1,4 +1,12 @@
-import { api, ApiClientError, setUnauthorizedHandler, type OrgContext, type Project } from '../api/client';
+import {
+  api,
+  ApiClientError,
+  setUnauthorizedHandler,
+  type BillingSummary,
+  type NotificationItem,
+  type OrgContext,
+  type Project,
+} from '../api/client';
 
 export type ThemeMode = 'light' | 'dark';
 
@@ -33,6 +41,8 @@ export interface RouteMatch {
     | 'new-project'
     | 'jobs'
     | 'settings'
+    | 'admin'
+    | 'account'
     | 'project-overview'
     | 'project-requirements'
     | 'project-requirement-detail'
@@ -41,19 +51,22 @@ export interface RouteMatch {
     | 'dev-components';
   projectId?: string;
   requirementId?: string;
+  adminTab?: 'overview' | 'orgs' | 'users' | 'authz' | 'audit';
 }
 
 const THEME_KEY = 'matrix_theme';
 
 /**
- * 全局应用状态管理器：负责 URL 路由、主题、认证会话、Credits、项目缓存、Toast 与命令面板状态。
+ * 全局应用状态管理器：负责 URL 路由、主题、认证会话、套餐用量、项目缓存、Toast 与命令面板状态。
  */
 class AppState extends EventTarget {
   theme: ThemeMode = 'light';
   route: RouteMatch = { view: 'dashboard' };
   user: OrgContext | null = null;
-  creditsMicros = 0;
+  billing: BillingSummary | null = null;
   projects: Project[] = [];
+  notifications: NotificationItem[] = [];
+  unreadNotifications = 0;
   toasts: ToastItem[] = [];
   commandMenuOpen = false;
   aiDrawerOpen = false;
@@ -80,7 +93,7 @@ class AppState extends EventTarget {
     setUnauthorizedHandler(() => {
       this.user = null;
       if (this.route.view !== 'auth' && this.route.view !== 'dev-components') {
-        this.showToast('登录态已失效，请先登录 Matrix 账号', 'warning');
+        this.showToast('登录态已失效，请重新登录账号', 'warning');
         this.navigate('/auth');
       }
     });
@@ -94,6 +107,12 @@ class AppState extends EventTarget {
     const clean = pathname.replace(/\/+$/, '') || '/';
     if (clean === '/auth' || clean === '/login') {
       return { view: 'auth' };
+    }
+    if (clean === '/forgot-password' || clean === '/reset-password') {
+      return { view: 'auth' };
+    }
+    if (clean === '/account') {
+      return { view: 'account' };
     }
     if (clean === '/' || clean === '/dashboard') {
       return { view: 'dashboard' };
@@ -109,6 +128,12 @@ class AppState extends EventTarget {
     }
     if (clean === '/settings') {
       return { view: 'settings' };
+    }
+    if (clean === '/admin' || clean.startsWith('/admin/')) {
+      const tab = clean.split('/')[2] ?? 'overview';
+      const allowed = ['overview', 'orgs', 'users', 'authz', 'audit'] as const;
+      const adminTab = (allowed as readonly string[]).includes(tab) ? (tab as RouteMatch['adminTab']) : 'overview';
+      return { view: 'admin', adminTab };
     }
     if (clean === '/dev/components') {
       return { view: 'dev-components' };
@@ -176,16 +201,38 @@ class AppState extends EventTarget {
     }, 3600);
   }
 
+  /** 判断当前登录用户是否拥有指定权限点（仅用于界面显隐，后端始终以接口鉴权为准）。 */
+  can(permission: string): boolean {
+    return Boolean(this.user?.permissions?.includes(permission));
+  }
+
+  /** 是否为平台级系统管理员（与组织角色正交，不自动获得租户数据权限）。 */
+  isSystemAdmin(): boolean {
+    return this.user?.platform_role === 'system_admin';
+  }
+
+  /** 当前组织是否已被平台管理员停用。 */
+  get orgSuspended(): boolean {
+    return Boolean(this.user?.org_status && this.user.org_status !== 'active');
+  }
+
   async bootstrap(): Promise<void> {
     try {
-      const [me, projects, ledger] = await Promise.all([
-        api.me(),
-        api.listProjects(),
-        api.listLedger(),
-      ]);
+      const me = await api.me();
       this.user = me;
+      // 组织被停用后仅保留 /auth/me 信息，跳过会返回 403 的租户业务请求，让界面展示停用提示。
+      if (me.org_status && me.org_status !== 'active') {
+        this.projects = [];
+        this.billing = null;
+        this.emit('change');
+        return;
+      }
+      const [projects, billing] = await Promise.all([
+        api.listProjects().catch(() => []),
+        api.getBillingSummary().catch(() => null),
+      ]);
       this.projects = projects ?? [];
-      this.creditsMicros = ledger.balance_micros;
+      this.billing = billing;
       this.emit('change');
     } catch (err) {
       this.user = null;
@@ -209,14 +256,50 @@ class AppState extends EventTarget {
     }
   }
 
-  async refreshCredits(): Promise<void> {
+  /** 刷新当前组织的套餐与本期用量（Plan + Usage）。 */
+  async refreshBilling(): Promise<void> {
     try {
-      const ledger = await api.listLedger();
-      this.creditsMicros = ledger.balance_micros;
+      this.billing = await api.getBillingSummary();
       this.emit('change');
     } catch {
       // ignore
     }
+  }
+
+  /** 刷新站内通知列表与未读数（供应用外壳统一调用，避免组件层直连 api/）。 */
+  async refreshNotifications(): Promise<void> {
+    if (!this.user) return;
+    try {
+      const res = await api.listNotifications();
+      this.notifications = res.items;
+      this.unreadNotifications = res.unread_count;
+      this.emit('change');
+    } catch {
+      // 静默忽略未登录或网络抖动
+    }
+  }
+
+  /** 标记单条或全部站内通知为已读。 */
+  async markNotificationsRead(notificationId?: string): Promise<void> {
+    try {
+      await api.markNotificationsRead(notificationId);
+      await this.refreshNotifications();
+    } catch {
+      // ignore
+    }
+  }
+
+  /** 触发全局产品级 AI 助手流式对话。 */
+  async streamAssistant(
+    payload: {
+      prompt: string;
+      project_id?: string;
+      history: Array<{ role: 'user' | 'assistant'; content: string }>;
+    },
+    onDelta: (delta: { kind: string; text: string }) => void,
+    onDone?: (info: { mutated?: boolean }) => void
+  ): Promise<void> {
+    await api.aiAssistStream(payload, onDelta, onDone);
   }
 
   /**
@@ -253,12 +336,26 @@ class AppState extends EventTarget {
 
 export const appState = new AppState();
 
+/** 组织角色中文展示名。 */
+export function orgRoleLabel(role?: string): string {
+  switch (role) {
+    case 'owner':
+      return '所有者';
+    case 'admin':
+      return '管理员';
+    case 'member':
+      return '成员';
+    default:
+      return role || '—';
+  }
+}
+
 /**
- * 格式化 Credits 微单位（1 Credit = 1,000,000 micros）。
+ * 格式化金额（输入为微元，1 元 = 1,000,000 micros），用于展示套餐用量费用。
  */
-export function formatCredits(micros: number): string {
-  const val = micros / 1_000_000;
-  return `${val.toLocaleString('zh-CN', { maximumFractionDigits: 2 })} Credits`;
+export function formatYuan(micros: number, fractionDigits = 2): string {
+  const val = (micros ?? 0) / 1_000_000;
+  return `¥${val.toLocaleString('zh-CN', { minimumFractionDigits: 0, maximumFractionDigits: fractionDigits })}`;
 }
 
 /**

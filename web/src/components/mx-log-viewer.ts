@@ -38,7 +38,7 @@ export class MxLogViewer extends LitElement {
         justify-content: space-between;
         gap: 12px;
         padding: 10px 14px;
-        background: #141419;
+        background: var(--mx-terminal-bg);
         border-bottom: 1px solid var(--mx-terminal-border);
         flex-wrap: wrap;
       }
@@ -70,9 +70,9 @@ export class MxLogViewer extends LitElement {
       }
 
       .filter-pill.active {
-        background: #4f46e5;
+        background: var(--mx-primary-solid);
         color: #ffffff;
-        border-color: #6366f1;
+        border-color: var(--mx-primary);
       }
 
       .term-search {
@@ -120,7 +120,7 @@ export class MxLogViewer extends LitElement {
       }
 
       .lvl-ai {
-        color: #a78bfa;
+        color: var(--mx-ai);
       }
       .lvl-read,
       .lvl-search {
@@ -152,7 +152,7 @@ export class MxLogViewer extends LitElement {
         position: absolute;
         right: 16px;
         bottom: 14px;
-        background: #4f46e5;
+        background: var(--mx-primary-solid);
         color: #ffffff;
         border: none;
         border-radius: 9999px;
@@ -223,9 +223,9 @@ export class MxLogViewer extends LitElement {
             ${mxIcon('terminal', 15)}
             <span>${this.title}</span>
             ${this.running
-              ? html`<span style="display:inline-flex;align-items:center;gap:5px;color:#a78bfa;font-size:11px;">
+              ? html`<span style="display:inline-flex;align-items:center;gap:5px;color:var(--mx-ai);font-size:11px;">
                   <span
-                    style="width:7px;height:7px;border-radius:9999px;background:#8b5cf6;display:inline-block;"
+                    style="width:7px;height:7px;border-radius:9999px;background:var(--mx-ai);display:inline-block;"
                   ></span>
                   运行中
                 </span>`

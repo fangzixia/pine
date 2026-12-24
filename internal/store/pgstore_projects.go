@@ -15,10 +15,10 @@ import (
 
 func (p *PGStore) ListProjects(ctx context.Context, orgID string) ([]domain.Project, error) {
 	rows, err := p.pool.Query(ctx, `
-		SELECT id::text, organization_id::text, slug, name, description, avatar_color, tech_stack,
+		SELECT id::text, organization_id::text, slug, name, description, project_type, avatar_color, tech_stack,
 		       repo_provider, default_branch, branch_prefix, repo_auth_type, COALESCE(git_secret_id::text, ''),
-		       last_commit_sha, last_synced_at, runtime_image, install_cmd, build_cmd, test_cmd, e2e_cmd, start_cmd,
-		       app_port, health_path, dockerfile_mode, coding_guidelines, managed_mode, template_id, detected_summary,
+		       last_commit_sha, last_synced_at, runtime_image, install_cmd, build_cmd, test_cmd,
+		       dockerfile_mode, coding_guidelines, managed_mode, template_id, detected_summary,
 		       agent_mode, agent_cli_driver, COALESCE(llm_provider_id::text, ''), llm_model_override, created_at, updated_at
 		FROM projects WHERE organization_id = $1::uuid AND deleted_at IS NULL ORDER BY updated_at DESC
 	`, orgID)
@@ -43,25 +43,56 @@ func scanProject(row pgx.Row) (domain.Project, error) {
 	var proj domain.Project
 	var stackRaw []byte
 	err := row.Scan(
-		&proj.ID, &proj.OrganizationID, &proj.Slug, &proj.Name, &proj.Description, &proj.AvatarColor, &stackRaw,
+		&proj.ID, &proj.OrganizationID, &proj.Slug, &proj.Name, &proj.Description, &proj.ProjectType, &proj.AvatarColor, &stackRaw,
 		&proj.RepoProvider, &proj.DefaultBranch, &proj.BranchPrefix, &proj.RepoAuthType, &proj.GitSecretID,
-		&proj.LastCommitSHA, &proj.LastSyncedAt, &proj.RuntimeImage, &proj.InstallCmd, &proj.BuildCmd, &proj.TestCmd, &proj.E2ECmd, &proj.StartCmd,
-		&proj.AppPort, &proj.HealthPath, &proj.DockerfileMode, &proj.CodingGuidelines, &proj.ManagedMode, &proj.TemplateID, &proj.DetectedSummary,
+		&proj.LastCommitSHA, &proj.LastSyncedAt, &proj.RuntimeImage, &proj.InstallCmd, &proj.BuildCmd, &proj.TestCmd,
+		&proj.DockerfileMode, &proj.CodingGuidelines, &proj.ManagedMode, &proj.TemplateID, &proj.DetectedSummary,
 		&proj.AgentMode, &proj.AgentCLIDriver, &proj.LLMProviderID, &proj.LLMModelOverride, &proj.CreatedAt, &proj.UpdatedAt,
 	)
 	if err != nil {
 		return domain.Project{}, err
 	}
+	if strings.TrimSpace(proj.ProjectType) == "" {
+		proj.ProjectType = "general"
+	}
 	_ = json.Unmarshal(stackRaw, &proj.TechStack)
+	return proj, nil
+}
+
+// ProjectSlugExists 检查活跃项目 slug 是否已在全平台被占用（不限于当前组织）。
+func (p *PGStore) ProjectSlugExists(ctx context.Context, slug string) (bool, error) {
+	var exists bool
+	if err := p.pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM projects WHERE slug = $1 AND deleted_at IS NULL)`, slug).Scan(&exists); err != nil {
+		return false, err
+	}
+	return exists, nil
+}
+
+// GetProjectBySlug 按全平台唯一的活跃项目 slug 定位项目，供公开托管入口 /apps/{slug} 解析所属租户。
+func (p *PGStore) GetProjectBySlug(ctx context.Context, slug string) (domain.Project, error) {
+	proj, err := scanProject(p.pool.QueryRow(ctx, `
+		SELECT id::text, organization_id::text, slug, name, description, project_type, avatar_color, tech_stack,
+		       repo_provider, default_branch, branch_prefix, repo_auth_type, COALESCE(git_secret_id::text, ''),
+		       last_commit_sha, last_synced_at, runtime_image, install_cmd, build_cmd, test_cmd,
+		       dockerfile_mode, coding_guidelines, managed_mode, template_id, detected_summary,
+		       agent_mode, agent_cli_driver, COALESCE(llm_provider_id::text, ''), llm_model_override, created_at, updated_at
+		FROM projects WHERE slug = $1 AND deleted_at IS NULL
+	`, slug))
+	if err != nil {
+		if err == pgx.ErrNoRows {
+			return domain.Project{}, apperr.NotFound("项目不存在")
+		}
+		return domain.Project{}, err
+	}
 	return proj, nil
 }
 
 func (p *PGStore) GetProjectDetail(ctx context.Context, orgID, projectID string) (*ProjectDetail, error) {
 	proj, err := scanProject(p.pool.QueryRow(ctx, `
-		SELECT id::text, organization_id::text, slug, name, description, avatar_color, tech_stack,
+		SELECT id::text, organization_id::text, slug, name, description, project_type, avatar_color, tech_stack,
 		       repo_provider, default_branch, branch_prefix, repo_auth_type, COALESCE(git_secret_id::text, ''),
-		       last_commit_sha, last_synced_at, runtime_image, install_cmd, build_cmd, test_cmd, e2e_cmd, start_cmd,
-		       app_port, health_path, dockerfile_mode, coding_guidelines, managed_mode, template_id, detected_summary,
+		       last_commit_sha, last_synced_at, runtime_image, install_cmd, build_cmd, test_cmd,
+		       dockerfile_mode, coding_guidelines, managed_mode, template_id, detected_summary,
 		       agent_mode, agent_cli_driver, COALESCE(llm_provider_id::text, ''), llm_model_override, created_at, updated_at
 		FROM projects WHERE id = $1::uuid AND organization_id = $2::uuid AND deleted_at IS NULL
 	`, projectID, orgID))
@@ -178,20 +209,14 @@ func (p *PGStore) CreateProject(ctx context.Context, proj domain.Project, envs [
 	if proj.RepoAuthType == "" {
 		proj.RepoAuthType = "none"
 	}
-	if proj.RuntimeImage == "" {
-		proj.RuntimeImage = "golang:1.27-bookworm"
-	}
 	if proj.DockerfileMode == "" {
 		proj.DockerfileMode = "auto"
 	}
 	if proj.AgentMode == "" {
 		proj.AgentMode = "builtin"
 	}
-	if proj.HealthPath == "" {
-		proj.HealthPath = "/api/health"
-	}
-	if proj.AppPort <= 0 {
-		proj.AppPort = 8080
+	if strings.TrimSpace(proj.ProjectType) == "" {
+		proj.ProjectType = "general"
 	}
 	now := time.Now()
 	proj.CreatedAt = now
@@ -204,14 +229,23 @@ func (p *PGStore) CreateProject(ctx context.Context, proj domain.Project, envs [
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
+	// 全局唯一 slug 预检（数据库层另有 uq_projects_slug_active 唯一索引兜底并发场景）。
+	var slugTaken bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM projects WHERE slug = $1 AND deleted_at IS NULL)`, proj.Slug).Scan(&slugTaken); err != nil {
+		return domain.Project{}, err
+	}
+	if slugTaken {
+		return domain.Project{}, fmt.Errorf("项目标识（%s）已被其他项目占用，请更换 slug", proj.Slug)
+	}
+
 	primaryURL := ""
 	if pr, ok := proj.PrimaryRepository(); ok {
 		primaryURL = pr.RepoURL
 	}
 	if _, err := tx.Exec(ctx, `
-		INSERT INTO projects (id, organization_id, slug, name, description, avatar_color, tech_stack, repo_provider, repo_url, default_branch, branch_prefix, repo_auth_type, runtime_image, install_cmd, build_cmd, test_cmd, e2e_cmd, start_cmd, app_port, health_path, dockerfile_mode, coding_guidelines, managed_mode, template_id, detected_summary, agent_mode, agent_cli_driver)
-		VALUES ($1, $2::uuid, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27)
-	`, proj.ID, proj.OrganizationID, proj.Slug, proj.Name, proj.Description, proj.AvatarColor, stackBytes, proj.RepoProvider, primaryURL, proj.DefaultBranch, proj.BranchPrefix, proj.RepoAuthType, proj.RuntimeImage, proj.InstallCmd, proj.BuildCmd, proj.TestCmd, proj.E2ECmd, proj.StartCmd, proj.AppPort, proj.HealthPath, proj.DockerfileMode, proj.CodingGuidelines, proj.ManagedMode, proj.TemplateID, proj.DetectedSummary, proj.AgentMode, proj.AgentCLIDriver); err != nil {
+		INSERT INTO projects (id, organization_id, slug, name, description, project_type, avatar_color, tech_stack, repo_provider, repo_url, default_branch, branch_prefix, repo_auth_type, runtime_image, install_cmd, build_cmd, test_cmd, dockerfile_mode, coding_guidelines, managed_mode, template_id, detected_summary, agent_mode, agent_cli_driver)
+		VALUES ($1, $2::uuid, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24)
+	`, proj.ID, proj.OrganizationID, proj.Slug, proj.Name, proj.Description, proj.ProjectType, proj.AvatarColor, stackBytes, proj.RepoProvider, primaryURL, proj.DefaultBranch, proj.BranchPrefix, proj.RepoAuthType, proj.RuntimeImage, proj.InstallCmd, proj.BuildCmd, proj.TestCmd, proj.DockerfileMode, proj.CodingGuidelines, proj.ManagedMode, proj.TemplateID, proj.DetectedSummary, proj.AgentMode, proj.AgentCLIDriver); err != nil {
 		return domain.Project{}, err
 	}
 	for _, r := range normalizeProjectRepos(proj.OrganizationID, proj.ID, proj.Repositories) {
@@ -278,11 +312,12 @@ func (p *PGStore) CreateProject(ctx context.Context, proj domain.Project, envs [
 
 func (p *PGStore) UpdateProject(ctx context.Context, orgID, projectID string, patch map[string]any) (domain.Project, error) {
 	allowed := map[string]string{
-		"name": "name", "description": "description", "repo_provider": "repo_provider", "repo_auth_type": "repo_auth_type",
+		"name": "name", "description": "description", "project_type": "project_type",
+		"repo_provider": "repo_provider", "repo_auth_type": "repo_auth_type",
 		"repo_url": "repo_url", "default_branch": "default_branch",
-		"install_cmd": "install_cmd", "build_cmd": "build_cmd", "test_cmd": "test_cmd", "e2e_cmd": "e2e_cmd",
-		"start_cmd": "start_cmd", "health_path": "health_path", "coding_guidelines": "coding_guidelines",
-		"agent_mode": "agent_mode", "agent_cli_driver": "agent_cli_driver", "runtime_image": "runtime_image",
+		"install_cmd": "install_cmd", "build_cmd": "build_cmd", "test_cmd": "test_cmd",
+		"coding_guidelines": "coding_guidelines",
+		"agent_mode":        "agent_mode", "agent_cli_driver": "agent_cli_driver", "runtime_image": "runtime_image",
 	}
 	sets := []string{"updated_at = NOW()"}
 	args := []any{projectID, orgID}
@@ -291,6 +326,13 @@ func (p *PGStore) UpdateProject(ctx context.Context, orgID, projectID string, pa
 		if v, ok := patch[k]; ok {
 			sets = append(sets, fmt.Sprintf("%s = $%d", col, idx))
 			args = append(args, fmt.Sprint(v))
+			idx++
+		}
+	}
+	if ts, ok := patch["tech_stack"]; ok {
+		if raw, merr := json.Marshal(ts); merr == nil {
+			sets = append(sets, fmt.Sprintf("tech_stack = $%d::jsonb", idx))
+			args = append(args, string(raw))
 			idx++
 		}
 	}
@@ -332,11 +374,12 @@ func (p *PGStore) CreateEnvVar(ctx context.Context, v domain.ProjectEnvVar) (dom
 		v.ID = db.NewUUIDv7()
 	}
 	v.CreatedAt = time.Now()
+	v = encryptEnvVarSecret(p.cipher, v)
 	_, err := p.pool.Exec(ctx, `
 		INSERT INTO project_env_vars (id, organization_id, project_id, environment_id, key, is_secret, plain_value)
 		VALUES ($1, $2::uuid, $3::uuid, NULLIF($4, '')::uuid, $5, $6, $7)
 	`, v.ID, v.OrganizationID, v.ProjectID, v.EnvironmentID, v.Key, v.IsSecret, v.Value)
-	return v, err
+	return maskEnvVarSecret(v), err
 }
 
 func (p *PGStore) UpdateDeployTarget(ctx context.Context, orgID, projectID, provider string) error {
@@ -364,7 +407,7 @@ func (p *PGStore) UpdateDeployTarget(ctx context.Context, orgID, projectID, prov
 
 func (p *PGStore) ListRequirements(ctx context.Context, orgID, projectID string) ([]domain.Requirement, error) {
 	q := `
-		SELECT id::text, organization_id::text, project_id::text, seq_number, title, description, priority, status,
+		SELECT id::text, organization_id::text, project_id::text, COALESCE(created_by::text, ''), seq_number, title, description, priority, status,
 		       branch_name, base_commit_sha, COALESCE(pr_number, 0), pr_url, plan_markdown, current_round,
 		       COALESCE(agent_mode_override, ''), COALESCE(active_sandbox_id::text, ''), latest_commit_sha,
 		       accepted_at, deployed_at, created_at, updated_at
@@ -384,7 +427,7 @@ func (p *PGStore) ListRequirements(ctx context.Context, orgID, projectID string)
 	for rows.Next() {
 		var r domain.Requirement
 		if err := rows.Scan(
-			&r.ID, &r.OrganizationID, &r.ProjectID, &r.SeqNumber, &r.Title, &r.Description, &r.Priority, &r.Status,
+			&r.ID, &r.OrganizationID, &r.ProjectID, &r.CreatedBy, &r.SeqNumber, &r.Title, &r.Description, &r.Priority, &r.Status,
 			&r.BranchName, &r.BaseCommitSHA, &r.PRNumber, &r.PRURL, &r.PlanMarkdown, &r.CurrentRound,
 			&r.AgentModeOverride, &r.ActiveSandboxID, &r.LatestCommitSHA, &r.AcceptedAt, &r.DeployedAt, &r.CreatedAt, &r.UpdatedAt,
 		); err != nil {
@@ -416,9 +459,9 @@ func (p *PGStore) CreateRequirement(ctx context.Context, r domain.Requirement, c
 	r.UpdatedAt = r.CreatedAt
 
 	if _, err := tx.Exec(ctx, `
-		INSERT INTO requirements (id, organization_id, project_id, seq_number, title, description, priority, status, branch_name, current_round)
-		VALUES ($1, $2::uuid, $3::uuid, $4, $5, $6, $7, $8, $9, $10)
-	`, r.ID, r.OrganizationID, r.ProjectID, r.SeqNumber, r.Title, r.Description, r.Priority, string(r.Status), r.BranchName, r.CurrentRound); err != nil {
+		INSERT INTO requirements (id, organization_id, project_id, seq_number, title, description, priority, status, branch_name, current_round, created_by)
+		VALUES ($1, $2::uuid, $3::uuid, $4, $5, $6, $7, $8, $9, $10, NULLIF($11, '')::uuid)
+	`, r.ID, r.OrganizationID, r.ProjectID, r.SeqNumber, r.Title, r.Description, r.Priority, string(r.Status), r.BranchName, r.CurrentRound, r.CreatedBy); err != nil {
 		return domain.Requirement{}, "", err
 	}
 
@@ -448,14 +491,14 @@ func (p *PGStore) CreateRequirement(ctx context.Context, r domain.Requirement, c
 func (p *PGStore) GetRequirementDetail(ctx context.Context, orgID, reqID string) (*RequirementDetail, error) {
 	var r domain.Requirement
 	err := p.pool.QueryRow(ctx, `
-		SELECT id::text, organization_id::text, project_id::text, seq_number, title, description, priority, status,
+		SELECT id::text, organization_id::text, project_id::text, COALESCE(created_by::text, ''), seq_number, title, description, priority, status,
 		       branch_name, base_commit_sha, COALESCE(pr_number, 0), pr_url, plan_markdown, current_round,
 		       COALESCE(agent_mode_override, ''), COALESCE(active_sandbox_id::text, ''), latest_commit_sha,
 		       COALESCE(release_tag, ''), COALESCE(merged_commit_sha, ''),
 		       accepted_at, deployed_at, created_at, updated_at
 		FROM requirements WHERE id = $1::uuid AND organization_id = $2::uuid AND deleted_at IS NULL
 	`, reqID, orgID).Scan(
-		&r.ID, &r.OrganizationID, &r.ProjectID, &r.SeqNumber, &r.Title, &r.Description, &r.Priority, &r.Status,
+		&r.ID, &r.OrganizationID, &r.ProjectID, &r.CreatedBy, &r.SeqNumber, &r.Title, &r.Description, &r.Priority, &r.Status,
 		&r.BranchName, &r.BaseCommitSHA, &r.PRNumber, &r.PRURL, &r.PlanMarkdown, &r.CurrentRound,
 		&r.AgentModeOverride, &r.ActiveSandboxID, &r.LatestCommitSHA, &r.ReleaseTag, &r.MergedCommitSHA,
 		&r.AcceptedAt, &r.DeployedAt, &r.CreatedAt, &r.UpdatedAt,
@@ -533,14 +576,14 @@ func (p *PGStore) GetRequirementDetail(ctx context.Context, orgID, reqID string)
 	}
 
 	chkRows, err := p.pool.Query(ctx, `
-		SELECT id::text, requirement_id::text, COALESCE(report_id::text, ''), sort_order, title, ai_status, confirmed, fixed_in_round, checked_at
+		SELECT id::text, requirement_id::text, COALESCE(report_id::text, ''), sort_order, title, ai_status, COALESCE(evidence, ''), confirmed, fixed_in_round, checked_at
 		FROM acceptance_check_items WHERE requirement_id = $1::uuid AND organization_id = $2::uuid ORDER BY sort_order
 	`, reqID, orgID)
 	if err == nil {
 		defer chkRows.Close()
 		for chkRows.Next() {
 			var ci domain.AcceptanceCheckItem
-			if chkRows.Scan(&ci.ID, &ci.RequirementID, &ci.ReportID, &ci.SortOrder, &ci.Title, &ci.AIStatus, &ci.Confirmed, &ci.FixedInRound, &ci.CheckedAt) == nil {
+			if chkRows.Scan(&ci.ID, &ci.RequirementID, &ci.ReportID, &ci.SortOrder, &ci.Title, &ci.AIStatus, &ci.Evidence, &ci.Confirmed, &ci.FixedInRound, &ci.CheckedAt) == nil {
 				det.CheckItems = append(det.CheckItems, ci)
 			}
 		}
@@ -571,57 +614,102 @@ func (p *PGStore) GetRequirementDetail(ctx context.Context, orgID, reqID string)
 	return det, nil
 }
 
-func (p *PGStore) UpdateCheckItem(ctx context.Context, orgID, itemID string, confirmed bool) (domain.AcceptanceCheckItem, error) {
-	var ci domain.AcceptanceCheckItem
-	err := p.pool.QueryRow(ctx, `
-		UPDATE acceptance_check_items SET confirmed = $3, checked_at = NOW(), updated_at = NOW()
-		WHERE id = $1::uuid AND organization_id = $2::uuid
-		RETURNING id::text, requirement_id::text, COALESCE(report_id::text, ''), sort_order, title, ai_status, confirmed, fixed_in_round, checked_at
-	`, itemID, orgID, confirmed).Scan(&ci.ID, &ci.RequirementID, &ci.ReportID, &ci.SortOrder, &ci.Title, &ci.AIStatus, &ci.Confirmed, &ci.FixedInRound, &ci.CheckedAt)
-	if err != nil {
-		return domain.AcceptanceCheckItem{}, apperr.NotFound("验收条目不存在")
+// UpsertCheckItems 批量写入或更新需求的验收标准条目及其 AI 核验状态与证据。
+func (p *PGStore) UpsertCheckItems(ctx context.Context, orgID, reqID string, items []domain.AcceptanceCheckItem) ([]domain.AcceptanceCheckItem, error) {
+	out := make([]domain.AcceptanceCheckItem, 0, len(items))
+	for i, it := range items {
+		title := strings.TrimSpace(it.Title)
+		if title == "" {
+			continue
+		}
+		if it.ID == "" {
+			it.ID = db.NewUUIDv7()
+		}
+		if it.SortOrder <= 0 {
+			it.SortOrder = i + 1
+		}
+		if strings.TrimSpace(it.AIStatus) == "" {
+			it.AIStatus = "pending"
+		}
+		it.RequirementID = reqID
+		_, err := p.pool.Exec(ctx, `
+			INSERT INTO acceptance_check_items (id, organization_id, requirement_id, sort_order, title, ai_status, evidence, confirmed, fixed_in_round)
+			VALUES ($1::uuid, $2::uuid, $3::uuid, $4, $5, $6, $7, $8, $9)
+			ON CONFLICT (id) DO UPDATE SET
+				sort_order = EXCLUDED.sort_order,
+				title = EXCLUDED.title,
+				ai_status = EXCLUDED.ai_status,
+				evidence = CASE WHEN EXCLUDED.evidence <> '' THEN EXCLUDED.evidence ELSE acceptance_check_items.evidence END,
+				fixed_in_round = COALESCE(EXCLUDED.fixed_in_round, acceptance_check_items.fixed_in_round),
+				updated_at = NOW()
+		`, it.ID, orgID, reqID, it.SortOrder, title, it.AIStatus, it.Evidence, it.Confirmed, it.FixedInRound)
+		if err != nil {
+			return nil, fmt.Errorf("写入验收标准条目失败: %w", err)
+		}
+		out = append(out, it)
 	}
-	return ci, nil
+	return out, nil
 }
 
 func (p *PGStore) TransitionRequirement(ctx context.Context, orgID, reqID string, target domain.RequirementStatus, note string) (domain.Requirement, string, error) {
-	det, err := p.GetRequirementDetail(ctx, orgID, reqID)
+	// 状态流转必须在事务中锁定需求行后完成“校验 + 建任务 + 改状态”，避免并发请求重复增加轮次或重复创建任务。
+	tx, err := p.pool.Begin(ctx)
 	if err != nil {
+		return domain.Requirement{}, "", fmt.Errorf("开启状态流转事务失败: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	var curStatus string
+	var currentRound, seqNumber int
+	var projectID, title string
+	err = tx.QueryRow(ctx, `
+		SELECT status, current_round, project_id::text, seq_number, title
+		FROM requirements
+		WHERE id = $1::uuid AND organization_id = $2::uuid AND deleted_at IS NULL
+		FOR UPDATE
+	`, reqID, orgID).Scan(&curStatus, &currentRound, &projectID, &seqNumber, &title)
+	if err != nil {
+		if err == pgx.ErrNoRows {
+			return domain.Requirement{}, "", apperr.NotFound("需求不存在")
+		}
 		return domain.Requirement{}, "", err
 	}
-	r := det.Requirement
-	if err := domain.ValidateTransition(r.Status, target); err != nil {
+	if err := domain.ValidateTransition(domain.RequirementStatus(curStatus), target); err != nil {
 		return domain.Requirement{}, "", apperr.Conflict("INVALID_STATE_TRANSITION", err.Error())
 	}
-	if r.Status == domain.StatusReviewing && target == domain.StatusDeveloping && note == "" {
+	if curStatus == string(domain.StatusReviewing) && target == domain.StatusDeveloping && strings.TrimSpace(note) == "" {
 		return domain.Requirement{}, "", apperr.Validation("驳回验收时必须填写反馈意见", map[string]string{"note": "必填"})
 	}
-	r.Status = target
+
 	var jobID string
 	if target == domain.StatusDeveloping {
-		r.CurrentRound++
+		currentRound++
 		jobID = db.NewUUIDv7()
-		payloadBytes, _ := json.Marshal(map[string]any{"round": r.CurrentRound, "instruction": note})
-		_, err = p.pool.Exec(ctx, `
+		payloadBytes, _ := json.Marshal(map[string]any{"round": currentRound, "instruction": note})
+		if _, err = tx.Exec(ctx, `
 			INSERT INTO jobs (id, organization_id, project_id, requirement_id, kind, title, payload, status)
 			VALUES ($1, $2::uuid, $3::uuid, $4::uuid, 'develop', $5, $6, 'queued')
-		`, jobID, orgID, r.ProjectID, r.ID, fmt.Sprintf("AI develop · #%d %s", r.SeqNumber, r.Title), payloadBytes)
-		if err != nil {
+		`, jobID, orgID, projectID, reqID, fmt.Sprintf("AI develop · #%d %s", seqNumber, title), payloadBytes); err != nil {
 			return domain.Requirement{}, "", err
 		}
 	}
-	_, err = p.pool.Exec(ctx, `
+	if _, err = tx.Exec(ctx, `
 		UPDATE requirements SET status = $3, current_round = $4,
 		       accepted_at = CASE WHEN $3 = 'accepted' THEN NOW() ELSE accepted_at END,
 		       deployed_at = CASE WHEN $3 = 'deployed' THEN NOW() ELSE deployed_at END,
 		       updated_at = NOW()
 		WHERE id = $1::uuid AND organization_id = $2::uuid
-	`, reqID, orgID, string(target), r.CurrentRound)
+	`, reqID, orgID, string(target), currentRound); err != nil {
+		return domain.Requirement{}, "", err
+	}
+	if err = tx.Commit(ctx); err != nil {
+		return domain.Requirement{}, "", fmt.Errorf("提交状态流转事务失败: %w", err)
+	}
+	det, err := p.GetRequirementDetail(ctx, orgID, reqID)
 	if err != nil {
 		return domain.Requirement{}, "", err
 	}
-	r.UpdatedAt = time.Now()
-	return r, jobID, nil
+	return det.Requirement, jobID, nil
 }
 
 func (p *PGStore) ListJobs(ctx context.Context, orgID string) ([]domain.Job, error) {

@@ -12,7 +12,7 @@ type UsageScope struct {
 	ProjectID      string
 	RequirementID  string
 	JobID          string
-	Phase          string // analyze | develop | ui_review | style | deploy | assistant | clarify | diagnose
+	Phase          string // analyze | develop | verify | style | deploy | assistant | clarify | diagnose
 }
 
 // UsageEvent 表示单次大模型调用结束后由 Gateway 统一产出的遥测事件。
@@ -20,6 +20,8 @@ type UsageEvent struct {
 	Scope       UsageScope
 	Provider    string
 	Model       string
+	EngineCode  string
+	IsBYOK      bool
 	TokenInput  int64
 	TokenOutput int64
 	DurationMS  int64

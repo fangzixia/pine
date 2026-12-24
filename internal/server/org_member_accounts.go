@@ -1,0 +1,121 @@
+package server
+
+import (
+	"fmt"
+	"net/http"
+	"strings"
+	"unicode/utf8"
+
+	"matrix/internal/apperr"
+	"matrix/internal/auth"
+	"matrix/internal/domain"
+)
+
+// handleCreateOrgMemberAccount 由组织所有者或管理员（需 member:account 权限）为未注册邮箱开户并建立本组织成员关系，
+// 开户时可分配组织角色（admin 或 member，默认 member），权限随角色由权限矩阵自动生效。
+// 领域不变量：所有者可为管理员或成员开户，管理员仅可为成员开户。
+// 账号是全局账号、初始无密码（待激活），激活邮件由账号本人设置密码；组织管理员不能设定、查看或代改密码。
+// 若邮箱已存在账号，返回 409 ACCOUNT_EXISTS，引导使用成员邀请由账号本人接受后建立关系。
+func (s *Server) handleCreateOrgMemberAccount(w http.ResponseWriter, r *http.Request, org *auth.OrgContext, reqID string) error {
+	var body struct {
+		Email       string `json:"email"`
+		DisplayName string `json:"display_name"`
+		Role        string `json:"role"`
+		Reason      string `json:"reason"`
+	}
+	if err := decodeJSON(r, &body); err != nil {
+		return err
+	}
+	fields := map[string]string{}
+	email, msg := normalizeAdminUserEmail(body.Email)
+	if msg != "" {
+		fields["email"] = msg
+	}
+	displayName := strings.TrimSpace(body.DisplayName)
+	if displayName == "" && email != "" {
+		displayName, _, _ = strings.Cut(email, "@")
+	}
+	if utf8.RuneCountInString(displayName) > 80 {
+		fields["display_name"] = "不能超过 80 个字符"
+	}
+	role := strings.ToLower(strings.TrimSpace(body.Role))
+	if role == "" {
+		role = domain.RoleMember
+	}
+	if role != domain.RoleAdmin && role != domain.RoleMember {
+		fields["role"] = "仅支持 admin / member"
+	}
+	if len(fields) > 0 {
+		return apperr.Validation("成员开户信息校验失败", fields)
+	}
+	if !domain.CanInviteRole(org.Role, role) {
+		return apperr.Forbidden("当前角色仅可为普通成员开户，仅组织所有者可直接创建管理员账号")
+	}
+	reason := strings.TrimSpace(body.Reason)
+	created, err := s.repo.CreateOrgMemberAccount(r.Context(), domain.CreateOrgMemberAccountInput{
+		OrganizationID: org.OrganizationID,
+		Email:          email,
+		DisplayName:    displayName,
+		Role:           role,
+		Reason:         reason,
+		CreatedBy:      org.UserID,
+	})
+	if err != nil {
+		return err
+	}
+	mailSent := false
+	if rawToken, terr := s.authSvc.IssueActivationToken(r.Context(), created.UserID); terr == nil {
+		if sendErr := s.sendActivationEmail(r.Context(), created.Email, created.DisplayName, rawToken); sendErr == nil {
+			mailSent = true
+		}
+	} else {
+		s.logger.WarnContext(r.Context(), "签发激活令牌失败", "user_id", created.UserID, "error", terr)
+	}
+	roleName := "成员"
+	if created.Role == domain.RoleAdmin {
+		roleName = "管理员"
+	}
+	summary := fmt.Sprintf("为 %s（%s）开户并作为%s加入组织（待激活）", created.DisplayName, created.Email, roleName)
+	meta := map[string]any{"email": created.Email, "role": created.Role, "pending_activation": true, "activation_mail_sent": mailSent}
+	if reason != "" {
+		meta["reason"] = reason
+		summary += "：" + reason
+	}
+	s.recordAudit(r.Context(), org, "member.account_create", "organization_member", created.UserID, summary, meta)
+	writeJSON(w, http.StatusCreated, created, reqID)
+	return nil
+}
+
+// handleResendOrgMemberActivation 为仍处于待激活状态的成员重新签发并发送激活邮件（需 member:account 权限）。
+func (s *Server) handleResendOrgMemberActivation(w http.ResponseWriter, r *http.Request, org *auth.OrgContext, reqID string) error {
+	targetUserID := r.PathValue("userId")
+	members, err := s.repo.ListOrgMembers(r.Context(), org.OrganizationID)
+	if err != nil {
+		return err
+	}
+	var target *auth.OrgMember
+	for i := range members {
+		if members[i].UserID == targetUserID {
+			target = &members[i]
+			break
+		}
+	}
+	if target == nil {
+		return apperr.NotFound("组织成员不存在")
+	}
+	if !target.PendingActivation {
+		return apperr.New(http.StatusUnprocessableEntity, "ALREADY_ACTIVATED", "该成员已完成激活，无需重新发送激活邮件")
+	}
+	rawToken, err := s.authSvc.IssueActivationToken(r.Context(), target.UserID)
+	if err != nil {
+		return fmt.Errorf("签发激活令牌失败: %w", err)
+	}
+	if err := s.sendActivationEmail(r.Context(), target.Email, target.DisplayName, rawToken); err != nil {
+		return apperr.New(http.StatusBadGateway, "MAIL_SEND_FAILED", "激活邮件发送失败，请稍后重试或联系平台管理员检查邮件服务配置")
+	}
+	s.recordAudit(r.Context(), org, "member.activation_resend", "organization_member", target.UserID,
+		fmt.Sprintf("重新发送成员 %s（%s）的激活邮件", target.DisplayName, target.Email),
+		map[string]any{"email": target.Email})
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true}, reqID)
+	return nil
+}

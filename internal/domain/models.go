@@ -1,4 +1,4 @@
-// Package domain 定义 Matrix 平台的核心领域实体、声明式 Manifest 结构以及需求状态机规则。
+// Package domain 定义平台的核心领域实体、声明式 Manifest 结构以及需求状态机规则。
 package domain
 
 import (
@@ -26,9 +26,15 @@ const (
 
 // Organization 表示多租户组织实体。
 type Organization struct {
-	ID                   string         `json:"id"`
-	Slug                 string         `json:"slug"`
-	Name                 string         `json:"name"`
+	ID   string `json:"id"`
+	Slug string `json:"slug"`
+	Name string `json:"name"`
+	// Status 为组织状态：active=正常，suspended=被平台管理员停用。
+	Status          string `json:"status,omitempty"`
+	SuspendedReason string `json:"suspended_reason,omitempty"`
+	// IsPersonal 标识个人工作区（注册或平台开通账号时自动创建的单人空间），不计入“管理员账号”范围。
+	IsPersonal bool `json:"is_personal,omitempty"`
+	// CreditsBalanceMicros 为历史 Credits 余额，已由 Plan + Usage（org_subscriptions / usage_charges）取代，仅保留只读兼容。
 	CreditsBalanceMicros int64          `json:"credits_balance_micros"`
 	Settings             map[string]any `json:"settings"`
 	CreatedAt            time.Time      `json:"created_at"`
@@ -80,6 +86,8 @@ type AIUsageEvent struct {
 	Phase          string    `json:"phase"`
 	Provider       string    `json:"provider"`
 	Model          string    `json:"model"`
+	EngineCode     string    `json:"engine_code,omitempty"`
+	IsBYOK         bool      `json:"is_byok,omitempty"`
 	TokenInput     int64     `json:"token_input"`
 	TokenOutput    int64     `json:"token_output"`
 	DurationMS     int64     `json:"duration_ms"`
@@ -153,13 +161,14 @@ func NormalizeMountPath(raw string) string {
 	return cleaned
 }
 
-// Project 表示受管 Web 应用项目实体。
+// Project 表示受管软件项目实体（支持 Web、后端服务、桌面端、CLI 与通用工程）。
 type Project struct {
 	ID               string              `json:"id"`
 	OrganizationID   string              `json:"organization_id"`
 	Slug             string              `json:"slug"`
 	Name             string              `json:"name"`
 	Description      string              `json:"description"`
+	ProjectType      string              `json:"project_type"` // web | backend | desktop | cli | general
 	AvatarColor      string              `json:"avatar_color"`
 	TechStack        []string            `json:"tech_stack"`
 	RepoProvider     string              `json:"repo_provider"`
@@ -174,10 +183,6 @@ type Project struct {
 	InstallCmd       string              `json:"install_cmd"`
 	BuildCmd         string              `json:"build_cmd"`
 	TestCmd          string              `json:"test_cmd"`
-	E2ECmd           string              `json:"e2e_cmd"`
-	StartCmd         string              `json:"start_cmd"`
-	AppPort          int                 `json:"app_port"`
-	HealthPath       string              `json:"health_path"`
 	DockerfileMode   string              `json:"dockerfile_mode"`
 	CodingGuidelines string              `json:"coding_guidelines"`
 	ManagedMode      bool                `json:"managed_mode"`
@@ -290,6 +295,7 @@ type Requirement struct {
 	ID                string            `json:"id"`
 	OrganizationID    string            `json:"organization_id"`
 	ProjectID         string            `json:"project_id"`
+	CreatedBy         string            `json:"created_by,omitempty"`
 	SeqNumber         int               `json:"seq_number"`
 	Title             string            `json:"title"`
 	Description       string            `json:"description"`
@@ -393,7 +399,7 @@ type AcceptanceReport struct {
 	CreatedAt       time.Time      `json:"created_at"`
 }
 
-// AcceptanceCheckItem 表示可独立勾选的验收标准条目。
+// AcceptanceCheckItem 表示可独立核验与勾选的验收标准条目。
 type AcceptanceCheckItem struct {
 	ID            string     `json:"id"`
 	RequirementID string     `json:"requirement_id"`
@@ -401,6 +407,7 @@ type AcceptanceCheckItem struct {
 	SortOrder     int        `json:"sort_order"`
 	Title         string     `json:"title"`
 	AIStatus      string     `json:"ai_status"`
+	Evidence      string     `json:"evidence,omitempty"`
 	Confirmed     bool       `json:"confirmed"`
 	FixedInRound  *int       `json:"fixed_in_round,omitempty"`
 	CheckedAt     *time.Time `json:"checked_at,omitempty"`

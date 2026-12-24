@@ -120,7 +120,6 @@ export class MxNotificationsPopover extends LitElement {
                 <div class="pop-empty">
                   ${mxIcon('bell', 24)}
                   <div style="font-weight:600;color:var(--mx-text);">暂无新通知</div>
-                  <div>当 AI 挂起追问、门禁就绪或部署完成时，会第一时间在此提醒。</div>
                 </div>
               `
             : this.items.map(

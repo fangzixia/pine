@@ -1,12 +1,38 @@
 # AGENTS.md — Matrix 仓库 AI 编码契约
 
-修改本仓库代码时，必须严格遵守以下规则（完整细则见 `docs/standards.md`）：
+修改本仓库时必须遵守以下硬约束（完整细则见 `docs/standards.md`）。
 
-1. **Go 1.27 现代语法与 Effective Go（`https://go.dev/doc/effective_go`）**：严格遵守 Effective Go 与 Go 1.27 现代语法。禁止 `interface{}`（用 `any`）、禁止 `io/ioutil`、禁止三方 HTTP 路由（用 `net/http.ServeMux` 方法+路径参数）；优先使用 `slices`、`maps`、`sync.WaitGroup.Go`、`log/slog`、`for range n`、`errors.AsType`、`strings.SplitSeq`；必须保持 `gofmt` 零差异；按业务领域命名文件、包与符号（禁止按阶段/排期命名，禁止遮蔽 Go 标准库包名，禁止包名口吃如 `foo.FooBar`）；同一类型方法接收者命名保持一致（简短 1-2 字母，禁用 `this`/`self`）；消除 `return` 后的冗余 `else`；禁止残留 `var _ = ...` 临时导入占位符。
-2. **Go 分层与错误/上下文**：所有 I/O 函数首个参数必须是 `ctx context.Context`；底层错误用 `fmt.Errorf("...: %w", err)` 包装；业务错误返回 `AppError`；禁止包级可变全局变量与 `init()` 副作用；所有租户查询必须校验 `organization_id`。
-3. **API 与数据库**：JSON 字段全线 `snake_case`，统一 `{ data, meta }` / `{ error }` 信封；SQL 迁移仅向前兼容，核心表与业务字段写中文 `COMMENT ON`。
-4. **官方 SDK 与凭证安全红线**：外部协议与基础设施优先使用成熟官方 SDK（MCP 用 `modelcontextprotocol/go-sdk`、SSH 用 `golang.org/x/crypto/ssh`、Docker 用 `docker/docker/client`、LLM 用厂商官方 SDK、Git PR 用 GitHub/GitLab/Gitea SDK、无头截图用 `chromedp`），禁止手写协议拼装或拼凑 `sshpass`/CLI；所有第三方令牌与密钥必须走 AES-256-GCM `secrets` 密钥库加密，接口绝不回显明文；敏感写操作与 Stdio MCP 必须通过 RBAC 角色校验并写审计日志。
-5. **Lit 3 + TypeScript 与产品体验**：`strict` + `noUncheckedIndexedAccess`，严禁 `any`；组件统一 `mx-` 前缀，**必须遵守根目录 `design-system.md` 并复用 `web/src/styles/primitives.ts` 中已导出的 `.card`/`.btn`/`.input`/`.select`/`.textarea`/`.badge`/`.tabs-bar` 与 `--mx-*` 变量**（禁止臆造不存在类名、硬编码散落色值或使用原生 `window.confirm`/`alert`）；`components/` 不得直接调用 `api/`；面向产品/业务用户默认展示业务语言与可视化预览（技术细节折叠），删除/撤销/回滚必须通过 `appState.confirm(...)` 二次确认、空列表统一使用 `<mx-empty-state>`。
-6. **中文注释**：Go 导出符号写标准 GoDoc 中文注释，TS 组件/属性/方法写中文 JSDoc，复杂并发与安全逻辑说明“为什么”。
-7. **通用化边界与部署范围**：保持纯通用 Web 研发平台建模（路线图见 `docs/roadmap.md`），不引入针对平台自身的特化字段或文案；不集成 Vercel / Cloudflare。
-8. **提交前必检**：`gofmt -l cmd internal tests`（必须输出为空）、`go vet ./cmd/... ./internal/... ./tests/...`、`go fix -diff ./cmd/... ./internal/... ./tests/...`、`go test -race ./cmd/... ./internal/... ./tests/...`（无 CGO 的 Windows 环境可用 `go test` 替代 `-race`）、`npm --prefix web run lint`、`npm --prefix web run typecheck`、`npm --prefix web run build`（避免 `./...` 误扫 `web/node_modules/`）。
+## 1. 基本原则
+- **禁止走神摸鱼**：专注目标，不敷衍跳过必要步骤、不留半成品或占位实现。
+- **禁止讨好型人格**：不盲目附和、不夸大成果或掩盖缺陷；发现前提错误、设计缺陷或风险必须直率指出并附依据。
+- **一切从事实出发**：结论、定位与改动必须基于实际读取的文件、命令输出与运行结果，严禁臆断或编造文件、符号、字段与执行结果。
+- **汇报前仔细核对、严防幻觉**：汇报前逐项核对改动与验证证据，不确定项先查证或向用户核实；未实际执行的检查不得宣称通过，如实区分已验证事实与待确认项。
+
+## 2. 变更纪律与技术选型
+- **禁止随处留垃圾**：不在仓库遗留临时文件、调试脚本、备份副本、测试产物或草稿（临时产物放系统 scratch 目录或任务结束前清理）。
+- **不惧大范围变更、原地彻底替换**：技术框架替换、底层机制修改或核心重构该动就动，直击根因一次改到位，不因怕改动面大而外围打补丁；功能变更/替换/下线默认**原地替换**，除非用户明确要求向后兼容或属于只增不改的历史 SQL 迁移，严禁保留双轨逻辑、废弃分支、仅转发过渡层、兜底旧代码、无效配置或大段注释代码。
+- **删旧闭环与 diff 自检**：变更前全仓检索被替代符号、路由、组件、样式、配置、测试与过时文档/注释并一并清理；汇报前检查 `git diff --stat`，替换/重构类任务若只增不减或异常多增少减须复查漏删，并在汇报中说明清理了哪些旧代码/文件。
+- **拒绝闭门造车**：实现功能与基础设施能力优先采用社区/官方成熟稳定的第三方库，不从零生造轮子；外部协议优先官方 SDK（MCP 用 `modelcontextprotocol/go-sdk`、SSH 用 `golang.org/x/crypto/ssh`、Docker 用 `docker/docker/client`、LLM 用厂商官方 SDK、Git PR 用 GitHub/GitLab/Gitea SDK、无头截图用 `chromedp`），禁止手写协议拼装或拼凑 `sshpass`/CLI。
+
+## 3. 安全红线
+- 所有第三方令牌与密钥必须走 AES-256-GCM `secrets` 密钥库加密，接口绝不回显明文。
+- 权限决策统一走 `internal/authz`（Casbin）：租户路由通过 `s.api(..., authz.PermXxx, ...)` 显式声明权限点，平台管理走 `s.adminAPI`；敏感写操作与 Stdio MCP 必须鉴权并写审计日志。
+- 所有租户查询必须校验 `organization_id`；前端仅依据 `/auth/me` 的 `permissions` 控制显隐，绝不把前端隐藏当作鉴权。
+
+## 4. 后端、API 与数据库
+- **Go 1.27 + Effective Go**：禁 `interface{}`（用 `any`）、禁 `io/ioutil`、禁包级可变全局变量与 `init()` 副作用、禁残留 `var _ = ...` 占位导入；统一 `gin-gonic/gin` 路由与中间件（禁回退 `ServeMux`）；优先使用 `slices`/`maps`/`sync.WaitGroup.Go`/`log/slog`/`for range n`/`errors.AsType`/`strings.SplitSeq`；按业务领域命名（禁按排期命名、禁遮蔽标准库、禁包名口吃）；同类型接收者简短一致（禁 `this`/`self`），消除 `return` 后冗余 `else`。
+- **上下文与错误**：I/O 函数首参必须为 `ctx context.Context`；底层错误 `fmt.Errorf("...: %w", err)` 包装，业务错误返回 `AppError`。
+- **API 与 SQL**：JSON 全线 `snake_case`，统一 `{ data, meta }` / `{ error }` 信封；SQL 迁移仅向前兼容，核心表与业务字段写中文 `COMMENT ON`。
+- **中文注释**：Go 导出符号写标准 GoDoc 中文注释，TS 组件/属性/方法写中文 JSDoc，复杂并发与安全逻辑说明“为什么”。
+
+## 5. 前端与产品边界
+- **Lit 3 + TypeScript**：严禁 `any`；组件统一 `mx-` 前缀；`components/` 不得直接调用 `api/`。
+- **设计系统与交互**：遵守根目录 `design-system.md`，复用 `web/src/styles/primitives.ts`（`.card`/`.btn`/`.input`/`.select`/`.textarea`/`.badge`/`.tabs-bar`）与 `--mx-*` 变量，禁臆造类名、硬编码色值或原生 `window.confirm`/`alert`；面向业务用户默认展示业务语言与可视化预览（技术细节折叠）；删除/撤销/回滚走 `appState.confirm(...)`，空列表用 `<mx-empty-state>`。
+- **禁止无意义说明文案**：页面不得出现解释产品理念、教用户怎么用、重复标题含义的副标题、宽慰式提示或冗余引导长句，界面必须靠结构、控件标签与真实数据自解释。
+- **通用化与 AI 自治**：保持通用软件研发平台建模（支持 Web/后端/桌面/CLI 等，见 `docs/roadmap.md`），不硬编码 Web 专属端口/预览/UI 假设；平台沉淀背景、约束、需求、验收标准与安全护栏，具体落盘与验证交由 AI 自主决策；不集成 Vercel / Cloudflare。
+- **目标驱动 Agent，禁止限制具体行为与编造假场景**：非必要安全红线外，禁止在 Prompt 或工具层硬性规定死板的工作步骤、手把手操作清单或不必要的行为/命令限制；提示词与任务上下文必须以目标为驱动，只陈述**客观现实与期望达成的最终结果**，严禁编造虚构或假设的具体业务场景举例，由智能体自主选择达成目标的路径。
+
+## 6. 交付前必检
+- **代码与构建必检**：`gofmt -l cmd internal tests`（须为空）、`go vet ./cmd/... ./internal/... ./tests/...`、`go fix -diff ./cmd/... ./internal/... ./tests/...`、`go test -race ./cmd/... ./internal/... ./tests/...`（无 CGO 的 Windows 用 `go test`）、`npm --prefix web run lint`、`npm --prefix web run typecheck`、`npm --prefix web run build`（避免 `./...` 误扫 `web/node_modules/`）。
+- **视觉效果验收**：涉及新增/重构页面或组件、布局与样式调整、主题/动效变更或多方案视觉对比（或用户明确要求时），智能体必须先在真实渲染环境中完成 UI 复核测试（核查布局样式、亮/暗主题、关键交互与控制台无报错，发现问题先修复闭环），再提供真实渲染后的截图/图像证据交由用户验收，严禁仅凭代码推断或口头宣称视觉正常（验收图像放系统 scratch/artifact 目录，不遗留进仓库）。仅改文案或纯逻辑等无视觉变化的改动可跳过。
+- **独立审查复核**：跨模块功能/重构、底层机制与框架变更、安全/鉴权/密钥/租户隔离、SQL 迁移、并发与核心链路改动（或用户明确要求时），必须由独立子 Agent 独立完成审查与复核，禁止主 Agent 仅靠自审自证；主 Agent 拿到审查报告后须对照实际代码与运行证据逐项客观核实（不漏改真实问题，也不盲从误报），核实闭环后再交付。纯文档、文案或低风险单文件小修可跳过。

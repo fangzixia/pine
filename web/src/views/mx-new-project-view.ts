@@ -4,8 +4,9 @@ import {
   api,
   ApiClientError,
   deriveMountPath,
+  PROJECT_TYPE_OPTIONS,
   type ProjectTemplate,
-  type StylePreset,
+  type ProjectType,
 } from '../api/client';
 import { appState } from '../state/app-state';
 import {
@@ -17,6 +18,8 @@ import {
 } from '../styles/primitives';
 import { mxIcon } from '../components/mx-icons';
 import '../components/mx-ai-process-bar';
+import '../components/repo';
+import type { RepoAuthType, RepoProvider, RepoUrlItem } from '../components/repo';
 
 type StorageProvisionMode = 'platform' | 'external';
 
@@ -35,9 +38,8 @@ interface StorageOptionState {
 export class MxNewProjectView extends LitElement {
   @state() private createMode: 'managed' | 'external' = 'managed';
   @state() private templates: ProjectTemplate[] = [];
-  @state() private stylePresets: StylePreset[] = [];
-  @state() private selectedStylePreset = 'enterprise_clean';
-  @state() private selectedBrandColor = '#2563EB';
+  @state() private projectType: ProjectType = 'general';
+  @state() private constraintNote = '';
   @state() private selectedTemplate = 'crm';
   @state() private managedDesc = '';
   @state() private detectingAI = false;
@@ -45,14 +47,17 @@ export class MxNewProjectView extends LitElement {
   @state() private step: 1 | 2 | 3 = 1;
 
   // Step 1: 代码仓库（支持单项目多仓库，共享默认分支与认证凭据）
-  @state() private repoProvider: 'github' | 'gitlab' | 'gitee' | 'gitea' = 'github';
-  @state() private repoItems: Array<{ repo_url: string }> = [{ repo_url: '' }];
-  @state() private repoAuth: 'public' | 'token' | 'ssh' = 'public';
+  @state() private repoProvider: RepoProvider = 'github';
+  @state() private repoItems: RepoUrlItem[] = [{ repo_url: '', is_primary: true }];
+  @state() private repoAuth: RepoAuthType = 'none';
   @state() private repoCredential = '';
-  @state() private showCred = false;
   @state() private customName = '';
-  @state() private defaultBranch = 'main';
+  @state() private defaultBranch = '';
+  @state() private remoteBranches: string[] = [];
+  @state() private detectedDefaultBranch = '';
+  @state() private branchesLoaded = false;
   @state() private probing = false;
+  @state() private fetchingBranches = false;
   @state() private repoStatus: {
     tested: boolean;
     ok: boolean;
@@ -89,12 +94,7 @@ export class MxNewProjectView extends LitElement {
 
   private async loadTemplates(): Promise<void> {
     try {
-      const [tpls, presets] = await Promise.all([
-        api.listProjectTemplates(),
-        api.listStylePresets(),
-      ]);
-      this.templates = tpls;
-      this.stylePresets = presets;
+      this.templates = await api.listProjectTemplates();
     } catch {
       // 忽略静默加载失败
     }
@@ -112,18 +112,16 @@ export class MxNewProjectView extends LitElement {
       const created = await api.createProject({
         name,
         description: this.managedDesc.trim(),
+        project_type: this.projectType,
         managed_mode: true,
         template_id: this.selectedTemplate,
         tech_stack: tpl?.tech_stack ?? ['HTML5', 'TypeScript'],
-        app_port: tpl?.app_port ?? 8080,
-        health_path: tpl?.health_path ?? '/',
         deploy_provider: 'docker_local',
-        style_preset_id: this.selectedStylePreset,
-        style_brand_color: this.selectedBrandColor,
+        style_preference_note: this.constraintNote.trim() || undefined,
       });
       appState.projects = [...appState.projects, created];
-      appState.showToast(`全托管项目「${created.name}」已创建，可直接提交需求`, 'success');
-      appState.navigate(`/projects/${created.id}/overview`);
+      appState.showToast(`全托管项目「${created.name}」已创建，现在可以直接描述第一个需求`, 'success');
+      appState.navigate(`/projects/${created.id}/requirements`);
     } catch (err) {
       appState.showToast(err instanceof ApiClientError ? err.message : '创建失败', 'danger');
     } finally {
@@ -141,7 +139,7 @@ export class MxNewProjectView extends LitElement {
     try {
       const res = await api.detectExternalRepo({
         repo_url: firstUrl,
-        branch: this.defaultBranch.trim() || 'main',
+        branch: this.defaultBranch.trim() || undefined,
         token: this.repoAuth === 'token' ? this.repoCredential.trim() : undefined,
       });
       this.detectedSummary = res.detected_summary;
@@ -240,7 +238,7 @@ export class MxNewProjectView extends LitElement {
         background: var(--mx-border);
       }
       .step-line.done {
-        background: #a7f3d0;
+        background: var(--mx-success-border);
       }
       .storage-row {
         border: 1px solid var(--mx-border);
@@ -250,8 +248,8 @@ export class MxNewProjectView extends LitElement {
         transition: border-color 150ms ease, box-shadow 150ms ease;
       }
       .storage-row.enabled {
-        border-color: #c7d2fe;
-        box-shadow: 0 1px 3px rgba(79, 70, 229, 0.08);
+        border-color: var(--mx-primary-border);
+        box-shadow: var(--mx-shadow-xs);
       }
       .storage-head {
         display: flex;
@@ -273,7 +271,7 @@ export class MxNewProjectView extends LitElement {
         border-radius: 8px;
         background: var(--mx-primary-soft);
         border: 1px solid var(--mx-primary-border);
-        color: #4338ca;
+        color: var(--mx-primary);
         font-size: 12.5px;
       }
       .side-sticky {
@@ -306,9 +304,8 @@ export class MxNewProjectView extends LitElement {
         backdrop-filter: blur(12px);
       }
       .bottom-inner {
-        max-width: 1120px;
-        margin: 0 auto;
-        padding: 12px 32px;
+        width: 100%;
+        padding: 12px clamp(18px, 2.2vw, 36px);
         display: flex;
         align-items: center;
         gap: 10px;
@@ -329,17 +326,22 @@ export class MxNewProjectView extends LitElement {
   }
 
   private async testRepo(targetUrl?: string): Promise<void> {
-    const url = (targetUrl ?? this.repoItems[0]?.repo_url ?? '').trim();
+    const primaryUrl = (this.repoItems[0]?.repo_url ?? '').trim();
+    const url = (targetUrl ?? primaryUrl).trim();
     if (!url) {
       appState.showToast('请先输入 Git 仓库地址', 'warning');
       return;
     }
+    const isPrimary = url === primaryUrl;
     this.probing = true;
+    if (isPrimary) {
+      this.fetchingBranches = true;
+    }
     try {
       const res = await api.testRepo(
         url,
         this.repoAuth,
-        this.repoAuth !== 'public' ? this.repoCredential.trim() : undefined
+        this.repoAuth !== 'none' ? this.repoCredential.trim() : undefined
       );
       this.repoStatus = {
         tested: true,
@@ -353,8 +355,17 @@ export class MxNewProjectView extends LitElement {
         appPort: res.app_port,
         healthPath: res.health_path,
       };
-      if (res.connected && res.default_branch) {
-        this.defaultBranch = res.default_branch;
+      if (res.connected && url === primaryUrl) {
+        const branches = res.branches ?? [];
+        const detected = res.default_branch ?? '';
+        this.remoteBranches = branches;
+        this.detectedDefaultBranch = detected;
+        this.branchesLoaded = true;
+        if (branches.length > 0) {
+          this.defaultBranch = detected && branches.includes(detected) ? detected : '';
+        } else {
+          this.defaultBranch = 'main';
+        }
       }
       appState.showToast(this.repoStatus.msg, res.connected ? 'success' : 'warning');
     } catch (err) {
@@ -363,6 +374,7 @@ export class MxNewProjectView extends LitElement {
       appState.showToast(msg, 'danger');
     } finally {
       this.probing = false;
+      this.fetchingBranches = false;
     }
   }
 
@@ -406,6 +418,11 @@ export class MxNewProjectView extends LitElement {
     if (validRepos.length === 0) {
       this.step = 1;
       appState.showToast('请至少填写一个 Git 仓库地址', 'warning');
+      return;
+    }
+    if (this.branchesLoaded && this.remoteBranches.length > 0 && !this.defaultBranch.trim()) {
+      this.step = 1;
+      appState.showToast('请从仓库实际分支中选择默认分支', 'warning');
       return;
     }
     if (this.deployProvider === 'docker_ssh' && !this.sshHost.trim()) {
@@ -458,19 +475,18 @@ export class MxNewProjectView extends LitElement {
 
       const created = await api.createProject({
         name: this.customName.trim() || undefined,
+        project_type: this.projectType,
         repo_provider: this.repoProvider,
         repositories: validRepos,
         repo_auth_type: this.repoAuth,
-        repo_credential: this.repoAuth !== 'public' ? this.repoCredential.trim() : undefined,
-        default_branch: this.defaultBranch,
+        repo_credential: this.repoAuth !== 'none' ? this.repoCredential.trim() : undefined,
+        default_branch: this.defaultBranch.trim() || 'main',
         tech_stack: this.repoStatus.techStack,
         install_cmd: this.repoStatus.installCmd,
         build_cmd: this.repoStatus.buildCmd,
         test_cmd: this.repoStatus.testCmd,
-        start_cmd: this.repoStatus.startCmd,
-        app_port: this.repoStatus.appPort,
-        health_path: this.repoStatus.healthPath,
         deploy_provider: this.deployProvider,
+        style_preference_note: this.constraintNote.trim() || undefined,
         deploy_config:
           this.deployProvider === 'docker_ssh'
             ? {
@@ -494,7 +510,6 @@ export class MxNewProjectView extends LitElement {
 
   private renderStorageCard(
     title: string,
-    subtitle: string,
     envKey: string,
     iconName: 'database' | 'zap' | 'hard-drive',
     tileClass: string,
@@ -511,7 +526,6 @@ export class MxNewProjectView extends LitElement {
                 <span style="font-weight:600;font-size:14px;">${title}</span>
                 <span class="mono muted" style="font-size:11.5px;">${envKey}</span>
               </div>
-              <div class="muted" style="font-size:12px;margin-top:2px;">${subtitle}</div>
             </div>
           </div>
           <button
@@ -549,14 +563,14 @@ export class MxNewProjectView extends LitElement {
                   ? html`
                       <div class="platform-chip">
                         ${mxIcon('sparkles', 14)}
-                        <span>无需手填连接串 — 平台将在预览与部署时自动创建隔离实例并注入 <code class="mono">${envKey}</code></span>
+                        <span>自动注入 <code class="mono">${envKey}</code></span>
                       </div>
                     `
                   : html`
                       <input
                         class="input mono"
                         type="password"
-                        placeholder="输入外部连接地址（如 postgres://user:pass@host:5432/db），AES-256-GCM 加密存储"
+                        placeholder="外部连接地址"
                         .value=${st.externalUrl}
                         @input=${(e: Event) =>
                           onChange({ ...st, externalUrl: (e.target as HTMLInputElement).value })}
@@ -587,7 +601,6 @@ export class MxNewProjectView extends LitElement {
       <div class="page-header">
         <div>
           <h1 class="page-title">新建项目</h1>
-          <p class="page-subtitle">只需提供代码仓库、部署方式与存储选择（均支持一键使用本平台资源），构建与测试全部交由 AI 自动托管</p>
         </div>
       </div>
 
@@ -598,25 +611,22 @@ export class MxNewProjectView extends LitElement {
             class="${this.createMode === 'managed' ? 'active' : ''}"
             @click=${() => (this.createMode = 'managed')}
           >
-            ${mxIcon('sparkles', 14)} 零配置从 0 全托管创建（推荐）
+            ${mxIcon('sparkles', 14)} 零配置全托管创建（推荐）
           </button>
           <button
             type="button"
             class="${this.createMode === 'external' ? 'active' : ''}"
             @click=${() => (this.createMode = 'external')}
           >
-            ${mxIcon('git', 14)} 接入外部 Git 仓库（支持 AI 自动探测）
+            ${mxIcon('git', 14)} 接入外部 Git 仓库
           </button>
         </div>
       </div>
 
       ${this.createMode === 'managed'
         ? html`
-            <section class="card" style="padding:24px;max-width:860px;">
-              <h2 style="margin:0 0 6px;font-size:17px;">零配置从 0 创建全托管应用</h2>
-              <p class="muted" style="margin:0 0 18px;font-size:13px;">
-                无需配置 Git、端口或 Dockerfile，平台自动初始化托管仓库与运行环境，创建后即可直接对话提需求。
-              </p>
+            <section class="card" style="padding:24px 28px;">
+              <h2 style="margin:0 0 16px;font-size:17px;">零配置从 0 创建全托管应用</h2>
               <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:10px;margin-bottom:16px;">
                 ${this.templates.map(
                   (t) => html`
@@ -653,38 +663,32 @@ export class MxNewProjectView extends LitElement {
                   @input=${(e: Event) => (this.managedDesc = (e.target as HTMLTextAreaElement).value)}
                 ></textarea>
               </div>
-              ${this.stylePresets.length > 0
-                ? html`
-                    <div class="field" style="margin-bottom:18px;">
-                      <label class="field-label">选择企业级产品风格（确保后续所有页面风格统一）</label>
-                      <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:10px;margin-top:6px;">
-                        ${this.stylePresets.map(
-                          (sp) => html`
-                            <button
-                              type="button"
-                              class="card"
-                              style="text-align:left;padding:12px 14px;cursor:pointer;border:1.5px solid ${this.selectedStylePreset === sp.id
-                                ? 'var(--mx-primary)'
-                                : 'var(--mx-border)'};"
-                              @click=${() => {
-                                this.selectedStylePreset = sp.id;
-                                this.selectedBrandColor = sp.default_color;
-                              }}
-                            >
-                              <div style="display:flex;align-items:center;gap:8px;margin-bottom:4px;">
-                                <span
-                                  style="width:12px;height:12px;border-radius:9999px;background:${sp.default_color};display:inline-block;flex-shrink:0;"
-                                ></span>
-                                <span style="font-weight:600;font-size:13.5px;">${sp.name}</span>
-                              </div>
-                              <div class="muted" style="font-size:12px;line-height:1.5;">${sp.tagline}</div>
-                            </button>
-                          `
-                        )}
-                      </div>
-                    </div>
-                  `
-                : null}
+              <div class="field" style="margin-bottom:16px;">
+                <label class="field-label">项目类型</label>
+                <div class="seg" style="margin-top:6px;">
+                  ${PROJECT_TYPE_OPTIONS.map(
+                    (opt) => html`
+                      <button
+                        type="button"
+                        class="${this.projectType === opt.value ? 'active' : ''}"
+                        @click=${() => (this.projectType = opt.value)}
+                      >
+                        ${opt.label}
+                      </button>
+                    `
+                  )}
+                </div>
+              </div>
+              <div class="field" style="margin-bottom:18px;">
+                <label class="field-label">项目约束与偏好（可选）</label>
+                <textarea
+                  class="textarea"
+                  rows="2"
+                  placeholder="例如：界面克制简洁、或后端接口统一返回 { data, error }、或 CLI 支持 --json 输出..."
+                  .value=${this.constraintNote}
+                  @input=${(e: Event) => (this.constraintNote = (e.target as HTMLTextAreaElement).value)}
+                ></textarea>
+              </div>
               <div class="form-actions">
                 <button
                   type="button"
@@ -730,7 +734,6 @@ export class MxNewProjectView extends LitElement {
                         { label: '识别技术栈与构建命令', status: 'active' },
                         { label: '自动填充运行配置', status: 'pending' },
                       ]}
-                      detail="无需手动配置端口与构建脚本，AI 正在自动分析..."
                     ></mx-ai-process-bar>
                   </div>
                 `
@@ -758,203 +761,90 @@ export class MxNewProjectView extends LitElement {
           <!-- Step 1: 代码仓库 -->
           ${this.step === 1
             ? html`
-                <section class="card" style="margin-top:20px;">
-                  <div class="section-head">
-                    <div style="display:flex;align-items:center;gap:12px;">
-                      <span class="tile tile-zinc">${mxIcon('git', 16)}</span>
-                      <div>
-                        <h2 class="section-title">代码仓库</h2>
-                        <div style="font-size:12px;color:var(--mx-text-muted);">
-                          AI 将克隆此仓库并自动识别技术栈、构建命令、测试门禁与编码规范。
+                <div style="margin-top:20px;">
+                  <mx-repo-card
+                    heading="代码仓库"
+                    icon="git"
+                    .provider=${this.repoProvider}
+                    .items=${this.repoItems}
+                    .authType=${this.repoAuth}
+                    .credential=${this.repoCredential}
+                    .defaultBranch=${this.defaultBranch}
+                    .remoteBranches=${this.remoteBranches}
+                    .detectedDefaultBranch=${this.detectedDefaultBranch}
+                    ?branchesLoaded=${this.branchesLoaded}
+                    ?fetchingBranches=${this.fetchingBranches}
+                    ?probing=${this.probing}
+                    .probeStatus=${this.repoStatus}
+                    @provider-change=${(e: CustomEvent<{ value: RepoProvider }>) => {
+                      this.repoProvider = e.detail.value;
+                    }}
+                    @items-change=${(
+                      e: CustomEvent<{ items: RepoUrlItem[]; primaryChanged: boolean }>
+                    ) => {
+                      this.repoItems = e.detail.items;
+                      if (e.detail.primaryChanged) {
+                        this.remoteBranches = [];
+                        this.detectedDefaultBranch = '';
+                        this.branchesLoaded = false;
+                        this.defaultBranch = '';
+                        this.repoStatus = { tested: false, ok: false, msg: '' };
+                      }
+                    }}
+                    @probe-repo=${(e: CustomEvent<{ url: string }>) => {
+                      void this.testRepo(e.detail.url);
+                    }}
+                    @auth-type-change=${(e: CustomEvent<{ authType: RepoAuthType }>) => {
+                      this.repoAuth = e.detail.authType;
+                      this.repoCredential = '';
+                    }}
+                    @credential-change=${(e: CustomEvent<{ credential: string }>) => {
+                      this.repoCredential = e.detail.credential;
+                    }}
+                    @branch-change=${(e: CustomEvent<{ branch: string }>) => {
+                      this.defaultBranch = e.detail.branch;
+                    }}
+                    @fetch-branches=${() => {
+                      void this.testRepo();
+                    }}
+                  >
+                    <div
+                      slot="extra"
+                      style="border-top:1px solid var(--mx-border-subtle);padding-top:16px;display:flex;flex-direction:column;gap:16px;max-width:760px;"
+                    >
+                      <div class="field" style="margin-bottom:0;">
+                        <label class="label">项目类型</label>
+                        <div class="seg" style="margin-top:4px;">
+                          ${PROJECT_TYPE_OPTIONS.map(
+                            (opt) => html`
+                              <button
+                                type="button"
+                                class="${this.projectType === opt.value ? 'active' : ''}"
+                                @click=${() => (this.projectType = opt.value)}
+                              >
+                                ${opt.label}
+                              </button>
+                            `
+                          )}
                         </div>
                       </div>
-                    </div>
-                  </div>
-                  <div class="card-body">
-                    <div class="field">
-                      <span class="label">代码托管平台</span>
-                      <div class="grid-4" style="gap:10px;">
-                        ${(
-                          [
-                            { id: 'github', label: 'GitHub' },
-                            { id: 'gitlab', label: 'GitLab' },
-                            { id: 'gitee', label: 'Gitee' },
-                            { id: 'gitea', label: 'Gitea' },
-                          ] as const
-                        ).map(
-                          (gp) => html`
-                            <div
-                              class="select-card ${this.repoProvider === gp.id ? 'selected' : ''}"
-                              style="text-align:center;padding:12px;"
-                              @click=${() => {
-                                this.repoProvider = gp.id;
-                              }}
-                            >
-                              ${this.repoProvider === gp.id
-                                ? html`<span class="check-mark">${mxIcon('check', 12)}</span>`
-                                : null}
-                              <div
-                                style="display:flex;justify-content:center;margin-bottom:6px;color:${gp.id === 'github'
-                                  ? this.repoProvider === 'github'
-                                    ? '#4f46e5'
-                                    : '#18181b'
-                                  : 'var(--mx-text-secondary)'};"
-                              >
-                                ${mxIcon(
-                                  gp.id === 'github'
-                                    ? 'brand-github'
-                                    : gp.id === 'gitlab'
-                                      ? 'brand-gitlab'
-                                      : gp.id === 'gitee'
-                                        ? 'brand-gitee'
-                                        : 'server',
-                                  20
-                                )}
-                              </div>
-                              <div style="font-size:13px;font-weight:500;">${gp.label}</div>
-                            </div>
-                          `
-                        )}
-                      </div>
-                    </div>
 
-                    <div class="field">
-                      <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px;">
-                        <label class="label" style="margin:0;">Git 仓库地址 *</label>
-                        <button
-                          type="button"
-                          class="btn btn-outline btn-sm"
-                          @click=${() => {
-                            this.repoItems = [...this.repoItems, { repo_url: '' }];
+                      <div class="field" style="margin-bottom:0;max-width:420px;">
+                        <label class="label">
+                          <span>项目名称（可选）</span>
+                        </label>
+                        <input
+                          class="input"
+                          placeholder=${resolvedName || '留空使用仓库名'}
+                          .value=${this.customName}
+                          @input=${(e: Event) => {
+                            this.customName = (e.target as HTMLInputElement).value;
                           }}
-                        >
-                          ${mxIcon('plus', 12)} 添加仓库
-                        </button>
-                      </div>
-                      <div style="display:flex;flex-direction:column;gap:8px;">
-                        ${this.repoItems.map(
-                          (item, idx) => html`
-                            <div style="display:grid;grid-template-columns:minmax(0,1fr) auto auto;gap:8px;align-items:center;">
-                              <input
-                                class="input mono"
-                                placeholder=${idx === 0 ? 'https://github.com/acme/shop-web.git（主仓库）' : 'https://github.com/acme/shop-api.git'}
-                                .value=${item.repo_url}
-                                @input=${(e: Event) => {
-                                  const val = (e.target as HTMLInputElement).value;
-                                  const next = [...this.repoItems];
-                                  next[idx] = { repo_url: val };
-                                  this.repoItems = next;
-                                }}
-                              />
-                              <button
-                                type="button"
-                                class="btn btn-outline btn-sm"
-                                ?disabled=${this.probing}
-                                @click=${() => void this.testRepo(item.repo_url)}
-                              >
-                                ${mxIcon('refresh', 13)} 探测
-                              </button>
-                              ${this.repoItems.length > 1
-                                ? html`
-                                    <button
-                                      type="button"
-                                      class="btn btn-ghost btn-sm"
-                                      @click=${() => {
-                                        this.repoItems = this.repoItems.filter((_, i) => i !== idx);
-                                      }}
-                                    >
-                                      移除
-                                    </button>
-                                  `
-                                : html`<span class="badge badge-primary">主仓库</span>`}
-                            </div>
-                          `
-                        )}
-                      </div>
-                      ${this.repoStatus.tested
-                        ? html`
-                            <div
-                              class="hint"
-                              style="color:${this.repoStatus.ok ? 'var(--mx-success)' : 'var(--mx-danger)'};"
-                            >
-                              ${this.repoStatus.ok ? '✓' : '✕'} ${this.repoStatus.msg}
-                            </div>
-                          `
-                        : html`<div class="hint">支持添加一个或多个 Git 仓库，同一项目下所有仓库共享默认分支与访问认证。</div>`}
-                    </div>
-
-                    <div class="field">
-                      <span class="label">访问认证</span>
-                      <div class="grid-3" style="gap:10px;">
-                        ${(
-                          [
-                            { id: 'public', title: '公开仓库', desc: '无需令牌，直接拉取' },
-                            { id: 'token', title: 'Access Token', desc: '私有 HTTPS 仓库推荐' },
-                            { id: 'ssh', title: 'SSH Key', desc: '适用于 git@ 地址' },
-                          ] as const
-                        ).map(
-                          (a) => html`
-                            <div
-                              class="select-card ${this.repoAuth === a.id ? 'selected' : ''}"
-                              style="padding:12px;"
-                              @click=${() => {
-                                this.repoAuth = a.id;
-                              }}
-                            >
-                              <div style="font-weight:600;font-size:13px;">${a.title}</div>
-                              <div style="font-size:11.5px;color:var(--mx-text-muted);margin-top:2px;">${a.desc}</div>
-                            </div>
-                          `
-                        )}
+                        />
                       </div>
                     </div>
-
-                    ${this.repoAuth !== 'public'
-                      ? html`
-                          <div class="field">
-                            <label class="label">${this.repoAuth === 'token' ? 'Access Token' : 'SSH 私钥'}</label>
-                            <div style="display:flex;gap:8px;">
-                              <input
-                                class="input mono"
-                                type=${this.showCred ? 'text' : 'password'}
-                                placeholder=${this.repoAuth === 'token'
-                                  ? 'ghp_...（AES-256-GCM 加密存储）'
-                                  : '粘贴部署私钥内容...'}
-                                .value=${this.repoCredential}
-                                @input=${(e: Event) => {
-                                  this.repoCredential = (e.target as HTMLInputElement).value;
-                                }}
-                              />
-                              <button
-                                type="button"
-                                class="btn btn-outline"
-                                @click=${() => {
-                                  this.showCred = !this.showCred;
-                                }}
-                              >
-                                ${mxIcon('eye', 14)}
-                              </button>
-                            </div>
-                          </div>
-                        `
-                      : null}
-
-                    <div class="field" style="margin-bottom:0;">
-                      <label class="label">
-                        <span>项目名称（可选）</span>
-                        <span class="muted" style="font-weight:400;font-size:12px;">留空将自动使用仓库名</span>
-                      </label>
-                      <input
-                        class="input"
-                        placeholder=${resolvedName || '留空自动从仓库地址推导'}
-                        .value=${this.customName}
-                        @input=${(e: Event) => {
-                          this.customName = (e.target as HTMLInputElement).value;
-                        }}
-                      />
-                    </div>
-                  </div>
-                </section>
+                  </mx-repo-card>
+                </div>
               `
             : null}
 
@@ -967,9 +857,6 @@ export class MxNewProjectView extends LitElement {
                       <span class="tile tile-emerald">${mxIcon('rocket', 16)}</span>
                       <div>
                         <h2 class="section-title">部署平台</h2>
-                        <div style="font-size:12px;color:var(--mx-text-muted);">
-                          推荐使用本平台内置算力一键托管，也可指向自有远程服务器。
-                        </div>
                       </div>
                     </div>
                   </div>
@@ -983,7 +870,6 @@ export class MxNewProjectView extends LitElement {
                             icon: 'box' as const,
                             badge: '使用本平台资源',
                             title: '本平台 Docker 容器',
-                            desc: '直接使用本平台托管静态产物或 Docker 引擎构建运行独立应用容器。',
                           },
                           {
                             id: 'docker_ssh' as const,
@@ -991,7 +877,6 @@ export class MxNewProjectView extends LitElement {
                             icon: 'server' as const,
                             badge: '外部自有服务器',
                             title: '远程服务器 SSH',
-                            desc: '通过加密 SSH 将容器镜像发布至您指定的 Linux 主机。',
                           },
                         ] as const
                       ).map(
@@ -1011,8 +896,7 @@ export class MxNewProjectView extends LitElement {
                                 ${dp.badge}
                               </span>
                             </div>
-                            <div style="font-weight:600;font-size:13.5px;margin-bottom:4px;">${dp.title}</div>
-                            <div class="muted" style="font-size:12px;line-height:1.5;">${dp.desc}</div>
+                            <div style="font-weight:600;font-size:13.5px;">${dp.title}</div>
                           </div>
                         `
                       )}
@@ -1059,7 +943,7 @@ export class MxNewProjectView extends LitElement {
                               </div>
                             </div>
                             <div class="field" style="margin-bottom:10px;">
-                              <label class="label">SSH 私钥 / 凭证（AES-256-GCM 加密）</label>
+                              <label class="label">SSH 私钥 / 凭证</label>
                               <textarea
                                 class="textarea mono"
                                 placeholder="-----BEGIN OPENSSH PRIVATE KEY-----"
@@ -1093,7 +977,7 @@ export class MxNewProjectView extends LitElement {
                       : html`
                           <div class="platform-chip" style="margin-top:16px;">
                             ${mxIcon('check', 14)}
-                            <span>已启用本平台托管部署：构建镜像、端口映射与 Preview 预览均由平台自动完成，无需额外配置。</span>
+                            <span>使用本平台托管部署</span>
                           </div>
                         `}
                   </div>
@@ -1110,16 +994,12 @@ export class MxNewProjectView extends LitElement {
                       <span class="tile tile-indigo">${mxIcon('database', 16)}</span>
                       <div>
                         <h2 class="section-title">存储与中间件资源</h2>
-                        <div style="font-size:12px;color:var(--mx-text-muted);">
-                          按需开启数据库、缓存或对象存储，默认使用本平台资源自动创建并注入环境变量。
-                        </div>
                       </div>
                     </div>
                   </div>
                   <div class="card-body" style="display:flex;flex-direction:column;gap:12px;">
                     ${this.renderStorageCard(
                       'PostgreSQL 17 关系数据库',
-                      '用于持久化业务数据，平台自动创建独立库并支持 AI 执行迁移',
                       'DATABASE_URL',
                       'database',
                       'tile-indigo',
@@ -1130,7 +1010,6 @@ export class MxNewProjectView extends LitElement {
                     )}
                     ${this.renderStorageCard(
                       'Redis 7 内存缓存',
-                      '用于会话、队列与高频缓存，平台自动拉起独立 Sidecar 实例',
                       'REDIS_URL',
                       'zap',
                       'tile-rose',
@@ -1141,7 +1020,6 @@ export class MxNewProjectView extends LitElement {
                     )}
                     ${this.renderStorageCard(
                       'MinIO / S3 对象存储',
-                      '用于文件上传、图片与静态产物存储，兼容标准 S3 协议',
                       'S3_ENDPOINT',
                       'hard-drive',
                       'tile-sky',
@@ -1173,7 +1051,7 @@ export class MxNewProjectView extends LitElement {
             </div>
             <div class="ai-kv">
               <span class="muted">默认分支</span>
-              <span class="mono">${this.defaultBranch}</span>
+              <span class="mono">${this.defaultBranch || '待获取 / 选择'}</span>
             </div>
             <div class="ai-kv">
               <span class="muted">部署目标</span>
@@ -1203,12 +1081,6 @@ export class MxNewProjectView extends LitElement {
             </div>
           </div>
 
-          <div class="card card-pad" style="background:var(--mx-surface-subtle);">
-            <div style="font-size:13px;font-weight:600;margin-bottom:6px;">为什么无需填写构建命令？</div>
-            <p style="margin:0;font-size:12px;color:var(--mx-text-muted);line-height:1.65;">
-              创建后，平台仅维护项目所需配置；构建、测试与具体部署操作均由 AI Agent 根据仓库与配置自动完成。
-            </p>
-          </div>
         </aside>
       </div>
 
@@ -1218,7 +1090,7 @@ export class MxNewProjectView extends LitElement {
             <span class="tnum">第 ${this.step} 步，共 3 步</span>
             <div style="width:120px;height:4px;border-radius:9999px;background:var(--mx-surface-muted);overflow:hidden;">
               <div
-                style="height:100%;width:${Math.round((this.step / 3) * 100)}%;background:linear-gradient(90deg,#6366f1,#8b5cf6);transition:width 200ms;"
+                style="height:100%;width:${Math.round((this.step / 3) * 100)}%;background:linear-gradient(90deg,var(--mx-primary),var(--mx-ai));transition:width 200ms;"
               ></div>
             </div>
           </div>
@@ -1243,6 +1115,10 @@ export class MxNewProjectView extends LitElement {
                   @click=${() => {
                     if (this.step === 1 && !this.repoItems.some((r) => r.repo_url.trim() !== '')) {
                       appState.showToast('请先填写 Git 仓库地址', 'warning');
+                      return;
+                    }
+                    if (this.step === 1 && this.branchesLoaded && this.remoteBranches.length > 0 && !this.defaultBranch.trim()) {
+                      appState.showToast('请从仓库实际分支中选择默认分支', 'warning');
                       return;
                     }
                     this.step = (this.step + 1) as 1 | 2 | 3;

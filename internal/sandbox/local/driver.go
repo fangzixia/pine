@@ -42,6 +42,23 @@ func NewDriver(rootDir string) *Driver {
 // Name 返回驱动标识。
 func (d *Driver) Name() string { return "local" }
 
+// WorkDir 返回指定本机沙箱实例的工作目录；实例尚未加载但磁盘目录仍存在时同样返回真实路径。
+func (d *Driver) WorkDir(id string) (string, bool) {
+	if id == "" {
+		return "", false
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if inst, ok := d.instances[id]; ok && inst.meta.WorkDir != "" {
+		return inst.meta.WorkDir, true
+	}
+	workDir := filepath.Join(d.rootDir, id)
+	if info, err := os.Stat(workDir); err == nil && info.IsDir() {
+		return workDir, true
+	}
+	return "", false
+}
+
 // Create 为目标需求创建独立工作目录。
 func (d *Driver) Create(_ context.Context, spec sandbox.CreateSpec) (*sandbox.Instance, error) {
 	workDir := filepath.Join(d.rootDir, spec.SandboxID)
@@ -117,7 +134,7 @@ func (d *Driver) Exec(ctx context.Context, id string, cmdSpec sandbox.ExecCmd, o
 	if cmdSpec.WorkDir != "" {
 		cmd.Dir = filepath.Join(inst.meta.WorkDir, cmdSpec.WorkDir)
 	}
-	env := os.Environ()
+	env := sanitizedEnviron()
 	for k, v := range cmdSpec.Env {
 		env = append(env, k+"="+v)
 	}

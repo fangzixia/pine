@@ -13,10 +13,12 @@ import './views/mx-resources-view';
 import './views/mx-deployments-view';
 import './views/mx-jobs-view';
 import './views/mx-settings-view';
+import './views/mx-admin-view';
+import './views/mx-account-view';
 import './views/mx-dev-components-view';
 
 /**
- * Matrix 前端根组件：负责全局快捷键监听、状态订阅与视图路由分发。
+ * 前端根组件：负责全局快捷键监听、状态订阅与视图路由分发。
  */
 @customElement('mx-app')
 export class MxApp extends LitElement {
@@ -49,29 +51,33 @@ export class MxApp extends LitElement {
   private pageTitle(): string {
     switch (appState.route.view) {
       case 'dashboard':
-        return '概览仪表盘';
+        return '工作台';
       case 'projects':
-        return '项目管理';
+        return '我的项目';
       case 'new-project':
-        return '接入新项目';
+        return '新建项目';
       case 'jobs':
-        return 'AI 任务队列';
+        return '任务中心';
       case 'settings':
-        return '平台设置与额度';
+        return '设置';
+      case 'admin':
+        return '平台管理';
+      case 'account':
+        return '账号中心';
       case 'project-overview':
-        return '项目概览';
+        return '项目总览';
       case 'project-requirements':
-        return '需求与 AI 交付';
+        return '需求与验收';
       case 'project-requirement-detail':
-        return '需求详情与验收';
+        return '需求与真实验收';
       case 'project-resources':
-        return '资源与环境变量';
+        return '高级设置';
       case 'project-deployments':
-        return '部署与版本';
+        return '上线发布';
       case 'dev-components':
         return 'UI 组件规范';
       default:
-        return 'Matrix';
+        return 'AI 研发平台';
     }
   }
 
@@ -88,6 +94,10 @@ export class MxApp extends LitElement {
         return html`<mx-jobs-view></mx-jobs-view>`;
       case 'settings':
         return html`<mx-settings-view></mx-settings-view>`;
+      case 'admin':
+        return html`<mx-admin-view .adminTab=${r.adminTab ?? 'overview'}></mx-admin-view>`;
+      case 'account':
+        return html`<mx-account-view></mx-account-view>`;
       case 'project-overview':
         return html`<mx-overview-view .projectId=${r.projectId ?? ''}></mx-overview-view>`;
       case 'project-requirements':

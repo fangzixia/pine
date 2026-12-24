@@ -79,6 +79,11 @@ type Provider interface {
 	Destroy(ctx context.Context, id string) error
 }
 
+// WorkDirLocator 为可选能力接口：由沙箱驱动返回已存在实例的工作目录，供复用实例时恢复工作区路径。
+type WorkDirLocator interface {
+	WorkDir(id string) (string, bool)
+}
+
 // Manager 封装沙箱驱动注册与统一生命周期调度。
 type Manager struct {
 	drivers       map[string]Provider

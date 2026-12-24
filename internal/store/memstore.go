@@ -12,6 +12,7 @@ import (
 	"matrix/internal/apperr"
 	"matrix/internal/auth"
 	"matrix/internal/billing"
+	"matrix/internal/crypto"
 	"matrix/internal/db"
 	"matrix/internal/domain"
 	"matrix/internal/pipeline"
@@ -26,6 +27,13 @@ type memSession struct {
 	userID string
 	orgID  string
 	exp    time.Time
+}
+
+type memAccountToken struct {
+	userID    string
+	purpose   string
+	expiresAt time.Time
+	usedAt    time.Time
 }
 
 type memSecret struct {
@@ -50,6 +58,7 @@ type memJobSchedule struct {
 type MemStore struct {
 	mu            sync.RWMutex
 	runner        pipeline.JobRunner
+	cipher        *crypto.Cipher
 	users         map[string]memUser
 	usersByEmail  map[string]string
 	orgs          map[string]domain.Organization
@@ -89,8 +98,23 @@ type MemStore struct {
 	mcpServers    map[string][]domain.MCPServer
 	styles        map[string]domain.ProjectStyle
 	aiUsage       []domain.AIUsageEvent
+	plans         map[string]domain.BillingPlan
+	subscriptions map[string]domain.OrgSubscription
+	engines       []domain.AIEngine
+	enginePrices  map[string][]domain.EnginePrice
+	usageCharges  []domain.UsageCharge
+	chargeSeen    map[string]domain.UsageCharge
 	nextLogID     int64
 	realWorker    bool
+
+	accountTokens  map[string]memAccountToken
+	platformRoles  map[string]string
+	platformAudits []domain.PlatformAuditLog
+	authzRoles     []domain.AuthzRole
+	authzPerms     []domain.AuthzPermission
+	authzDirect    map[string][]string
+	authzVersion   int
+	authzRevisions []domain.AuthzRevision
 }
 
 // NewMemStore 初始化内存仓储并写入与设计稿一致的演示种子数据。
@@ -137,9 +161,18 @@ func NewMemStore(runner pipeline.JobRunner) *MemStore {
 		invitations:   make(map[string]domain.OrgInvitation),
 		auditLogs:     make(map[string][]domain.AuditLog),
 		mcpServers:    make(map[string][]domain.MCPServer),
+		accountTokens: make(map[string]memAccountToken),
+		plans:         make(map[string]domain.BillingPlan),
+		subscriptions: make(map[string]domain.OrgSubscription),
+		enginePrices:  make(map[string][]domain.EnginePrice),
+		chargeSeen:    make(map[string]domain.UsageCharge),
 		nextLogID:     1,
+		platformRoles: make(map[string]string),
+		authzDirect:   make(map[string][]string),
 	}
 	m.seed()
+	// 内存存储仅用于单测/本地演示：预置演示账号为系统管理员，便于联调平台管理端。
+	m.platformRoles["01940000-0000-7000-8000-000000000001"] = "system_admin"
 	return m
 }
 
@@ -205,10 +238,10 @@ func (m *MemStore) seed() {
 			{ID: "01940000-0000-7000-8000-000000001101", OrganizationID: oid, ProjectID: p1ID, Name: "shop-web", RepoURL: "https://github.com/acme/shop-web.git", MountPath: "shop-web", IsPrimary: true, LastCommitSHA: "a3f9c21", CreatedAt: now, UpdatedAt: now},
 			{ID: "01940000-0000-7000-8000-000000001102", OrganizationID: oid, ProjectID: p1ID, Name: "shop-api", RepoURL: "https://github.com/acme/shop-api.git", MountPath: "shop-api", IsPrimary: false, LastCommitSHA: "b7e2d10", CreatedAt: now, UpdatedAt: now},
 		},
-		DefaultBranch: "main", BranchPrefix: "matrix/req-",
+		DefaultBranch: "main", BranchPrefix: "matrix/req-", ProjectType: "web",
 		RepoAuthType: "token", LastCommitSHA: "a3f9c21", InstallCmd: "npm --prefix shop-web/web ci && go mod download",
-		BuildCmd: "npm --prefix shop-web/web run build && go build ./...", TestCmd: "go test -race ./...", StartCmd: "./bin/shop-web",
-		AppPort: 3000, HealthPath: "/api/health", DockerfileMode: "auto", AgentMode: "builtin",
+		BuildCmd: "npm --prefix shop-web/web run build && go build ./...", TestCmd: "go test -race ./...",
+		DockerfileMode: "auto", AgentMode: "builtin",
 		CodingGuidelines: "# 项目约定\n- 严格使用 Go 1.27 现代语法\n- Lit 组件使用 mx- 前缀与 --mx-* 令牌",
 		CommitSpark:      []int{2, 4, 3, 6, 4, 5, 8}, CreatedAt: now.Add(-14 * 24 * time.Hour), UpdatedAt: now,
 	}
@@ -219,8 +252,8 @@ func (m *MemStore) seed() {
 		Repositories: []domain.ProjectRepository{
 			{ID: "01940000-0000-7000-8000-000000001103", OrganizationID: oid, ProjectID: p2ID, Name: "admin-console", RepoURL: "https://gitlab.acme.internal/ops/admin-console.git", MountPath: "admin-console", IsPrimary: true, CreatedAt: now, UpdatedAt: now},
 		},
-		DefaultBranch: "main", BranchPrefix: "matrix/req-",
-		AppPort: 8080, HealthPath: "/api/health", DockerfileMode: "auto", AgentMode: "builtin",
+		DefaultBranch: "main", BranchPrefix: "matrix/req-", ProjectType: "web",
+		DockerfileMode: "auto", AgentMode: "builtin",
 		CommitSpark: []int{4, 3, 7, 5, 8, 6, 9}, CreatedAt: now.Add(-12 * 24 * time.Hour), UpdatedAt: now,
 	}
 	m.projects[p3ID] = domain.Project{
@@ -230,8 +263,8 @@ func (m *MemStore) seed() {
 		Repositories: []domain.ProjectRepository{
 			{ID: "01940000-0000-7000-8000-000000001104", OrganizationID: oid, ProjectID: p3ID, Name: "bi-dashboard", RepoURL: "https://github.com/acme/bi-dashboard.git", MountPath: "bi-dashboard", IsPrimary: true, CreatedAt: now, UpdatedAt: now},
 		},
-		DefaultBranch: "main", BranchPrefix: "matrix/req-",
-		AppPort: 8081, HealthPath: "/api/health", DockerfileMode: "auto", AgentMode: "cli", AgentCLIDriver: "codex",
+		DefaultBranch: "main", BranchPrefix: "matrix/req-", ProjectType: "web",
+		DockerfileMode: "auto", AgentMode: "cli", AgentCLIDriver: "codex",
 		CommitSpark: []int{1, 2, 1, 4, 2, 6, 4}, CreatedAt: now.Add(-8 * 24 * time.Hour), UpdatedAt: now,
 	}
 
@@ -325,20 +358,22 @@ func (m *MemStore) seed() {
 		{ID: db.NewUUIDv7(), OrganizationID: oid, ProjectID: p1ID, ActivityType: "deploy", Summary: "v1.8.2 已部署到生产，包含 #23", CreatedAt: now.Add(-2 * time.Hour)},
 		{ID: db.NewUUIDv7(), OrganizationID: oid, ProjectID: p1ID, ActivityType: "review", Summary: "#24 手机号验证码登录 进入待验收，预览地址已生成", CreatedAt: now.Add(-5 * time.Hour)},
 	}
+
+	m.seedBilling(oid, now)
 }
 
 func (m *MemStore) RegisterUserWithDefaultOrg(_ context.Context, email, passwordHash, displayName, orgName, orgSlug string, initialCreditsMicros int64) (string, string, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if _, exists := m.usersByEmail[email]; exists {
-		return "", "", apperr.Conflict("EMAIL_EXISTS", "该邮箱已注册")
+		return "", "", apperr.Conflict("EMAIL_EXISTS", "该邮箱已被注册")
 	}
 	uid := db.NewUUIDv7()
 	oid := db.NewUUIDv7()
 	now := time.Now()
 	m.users[uid] = memUser{user: domain.User{ID: uid, Email: email, DisplayName: displayName, CreatedAt: now}, passwordHash: passwordHash}
 	m.usersByEmail[email] = uid
-	m.orgs[oid] = domain.Organization{ID: oid, Slug: orgSlug, Name: orgName, CreditsBalanceMicros: initialCreditsMicros, Settings: map[string]any{"ai_engine": "builtin"}, CreatedAt: now}
+	m.orgs[oid] = domain.Organization{ID: oid, Slug: orgSlug, Name: orgName, CreditsBalanceMicros: initialCreditsMicros, Settings: map[string]any{"ai_engine": "builtin"}, IsPersonal: true, CreatedAt: now}
 	m.members[oid] = []auth.OrgMember{{UserID: uid, Email: email, DisplayName: displayName, Role: "owner", JoinedAt: now}}
 	return uid, oid, nil
 }
@@ -370,23 +405,46 @@ func (m *MemStore) ResolveSession(_ context.Context, tokenHash []byte) (*auth.Or
 		return nil, apperr.Unauthorized("会话无效")
 	}
 	u := m.users[sess.userID].user
-	org := m.orgs[sess.orgID]
-	role := "member"
+	org, ok := m.orgs[sess.orgID]
+	if !ok {
+		return nil, apperr.Unauthorized("会话无效")
+	}
+	role := ""
 	for _, mem := range m.members[sess.orgID] {
 		if mem.UserID == sess.userID {
 			role = mem.Role
 			break
 		}
 	}
-	return &auth.OrgContext{UserID: u.ID, Email: u.Email, DisplayName: u.DisplayName, OrganizationID: org.ID, OrgName: org.Name, Role: role}, nil
+	if role == "" {
+		return nil, apperr.Unauthorized("会话无效")
+	}
+	status := org.Status
+	if status == "" {
+		status = "active"
+	}
+	return &auth.OrgContext{UserID: u.ID, Email: u.Email, DisplayName: u.DisplayName, OrganizationID: org.ID, OrgName: org.Name, Role: role, PlatformRole: m.platformRoles[sess.userID], OrgStatus: status}, nil
 }
 
 func (m *MemStore) SwitchSessionOrg(_ context.Context, tokenHash []byte, orgID string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	sess, ok := m.sessions[string(tokenHash)]
-	if !ok {
+	if !ok || time.Now().After(sess.exp) {
 		return apperr.Unauthorized("会话无效")
+	}
+	if _, ok := m.orgs[orgID]; !ok {
+		return apperr.Forbidden("您不是目标组织的成员，无法切换")
+	}
+	isMember := false
+	for _, mem := range m.members[orgID] {
+		if mem.UserID == sess.userID {
+			isMember = true
+			break
+		}
+	}
+	if !isMember {
+		return apperr.Forbidden("您不是目标组织的成员，无法切换")
 	}
 	sess.orgID = orgID
 	m.sessions[string(tokenHash)] = sess
@@ -417,7 +475,17 @@ func (m *MemStore) ListUserOrgs(_ context.Context, userID string) ([]domain.Orga
 func (m *MemStore) ListOrgMembers(_ context.Context, orgID string) ([]auth.OrgMember, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	return slices.Clone(m.members[orgID]), nil
+	src := m.members[orgID]
+	out := make([]auth.OrgMember, len(src))
+	copy(out, src)
+	for i := range out {
+		if mu, ok := m.users[out[i].UserID]; ok {
+			out[i].Email = mu.user.Email
+			out[i].DisplayName = mu.user.DisplayName
+			out[i].PendingActivation = mu.passwordHash == ""
+		}
+	}
+	return out, nil
 }
 
 func (m *MemStore) SaveSecret(_ context.Context, orgID, projectID, scope, kind, name string, ciphertext, nonce []byte, expiresAt *time.Time, _ string) (domain.SecretMeta, error) {
@@ -630,11 +698,42 @@ func (m *MemStore) GetProjectDetail(_ context.Context, orgID, projectID string) 
 	return det, nil
 }
 
+// ProjectSlugExists 检查活跃项目 slug 是否已在全平台被占用。
+func (m *MemStore) ProjectSlugExists(_ context.Context, slug string) (bool, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	for _, p := range m.projects {
+		if p.Slug == slug {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// GetProjectBySlug 按全平台唯一的活跃项目 slug 定位项目。
+func (m *MemStore) GetProjectBySlug(_ context.Context, slug string) (domain.Project, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	for _, p := range m.projects {
+		if p.Slug == slug {
+			cp := p
+			m.enrichProjectTokensLocked(&cp)
+			return cp, nil
+		}
+	}
+	return domain.Project{}, apperr.NotFound("项目不存在")
+}
+
 func (m *MemStore) CreateProject(_ context.Context, p domain.Project, envs []domain.ProjectEnvironment, res []domain.ProjectResource, targets []domain.ProjectDeployTarget) (domain.Project, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if p.ID == "" {
 		p.ID = db.NewUUIDv7()
+	}
+	for _, ex := range m.projects {
+		if ex.ID != p.ID && ex.Slug == p.Slug && p.Slug != "" {
+			return domain.Project{}, fmt.Errorf("项目标识（%s）已被其他项目占用，请更换 slug", p.Slug)
+		}
 	}
 	now := time.Now()
 	p.CreatedAt = now
@@ -687,6 +786,9 @@ func (m *MemStore) UpdateProject(_ context.Context, orgID, projectID string, pat
 	if v, ok := patch["description"].(string); ok {
 		p.Description = v
 	}
+	if v, ok := patch["project_type"].(string); ok && strings.TrimSpace(v) != "" {
+		p.ProjectType = v
+	}
 	if v, ok := patch["repo_provider"].(string); ok {
 		p.RepoProvider = v
 	}
@@ -711,14 +813,14 @@ func (m *MemStore) UpdateProject(_ context.Context, orgID, projectID string, pat
 	if v, ok := patch["test_cmd"].(string); ok {
 		p.TestCmd = v
 	}
-	if v, ok := patch["start_cmd"].(string); ok {
-		p.StartCmd = v
-	}
 	if v, ok := patch["coding_guidelines"].(string); ok {
 		p.CodingGuidelines = v
 	}
-	if v, ok := patch["health_path"].(string); ok {
-		p.HealthPath = v
+	if v, ok := patch["runtime_image"].(string); ok {
+		p.RuntimeImage = v
+	}
+	if ts, ok := patch["tech_stack"].([]string); ok {
+		p.TechStack = ts
 	}
 	p.UpdatedAt = time.Now()
 	m.projects[projectID] = p
@@ -867,12 +969,13 @@ func (m *MemStore) CreateResource(_ context.Context, r domain.ProjectResource) (
 func (m *MemStore) CreateEnvVar(_ context.Context, v domain.ProjectEnvVar) (domain.ProjectEnvVar, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	v = encryptEnvVarSecret(m.cipher, v)
 	for id, existing := range m.envVars {
 		if existing.OrganizationID == v.OrganizationID && existing.ProjectID == v.ProjectID && existing.Key == v.Key {
 			existing.IsSecret = v.IsSecret
 			existing.Value = v.Value
 			m.envVars[id] = existing
-			return existing, nil
+			return maskEnvVarSecret(existing), nil
 		}
 	}
 	if v.ID == "" {
@@ -880,7 +983,7 @@ func (m *MemStore) CreateEnvVar(_ context.Context, v domain.ProjectEnvVar) (doma
 	}
 	v.CreatedAt = time.Now()
 	m.envVars[v.ID] = v
-	return v, nil
+	return maskEnvVarSecret(v), nil
 }
 
 func (m *MemStore) GetProjectEnvVarRaw(_ context.Context, orgID, projectID, key string) (string, string, error) {
@@ -888,7 +991,7 @@ func (m *MemStore) GetProjectEnvVarRaw(_ context.Context, orgID, projectID, key 
 	defer m.mu.RUnlock()
 	for _, v := range m.envVars {
 		if v.OrganizationID == orgID && v.ProjectID == projectID && v.Key == key {
-			return v.Value, v.SecretID, nil
+			return revealEnvVarSecret(m.cipher, v.Value), v.SecretID, nil
 		}
 	}
 	return "", "", apperr.NotFound("环境变量不存在")
@@ -994,26 +1097,48 @@ func (m *MemStore) GetRequirementDetail(_ context.Context, orgID, reqID string) 
 	return det, nil
 }
 
-func (m *MemStore) UpdateCheckItem(_ context.Context, orgID, itemID string, confirmed bool) (domain.AcceptanceCheckItem, error) {
+// UpsertCheckItems 批量写入或更新需求的验收标准条目及其 AI 核验状态与证据。
+func (m *MemStore) UpsertCheckItems(_ context.Context, orgID, reqID string, items []domain.AcceptanceCheckItem) ([]domain.AcceptanceCheckItem, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	for reqID, list := range m.checkItems {
-		for idx, item := range list {
-			if item.ID == itemID {
-				req := m.requirements[reqID]
-				if req.OrganizationID != orgID {
-					return domain.AcceptanceCheckItem{}, apperr.Forbidden("无权操作该验收条目")
-				}
-				now := time.Now()
-				item.Confirmed = confirmed
-				item.CheckedAt = &now
-				list[idx] = item
-				m.checkItems[reqID] = list
-				return item, nil
-			}
-		}
+	req, ok := m.requirements[reqID]
+	if !ok || req.OrganizationID != orgID {
+		return nil, apperr.NotFound("需求不存在")
 	}
-	return domain.AcceptanceCheckItem{}, apperr.NotFound("验收条目不存在")
+	existing := m.checkItems[reqID]
+	byID := make(map[string]int, len(existing))
+	for i, it := range existing {
+		byID[it.ID] = i
+	}
+	out := make([]domain.AcceptanceCheckItem, 0, len(items))
+	for i, it := range items {
+		if strings.TrimSpace(it.Title) == "" {
+			continue
+		}
+		if it.ID == "" {
+			it.ID = db.NewUUIDv7()
+		}
+		if it.SortOrder <= 0 {
+			it.SortOrder = i + 1
+		}
+		if strings.TrimSpace(it.AIStatus) == "" {
+			it.AIStatus = "pending"
+		}
+		it.RequirementID = reqID
+		if idx, found := byID[it.ID]; found {
+			if it.Evidence == "" {
+				it.Evidence = existing[idx].Evidence
+			}
+			it.Confirmed = existing[idx].Confirmed
+			existing[idx] = it
+		} else {
+			byID[it.ID] = len(existing)
+			existing = append(existing, it)
+		}
+		out = append(out, it)
+	}
+	m.checkItems[reqID] = existing
+	return out, nil
 }
 
 func (m *MemStore) TransitionRequirement(_ context.Context, orgID, reqID string, target domain.RequirementStatus, note string) (domain.Requirement, string, error) {

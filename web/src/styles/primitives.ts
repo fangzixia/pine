@@ -41,10 +41,12 @@ export const mxBaseStyles = css`
 
   .page-header {
     display: flex;
-    align-items: flex-end;
+    align-items: center;
     justify-content: space-between;
     gap: 16px;
-    margin-bottom: 24px;
+    padding-bottom: 14px;
+    border-bottom: 1px solid var(--mx-border);
+    margin-bottom: 18px;
     flex-wrap: wrap;
   }
 
@@ -131,11 +133,12 @@ export const mxBaseStyles = css`
     border-radius: inherit;
     background: conic-gradient(
       from var(--flow-angle),
-      #e0e7ff 0%,
-      #6366f1 12%,
-      #8b5cf6 22%,
-      #e0e7ff 34%,
-      #e0e7ff 100%
+      var(--mx-primary-border) 0%,
+      var(--mx-primary) 12%,
+      var(--mx-ai) 22%,
+      var(--mx-gold) 30%,
+      var(--mx-primary-border) 38%,
+      var(--mx-primary-border) 100%
     );
     -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
     -webkit-mask-composite: xor;
@@ -293,13 +296,13 @@ export const mxCardStyles = css`
 
   .card-hover {
     cursor: pointer;
-    transition: transform 200ms ease-out, box-shadow 200ms ease-out, border-color 200ms ease-out;
+    transition: transform 160ms ease-out, box-shadow 160ms ease-out, border-color 160ms ease-out;
   }
 
   .card-hover:hover {
-    transform: translateY(-2px);
+    transform: translateY(-1px);
     box-shadow: var(--mx-shadow-hover);
-    border-color: #c7d2fe;
+    border-color: var(--mx-primary-border);
   }
 
   .card-pad {
@@ -358,46 +361,46 @@ export const mxCardStyles = css`
   }
 
   .tile-indigo {
-    background: linear-gradient(180deg, #eef2ff, #e0e7ff);
-    color: #4f46e5;
-    border-color: #c7d2fe;
+    background: var(--mx-primary-soft);
+    color: var(--mx-primary);
+    border-color: var(--mx-primary-border);
   }
 
   .tile-violet {
-    background: linear-gradient(180deg, #f5f3ff, #ede9fe);
-    color: #7c3aed;
-    border-color: #ddd6fe;
+    background: var(--mx-ai-soft);
+    color: var(--mx-ai);
+    border-color: var(--mx-ai-border);
   }
 
   .tile-amber {
-    background: linear-gradient(180deg, #fffbeb, #fef3c7);
-    color: #d97706;
-    border-color: #fde68a;
+    background: var(--mx-warning-soft);
+    color: var(--mx-warning);
+    border-color: var(--mx-warning-border);
   }
 
   .tile-emerald {
-    background: linear-gradient(180deg, #ecfdf5, #d1fae5);
-    color: #059669;
-    border-color: #a7f3d0;
+    background: var(--mx-success-soft);
+    color: var(--mx-success);
+    border-color: var(--mx-success-border);
   }
 
   .tile-sky {
-    background: linear-gradient(180deg, #f0f9ff, #e0f2fe);
-    color: #0284c7;
-    border-color: #bae6fd;
+    background: var(--mx-info-soft);
+    color: var(--mx-info);
+    border-color: var(--mx-info-border);
   }
 
   .tile-rose {
-    background: linear-gradient(180deg, #fff1f2, #ffe4e6);
-    color: #e11d48;
-    border-color: #fecdd3;
+    background: var(--mx-danger-soft);
+    color: var(--mx-danger);
+    border-color: var(--mx-danger-border);
   }
 
   .tile-zinc,
   .tile-slate {
-    background: linear-gradient(180deg, #fafafa, #f4f4f5);
-    color: #52525b;
-    border-color: #e4e4e7;
+    background: var(--mx-surface-muted);
+    color: var(--mx-text-secondary);
+    border-color: var(--mx-border);
   }
 
   /* 中性品牌图标底块 40x40 */
@@ -413,7 +416,7 @@ export const mxCardStyles = css`
     flex-shrink: 0;
   }
 
-  /* 可选卡片（2px 边框 + #eef2ff 光晕） */
+  /* 可选卡片（2px 边框 + 品牌柔光） */
   .select-card {
     position: relative;
     background: var(--mx-surface);
@@ -425,7 +428,7 @@ export const mxCardStyles = css`
   }
 
   .select-card:hover {
-    border-color: #c7d2fe;
+    border-color: var(--mx-primary-border);
     transform: translateY(-1px);
   }
 
@@ -458,7 +461,7 @@ export const mxCardStyles = css`
   }
 
   .av-indigo {
-    background: linear-gradient(135deg, #818cf8, #4f46e5);
+    background: linear-gradient(135deg, #3a7fb5, #1f5a8a);
   }
   .av-emerald {
     background: linear-gradient(135deg, #34d399, #059669);
@@ -515,19 +518,20 @@ export const mxButtonStyles = css`
 
   .btn-primary {
     color: #ffffff;
-    background: linear-gradient(180deg, #6366f1, #4f46e5);
-    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.2), 0 0 0 1px #4338ca,
-      0 2px 6px -1px rgba(79, 70, 229, 0.45);
+    background: var(--mx-primary-solid);
+    border-color: var(--mx-primary-solid);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.14), 0 4px 12px -2px rgba(10, 28, 48, 0.28);
   }
 
   .btn-primary:hover:not(:disabled) {
-    background: linear-gradient(180deg, #5b5ff0, #4338ca);
+    background: var(--mx-primary-solid-hover);
+    border-color: var(--mx-primary-solid-hover);
   }
 
   .btn-ai {
     color: #ffffff;
-    background: linear-gradient(135deg, #7c3aed, #4f46e5);
-    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.2), 0 2px 8px rgba(124, 58, 237, 0.32);
+    background: linear-gradient(135deg, var(--mx-primary-solid), var(--mx-ai));
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.16), 0 4px 12px -2px rgba(10, 28, 48, 0.3);
   }
 
   .btn-ai:hover:not(:disabled) {
@@ -643,8 +647,10 @@ export const mxButtonStyles = css`
     color: var(--mx-text);
   }
 
-  .tab.on {
-    color: var(--mx-text);
+  .tab.on,
+  .tab.active {
+    color: var(--mx-primary);
+    font-weight: 600;
     border-color: var(--mx-primary);
   }
 
@@ -677,62 +683,63 @@ export const mxBadgeStyles = css`
 
   .badge-draft,
   .badge-neutral,
+  .st-neutral,
   .st-muted {
-    background: #f4f4f5;
-    color: #52525b;
-    border-color: #e4e4e7;
+    background: var(--mx-surface-muted);
+    color: var(--mx-text-secondary);
+    border-color: var(--mx-border);
   }
 
   .badge-developing,
   .badge-ai,
   .st-ai {
-    background: #f5f3ff;
-    color: #6d28d9;
-    border-color: #ddd6fe;
+    background: var(--mx-ai-soft);
+    color: var(--mx-ai);
+    border-color: var(--mx-ai-border);
   }
 
   .badge-testing,
   .badge-info,
   .st-info {
-    background: #eff6ff;
-    color: #1d4ed8;
-    border-color: #bfdbfe;
+    background: var(--mx-info-soft);
+    color: var(--mx-info);
+    border-color: var(--mx-info-border);
   }
 
   .badge-reviewing,
   .badge-warning,
   .st-warn {
-    background: #fffbeb;
-    color: #b45309;
-    border-color: #fde68a;
+    background: var(--mx-warning-soft);
+    color: var(--mx-warning);
+    border-color: var(--mx-warning-border);
   }
 
   .badge-accepted {
-    background: #f0fdfa;
-    color: #0f766e;
-    border-color: #99f6e4;
+    background: var(--mx-primary-soft);
+    color: var(--mx-primary);
+    border-color: var(--mx-primary-border);
   }
 
   .badge-deployed,
   .badge-success,
   .st-ok {
-    background: #ecfdf5;
-    color: #047857;
-    border-color: #a7f3d0;
+    background: var(--mx-success-soft);
+    color: var(--mx-success);
+    border-color: var(--mx-success-border);
   }
 
   .badge-failed,
   .badge-danger,
   .st-err {
-    background: #fef2f2;
-    color: #b91c1c;
-    border-color: #fecaca;
+    background: var(--mx-danger-soft);
+    color: var(--mx-danger);
+    border-color: var(--mx-danger-border);
   }
 
   .badge-primary {
-    background: #eef2ff;
-    color: #4f46e5;
-    border-color: #c7d2fe;
+    background: var(--mx-primary-soft);
+    color: var(--mx-primary);
+    border-color: var(--mx-primary-border);
   }
 
   .delta {
@@ -747,13 +754,13 @@ export const mxBadgeStyles = css`
   }
 
   .delta-up {
-    background: #ecfdf5;
-    color: #047857;
+    background: var(--mx-success-soft);
+    color: var(--mx-success);
   }
 
   .delta-flat {
-    background: #f4f4f5;
-    color: #52525b;
+    background: var(--mx-surface-muted);
+    color: var(--mx-text-secondary);
   }
 
   .tag {
@@ -770,18 +777,21 @@ export const mxBadgeStyles = css`
   }
 
   .tag-p0 {
-    background: #fef2f2;
-    color: #b91c1c;
+    background: var(--mx-danger-soft);
+    color: var(--mx-danger);
+    border-color: var(--mx-danger-border);
   }
 
   .tag-p1 {
-    background: #fffbeb;
-    color: #b45309;
+    background: var(--mx-warning-soft);
+    color: var(--mx-warning);
+    border-color: var(--mx-warning-border);
   }
 
   .tag-p2 {
-    background: #f4f4f5;
-    color: #52525b;
+    background: var(--mx-surface-muted);
+    color: var(--mx-text-secondary);
+    border-color: var(--mx-border);
   }
 
   .switch {
@@ -790,7 +800,7 @@ export const mxBadgeStyles = css`
     width: 34px;
     height: 20px;
     border-radius: 9999px;
-    background: #e4e4e7;
+    background: var(--mx-border-strong);
     flex-shrink: 0;
     cursor: pointer;
     border: none;
@@ -825,7 +835,7 @@ export const mxBadgeStyles = css`
     width: 16px;
     height: 16px;
     border-radius: 4px;
-    border: 1px solid #d4d4d8;
+    border: 1px solid var(--mx-border-strong);
     background: var(--mx-surface);
     flex-shrink: 0;
     color: #ffffff;
@@ -875,12 +885,12 @@ export const mxFormStyles = css`
     width: 100%;
     background: var(--mx-surface);
     color: var(--mx-text);
-    border: 1px solid #e4e4e7;
+    border: 1px solid var(--mx-border);
     border-radius: 8px;
     font-family: var(--mx-font-sans);
     font-size: 13px;
     padding: 8px 11px;
-    box-shadow: 0 1px 2px rgba(16, 24, 40, 0.04);
+    box-shadow: var(--mx-shadow-xs);
     transition: border-color 150ms ease-out, box-shadow 150ms ease-out;
   }
 
@@ -899,8 +909,8 @@ export const mxFormStyles = css`
   .select:focus,
   .textarea:focus {
     outline: none;
-    border-color: #818cf8;
-    box-shadow: 0 0 0 4px #eef2ff, 0 1px 2px rgba(16, 24, 40, 0.04);
+    border-color: var(--mx-primary);
+    box-shadow: 0 0 0 3px var(--mx-focus-ring);
   }
 
   .table-wrap {
@@ -921,7 +931,7 @@ export const mxFormStyles = css`
     color: var(--mx-text-muted);
     padding: 10px 16px;
     border-bottom: 1px solid var(--mx-border-subtle);
-    background: rgba(250, 250, 250, 0.7);
+    background: var(--mx-table-head-bg);
   }
 
   table.mx-table td {
@@ -936,11 +946,11 @@ export const mxFormStyles = css`
   }
 
   table.mx-table tbody tr:hover td {
-    background: rgba(250, 250, 250, 0.7);
+    background: var(--mx-surface-subtle);
   }
 
   .code-block {
-    background: #fafafb;
+    background: var(--mx-surface-subtle);
     border: 1px solid var(--mx-border);
     border-radius: 8px;
     font-family: var(--mx-font-mono);
@@ -956,7 +966,7 @@ export const mxFormStyles = css`
     left: calc(50% + 120px);
     transform: translateX(-50%);
     z-index: 40;
-    background: rgba(255, 255, 255, 0.92);
+    background: var(--mx-sticky-bar-bg);
     backdrop-filter: blur(10px);
     border: 1px solid var(--mx-border);
     box-shadow: var(--mx-shadow-lg);
@@ -969,12 +979,12 @@ export const mxFormStyles = css`
 `;
 
 /**
- * 终端与 AI 执行日志暗色面板样式（1:1 对齐 design/assets/base.css .log）。
+ * 终端与 AI 执行日志暗色面板样式。
  */
 export const mxLogStyles = css`
   .log {
-    background: #141418;
-    color: #e4e4e7;
+    background: var(--mx-terminal-bg);
+    color: var(--mx-terminal-text);
     font-family: var(--mx-font-mono);
     font-size: 12.2px;
     line-height: 1.7;

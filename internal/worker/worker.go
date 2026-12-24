@@ -27,7 +27,6 @@ import (
 	"matrix/internal/queue"
 	"matrix/internal/sandbox"
 	"matrix/internal/store"
-	"matrix/internal/style"
 	"matrix/internal/testgate"
 )
 
@@ -47,16 +46,23 @@ type Deps struct {
 	Notifier  *notify.Service
 	Logger    *slog.Logger
 	Workers   int
+	// SandboxDriver 是平台部署配置指定的沙箱驱动（docker/local/cloud）。
+	// 沙箱隔离级别属于平台级安全配置，租户组织设置无权覆盖。
+	SandboxDriver string
 }
 
 // Worker 管理研发流水线异步任务的调度与执行。
 type Worker struct {
 	deps        Deps
 	jobCh       chan string
+	wakeCh      chan struct{}
 	workerID    string
 	mu          sync.Mutex
 	activeSbx   map[string]string    // requirementID -> sandboxID
 	sbxLastUsed map[string]time.Time // sandboxID -> last active time（供空闲 GC 回收）
+	sbxDriver   map[string]string    // sandboxID -> 沙箱驱动名（供 GC 按正确驱动销毁）
+	retainedSbx map[string]time.Time // sandboxID -> 验收期保活截止时间（人工验收观察期内不回收）
+	processing  map[string]struct{}  // jobID 去重，避免内存队列与 PostgreSQL 队列并发重复执行
 	controls    *harness.ControlHub
 }
 
@@ -69,6 +75,9 @@ func (w *Worker) Controls() *harness.ControlHub {
 func New(deps Deps) *Worker {
 	if deps.Workers <= 0 {
 		deps.Workers = 2
+	}
+	if strings.TrimSpace(deps.SandboxDriver) == "" {
+		deps.SandboxDriver = "docker"
 	}
 	if deps.Gateway == nil {
 		deps.Gateway = llm.NewGateway()
@@ -88,23 +97,36 @@ func New(deps Deps) *Worker {
 	return &Worker{
 		deps:        deps,
 		jobCh:       make(chan string, 256),
+		wakeCh:      make(chan struct{}, 1),
 		workerID:    "worker-" + db.NewUUIDv7()[:8],
 		activeSbx:   make(map[string]string),
 		sbxLastUsed: make(map[string]time.Time),
+		sbxDriver:   make(map[string]string),
+		retainedSbx: make(map[string]time.Time),
+		processing:  make(map[string]struct{}),
 		controls:    harness.NewControlHub(),
 	}
 }
 
-// Enqueue 将任务 ID 投递到内存调度通道或 PostgreSQL 队列中等待执行。
+// Enqueue 唤醒后台 Worker 立即从 PostgreSQL 原子领取任务。
+// 生产模式（配置了 PGQueue）下不再通过内存 channel 传递任务 ID，彻底消除内存队列与数据库轮询双路取任务导致的重复执行；
+// 仅在未配置 PGQueue 的纯内存演示/单测模式下才使用进程内 channel。
 func (w *Worker) Enqueue(_ context.Context, jobID string) {
 	if jobID == "" {
+		return
+	}
+	if w.deps.PGQueue != nil {
+		select {
+		case w.wakeCh <- struct{}{}:
+		default:
+		}
 		return
 	}
 	select {
 	case w.jobCh <- jobID:
 	default:
 		if w.deps.Logger != nil {
-			w.deps.Logger.Warn("内存任务队列已满，等待 PG 轮询补拉", "job_id", jobID)
+			w.deps.Logger.Warn("内存任务队列已满，任务将由轮询补拉", "job_id", jobID)
 		}
 	}
 }
@@ -126,6 +148,112 @@ func (w *Worker) touchSandbox(sbxID string) {
 	w.mu.Unlock()
 }
 
+// retainSandbox 将沙箱标记为验收期保活对象：在 ttl 内即使空闲也不被 GC 回收，
+// 确保人工验收期间预览环境稳定可用，与预置分享链接的有效期保持一致。
+func (w *Worker) retainSandbox(sbxID string, ttl time.Duration) {
+	if sbxID == "" || ttl <= 0 {
+		return
+	}
+	w.mu.Lock()
+	until := time.Now().Add(ttl)
+	if prev, ok := w.retainedSbx[sbxID]; !ok || until.After(prev) {
+		w.retainedSbx[sbxID] = until
+	}
+	w.mu.Unlock()
+}
+
+// RetainSandbox 供控制面（如创建外部预览分享链接时）延长指定沙箱的保活期，
+// 确保分享链接有效期内沙箱不会被空闲回收，链接不会提前失效。
+func (w *Worker) RetainSandbox(sbxID string, ttl time.Duration) {
+	if w == nil {
+		return
+	}
+	w.retainSandbox(sbxID, ttl)
+	w.touchSandbox(sbxID)
+}
+
+// AcceptanceTrialResult 描述验收台交互式试跑（CLI 命令 / 后端接口测试）单次执行结果。
+type AcceptanceTrialResult struct {
+	Command    string `json:"command"`
+	ExitCode   int    `json:"exit_code"`
+	Stdout     string `json:"stdout"`
+	Stderr     string `json:"stderr"`
+	DurationMS int64  `json:"duration_ms"`
+	Passed     bool   `json:"passed"`
+}
+
+// RunAcceptanceTrial 在指定验收沙箱中执行一次非 Web 项目的交互式试跑命令（超时 30s），
+// 让用户在验收台直接输入命令/参数体验 CLI 或后端服务结果。
+func (w *Worker) RunAcceptanceTrial(ctx context.Context, orgID, sbxID, command string) (*AcceptanceTrialResult, error) {
+	if w == nil || w.deps.Sandbox == nil {
+		return nil, fmt.Errorf("沙箱服务未初始化")
+	}
+	sbxID = strings.TrimSpace(sbxID)
+	if sbxID == "" {
+		return nil, fmt.Errorf("当前需求暂无运行中的验收环境，请先完成一轮制作或点击重新自测")
+	}
+	driverName := w.resolveSandboxDriver(ctx, orgID)
+	sbx, err := w.deps.Sandbox.Driver(driverName)
+	if err != nil {
+		sbx, err = w.deps.Sandbox.Driver("")
+	}
+	if err != nil || sbx == nil {
+		return nil, fmt.Errorf("未找到可用的隔离沙箱驱动")
+	}
+	w.touchSandbox(sbxID)
+	started := time.Now()
+	res, err := sbx.Exec(ctx, sbxID, sandbox.ExecCmd{
+		Command: command,
+		Timeout: 30 * time.Second,
+	}, nil)
+	dur := time.Since(started).Milliseconds()
+	if err != nil && res == nil {
+		return nil, fmt.Errorf("试跑执行失败: %w", err)
+	}
+	exitCode := -1
+	var stdout, stderr string
+	if res != nil {
+		exitCode = res.ExitCode
+		stdout = strings.TrimSpace(res.Stdout)
+		stderr = strings.TrimSpace(res.Stderr)
+	}
+	return &AcceptanceTrialResult{
+		Command:    command,
+		ExitCode:   exitCode,
+		Stdout:     stdout,
+		Stderr:     stderr,
+		DurationMS: dur,
+		Passed:     err == nil && exitCode == 0,
+	}, nil
+}
+
+// heartbeatSandbox 在任务执行期间周期续期沙箱活跃时间，避免长时间编码/构建任务被空闲 GC 误回收。
+func (w *Worker) heartbeatSandbox(ctx context.Context, sbxID string) {
+	if sbxID == "" {
+		return
+	}
+	ticker := time.NewTicker(2 * time.Minute)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			w.touchSandbox(sbxID)
+		}
+	}
+}
+
+// sandboxForRequirement 返回需求当前活跃的沙箱 ID。
+func (w *Worker) sandboxForRequirement(reqID string) string {
+	if reqID == "" {
+		return ""
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.activeSbx[reqID]
+}
+
 func (w *Worker) sandboxGCLoop(ctx context.Context) {
 	const idleTTL = 30 * time.Minute
 	ticker := time.NewTicker(5 * time.Minute)
@@ -138,26 +266,44 @@ func (w *Worker) sandboxGCLoop(ctx context.Context) {
 			if w.deps.Sandbox == nil {
 				continue
 			}
-			var expired []string
+			type expiredSandbox struct {
+				id     string
+				driver string
+			}
+			var expired []expiredSandbox
 			w.mu.Lock()
+			// 正在被任务使用或处于人工验收保活期内的沙箱不回收。
+			inUse := make(map[string]struct{}, len(w.activeSbx))
+			for _, sbxID := range w.activeSbx {
+				inUse[sbxID] = struct{}{}
+			}
 			for sbxID, last := range w.sbxLastUsed {
-				if now.Sub(last) > idleTTL {
-					expired = append(expired, sbxID)
-					delete(w.sbxLastUsed, sbxID)
-					for reqID, mapped := range w.activeSbx {
-						if mapped == sbxID {
-							delete(w.activeSbx, reqID)
-						}
+				if until, ok := w.retainedSbx[sbxID]; ok {
+					if now.Before(until) {
+						continue
 					}
+					delete(w.retainedSbx, sbxID)
+				}
+				if _, busy := inUse[sbxID]; busy {
+					continue
+				}
+				if now.Sub(last) > idleTTL {
+					expired = append(expired, expiredSandbox{id: sbxID, driver: w.sbxDriver[sbxID]})
+					delete(w.sbxLastUsed, sbxID)
+					delete(w.sbxDriver, sbxID)
 				}
 			}
 			w.mu.Unlock()
-			if len(expired) > 0 {
-				if drv, err := w.deps.Sandbox.Driver(""); err == nil {
-					for _, sbxID := range expired {
-						_ = drv.Destroy(ctx, sbxID)
-					}
+			for _, item := range expired {
+				// 按创建该沙箱时的驱动销毁；驱动缺失时回退到默认驱动。
+				drv, err := w.deps.Sandbox.Driver(item.driver)
+				if err != nil {
+					drv, err = w.deps.Sandbox.Driver("")
 				}
+				if err != nil {
+					continue
+				}
+				_ = drv.Destroy(ctx, item.id)
 			}
 		}
 	}
@@ -167,32 +313,119 @@ func (w *Worker) loop(ctx context.Context, idx int) {
 	ticker := time.NewTicker(1 * time.Second)
 	defer ticker.Stop()
 
+	// 纯内存模式（未配置 PGQueue）：保持进程内 channel 调度，仅用于单测与本地演示。
+	if w.deps.PGQueue == nil {
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case jobID := <-w.jobCh:
+				w.runGuarded(ctx, jobID)
+			}
+		}
+	}
+
+	workerID := fmt.Sprintf("%s-%d", w.workerID, idx)
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case jobID := <-w.jobCh:
-			w.processByID(ctx, jobID)
+		case <-w.wakeCh:
+			w.drainClaims(ctx, workerID)
 		case <-ticker.C:
-			if w.deps.PGQueue != nil {
-				rec, err := w.deps.PGQueue.ClaimNext(ctx, fmt.Sprintf("%s-%d", w.workerID, idx), "default", 5*time.Minute)
-				if err == nil && rec != nil {
-					w.processByID(ctx, rec.ID)
-				}
-			}
+			w.drainClaims(ctx, workerID)
 		}
 	}
 }
 
+// drainClaims 循环原子领取并执行数据库中的可运行任务（含租约过期回收任务），直到队列为空。
+func (w *Worker) drainClaims(ctx context.Context, workerID string) {
+	for range 16 {
+		if ctx.Err() != nil {
+			return
+		}
+		rec, err := w.deps.PGQueue.ClaimNext(ctx, workerID, "default", 5*time.Minute)
+		if err != nil {
+			if w.deps.Logger != nil {
+				w.deps.Logger.WarnContext(ctx, "领取任务失败", "error", err)
+			}
+			return
+		}
+		if rec == nil {
+			return
+		}
+		w.runClaimed(ctx, workerID, rec.ID)
+	}
+}
+
+// runClaimed 执行已被 PostgreSQL 原子领取的任务：全程续期租约并捕获 panic 防止消费循环退出。
+func (w *Worker) runClaimed(ctx context.Context, workerID, jobID string) {
+	hbCtx, stopHB := context.WithCancel(ctx)
+	defer stopHB()
+	go func() {
+		ticker := time.NewTicker(2 * time.Minute)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-hbCtx.Done():
+				return
+			case <-ticker.C:
+				_ = w.deps.PGQueue.RenewLease(hbCtx, jobID, workerID, 5*time.Minute)
+			}
+		}
+	}()
+	w.runGuarded(ctx, jobID)
+}
+
+// runGuarded 为任务执行增加 panic 恢复：单次工具 panic 不得导致整个 Worker 消费循环退出。
+func (w *Worker) runGuarded(ctx context.Context, jobID string) {
+	defer func() {
+		if r := recover(); r != nil {
+			if w.deps.Logger != nil {
+				w.deps.Logger.Error("任务执行发生 panic，已标记失败", "job_id", jobID, "panic", fmt.Sprint(r))
+			}
+			w.mu.Lock()
+			delete(w.processing, jobID)
+			w.mu.Unlock()
+			_ = w.deps.Repo.UpdateJobState(ctx, jobID, "failed", 100, fmt.Sprintf("任务执行异常: %v", r))
+		}
+	}()
+	w.processByID(ctx, jobID)
+}
+
 func (w *Worker) processByID(ctx context.Context, jobID string) {
+	// 同一任务可能同时来自内存队列与 PostgreSQL 队列，进程内先去重。
+	w.mu.Lock()
+	if _, busy := w.processing[jobID]; busy {
+		w.mu.Unlock()
+		return
+	}
+	w.processing[jobID] = struct{}{}
+	w.mu.Unlock()
+	defer func() {
+		w.mu.Lock()
+		delete(w.processing, jobID)
+		w.mu.Unlock()
+	}()
+
 	job, err := w.deps.Repo.GetJobByID(ctx, jobID)
 	if err != nil {
 		return
 	}
-	if job.Status == "canceled" || job.Status == "succeeded" {
+	switch job.Status {
+	case "canceled", "succeeded", "failed", "dead":
 		return
 	}
-	_ = w.deps.Repo.UpdateJobState(ctx, jobID, "running", 10, "")
+	if job.Status != "running" {
+		_ = w.deps.Repo.UpdateJobState(ctx, jobID, "running", 10, "")
+	}
+
+	// 任务执行期间为需求沙箱续期心跳，避免长耗时任务被空闲 GC 回收。
+	if sbxID := w.sandboxForRequirement(job.RequirementID); sbxID != "" {
+		hbCtx, stopHB := context.WithCancel(ctx)
+		defer stopHB()
+		go w.heartbeatSandbox(hbCtx, sbxID)
+	}
 
 	switch job.Kind {
 	case "analyze":
@@ -236,8 +469,8 @@ func (w *Worker) runDevelop(ctx context.Context, job domain.Job) {
 		}
 	}
 
-	// 解析组织或项目级模型配置与沙箱驱动。
-	llmReq := w.resolveLLMRequest(ctx, job.OrganizationID, projDet.Project)
+	// 解析平台内置引擎或组织 BYOK 渠道与沙箱驱动；复杂编码阶段优先使用增强档位引擎。
+	llmReq := w.resolveLLMRequestTier(ctx, job.OrganizationID, projDet.Project, "enhanced")
 	round := reqDet.Requirement.CurrentRound
 	if round <= 0 {
 		round = 1
@@ -261,7 +494,7 @@ func (w *Worker) runDevelop(ctx context.Context, job domain.Job) {
 			envMap[ev.Key] = ev.Value
 		}
 	}
-	inst, reusedSbx, err := w.ensureRequirementSandbox(ctx, sbx, job, &projDet.Project, projDet.Resources, envMap, reqDet.Requirement, logFn)
+	inst, _, err := w.ensureRequirementSandbox(ctx, sbx, job, &projDet.Project, projDet.Resources, envMap, reqDet.Requirement, logFn)
 	if err != nil {
 		logFn("err", "创建或复用隔离沙箱失败: "+err.Error())
 		_ = w.deps.Repo.UpdateJobState(ctx, job.ID, "failed", 100, err.Error())
@@ -271,17 +504,27 @@ func (w *Worker) runDevelop(ctx context.Context, job domain.Job) {
 	w.mu.Lock()
 	w.activeSbx[job.RequirementID] = inst.ID
 	w.sbxLastUsed[inst.ID] = time.Now()
+	w.sbxDriver[inst.ID] = inst.Driver
 	w.mu.Unlock()
 
-	// 同步多仓库到沙箱各自 <mount_path>/ 子目录（复用沙箱时保留现有工作区状态）。
+	// 同步多仓库到沙箱各自 <mount_path>/ 子目录：复用沙箱时仅补齐尚未初始化的仓库，
+	// 避免此前同步失败的沙箱被永久跳过导致 AI 只能看到空工作区。
 	gitToken := w.resolveProjectGitToken(ctx, job.OrganizationID, job.ProjectID)
-	repoReady := reusedSbx
-	if !reusedSbx && len(projDet.Project.Repositories) > 0 {
+	repoReady := false
+	if len(projDet.Project.Repositories) > 0 {
 		repoReady = w.syncWorkspaceRepositories(ctx, sbx, inst, projDet.Project, reqDet.Requirement.BranchName, gitToken, logFn)
+		if !repoReady {
+			logFn("err", "✗ 项目仓库同步到隔离沙箱失败，已中止本轮编码：请检查仓库地址、访问令牌读写权限与沙箱网络连通性后重试")
+			_ = w.deps.Repo.UpdateJobState(ctx, job.ID, "failed", 100, "项目仓库同步到隔离沙箱失败，请检查仓库地址、访问令牌权限与沙箱网络")
+			_ = w.deps.Repo.UpdateRequirementRuntime(ctx, job.OrganizationID, job.RequirementID, domain.StatusFailed, "", inst.ID)
+			return
+		}
 	}
 
 	if llmReq.ProviderType == "mock" {
-		logFn("err", "⚠️ 当前未配置真实 LLM 模型渠道（请前往「平台设置 → LLM 渠道 (BYOK)」添加 API Key），本次由模拟引擎运行，不会生成真实业务代码文件")
+		logFn("err", "⚠️ 当前未配置可用的平台内置 AI 引擎（请设置环境变量 MATRIX_ENGINE_STANDARD_API_KEY / MATRIX_ENGINE_ENHANCED_API_KEY）或组织自有模型渠道，本次由模拟引擎运行，不会生成真实业务代码文件")
+	} else if llmReq.EngineCode != "" {
+		logFn("info", fmt.Sprintf("已选用平台内置引擎 %s（模型 %s），本次执行用量将按套餐内用量计量", llmReq.EngineCode, llmReq.Model))
 	}
 
 	runRec, _ := w.deps.Repo.CreateRun(ctx, domain.RequirementRun{
@@ -300,28 +543,18 @@ func (w *Worker) runDevelop(ctx context.Context, job domain.Job) {
 
 	_ = w.deps.Repo.UpdateJobState(ctx, job.ID, "running", 40, "")
 	guidelines := projDet.Project.CodingGuidelines
-	// 同步项目企业级产品风格契约至项目根目录 design-system.md 并注入 System Prompt。
-	var styleSpecMD string
-	if projDet.Style != nil && strings.TrimSpace(projDet.Style.CompiledSpecMD) != "" {
-		styleSpecMD = strings.TrimSpace(projDet.Style.CompiledSpecMD)
-	} else {
-		defPreset := style.GetPreset("enterprise_clean")
-		styleSpecMD = style.DefaultCompiledSpec(projDet.Project.Name, domain.ProjectStyle{
-			PresetID:   defPreset.ID,
-			BrandColor: defPreset.DefaultColor,
-			Density:    defPreset.DefaultDensity,
-		})
-	}
-	if styleSpecMD != "" {
-		specPath := "design-system.md"
-		if primary, ok := projDet.Project.PrimaryRepository(); ok {
-			if mp := domain.NormalizeMountPath(primary.MountPath); mp != "" {
-				specPath = mp + "/design-system.md"
-			}
+	// 若项目维护了通用约束与参考说明，将其作为上下文注入给 AI，由 AI 结合项目形态自主决定是否落盘规范文件。
+	if projDet.Style != nil {
+		var constraintParts []string
+		if note := strings.TrimSpace(projDet.Style.PreferenceNote); note != "" {
+			constraintParts = append(constraintParts, note)
 		}
-		_ = sbx.WriteFile(ctx, inst.ID, specPath, []byte(styleSpecMD))
-		guidelines = strings.TrimSpace(guidelines + fmt.Sprintf("\n\n【企业级 UI 与交互设计契约（已同步至项目根目录 %s，必须严格遵守）】\n", specPath) +
-			"开发前务必先盘点项目已有可复用组件与样式变量并优先复用，严禁在同一项目中混用多套 UI 风格、随意堆砌页面元素或遗漏加载态/空态/错误态/危险操作二次确认。\n\n" + styleSpecMD)
+		if spec := strings.TrimSpace(projDet.Style.CompiledSpecMD); spec != "" {
+			constraintParts = append(constraintParts, spec)
+		}
+		if len(constraintParts) > 0 {
+			guidelines = strings.TrimSpace(guidelines + "\n\n【项目约束与参考规范（请结合项目实际形态遵循，具体工程落地方式由你自主决定）】\n" + strings.Join(constraintParts, "\n\n"))
+		}
 	}
 	// 方案 D：零成本预扫描工作区核心目录树并注入首轮上下文，省去模型前 3~5 轮盲目探索。
 	if treeIdx := buildWorkspaceTreeIndex(ctx, sbx, inst.ID, inst.WorkDir); treeIdx != "" {
@@ -375,9 +608,19 @@ func (w *Worker) runDevelop(ctx context.Context, job domain.Job) {
 	})
 
 	var budgetGuard func(ctx context.Context, totalIn, totalOut int64) error
-	if w.deps.Billing != nil && !llmReq.IsBYOK {
+	if w.deps.Billing != nil && !llmReq.IsBYOK && llmReq.EngineCode != "" {
+		var lastTokens int64
 		budgetGuard = func(bctx context.Context, totalIn, totalOut int64) error {
-			estimated := max(int64(1)*billing.MicrosPerCredit, (totalIn+totalOut)*100)
+			total := totalIn + totalOut
+			delta := total - lastTokens
+			if delta < 0 {
+				delta = total
+			}
+			lastTokens = total
+			estimated := w.deps.Billing.EstimateUsageMicros(bctx, llmReq.EngineCode, delta)
+			if estimated <= 0 {
+				estimated = 1
+			}
 			return w.deps.Billing.CheckQuota(bctx, job.OrganizationID, estimated)
 		}
 	}
@@ -390,17 +633,16 @@ func (w *Worker) runDevelop(ctx context.Context, job domain.Job) {
 		CLIDriver:        projDet.Project.AgentCLIDriver,
 		Title:            reqDet.Requirement.Title,
 		Description:      reqDet.Requirement.Description,
+		ProjectType:      projDet.Project.ProjectType,
 		Instruction:      instruction,
 		CodingGuidelines: guidelines,
+		CheckItems:       reqDet.CheckItems,
 		PlanFirst:        planFirst,
 		Repositories:     projDet.Project.Repositories,
 		TechStack:        projDet.Project.TechStack,
 		InstallCmd:       projDet.Project.InstallCmd,
 		BuildCmd:         projDet.Project.BuildCmd,
 		TestCmd:          projDet.Project.TestCmd,
-		E2ECmd:           projDet.Project.E2ECmd,
-		StartCmd:         projDet.Project.StartCmd,
-		HealthPath:       projDet.Project.HealthPath,
 		SandboxDriver:    inst.Driver,
 		ResumeMessages:   resumeMsgs,
 		BudgetGuard:      budgetGuard,
@@ -509,27 +751,11 @@ func (w *Worker) runDevelop(ctx context.Context, job domain.Job) {
 		}
 	}
 
+	// 平台内置引擎的实际用量已在每次模型调用时由网关观察者按调用明细逐条落账（usage_charges），
+	// 此处仅汇总本任务已落账的客户侧金额写入运行记录，避免重复扣费。
 	var costMicros int64
-	if w.deps.Billing != nil && (res.TokenInput+res.TokenOutput) > 0 {
-		tokens := res.TokenInput + res.TokenOutput
-		entry, cerr := w.deps.Billing.ChargeUsage(ctx, domain.UsageLedgerEntry{
-			OrganizationID: job.OrganizationID,
-			ProjectID:      job.ProjectID,
-			RequirementID:  job.RequirementID,
-			RunID:          runRec.ID,
-			SandboxID:      inst.ID,
-			EntryType:      "llm_usage",
-			AmountMicros:   tokens * 100, // 每 1k tokens 约 0.1 Credit（BYOK 模式 ChargeUsage 自动归零）
-			IsBYOK:         llmReq.IsBYOK,
-			Provider:       llmReq.ProviderType,
-			Model:          llmReq.Model,
-			Quantity:       tokens,
-			Unit:           "tokens",
-			IdempotencyKey: "run:" + runRec.ID,
-		})
-		if cerr == nil && entry.AmountMicros < 0 {
-			costMicros = -entry.AmountMicros
-		}
+	if w.deps.Billing != nil {
+		costMicros = w.deps.Billing.SumJobUsageMicros(ctx, job.OrganizationID, job.ID)
 	}
 
 	_ = w.deps.Repo.FinishRun(ctx, runRec.ID, "succeeded", res.Summary, "", commitSHA, res.ToolCalls, res.Additions, res.Deletions, res.TokenInput, res.TokenOutput, costMicros)
@@ -538,13 +764,27 @@ func (w *Worker) runDevelop(ctx context.Context, job domain.Job) {
 	logFn("ok", "开发阶段完成，已自动触发门禁测试流水线")
 
 	// 自动入队测试任务。
+	verifyAutoFixRound := 0
+	if rawRound, ok := job.Payload["verify_autofix_round"].(float64); ok {
+		verifyAutoFixRound = int(rawRound)
+	} else if rawRound, ok := job.Payload["verify_autofix_round"].(int); ok {
+		verifyAutoFixRound = rawRound
+	}
 	testJob, err := w.deps.Repo.CreateJob(ctx, domain.Job{
 		OrganizationID: job.OrganizationID,
 		ProjectID:      job.ProjectID,
 		RequirementID:  job.RequirementID,
 		Kind:           "test",
 		Title:          fmt.Sprintf("AI test · #%d %s", reqDet.Requirement.SeqNumber, reqDet.Requirement.Title),
-		Payload:        map[string]any{"run_id": runRec.ID, "sandbox_id": inst.ID, "work_dir": inst.WorkDir, "round": round, "commit_sha": commitSHA, "summary": res.Summary},
+		Payload: map[string]any{
+			"run_id":               runRec.ID,
+			"sandbox_id":           inst.ID,
+			"work_dir":             inst.WorkDir,
+			"round":                round,
+			"commit_sha":           commitSHA,
+			"summary":              res.Summary,
+			"verify_autofix_round": verifyAutoFixRound,
+		},
 	})
 	if err == nil {
 		w.Enqueue(ctx, testJob.ID)
@@ -570,7 +810,15 @@ func (w *Worker) runAnalyze(ctx context.Context, job domain.Job) {
 		_ = w.deps.Repo.UpdateJobState(ctx, job.ID, "failed", 100, err.Error())
 		return
 	}
-	llmReq := w.resolveLLMRequest(ctx, job.OrganizationID, projDet.Project)
+	if w.deps.Billing != nil {
+		if err := w.deps.Billing.CheckQuota(ctx, job.OrganizationID, 0); err != nil {
+			logFn("err", err.Error())
+			_ = w.deps.Repo.UpdateJobState(ctx, job.ID, "failed", 100, err.Error())
+			_ = w.deps.Repo.UpdateRequirementRuntime(ctx, job.OrganizationID, job.RequirementID, domain.StatusFailed, "", "")
+			return
+		}
+	}
+	llmReq := w.resolveLLMRequestTier(ctx, job.OrganizationID, projDet.Project, "enhanced")
 	analyzeCtx := llm.WithUsageScope(ctx, llm.UsageScope{
 		OrganizationID: job.OrganizationID,
 		ProjectID:      job.ProjectID,
@@ -622,8 +870,9 @@ func (w *Worker) runImplicitRequirementAnalysis(
 	if strings.TrimSpace(projDet.Project.Description) != "" {
 		fmt.Fprintf(&ctxSB, "项目简介：%s\n", projDet.Project.Description)
 	}
+	fmt.Fprintf(&ctxSB, "项目形态：%s\n", projDet.Project.ProjectType)
 	if projDet.Style != nil && strings.TrimSpace(projDet.Style.StyleSummary) != "" {
-		fmt.Fprintf(&ctxSB, "项目产品风格：%s\n", projDet.Style.StyleSummary)
+		fmt.Fprintf(&ctxSB, "项目约束与参考：%s\n", projDet.Style.StyleSummary)
 	}
 	if len(projDet.Memories) > 0 {
 		var mLines []string
@@ -642,23 +891,24 @@ func (w *Worker) runImplicitRequirementAnalysis(
 	}
 
 	prompt := ctxSB.String() + `
-请你作为资深产品经理，在正式交给 AI 工程师编码前完成「需求分析与优化」阶段，目标是把关键业务澄清一次性解决在此阶段，确保后续编码运行期间尽量不打扰用户：
-1. 将用户的原始需求优化整理为清晰、无歧义、可直接执行的业务需求说明（refined_prd），自动补充符合企业级产品标准的交互细节（如加载态、空态、错误反馈与视觉一致性）；
-2. 若需求本身已经足够明确（或可以通过项目既定风格与常识稳妥推断），请将 ready 设为 true，不打扰用户；
-3. 若存在直接影响最终产品效果的关键业务歧义（例如是否保留原有功能入口、核心交互形式、作用范围），将 ready 设为 false，用面向非技术用户的直白中文提出最核心的确认问题（禁止出现技术术语），给出 2~4 个可直接点击的选项（推荐项放第一个并标明“（推荐）”）。
+请你作为资深产品与研发顾问，在正式交给 AI 工程师编码前完成「需求分析与验收标准梳理」阶段，目标是把关键业务澄清一次性解决在此阶段，确保后续编码运行期间尽量不打扰用户：
+1. 将用户的原始需求整理为清晰、无歧义、可直接执行的业务需求说明（refined_prd），并按项目实际形态（Web/后端/桌面端/CLI/通用）提炼出 3~5 条可执行、可验证的「验收标准清单」（acceptance_criteria）；
+2. 若需求本身已经足够明确（或可以通过项目既定约束与常识稳妥推断），请将 ready 设为 true，不打扰用户；
+3. 若存在直接影响最终交付效果的关键业务歧义（例如核心行为边界、作用范围、兼容策略），将 ready 设为 false，用清晰直白的中文提出最核心的确认问题，给出 2~4 个可直接点击的选项（推荐项放第一个并标明“（推荐）”）。
 严格返回合法 JSON：
 {
   "ready": true,
   "summary": "一句话分析与优化结论",
   "question": "若需确认，合并后的简明提问（最多 2-3 个要点）",
   "options": ["按推荐方案直接开始（推荐）", "选项 B", "选项 C"],
-  "refined_prd": "优化后的清晰业务需求说明"
+  "refined_prd": "优化后的清晰需求说明",
+  "acceptance_criteria": ["验收标准 1（具体可验证）", "验收标准 2"]
 }`
 
 	req := llmReq
-	req.MaxTokens = 1200
+	req.MaxTokens = 1400
 	req.Messages = []llm.Message{
-		{Role: "system", Content: "你是面向非技术产品团队的资深产品经理，擅长在需求立项后第一时间完成需求分析、优化与一次性澄清，确保后续编码过程免打扰、一次交付到位。"},
+		{Role: "system", Content: "你是资深产品与软件交付顾问，擅长将用户的原始想法转化为清晰的需求说明与可执行验收标准清单，并确保后续编码过程免打扰、一次交付到位。"},
 		{Role: "user", Content: prompt},
 	}
 
@@ -669,7 +919,7 @@ func (w *Worker) runImplicitRequirementAnalysis(
 		logFn("info", "需求分析服务暂不可用，已自动进入 AI 自治编码阶段")
 		return false
 	}
-	logFn("ai", "✦ [需求分析与优化 3/3] 已生成优化后需求方案，正在判定是否需要您确认细节...")
+	logFn("ai", "✦ [需求分析与优化 3/3] 已生成优化后需求方案与验收标准，正在判定是否需要您确认细节...")
 
 	raw := strings.TrimSpace(resp.Content)
 	if l := strings.IndexByte(raw, '{'); l >= 0 {
@@ -678,16 +928,35 @@ func (w *Worker) runImplicitRequirementAnalysis(
 		}
 	}
 	var parsed struct {
-		Ready      bool     `json:"ready"`
-		Summary    string   `json:"summary"`
-		Question   string   `json:"question"`
-		Options    []string `json:"options"`
-		RefinedPRD string   `json:"refined_prd"`
+		Ready              bool     `json:"ready"`
+		Summary            string   `json:"summary"`
+		Question           string   `json:"question"`
+		Options            []string `json:"options"`
+		RefinedPRD         string   `json:"refined_prd"`
+		AcceptanceCriteria []string `json:"acceptance_criteria"`
 	}
 	if json.Unmarshal([]byte(raw), &parsed) != nil {
 		logFn("ok", "✓ 需求分析完成，自动进入 AI 自治编码阶段")
 		_ = w.deps.Repo.UpdateRequirementRuntime(ctx, job.OrganizationID, job.RequirementID, domain.StatusDeveloping, "", "")
 		return false
+	}
+
+	// 若需求尚未配置自定义验收标准，则自动落库 AI 提炼的可执行验收标准清单。
+	if len(reqDet.CheckItems) == 0 && len(parsed.AcceptanceCriteria) > 0 {
+		items := make([]domain.AcceptanceCheckItem, 0, len(parsed.AcceptanceCriteria))
+		for i, c := range parsed.AcceptanceCriteria {
+			if t := strings.TrimSpace(c); t != "" {
+				items = append(items, domain.AcceptanceCheckItem{
+					SortOrder: i + 1,
+					Title:     t,
+					AIStatus:  "pending",
+				})
+			}
+		}
+		if len(items) > 0 {
+			_, _ = w.deps.Repo.UpsertCheckItems(ctx, job.OrganizationID, job.RequirementID, items)
+			logFn("ok", fmt.Sprintf("✓ 已自动生成 %d 条可执行验收标准，编码完成后将逐条举证核验", len(items)))
+		}
 	}
 
 	if parsed.Ready || strings.TrimSpace(parsed.Question) == "" {
@@ -729,7 +998,7 @@ func (w *Worker) runImplicitRequirementAnalysis(
 	logFn("ai", "⏸ 需求分析发现需要您确认的细节："+strings.TrimSpace(parsed.Question))
 	_ = w.deps.Repo.UpdateJobState(ctx, job.ID, "succeeded", 100, "")
 	if w.deps.Notifier != nil {
-		w.deps.Notifier.Send(ctx, job.OrganizationID, "clarify_needed",
+		w.deps.Notifier.Send(ctx, job.OrganizationID, domain.NotifyEventAIWaiting,
 			fmt.Sprintf("需求 #%d 请确认细节后开始开发", reqDet.Requirement.SeqNumber),
 			strings.TrimSpace(parsed.Question),
 			"requirement", job.RequirementID)
@@ -769,46 +1038,91 @@ func (w *Worker) runTest(ctx context.Context, job domain.Job) {
 		sbx, _ = w.deps.Sandbox.Driver("")
 	}
 
+	workDir, _ := job.Payload["work_dir"].(string)
+	if workDir == "" && sbx != nil && sbxID != "" {
+		if loc, ok := sbx.(sandbox.WorkDirLocator); ok {
+			if found, exists := loc.WorkDir(sbxID); exists {
+				workDir = found
+			}
+		}
+	}
+
 	start := time.Now()
-	report := &testgate.GateReport{Passed: true, BuildOK: true, TestOK: true, BaselineOK: true, HealthOK: true, E2EOK: true, PreviewURL: "/preview/" + job.RequirementID}
+	// 默认视为“未验证”，只有沙箱真实执行门禁且通过后才置为通过，避免无沙箱时门禁空转假成功。
+	report := &testgate.GateReport{
+		Passed:          false,
+		BuildOK:         false,
+		TestOK:          false,
+		BaselineOK:      false,
+		ErrorOutput:     "未找到可用的隔离沙箱，无法完成自动化基线与构建校验",
+		BusinessSummary: "当前未检测到可用的运行环境，自动化自测未能执行。",
+	}
 	if sbx != nil && sbxID != "" {
 		report, err = w.deps.Gate.Run(ctx, sbx, testgate.GateSpec{
-			SandboxID:  sbxID,
-			BuildCmd:   projDet.Project.BuildCmd,
-			TestCmd:    projDet.Project.TestCmd,
-			E2ECmd:     projDet.Project.E2ECmd,
-			StartCmd:   projDet.Project.StartCmd,
-			AppPort:    projDet.Project.AppPort,
-			HealthPath: projDet.Project.HealthPath,
-			Changed:    reqDet.FileChanges,
+			SandboxID: sbxID,
+			WorkDir:   workDir,
+			BuildCmd:  projDet.Project.BuildCmd,
+			TestCmd:   projDet.Project.TestCmd,
+			Changed:   reqDet.FileChanges,
 		}, logFn)
 		if err != nil {
-			report = &testgate.GateReport{Passed: false, ErrorOutput: err.Error()}
+			report = &testgate.GateReport{Passed: false, ErrorOutput: err.Error(), BusinessSummary: "自动化自测执行异常：" + err.Error()}
 		}
+	} else {
+		logFn("err", "未找到可用的隔离沙箱，验收门禁无法执行")
 	}
 
 	durMS := time.Since(start).Milliseconds()
 	status := "passed"
-	passedCount, failedCount := 1, 0
-	if !report.Passed {
+	if report.Unverified {
+		status = "unverified"
+		logFn("info", "⚠️ "+report.ErrorOutput)
+	} else if !report.Passed {
 		status = "failed"
-		passedCount, failedCount = 0, 1
-		logFn("err", "自动化门禁未通过: "+report.ErrorOutput)
+		logFn("err", "自动化自测未通过: "+report.ErrorOutput)
 	} else {
-		logFn("ok", "✓ 自动化构建、单测与门禁校验全部通过")
+		logFn("ok", "✓ "+report.BusinessSummary)
+	}
+
+	passedCount, failedCount, totalCount := report.PassedCount, report.FailedCount, report.TotalCount
+	if totalCount == 0 {
+		switch status {
+		case "passed":
+			passedCount, failedCount, totalCount = 1, 0, 1
+		case "failed":
+			passedCount, failedCount, totalCount = 0, 1, 1
+		}
 	}
 
 	if runID != "" {
-		suites := []map[string]any{
-			{
-				"name":        "自动化构建与门禁校验",
-				"status":      status,
-				"build_ok":    report.BuildOK,
-				"test_ok":     report.TestOK,
-				"baseline_ok": report.BaselineOK,
-				"health_ok":   report.HealthOK,
-				"error":       report.ErrorOutput,
-			},
+		var suites []map[string]any
+		if len(report.Checks) > 0 {
+			suites = make([]map[string]any, 0, len(report.Checks))
+			for _, ck := range report.Checks {
+				suites = append(suites, map[string]any{
+					"id":          ck.ID,
+					"name":        ck.Title,
+					"category":    ck.Category,
+					"status":      ck.Status,
+					"summary":     ck.Summary,
+					"duration_ms": ck.DurationMS,
+					"command":     ck.Command,
+					"output":      ck.Output,
+				})
+			}
+		} else {
+			suites = []map[string]any{
+				{
+					"name":        "自动化自测检查",
+					"status":      status,
+					"summary":     report.BusinessSummary,
+					"build_ok":    report.BuildOK,
+					"test_ok":     report.TestOK,
+					"baseline_ok": report.BaselineOK,
+					"unverified":  report.Unverified,
+					"error":       report.ErrorOutput,
+				},
+			}
 		}
 		_, _ = w.deps.Repo.SaveTestRun(ctx, domain.TestRun{
 			RequirementID: job.RequirementID,
@@ -817,61 +1131,264 @@ func (w *Worker) runTest(ctx context.Context, job domain.Job) {
 			Status:        status,
 			Passed:        passedCount,
 			Failed:        failedCount,
-			Total:         passedCount + failedCount,
+			Total:         totalCount,
 			Suites:        suites,
 			DurationMS:    durMS,
 		})
 	}
 
-	previewURL := "/preview/" + job.RequirementID + "/"
-	workDir, _ := job.Payload["work_dir"].(string)
-	if w.deps.Preview != nil {
+	profile := domain.ProfileForProjectType(projDet.Project.ProjectType)
+	previewURL := ""
+	staticRoot := ""
+	if w.deps.Preview != nil && (profile.SupportsWebPreview || profile.Type == "general") {
 		if strings.HasPrefix(report.PreviewURL, "http") {
 			_ = w.deps.Preview.Register(job.RequirementID, report.PreviewURL)
 			if sbxID != "" {
 				_ = w.deps.Preview.Register(sbxID, report.PreviewURL)
 			}
-		} else if staticRoot := findStaticPreviewDir(workDir); staticRoot != "" {
+			previewURL = "/preview/" + job.RequirementID + "/"
+		} else if sr := findStaticPreviewDir(workDir); sr != "" {
+			staticRoot = sr
 			w.deps.Preview.RegisterStaticDir(job.RequirementID, staticRoot)
-			logFn("ok", "✓ 已挂载静态页面预览目录: "+staticRoot)
+			previewURL = "/preview/" + job.RequirementID + "/"
+			logFn("ok", "✓ 检测到可预览静态页面目录，已自动挂载预览: "+staticRoot)
 		}
 	}
 
-	if report.Passed {
-		if runID != "" {
-			gateResults := map[string]any{
-				"build_ok":    report.BuildOK,
-				"test_ok":     report.TestOK,
-				"baseline_ok": report.BaselineOK,
-				"health_ok":   report.HealthOK,
-				"e2e_ok":      report.E2EOK,
-			}
-			// 非阻断式纯 AI 界面一致性体检（基于项目产品风格与预览截图生成业务语言建议）。
-			if llmReq := w.resolveLLMRequest(ctx, job.OrganizationID, projDet.Project); w.deps.Gateway != nil && llmReq.ProviderType != "mock" {
-				var shotPaths []string
-				for _, art := range report.Artifacts {
-					if strings.HasPrefix(art.StoragePath, "/api/v1/artifacts/file/") {
-						name := filepath.Base(art.StoragePath)
-						shotPaths = append(shotPaths, filepath.Join(os.TempDir(), "matrix-artifacts", name))
+	// 按项目形态全部分流执行专项运行时体检（5 类项目各走专属验收校验管道）：
+	// - web     : 真实无头 Chromium 打开与双端截图体检
+	// - cli     : 自动探测入口并运行 --help 命令行冒烟体检
+	// - backend : 自动扫描接口路由声明并关联测试通过状态
+	// - desktop : 识别桌面端框架与安装包/可执行产物
+	// - general : 检查 README 文档、测试文件数与构建产物完整性
+	var (
+		screenshotPaths     []string
+		cliVerification     *testgate.CLIVerifyResult
+		backendVerification *testgate.BackendVerifyResult
+		desktopVerification *testgate.DesktopVerifyResult
+		generalVerification *testgate.GeneralVerifyResult
+	)
+	if report.Passed || report.Unverified {
+		switch profile.Type {
+		case "web":
+			if strings.HasPrefix(report.PreviewURL, "http") || staticRoot != "" {
+				artifactDir := filepath.Join(os.TempDir(), "matrix-artifacts")
+				vis := testgate.RunVisualSmokeCheck(ctx, report.PreviewURL, staticRoot, artifactDir, job.RequirementID)
+				if vis.Check.Title != "" {
+					report.Checks = append(report.Checks, vis.Check)
+					report.Artifacts = append(report.Artifacts, vis.Artifacts...)
+					screenshotPaths = append(screenshotPaths, vis.ScreenshotPaths...)
+					if vis.Check.Status == "passed" {
+						logFn("ok", "✓ "+vis.Check.Summary)
+					} else if vis.Check.Status == "failed" {
+						logFn("err", "⚠️ "+vis.Check.Summary)
 					}
 				}
-				var changedFiles []string
-				for _, fc := range reqDet.FileChanges {
-					changedFiles = append(changedFiles, fc.Path)
+			}
+		case "cli":
+			cliRes := testgate.RunCLISmokeCheck(ctx, sbx, sbxID, workDir)
+			cliVerification = &cliRes
+			if cliRes.Check.Title != "" {
+				report.Checks = append(report.Checks, cliRes.Check)
+				if cliRes.Check.Status == "passed" {
+					logFn("ok", "✓ "+cliRes.Check.Summary)
+				} else if cliRes.Check.Status == "failed" {
+					logFn("err", "⚠️ "+cliRes.Check.Summary)
 				}
-				reviewCtx, cancelReview := context.WithTimeout(ctx, 45*time.Second)
-				reviewCtx = llm.WithUsageScope(reviewCtx, llm.UsageScope{
+			}
+		case "backend":
+			beRes := testgate.RunBackendSmokeCheck(workDir, report.TestOK)
+			backendVerification = &beRes
+			if beRes.Check.Title != "" {
+				report.Checks = append(report.Checks, beRes.Check)
+				logFn("ok", "✓ "+beRes.Check.Summary)
+			}
+		case "desktop":
+			dtRes := testgate.RunDesktopArtifactCheck(workDir)
+			desktopVerification = &dtRes
+			if dtRes.Check.Title != "" {
+				report.Checks = append(report.Checks, dtRes.Check)
+				logFn("ok", "✓ "+dtRes.Check.Summary)
+			}
+		default:
+			genRes := testgate.RunGeneralDeliverableCheck(workDir)
+			generalVerification = &genRes
+			if genRes.Check.Title != "" {
+				report.Checks = append(report.Checks, genRes.Check)
+				logFn("ok", "✓ "+genRes.Check.Summary)
+			}
+		}
+	}
+
+	// 高风险需求识别：命中支付、认证权限、个人敏感信息、数据删除/迁移/批量操作、外部集成等特征时，
+	// 自动标记为高风险并要求在上线前完成管理员技术复核。
+	verifyAutoFixRound := 0
+	if rawRound, ok := job.Payload["verify_autofix_round"].(float64); ok {
+		verifyAutoFixRound = int(rawRound)
+	} else if rawRound, ok := job.Payload["verify_autofix_round"].(int); ok {
+		verifyAutoFixRound = rawRound
+	}
+	checkTitles := make([]string, 0, len(reqDet.CheckItems))
+	for _, ci := range reqDet.CheckItems {
+		checkTitles = append(checkTitles, ci.Title)
+	}
+	riskLevel, riskReasons := domain.AssessRequirementRisk(reqDet.Requirement.Title, reqDet.Requirement.Description, checkTitles)
+
+	// 自动化门禁通过，或项目未配置构建/测试命令（标记为未验证，交由人工验收环境兜底）时，进入人工验收阶段。
+	if report.Passed || report.Unverified {
+		if runID != "" {
+			gateResults := map[string]any{
+				"build_ok":         report.BuildOK,
+				"test_ok":          report.TestOK,
+				"baseline_ok":      report.BaselineOK,
+				"unverified":       report.Unverified,
+				"auto_detected":    report.AutoDetected,
+				"business_summary": report.BusinessSummary,
+				"checks":           report.Checks,
+				"project_type":     profile.Type,
+				"risk_level":       riskLevel,
+			}
+			if cliVerification != nil && len(cliVerification.Samples) > 0 {
+				gateResults["cli_verification"] = cliVerification.Samples
+			}
+			if backendVerification != nil {
+				gateResults["api_verification"] = backendVerification
+			}
+			if desktopVerification != nil {
+				gateResults["desktop_verification"] = desktopVerification
+			}
+			if generalVerification != nil {
+				gateResults["general_verification"] = generalVerification
+			}
+			if riskLevel == "high" {
+				gateResults["risk_reasons"] = riskReasons
+				_, _ = w.deps.Repo.AppendAuditLog(ctx, domain.AuditLog{
 					OrganizationID: job.OrganizationID,
-					ProjectID:      job.ProjectID,
-					RequirementID:  job.RequirementID,
-					JobID:          job.ID,
-					Phase:          "ui_review",
+					ActorEmail:     "system",
+					Action:         "requirement.high_risk_detected",
+					ResourceType:   "requirement",
+					ResourceID:     job.RequirementID,
+					Summary:        "高风险需求命中特征：" + strings.Join(riskReasons, "、") + "，上线前需管理员完成技术复核",
+					Metadata:       map[string]any{"risk_level": "high", "reasons": riskReasons},
 				})
-				uiReview := style.ReviewUI(reviewCtx, w.deps.Gateway, llmReq, projDet.Project.Name, projDet.Style, reqDet.Requirement.Title, summary, changedFiles, shotPaths)
-				cancelReview()
-				if uiReview != nil {
-					gateResults["ui_review"] = uiReview
-					logFn("ok", fmt.Sprintf("✓ AI 界面一致性体检完成：%d 分（%s）— %s", uiReview.Score, uiReview.Verdict, uiReview.Summary))
+			}
+			// 独立验收测试智能体（Verify Agent）：与编码智能体完全隔离，仅授予只读代码浏览、
+			// 沙箱只读测试命令与真实截图审查权限，客观核验验收标准与严重视觉缺陷。
+			var verifyRes *agent.VerifyResult
+			if len(reqDet.CheckItems) > 0 || (profile.SupportsVisualCheck && len(screenshotPaths) > 0) {
+				changedPaths := make([]string, 0, len(reqDet.FileChanges))
+				for _, fc := range reqDet.FileChanges {
+					changedPaths = append(changedPaths, fmt.Sprintf("%s (+%d/-%d)", fc.Path, fc.Additions, fc.Deletions))
+				}
+				gateEvidence := ""
+				if rawDetails, jerr := json.Marshal(map[string]any{
+					"passed":       report.Passed,
+					"unverified":   report.Unverified,
+					"build_ok":     report.BuildOK,
+					"test_ok":      report.TestOK,
+					"baseline_ok":  report.BaselineOK,
+					"error_output": report.ErrorOutput,
+					"details":      report.Details,
+				}); jerr == nil {
+					gateEvidence = string(rawDetails)
+				}
+				styleSpecMD := ""
+				if projDet.Style != nil {
+					styleSpecMD = projDet.Style.CompiledSpecMD
+				}
+				llmReq := w.resolveLLMRequestTier(ctx, job.OrganizationID, projDet.Project, "standard")
+				quotaOK := true
+				var verifyBudgetGuard harness.BudgetGuard
+				if w.deps.Billing != nil && !llmReq.IsBYOK && llmReq.EngineCode != "" {
+					if qerr := w.deps.Billing.CheckQuota(ctx, job.OrganizationID, 1); qerr != nil {
+						quotaOK = false
+						logFn("info", fmt.Sprintf("组织额度不足，跳过独立验收智能体自检（已保留客观门禁结果）：%v", qerr))
+					} else {
+						var lastTokens int64
+						verifyBudgetGuard = func(bctx context.Context, totalIn, totalOut int64) error {
+							total := totalIn + totalOut
+							delta := total - lastTokens
+							if delta < 0 {
+								delta = total
+							}
+							lastTokens = total
+							estimated := w.deps.Billing.EstimateUsageMicros(bctx, llmReq.EngineCode, delta)
+							if estimated <= 0 {
+								estimated = 1
+							}
+							return w.deps.Billing.CheckQuota(bctx, job.OrganizationID, estimated)
+						}
+					}
+				}
+				if quotaOK {
+					verifyCtx, cancelVerify := context.WithTimeout(ctx, 3*time.Minute)
+					verifyCtx = llm.WithUsageScope(verifyCtx, llm.UsageScope{
+						OrganizationID: job.OrganizationID,
+						ProjectID:      job.ProjectID,
+						RequirementID:  job.RequirementID,
+						JobID:          job.ID,
+						Phase:          "verify",
+					})
+					reqDesc := reqDet.Requirement.ClarifiedPRD
+					if strings.TrimSpace(reqDesc) == "" {
+						reqDesc = reqDet.Requirement.Description
+					}
+					var verr error
+					verifyRes, verr = agent.NewVerifyAgent(w.deps.Gateway).Execute(verifyCtx, agent.VerifyRequest{
+						ProjectName:            projDet.Project.Name,
+						ProjectType:            projDet.Project.ProjectType,
+						RequirementTitle:       reqDet.Requirement.Title,
+						RequirementDescription: reqDesc,
+						StyleSpecMD:            styleSpecMD,
+						CheckItems:             reqDet.CheckItems,
+						ChangedFiles:           changedPaths,
+						GateEvidence:           gateEvidence,
+						ScreenshotPaths:        screenshotPaths,
+						SupportsVisualCheck:    profile.SupportsVisualCheck && len(screenshotPaths) > 0,
+						Sandbox:                sbx,
+						SandboxID:              sbxID,
+						LLMRequest:             llmReq,
+						Timeout:                3 * time.Minute,
+						BudgetGuard:            verifyBudgetGuard,
+						OnEvent: func(ev agent.Event) {
+							logFn(ev.Kind, "[独立验收] "+ev.Text)
+						},
+					})
+					cancelVerify()
+					if verr != nil {
+						logFn("info", fmt.Sprintf("独立验收智能体执行遇到异常（已保留客观门禁结果）：%v", verr))
+					}
+				}
+				if verifyRes != nil {
+					if verifyRes.CriteriaReport != nil {
+						gateResults["criteria_verification"] = verifyRes.CriteriaReport
+						roundNo := max(1, reqDet.Requirement.CurrentRound)
+						byID := make(map[string]agent.VerifyCriteriaItem, len(verifyRes.CriteriaReport.Items))
+						for _, vi := range verifyRes.CriteriaReport.Items {
+							byID[vi.ID] = vi
+						}
+						updated := make([]domain.AcceptanceCheckItem, 0, len(reqDet.CheckItems))
+						for _, ci := range reqDet.CheckItems {
+							if vi, ok := byID[ci.ID]; ok {
+								if vi.AIStatus != "" {
+									ci.AIStatus = vi.AIStatus
+								}
+								if strings.TrimSpace(vi.Evidence) != "" {
+									ci.Evidence = strings.TrimSpace(vi.Evidence)
+								}
+								ci.FixedInRound = &roundNo
+							}
+							updated = append(updated, ci)
+						}
+						if len(updated) > 0 {
+							_, _ = w.deps.Repo.UpsertCheckItems(ctx, job.OrganizationID, job.RequirementID, updated)
+							logFn("ok", fmt.Sprintf("✓ 独立验收智能体已逐条核验 %d 项验收标准：%s", len(updated), verifyRes.CriteriaReport.Summary))
+						}
+					}
+					if verifyRes.UIReview != nil {
+						gateResults["ui_review"] = verifyRes.UIReview
+						logFn("ok", fmt.Sprintf("✓ 独立验收智能体界面视觉体检完成：%d 分（%s）", verifyRes.UIReview.Score, verifyRes.UIReview.Verdict))
+					}
 				}
 			}
 			savedRep, rerr := w.deps.Repo.SaveAcceptanceReport(ctx, domain.AcceptanceReport{
@@ -893,15 +1410,55 @@ func (w *Worker) runTest(ctx context.Context, job domain.Job) {
 				}
 			}
 			_, _ = w.deps.Repo.UpdateRequirementMeta(ctx, job.OrganizationID, job.RequirementID, map[string]any{
-				"business_summary": fmt.Sprintf("第 %d 轮开发与自动化验收已通过（桌面/移动端预览就绪）。变更摘要：%s", max(1, reqDet.Requirement.CurrentRound), summary),
+				"business_summary": fmt.Sprintf("第 %d 轮开发与独立自检已完成。变更摘要：%s", max(1, reqDet.Requirement.CurrentRound), summary),
 			})
+
+			// 构建阶段自检自修闭环：当独立验收智能体发现验收标准未通过或存在高严重度视觉缺陷时，
+			// 自动退回编码智能体修复（最多自动回炉 1 次防死循环），修完复检后再交付真实验收台。
+			if verifyRes != nil && (verifyRes.HasFailedCriteria || verifyRes.HasHighVisualIssue) &&
+				verifyAutoFixRound < 1 &&
+				w.shouldAutoFix(ctx, job.OrganizationID) &&
+				w.resolveLLMRequest(ctx, job.OrganizationID, projDet.Project).ProviderType != "mock" {
+				roundNo := max(1, reqDet.Requirement.CurrentRound)
+				logFn("cmd", fmt.Sprintf("独立验收智能体发现待修复缺陷，已触发构建阶段自动回炉修复（第 %d 轮）", roundNo+1))
+				_ = w.deps.Repo.UpdateRequirementRuntime(ctx, job.OrganizationID, job.RequirementID, domain.StatusDeveloping, commitSHA, sbxID)
+				_ = w.deps.Repo.UpdateJobState(ctx, job.ID, "succeeded", 100, "")
+				if fixJob, jerr := w.deps.Repo.CreateJob(ctx, domain.Job{
+					OrganizationID: job.OrganizationID,
+					ProjectID:      job.ProjectID,
+					RequirementID:  job.RequirementID,
+					Kind:           "develop",
+					Title:          fmt.Sprintf("AI 独立自检自修 (第 %d 轮) · #%d %s", roundNo+1, reqDet.Requirement.SeqNumber, reqDet.Requirement.Title),
+					Payload: map[string]any{
+						"instruction":          verifyRes.FixInstruction,
+						"verify_autofix_round": verifyAutoFixRound + 1,
+					},
+				}); jerr == nil {
+					w.Enqueue(ctx, fixJob.ID)
+				}
+				return
+			}
+		}
+		// 进入人工验收阶段：按组织套餐约定保活验收环境（体验 3 天 / 轻量 7 天 / 团队 14 天 / 企业 30 天），
+		// 确保验收期内不因空闲被回收。
+		retention := 7 * 24 * time.Hour
+		if w.deps.Billing != nil {
+			retention = w.deps.Billing.AcceptanceRetention(ctx, job.OrganizationID)
+		}
+		w.retainSandbox(sbxID, retention)
+		if sbxID != "" {
+			w.touchSandbox(sbxID)
 		}
 		_ = w.deps.Repo.UpdateRequirementRuntime(ctx, job.OrganizationID, job.RequirementID, domain.StatusReviewing, commitSHA, sbxID)
 		_ = w.deps.Repo.UpdateJobState(ctx, job.ID, "succeeded", 100, "")
 		if w.deps.Notifier != nil {
-			w.deps.Notifier.Send(ctx, job.OrganizationID, "review_ready",
+			reviewBody := fmt.Sprintf("项目「%s」的需求「%s」已完成开发与验收标准核验，点击进入验收确认。", projDet.Project.Name, reqDet.Requirement.Title)
+			if riskLevel == "high" {
+				reviewBody += " 该需求命中高风险特征（" + strings.Join(riskReasons, "、") + "），上线前需管理员完成技术复核。"
+			}
+			w.deps.Notifier.Send(ctx, job.OrganizationID, domain.NotifyEventReviewReady,
 				fmt.Sprintf("需求 #%d 已就绪，请验收", reqDet.Requirement.SeqNumber),
-				fmt.Sprintf("项目「%s」的需求「%s」已通过自动化门禁并生成预览，点击进入可视化验收。", projDet.Project.Name, reqDet.Requirement.Title),
+				reviewBody,
 				"requirement", job.RequirementID)
 		}
 	} else {
@@ -918,7 +1475,8 @@ func (w *Worker) runTest(ctx context.Context, job domain.Job) {
 				Kind:           "develop",
 				Title:          fmt.Sprintf("AI 门禁自愈修复 (第 %d 轮) · #%d %s", roundNo+1, reqDet.Requirement.SeqNumber, reqDet.Requirement.Title),
 				Payload: map[string]any{
-					"instruction": "最终客观验收门禁未通过，请结合已有上下文与以下报错定位并修复代码，修复后自测验证：\n" + report.ErrorOutput,
+					"instruction":          "最终客观验收门禁未通过，请结合已有上下文与以下报错定位并修复代码，修复后自测验证：\n" + report.ErrorOutput,
+					"verify_autofix_round": verifyAutoFixRound,
 				},
 			}); jerr == nil {
 				w.Enqueue(ctx, fixJob.ID)
@@ -957,7 +1515,7 @@ func (w *Worker) runDeploy(ctx context.Context, job domain.Job) {
 		}
 		_ = w.deps.Repo.UpdateJobState(ctx, job.ID, "failed", 100, reason)
 		if w.deps.Notifier != nil {
-			w.deps.Notifier.Send(ctx, job.OrganizationID, "deploy_failed",
+			w.deps.Notifier.Send(ctx, job.OrganizationID, domain.NotifyEventDeployFailed,
 				"应用发布失败："+versionTag,
 				"原因："+reason,
 				"deployment", depID)
@@ -974,6 +1532,67 @@ func (w *Worker) runDeploy(ctx context.Context, job domain.Job) {
 	commitSHA := projDet.Project.LastCommitSHA
 
 	// 若为一键版本回滚（rollback_of 非空），直接定位历史部署镜像标签并秒级重启容器，无需重新拉码构建。
+	// 若为一键版本回滚（rollback_of 非空）：平台托管静态站走同一静态发布管道，交换当前版本与上一版本目录；
+	// 容器/SSH 部署则定位历史镜像标签秒级重启容器。
+	if rollbackOf != "" && isSafeStaticSlug(projDet.Project.Slug) {
+		slug := projDet.Project.Slug
+		// 与正式发布共用租户隔离目录：live/<orgID>/<slug>，避免多租户同名 slug 互相覆盖与串站。
+		liveDir, dirOK := preview.HostedLiveDir(job.OrganizationID, slug)
+		if dirOK {
+			liveRoot := filepath.Dir(liveDir)
+			backupDir := filepath.Join(liveRoot, "."+slug+"-previous")
+			_, liveManifestErr := os.Stat(filepath.Join(liveDir, ".matrix-release.json"))
+			_, backupManifestErr := os.Stat(filepath.Join(backupDir, ".matrix-release.json"))
+			if liveManifestErr == nil && backupManifestErr == nil {
+				targetTag := versionTag
+				for _, prev := range projDet.Deployments {
+					if prev.ID == rollbackOf && prev.VersionTag != "" {
+						targetTag = prev.VersionTag
+						if prev.CommitSHA != "" {
+							commitSHA = prev.CommitSHA
+						}
+						break
+					}
+				}
+				tmpDir := filepath.Join(liveRoot, "."+slug+"-rollback-"+job.ID[:min(8, len(job.ID))])
+				_ = os.RemoveAll(tmpDir)
+				if rerr := os.Rename(liveDir, tmpDir); rerr != nil {
+					failDeploy("切换静态回滚目录失败: " + rerr.Error())
+					return
+				}
+				if rerr := os.Rename(backupDir, liveDir); rerr != nil {
+					_ = os.Rename(tmpDir, liveDir)
+					failDeploy("恢复上一静态发布版本失败: " + rerr.Error())
+					return
+				}
+				_ = os.Rename(tmpDir, backupDir)
+				manifest := fmt.Sprintf(`{"version_tag":%q,"commit_sha":%q,"requirement_id":%q,"rollback_of":%q,"deployed_at":%q}`,
+					targetTag, commitSHA, reqID, rollbackOf, time.Now().UTC().Format(time.RFC3339))
+				if werr := os.WriteFile(filepath.Join(liveDir, ".matrix-release.json"), []byte(manifest), 0o644); werr != nil {
+					logFn("err", "写入回滚发布清单失败: "+werr.Error())
+				}
+				livePath := "/apps/" + slug + "/"
+				logFn("ok", fmt.Sprintf("✓ 静态应用已回滚至上一发布版本 %s：%s", targetTag, livePath))
+				if w.deps.Preview != nil {
+					w.deps.Preview.RegisterStaticDir(preview.HostedAppKey(job.OrganizationID, slug), liveDir)
+				}
+				durMS := time.Since(start).Milliseconds()
+				if depID != "" {
+					_ = w.deps.Repo.UpdateDeploymentStatus(ctx, depID, "active", "blue", []domain.DeploymentStep{
+						{Name: "定位历史发布版本 " + targetTag, Status: "succeeded", DurationMS: max(50, durMS/2)},
+						{Name: "切换静态发布目录 " + livePath, Status: "succeeded", DurationMS: max(50, durMS/2)},
+					}, durMS)
+				}
+				if reqID != "" {
+					_ = w.deps.Repo.UpdateRequirementRuntime(ctx, job.OrganizationID, reqID, domain.StatusDeployed, commitSHA, "")
+				}
+				_ = w.deps.Repo.UpdateJobState(ctx, job.ID, "succeeded", 100, "")
+				w.notifyDeploySucceeded(ctx, job.OrganizationID, depID, projDet.Project.Name, targetTag, "静态应用已一键回滚至 "+livePath)
+				return
+			}
+		}
+	}
+
 	if rollbackOf != "" && w.deps.Deployers != nil {
 		targetTag := versionTag
 		for _, prev := range projDet.Deployments {
@@ -996,8 +1615,8 @@ func (w *Worker) runDeploy(ctx context.Context, job domain.Job) {
 			VersionTag:   targetTag,
 			Environment:  envKind,
 			TargetURL:    targetURL,
-			AppPort:      projDet.Project.AppPort,
-			HealthPath:   projDet.Project.HealthPath,
+			AppPort:      8080,
+			HealthPath:   "/api/health",
 			SSHPort:      sshPort,
 			SSHKey:       sshKey,
 		})
@@ -1013,13 +1632,13 @@ func (w *Worker) runDeploy(ctx context.Context, job domain.Job) {
 		}
 		_ = w.deps.Repo.UpdateJobState(ctx, job.ID, "succeeded", 100, "")
 		if w.deps.Notifier != nil {
-			w.deps.Notifier.Send(ctx, job.OrganizationID, "deploy_succeeded",
+			w.deps.Notifier.Send(ctx, job.OrganizationID, domain.NotifyEventDeploySucceeded,
 				"应用已一键回滚至 "+targetTag, res.Message, "deployment", depID)
 		}
 		return
 	}
 
-	deployDir := filepath.Join("/tmp/matrix-sandboxes", "deploy-"+job.ID[:min(8, len(job.ID))])
+	deployDir := filepath.Join(os.TempDir(), "matrix-sandboxes", "deploy-"+job.ID[:min(8, len(job.ID))])
 	_ = os.RemoveAll(deployDir)
 
 	// 1. 纯发布拉码：按已验收的不可变版本标签（Tag）或项目主分支拉取代码（代码合并与打标已在验收通过阶段完成）。
@@ -1040,19 +1659,23 @@ func (w *Worker) runDeploy(ctx context.Context, job domain.Job) {
 			}
 			repoDest := filepath.Join(deployDir, filepath.FromSlash(mp))
 			_ = os.MkdirAll(repoDest, 0o755)
-			cloneCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
 			usedRef := releaseRef
-			cerr := w.deps.Git.Clone(cloneCtx, repo.RepoURL, releaseRef, repoDest, gitToken)
+			// 每次尝试独立计时，避免回退分支复用首次 clone 已耗尽的超时上下文。
+			cloneAttempt := func(ref string) error {
+				attemptCtx, attemptCancel := context.WithTimeout(ctx, 20*time.Second)
+				defer attemptCancel()
+				return w.deps.Git.Clone(attemptCtx, repo.RepoURL, ref, repoDest, gitToken)
+			}
+			cerr := cloneAttempt(releaseRef)
 			if cerr != nil && releaseRef != defBranch {
 				// 若该仓库未打该标签，回退拉取已合并的默认主分支（或需求分支兼容历史数据）。
 				usedRef = defBranch
-				cerr = w.deps.Git.Clone(cloneCtx, repo.RepoURL, defBranch, repoDest, gitToken)
+				cerr = cloneAttempt(defBranch)
 			}
 			if cerr != nil && branchName != "" && branchName != defBranch {
 				usedRef = branchName
-				cerr = w.deps.Git.Clone(cloneCtx, repo.RepoURL, branchName, repoDest, gitToken)
+				cerr = cloneAttempt(branchName)
 			}
-			cancel()
 			if cerr != nil {
 				logFn("cmd", fmt.Sprintf("拉取发布源码 [%s/] 提示: %v", mp, cerr))
 			} else {
@@ -1065,18 +1688,67 @@ func (w *Worker) runDeploy(ctx context.Context, job domain.Job) {
 	staticRoot := findStaticPreviewDir(deployDir)
 	_, hasDockerfile := os.Stat(filepath.Join(deployDir, "Dockerfile"))
 	isPlatformTarget := providerName == "" || providerName == "docker_local"
-	if staticRoot != "" && hasDockerfile != nil && projDet.Project.StartCmd == "" && isPlatformTarget {
-		liveDir := filepath.Join("/tmp/matrix-sandboxes", "live", projDet.Project.Slug)
-		_ = os.RemoveAll(liveDir)
-		if err := copyDirContents(staticRoot, liveDir); err != nil {
+	if staticRoot != "" && hasDockerfile != nil && isPlatformTarget {
+		slug := projDet.Project.Slug
+		if !isSafeStaticSlug(slug) {
+			failDeploy("项目标识（slug）不合法，拒绝发布静态产物")
+			return
+		}
+		// 原子发布：先完整拷贝到暂存目录，再通过目录交换切换线上版本；中途失败时恢复上一版本，避免 RemoveAll 后拷贝失败导致线上版本丢失。
+		// 发布目录按租户隔离：live/<orgID>/<slug>，杜绝跨租户同名 slug 互相覆盖与串站。
+		liveDir, dirOK := preview.HostedLiveDir(job.OrganizationID, slug)
+		if !dirOK {
+			failDeploy("项目或组织标识不合法，拒绝发布静态产物")
+			return
+		}
+		liveRoot := filepath.Dir(liveDir)
+		if err := os.MkdirAll(liveRoot, 0o755); err != nil {
+			failDeploy("创建静态托管根目录失败: " + err.Error())
+			return
+		}
+		stagingDir := filepath.Join(liveRoot, "."+slug+"-staging-"+job.ID[:min(8, len(job.ID))])
+		backupDir := filepath.Join(liveRoot, "."+slug+"-previous")
+		_ = os.RemoveAll(stagingDir)
+		if err := copyDirContents(staticRoot, stagingDir); err != nil {
+			_ = os.RemoveAll(stagingDir)
 			failDeploy("拷贝静态发布产物失败: " + err.Error())
 			return
 		}
+		// 写入版本清单，便于验收版本与上线版本一致性核对。
+		manifest := fmt.Sprintf(`{"version_tag":%q,"commit_sha":%q,"requirement_id":%q,"deployed_at":%q}`,
+			versionTag, commitSHA, reqID, time.Now().UTC().Format(time.RFC3339))
+		if werr := os.WriteFile(filepath.Join(stagingDir, ".matrix-release.json"), []byte(manifest), 0o644); werr != nil {
+			_ = os.RemoveAll(stagingDir)
+			failDeploy("写入发布清单失败: " + werr.Error())
+			return
+		}
+		_ = os.RemoveAll(backupDir)
+		hadLive := false
+		if _, statErr := os.Stat(liveDir); statErr == nil {
+			if rerr := os.Rename(liveDir, backupDir); rerr != nil {
+				_ = os.RemoveAll(stagingDir)
+				failDeploy("切换静态发布目录失败: " + rerr.Error())
+				return
+			}
+			hadLive = true
+		}
+		if rerr := os.Rename(stagingDir, liveDir); rerr != nil {
+			if hadLive {
+				_ = os.Rename(backupDir, liveDir)
+			}
+			_ = os.RemoveAll(stagingDir)
+			failDeploy("启用静态发布产物失败: " + rerr.Error())
+			return
+		}
+		// 保留上一版本目录（.<slug>-previous）作为一键回滚槽位；首次发布无上一版本时清理陈旧备份。
+		if !hadLive {
+			_ = os.RemoveAll(backupDir)
+		}
 		if w.deps.Preview != nil {
-			w.deps.Preview.RegisterStaticDir("app:"+projDet.Project.Slug, liveDir)
+			w.deps.Preview.RegisterStaticDir(preview.HostedAppKey(job.OrganizationID, slug), liveDir)
 		}
 		durMS := time.Since(start).Milliseconds()
-		livePath := "/apps/" + projDet.Project.Slug + "/"
+		livePath := "/apps/" + slug + "/"
 		logFn("ok", fmt.Sprintf("✓ 静态应用已发布至本平台托管：%s（版本 %s）", livePath, versionTag))
 		if depID != "" {
 			_ = w.deps.Repo.UpdateDeploymentStatus(ctx, depID, "active", "blue", []domain.DeploymentStep{
@@ -1089,6 +1761,7 @@ func (w *Worker) runDeploy(ctx context.Context, job domain.Job) {
 			_ = w.deps.Repo.UpdateRequirementRuntime(ctx, job.OrganizationID, reqID, domain.StatusDeployed, commitSHA, "")
 		}
 		_ = w.deps.Repo.UpdateJobState(ctx, job.ID, "succeeded", 100, "")
+		w.notifyDeploySucceeded(ctx, job.OrganizationID, depID, projDet.Project.Name, versionTag, "静态应用已发布至 "+livePath)
 		return
 	}
 
@@ -1133,11 +1806,28 @@ func (w *Worker) runDeploy(ctx context.Context, job domain.Job) {
 		depSess, resumeMsgs := w.loadOrCreateAgentSession(ctx, job.OrganizationID, job.ProjectID, "deployment", scopeID, "deploy", "", job.ID)
 		runCtx, unregisterCtrl := w.controls.Register(ctx, depSess.ID)
 		defer unregisterCtrl()
+		runCtx = llm.WithUsageScope(runCtx, llm.UsageScope{
+			OrganizationID: job.OrganizationID,
+			ProjectID:      job.ProjectID,
+			RequirementID:  reqID,
+			JobID:          job.ID,
+			Phase:          "deploy",
+		})
 
 		var budgetGuard func(ctx context.Context, totalIn, totalOut int64) error
-		if w.deps.Billing != nil && !llmReq.IsBYOK {
+		if w.deps.Billing != nil && !llmReq.IsBYOK && llmReq.EngineCode != "" {
+			var lastTokens int64
 			budgetGuard = func(bctx context.Context, totalIn, totalOut int64) error {
-				estimated := max(int64(1)*billing.MicrosPerCredit, (totalIn+totalOut)*100)
+				total := totalIn + totalOut
+				delta := total - lastTokens
+				if delta < 0 {
+					delta = total
+				}
+				lastTokens = total
+				estimated := w.deps.Billing.EstimateUsageMicros(bctx, llmReq.EngineCode, delta)
+				if estimated <= 0 {
+					estimated = 1
+				}
 				return w.deps.Billing.CheckQuota(bctx, job.OrganizationID, estimated)
 			}
 		}
@@ -1181,23 +1871,7 @@ func (w *Worker) runDeploy(ctx context.Context, job domain.Job) {
 			},
 		})
 
-		// 统一对部署 Agent 的 Token 消耗计费。
-		if w.deps.Billing != nil && aiRes != nil && (aiRes.TokenInput+aiRes.TokenOutput) > 0 {
-			tokens := aiRes.TokenInput + aiRes.TokenOutput
-			_, _ = w.deps.Billing.ChargeUsage(ctx, domain.UsageLedgerEntry{
-				OrganizationID: job.OrganizationID,
-				ProjectID:      job.ProjectID,
-				RequirementID:  reqID,
-				EntryType:      "llm_usage",
-				AmountMicros:   tokens * 100,
-				IsBYOK:         llmReq.IsBYOK,
-				Provider:       llmReq.ProviderType,
-				Model:          llmReq.Model,
-				Quantity:       tokens,
-				Unit:           "tokens",
-				IdempotencyKey: "deploy-job:" + job.ID,
-			})
-		}
+		// 部署 Agent 的平台引擎用量已由网关观察者按调用逐条计入 usage_charges，无需在此重复扣费。
 
 		if aiRes != nil {
 			if raw, merr := json.Marshal(aiRes.Messages); merr == nil {
@@ -1264,6 +1938,7 @@ func (w *Worker) runDeploy(ctx context.Context, job domain.Job) {
 			_ = w.deps.Repo.UpdateRequirementRuntime(ctx, job.OrganizationID, reqID, domain.StatusDeployed, commitSHA, "")
 		}
 		_ = w.deps.Repo.UpdateJobState(ctx, job.ID, "succeeded", 100, "")
+		w.notifyDeploySucceeded(ctx, job.OrganizationID, depID, projDet.Project.Name, versionTag, firstNonEmptyStr(aiRes.AccessURL, "应用已通过 AI 自主部署并完成健康验证"))
 		return
 	}
 
@@ -1283,10 +1958,9 @@ func (w *Worker) runDeploy(ctx context.Context, job domain.Job) {
 		Environment:  envKind,
 		TargetURL:    targetURL,
 		ContextDir:   deployDir,
-		AppPort:      projDet.Project.AppPort,
-		HealthPath:   projDet.Project.HealthPath,
+		AppPort:      8080,
+		HealthPath:   "/api/health",
 		BuildCmd:     projDet.Project.BuildCmd,
-		StartCmd:     projDet.Project.StartCmd,
 		SSHPort:      sshPort,
 		SSHKey:       sshKey,
 	})
@@ -1306,6 +1980,43 @@ func (w *Worker) runDeploy(ctx context.Context, job domain.Job) {
 		_ = w.deps.Repo.UpdateRequirementRuntime(ctx, job.OrganizationID, reqID, domain.StatusDeployed, commitSHA, "")
 	}
 	_ = w.deps.Repo.UpdateJobState(ctx, job.ID, "succeeded", 100, "")
+	w.notifyDeploySucceeded(ctx, job.OrganizationID, depID, projDet.Project.Name, versionTag, res.Message)
+}
+
+// notifyDeploySucceeded 在任意部署路径（静态托管 / AI 部署 / 适配器部署 / 回滚）成功后统一发送发布成功通知。
+func (w *Worker) notifyDeploySucceeded(ctx context.Context, orgID, depID, projectName, versionTag, detail string) {
+	if w.deps.Notifier == nil {
+		return
+	}
+	title := "应用已发布上线"
+	if strings.TrimSpace(versionTag) != "" {
+		title = "应用已发布上线：" + versionTag
+	}
+	body := strings.TrimSpace(fmt.Sprintf("项目「%s」%s", projectName, detail))
+	w.deps.Notifier.Send(ctx, orgID, domain.NotifyEventDeploySucceeded, title, body, "deployment", depID)
+}
+
+// isSafeStaticSlug 校验托管静态发布目录名，避免路径穿越。
+func isSafeStaticSlug(slug string) bool {
+	if len(slug) < 2 || len(slug) > 41 {
+		return false
+	}
+	for i, ch := range slug {
+		if ch >= 'a' && ch <= 'z' || ch >= '0' && ch <= '9' || (ch == '-' && i > 0) {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+func firstNonEmptyStr(values ...string) string {
+	for _, v := range values {
+		if strings.TrimSpace(v) != "" {
+			return v
+		}
+	}
+	return ""
 }
 
 func copyDirContents(src, dst string) error {
@@ -1339,8 +2050,28 @@ func copyDirContents(src, dst string) error {
 	return nil
 }
 
+// resolveLLMRequest 解析本次调用使用的模型渠道：优先平台内置引擎（标准档），其次组织 BYOK 渠道，最后回退模拟引擎。
 func (w *Worker) resolveLLMRequest(ctx context.Context, orgID string, proj domain.Project) llm.ChatRequest {
+	return w.resolveLLMRequestTier(ctx, orgID, proj, "standard")
+}
+
+// resolveLLMRequestTier 按期望档位选择平台内置引擎；平台引擎不可用时回退组织 BYOK（IsBYOK=true），均不可用时回退 mock。
+func (w *Worker) resolveLLMRequestTier(ctx context.Context, orgID string, proj domain.Project, preferTier string) llm.ChatRequest {
 	req := llm.ChatRequest{ProviderType: "mock", Model: "mock-coder"}
+	// 1. 平台内置多引擎目录：按档位与排序选择已启用且已配置密钥的引擎，用量由平台统一计量。
+	if engines, err := w.deps.Repo.ListAIEngines(ctx); err == nil {
+		if engine, apiKey, ok := llm.SelectPlatformEngine(engines, preferTier); ok {
+			return llm.ChatRequest{
+				EngineCode:   engine.Code,
+				ProviderType: engine.ProviderType,
+				BaseURL:      engine.BaseURL,
+				Model:        engine.Model,
+				APIKey:       apiKey,
+				IsBYOK:       false,
+			}
+		}
+	}
+	// 2. 组织 BYOK 渠道（高级选项，费用由组织自行与模型供应商结算）。
 	providers, err := w.deps.Repo.ListLLMProviders(ctx, orgID)
 	if err != nil {
 		return req
@@ -1386,15 +2117,15 @@ func (w *Worker) resolveLLMRequest(ctx context.Context, orgID string, proj domai
 	}
 }
 
-func (w *Worker) resolveSandboxDriver(ctx context.Context, orgID string) string {
-	settings, err := w.deps.Repo.GetOrgSettings(ctx, orgID)
-	if err != nil {
-		return "local"
+// resolveSandboxDriver 统一返回平台部署配置的沙箱驱动。
+// 旧实现会读取组织设置 settings["sandbox_mode"] 并默认回落 local，导致租户可绕过平台隔离基线在控制面宿主机执行命令；
+// 现改为只信任平台配置（且生产环境由 config.Load 与驱动注册双重禁用 local）。
+func (w *Worker) resolveSandboxDriver(_ context.Context, _ string) string {
+	driver := strings.ToLower(strings.TrimSpace(w.deps.SandboxDriver))
+	if driver == "" {
+		return "docker"
 	}
-	if mode, ok := settings["sandbox_mode"].(string); ok && mode != "" {
-		return mode
-	}
-	return "local"
+	return driver
 }
 
 func (w *Worker) resolveProjectSecretOrPlain(ctx context.Context, orgID, projectID, key string) string {
@@ -1415,22 +2146,48 @@ func (w *Worker) resolveProjectSecretOrPlain(ctx context.Context, orgID, project
 	return ""
 }
 
+// resolveProjectGitToken 解析项目 Git 访问令牌：优先取最新的 git_credential 密钥，
+// 其次回退项目显式绑定的 git_secret_id，最后兼容项目环境变量 GIT_TOKEN（与设置页连通性测试、PR 推码保持一致）。
 func (w *Worker) resolveProjectGitToken(ctx context.Context, orgID, projectID string) string {
 	if w.deps.Cipher == nil || projectID == "" {
 		return ""
 	}
-	secrets, err := w.deps.Repo.ListSecrets(ctx, orgID)
-	if err != nil {
-		return ""
-	}
-	for _, sec := range secrets {
-		if sec.ProjectID == projectID && sec.Kind == "git_credential" {
-			ct, nonce, gerr := w.deps.Repo.GetEncryptedSecret(ctx, orgID, sec.ID)
-			if gerr != nil {
-				continue
+	if secrets, err := w.deps.Repo.ListSecrets(ctx, orgID); err == nil {
+		var latestID string
+		var latestAt time.Time
+		for _, sec := range secrets {
+			if sec.ProjectID == projectID && sec.Kind == "git_credential" {
+				if latestID == "" || sec.CreatedAt.After(latestAt) {
+					latestID = sec.ID
+					latestAt = sec.CreatedAt
+				}
 			}
+		}
+		if latestID != "" {
+			if ct, nonce, gerr := w.deps.Repo.GetEncryptedSecret(ctx, orgID, latestID); gerr == nil {
+				if raw, derr := w.deps.Cipher.DecryptSecret(ct, nonce); derr == nil && strings.TrimSpace(raw) != "" {
+					return strings.TrimSpace(raw)
+				}
+			}
+		}
+	}
+	if det, derr := w.deps.Repo.GetProjectDetail(ctx, orgID, projectID); derr == nil && det != nil && det.Project.GitSecretID != "" {
+		if ct, nonce, gerr := w.deps.Repo.GetEncryptedSecret(ctx, orgID, det.Project.GitSecretID); gerr == nil {
 			if raw, derr := w.deps.Cipher.DecryptSecret(ct, nonce); derr == nil && strings.TrimSpace(raw) != "" {
 				return strings.TrimSpace(raw)
+			}
+		}
+	}
+	plain, secretID, err := w.deps.Repo.GetProjectEnvVarRaw(ctx, orgID, projectID, "GIT_TOKEN")
+	if err == nil {
+		if strings.TrimSpace(plain) != "" {
+			return strings.TrimSpace(plain)
+		}
+		if secretID != "" {
+			if ct, nonce, gerr := w.deps.Repo.GetEncryptedSecret(ctx, orgID, secretID); gerr == nil {
+				if raw, derr := w.deps.Cipher.DecryptSecret(ct, nonce); derr == nil && strings.TrimSpace(raw) != "" {
+					return strings.TrimSpace(raw)
+				}
 			}
 		}
 	}

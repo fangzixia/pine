@@ -5,9 +5,11 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"html"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 
@@ -69,21 +71,39 @@ func BuiltinTemplates() []domain.ProjectTemplate {
 }
 
 // InitManagedRepository 为零配置全托管项目在本地创建独立 Git 仓库与起步模板文件，返回本地仓库路径。
-func InitManagedRepository(ctx context.Context, baseDir, slug, name, description, templateID string) (string, error) {
+// managedSlugPattern 约束托管仓库目录名，杜绝 ../、绝对路径或非法字符造成的路径穿越。
+// managedOrgPattern 约束租户目录（组织 ID）格式，所有托管仓库按租户分目录隔离，避免跨租户同名覆盖。
+var (
+	managedSlugPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,40}$`)
+	managedOrgPattern  = regexp.MustCompile(`^[a-zA-Z0-9-]{8,64}$`)
+)
+
+func InitManagedRepository(ctx context.Context, orgID, baseDir, slug, name, description, templateID string) (string, error) {
 	if strings.TrimSpace(baseDir) == "" {
 		baseDir = filepath.Join(os.TempDir(), "matrix-managed-repos")
+	}
+	safeOrg := strings.TrimSpace(orgID)
+	if !managedOrgPattern.MatchString(safeOrg) {
+		return "", fmt.Errorf("组织标识不合法，拒绝创建托管仓库目录")
 	}
 	safeSlug := strings.TrimSpace(slug)
 	if safeSlug == "" {
 		safeSlug = "app"
 	}
-	repoDir := filepath.Join(baseDir, safeSlug)
+	if !managedSlugPattern.MatchString(safeSlug) {
+		return "", fmt.Errorf("项目标识（slug）不合法，拒绝创建托管仓库目录")
+	}
+	tenantDir := filepath.Join(baseDir, safeOrg)
+	repoDir := filepath.Join(tenantDir, safeSlug)
+	if rel, err := filepath.Rel(tenantDir, repoDir); err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return "", fmt.Errorf("托管仓库目录越界，拒绝创建")
+	}
 	if err := os.MkdirAll(repoDir, 0o755); err != nil {
 		return "", fmt.Errorf("创建托管仓库目录失败: %w", err)
 	}
 
 	indexHTML := buildStarterHTML(name, description, templateID)
-	readme := fmt.Sprintf("# %s\n\n%s\n\n- 模板：`%s`\n- 模式：Matrix 零配置全托管\n", name, description, templateID)
+	readme := fmt.Sprintf("# %s\n\n%s\n\n- 模板：`%s`\n- 模式：平台零配置全托管\n", name, description, templateID)
 	if err := os.WriteFile(filepath.Join(repoDir, "index.html"), []byte(indexHTML), 0o644); err != nil {
 		return "", fmt.Errorf("写入起步页面失败: %w", err)
 	}
@@ -108,7 +128,7 @@ func InitManagedRepository(ctx context.Context, baseDir, slug, name, description
 		if err := runGit("add", "-A"); err != nil {
 			return "", err
 		}
-		if err := runGit("-c", "user.name=Matrix Bot", "-c", "user.email=bot@matrix.local", "commit", "-m", "chore: init managed project template"); err != nil {
+		if err := runGit("-c", "user.name=Platform Bot", "-c", "user.email=bot@platform.local", "commit", "-m", "chore: init managed project template"); err != nil {
 			return "", err
 		}
 	}
@@ -278,12 +298,130 @@ func truncateText(s string, maxLen int) string {
 
 func buildStarterHTML(name, description, templateID string) string {
 	if strings.TrimSpace(description) == "" {
-		description = "由 Matrix 零配置全托管创建，可随时通过自然语言需求持续迭代。"
+		description = "由平台零配置全托管创建，可随时通过自然语言需求持续迭代。"
 	}
-	badge := "Matrix 全托管应用"
+	safeName := html.EscapeString(name)
+	safeDesc := html.EscapeString(description)
+	baseStyle := `body{margin:0;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;background:#f8fafc;color:#0f172a}*{box-sizing:border-box}`
+	badge := "全托管应用"
 	if templateID != "" {
 		badge = "模板：" + templateID
 	}
+	safeBadge := html.EscapeString(badge)
+
+	switch templateID {
+	case "crm":
+		// CRM / 业务看板骨架：侧边导航 + 指标卡 + 可筛选表格 + 详情抽屉占位。
+		return fmt.Sprintf(`<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" /><meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>%s · 客户跟进与业务看板</title>
+<style>%s
+body{display:flex;min-height:100vh}aside{width:216px;background:#0f172a;color:#cbd5e1;padding:24px 16px;flex-shrink:0}aside h2{font-size:15px;color:#fff;margin:0 0 24px}aside a{display:block;padding:8px 10px;border-radius:8px;color:#cbd5e1;text-decoration:none;font-size:13px;margin-bottom:4px}aside a.active{background:#4f46e5;color:#fff}main{flex:1;padding:28px 32px;min-width:0}.top{display:flex;justify-content:space-between;align-items:center;margin-bottom:20px}.tag{display:inline-block;padding:4px 10px;border-radius:999px;background:#eef2ff;color:#4f46e5;font-size:12px;font-weight:600}.cards{display:grid;grid-template-columns:repeat(3,1fr);gap:16px;margin-bottom:20px}.card{background:#fff;border:1px solid #e2e8f0;border-radius:14px;padding:18px}.card small{color:#64748b;font-size:12px}.card strong{display:block;font-size:26px;margin-top:6px}.panel{background:#fff;border:1px solid #e2e8f0;border-radius:14px;padding:18px}.bar{display:flex;gap:10px;margin-bottom:14px}.bar input,.bar select{height:36px;border:1px solid #e2e8f0;border-radius:8px;padding:0 10px;font-size:13px}table{width:100%%;border-collapse:collapse;font-size:13px}th,td{padding:10px 8px;text-align:left;border-bottom:1px solid #f1f5f9}th{color:#64748b;font-weight:600}tbody tr{cursor:pointer}tbody tr:hover{background:#f8fafc}.drawer{position:fixed;right:0;top:0;width:360px;max-width:92vw;height:100vh;background:#fff;border-left:1px solid #e2e8f0;box-shadow:-12px 0 30px rgba(15,23,42,.08);padding:24px;transform:translateX(110%%) ;transition:transform .2s ease}.drawer.open{transform:none}.drawer h3{margin:0 0 6px}.drawer p{color:#475569;font-size:13px;line-height:1.7}
+</style></head>
+<body>
+<aside><h2>%s</h2><a class="active" href="#">客户看板</a><a href="#">跟进记录</a><a href="#">团队业绩</a><a href="#">设置</a></aside>
+<main>
+  <div class="top"><div><span class="tag">%s</span><h1 style="margin:10px 0 4px;font-size:22px">%s</h1><p style="margin:0;color:#64748b;font-size:13px">%s</p></div><button style="height:36px;padding:0 16px;border:0;border-radius:8px;background:#4f46e5;color:#fff;font-size:13px">+ 新建客户</button></div>
+  <div class="cards"><div class="card"><small>客户总数</small><strong>128</strong></div><div class="card"><small>本月新增线索</small><strong>24</strong></div><div class="card"><small>预计成交金额</small><strong>¥86,400</strong></div></div>
+  <div class="panel">
+    <div class="bar"><input placeholder="搜索客户 / 联系人" /><select><option>全部阶段</option><option>初步接洽</option><option>方案报价</option><option>已成交</option></select></div>
+    <table><thead><tr><th>客户名称</th><th>联系人</th><th>阶段</th><th>负责人</th><th>最近跟进</th></tr></thead>
+    <tbody>
+      <tr data-name="星河科技"><td>星河科技</td><td>林女士</td><td>方案报价</td><td>王敏</td><td>今天 10:20</td></tr>
+      <tr data-name="远山贸易"><td>远山贸易</td><td>陈先生</td><td>初步接洽</td><td>李强</td><td>昨天 16:45</td></tr>
+      <tr data-name="禾木餐饮"><td>禾木餐饮</td><td>赵女士</td><td>已成交</td><td>王敏</td><td>3 天前</td></tr>
+    </tbody></table>
+  </div>
+</main>
+<div class="drawer" id="drawer"><h3 id="dTitle">客户详情</h3><p id="dBody">点击表格中的客户行，在这里查看跟进记录与合同信息。</p></div>
+<script>
+document.querySelectorAll('tbody tr').forEach(function(row){row.addEventListener('click',function(){document.getElementById('dTitle').textContent=row.dataset.name;document.getElementById('drawer').classList.add('open');});});
+document.getElementById('drawer').addEventListener('click',function(){this.classList.remove('open');});
+</script>
+</body></html>`, safeName, baseStyle, safeName, safeBadge, safeName, safeDesc)
+
+	case "portal":
+		// 内部协作与审批门户骨架：侧边栏 + 申报表单 + 审批进度列表。
+		return fmt.Sprintf(`<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" /><meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>%s · 内部协作与审批门户</title>
+<style>%s
+.layout{display:flex;min-height:100vh}nav{width:200px;background:#fff;border-right:1px solid #e2e8f0;padding:24px 14px}nav h2{font-size:15px;margin:0 0 20px}nav a{display:block;padding:9px 10px;border-radius:8px;font-size:13px;color:#475569;text-decoration:none;margin-bottom:4px}nav a.active{background:#ecfdf5;color:#047857;font-weight:600}.content{flex:1;padding:28px 32px}.tag{display:inline-block;padding:4px 10px;border-radius:999px;background:#ecfdf5;color:#047857;font-size:12px;font-weight:600}.grid{display:grid;grid-template-columns:1.2fr 1fr;gap:20px;margin-top:18px}@media(max-width:820px){.grid{grid-template-columns:1fr}.layout{display:block}nav{width:auto;border-right:0;border-bottom:1px solid #e2e8f0}}.card{background:#fff;border:1px solid #e2e8f0;border-radius:14px;padding:20px}.field{margin-bottom:12px}.field label{display:block;font-size:12px;color:#64748b;margin-bottom:5px}.field input,.field select,.field textarea{width:100%%;border:1px solid #e2e8f0;border-radius:8px;padding:9px 10px;font-size:13px;font-family:inherit}.btn{height:38px;width:100%%;border:0;border-radius:8px;background:#059669;color:#fff;font-size:13px;font-weight:600;cursor:pointer}.list{list-style:none;padding:0;margin:0}.list li{padding:12px 0;border-bottom:1px solid #f1f5f9;font-size:13px}.status{font-size:11px;padding:2px 8px;border-radius:999px;margin-left:6px}.pending{background:#fef3c7;color:#92400e}.done{background:#d1fae5;color:#065f46}
+</style></head>
+<body>
+<div class="layout">
+  <nav><h2>%s</h2><a class="active" href="#">发起申报</a><a href="#">我的申请</a><a href="#">待我审批</a><a href="#">数据汇总</a></nav>
+  <div class="content">
+    <span class="tag">%s</span>
+    <h1 style="margin:10px 0 4px;font-size:22px">%s</h1>
+    <p style="margin:0;color:#64748b;font-size:13px">%s</p>
+    <div class="grid">
+      <div class="card">
+        <h3 style="margin:0 0 14px;font-size:15px">新建申请</h3>
+        <form id="applyForm">
+          <div class="field"><label>申请类型</label><select><option>费用报销</option><option>用印申请</option><option>采购申请</option><option>请假审批</option></select></div>
+          <div class="field"><label>申请事由</label><textarea rows="3" placeholder="请说明用途与金额"></textarea></div>
+          <div class="field"><label>期望完成日期</label><input type="date" /></div>
+          <button class="btn" type="submit">提交申请</button>
+        </form>
+      </div>
+      <div class="card">
+        <h3 style="margin:0 0 8px;font-size:15px">审批进度</h3>
+        <ul class="list" id="flow"><li>费用报销 · 张伟 <span class="status pending">待审批</span></li><li>采购申请 · 李娜 <span class="status done">已通过</span></li><li>用印申请 · 王磊 <span class="status pending">待审批</span></li></ul>
+      </div>
+    </div>
+  </div>
+</div>
+<script>
+document.getElementById('applyForm').addEventListener('submit',function(e){e.preventDefault();var li=document.createElement('li');li.innerHTML='新申请 · 刚刚提交 <span class="status pending">待审批</span>';document.getElementById('flow').prepend(li);this.reset();});
+</script>
+</body></html>`, safeName, baseStyle, safeName, safeBadge, safeName, safeDesc)
+
+	case "landing":
+		// 品牌官网 / 活动落地页骨架：Hero + 特性卡片 + 定价表 + 留资表单。
+		return fmt.Sprintf(`<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" /><meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>%s</title>
+<style>%s
+header{display:flex;justify-content:space-between;align-items:center;padding:18px 6vw;background:#fff;border-bottom:1px solid #e2e8f0}header b{font-size:15px}header a{color:#475569;text-decoration:none;font-size:13px;margin-left:18px}.hero{padding:72px 6vw 56px;text-align:center;background:linear-gradient(180deg,#eef2ff 0%%,#fff 100%%)}.tag{display:inline-block;padding:4px 12px;border-radius:999px;background:#e0e7ff;color:#4338ca;font-size:12px;font-weight:600}.hero h1{font-size:38px;margin:18px 0 12px;line-height:1.25}.hero p{color:#475569;max-width:600px;margin:0 auto 24px;line-height:1.8}.cta{display:inline-block;padding:12px 26px;border-radius:10px;background:#4f46e5;color:#fff;text-decoration:none;font-size:14px;font-weight:600}.section{padding:48px 6vw;max-width:1080px;margin:0 auto}.features{display:grid;grid-template-columns:repeat(3,1fr);gap:18px}.feature{background:#fff;border:1px solid #e2e8f0;border-radius:14px;padding:22px}.feature h3{margin:0 0 8px;font-size:15px}.feature p{color:#64748b;font-size:13px;line-height:1.7;margin:0}.pricing{display:grid;grid-template-columns:repeat(3,1fr);gap:18px}.price{background:#fff;border:1px solid #e2e8f0;border-radius:14px;padding:24px;text-align:center}.price strong{font-size:26px}.price ul{list-style:none;padding:0;color:#475569;font-size:13px;line-height:2}.signup{max-width:480px;margin:0 auto;background:#fff;border:1px solid #e2e8f0;border-radius:16px;padding:26px}.signup input{width:100%%;height:40px;border:1px solid #e2e8f0;border-radius:8px;padding:0 12px;margin-bottom:12px;font-size:13px}.signup button{width:100%%;height:40px;border:0;border-radius:8px;background:#4f46e5;color:#fff;font-weight:600;cursor:pointer}@media(max-width:760px){.features,.pricing{grid-template-columns:1fr}.hero h1{font-size:28px}}
+</style></head>
+<body>
+<header><b>%s</b><div><a href="#features">产品特性</a><a href="#pricing">价格</a><a href="#signup">预约体验</a></div></header>
+<section class="hero">
+  <span class="tag">%s</span>
+  <h1>%s</h1>
+  <p>%s</p>
+  <a class="cta" href="#signup">立即预约体验</a>
+</section>
+<section class="section" id="features"><div class="features">
+  <div class="feature"><h3>更快上线</h3><p>用自然语言描述需求，平台自动完成构建、验证与发布。</p></div>
+  <div class="feature"><h3>稳定可靠</h3><p>每一条需求都经过自动化门禁与人工验收环境逐项确认。</p></div>
+  <div class="feature"><h3>成本透明</h3><p>套餐 + 用量计费，执行前有预估、执行后有明细。</p></div>
+</div></section>
+<section class="section" id="pricing"><div class="pricing">
+  <div class="price"><h3>体验版</h3><strong>¥0</strong><ul><li>30 天体验</li><li>1 个应用</li><li>含 50 元用量</li></ul></div>
+  <div class="price"><h3>轻量版</h3><strong>¥399/月</strong><ul><li>3 个应用</li><li>含 200 元用量</li><li>自定义域名</li></ul></div>
+  <div class="price"><h3>团队版</h3><strong>¥1,299/月</strong><ul><li>10 个应用</li><li>含 800 元用量</li><li>优先支持</li></ul></div>
+</div></section>
+<section class="section" id="signup"><form class="signup" id="leadForm">
+  <h2 style="margin:0 0 16px;font-size:18px;text-align:center">预约产品演示</h2>
+  <input required placeholder="您的姓名" /><input required type="tel" placeholder="联系电话" /><input placeholder="公司名称" />
+  <button type="submit">提交预约</button>
+  <p id="leadMsg" style="display:none;color:#059669;font-size:13px;text-align:center;margin:12px 0 0">提交成功，我们会在 1 个工作日内联系您。</p>
+</form></section>
+<script>
+document.getElementById('leadForm').addEventListener('submit',function(e){e.preventDefault();document.getElementById('leadMsg').style.display='block';this.reset();});
+</script>
+</body></html>`, safeName, baseStyle, safeName, safeBadge, safeName, safeDesc)
+	}
+
+	// blank 或其他模板：极简起点页。
 	return fmt.Sprintf(`<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
@@ -306,5 +444,5 @@ func buildStarterHTML(name, description, templateID string) string {
   </main>
 </body>
 </html>
-`, name, badge, name, description)
+`, safeName, safeBadge, safeName, safeDesc)
 }

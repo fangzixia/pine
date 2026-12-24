@@ -45,7 +45,7 @@ let chartUid = 0;
 @customElement('mx-sparkline')
 export class MxSparkline extends LitElement {
   @property({ type: Array }) values: number[] = [3, 4, 4, 5, 5, 6];
-  @property({ type: String }) color = '#6366F1';
+  @property({ type: String }) color = 'var(--mx-primary)';
   @property({ type: Number }) height = 40;
 
   private readonly gradId = `mxsp-${++chartUid}`;
@@ -82,7 +82,7 @@ export class MxSparkline extends LitElement {
           </defs>
           <path d="${line} L${w},${h} L0,${h} Z" fill="url(#${this.gradId})" />
           <path d="${line}" fill="none" stroke="${this.color}" stroke-width="1.8" stroke-linecap="round" />
-          <circle cx="${(last[0] - 2).toFixed(1)}" cy="${last[1].toFixed(1)}" r="2.8" fill="#ffffff" stroke="${this.color}" stroke-width="1.6" />
+          <circle cx="${(last[0] - 2).toFixed(1)}" cy="${last[1].toFixed(1)}" r="2.8" fill="var(--mx-surface)" stroke="${this.color}" stroke-width="1.6" />
         `}
       </svg>
     `;
@@ -95,7 +95,7 @@ export class MxSparkline extends LitElement {
 @customElement('mx-mini-bars')
 export class MxMiniBars extends LitElement {
   @property({ type: Array }) values: number[] = [2, 4, 3, 5, 2, 4, 6];
-  @property({ type: String }) color = '#6366F1';
+  @property({ type: String }) color = 'var(--mx-primary)';
   @property({ type: Number }) height = 26;
 
   static override styles = css`
@@ -134,8 +134,8 @@ export interface AreaSeries {
 @customElement('mx-area-trend')
 export class MxAreaTrend extends LitElement {
   @property({ type: Array }) series: AreaSeries[] = [
-    { color: '#6366F1', values: [3, 4, 3, 6, 5, 4, 7, 6, 8, 7, 9, 8, 11, 10] },
-    { color: '#10B981', values: [1, 2, 2, 3, 2, 2, 4, 3, 4, 4, 5, 4, 6, 5] },
+    { color: 'var(--mx-primary)', values: [3, 4, 3, 6, 5, 4, 7, 6, 8, 7, 9, 8, 11, 10] },
+    { color: 'var(--mx-success)', values: [1, 2, 2, 3, 2, 2, 4, 3, 4, 4, 5, 4, 6, 5] },
   ];
   @property({ type: Array }) labels: string[] = [
     '12/01', '12/02', '12/03', '12/04', '12/05', '12/06', '12/07',
@@ -178,14 +178,14 @@ export class MxAreaTrend extends LitElement {
           ${[0, 1, 2, 3, 4].map((i) => {
             const y = top + ((h - top - bottom) * i) / 4;
             return svg`
-              <line x1="${left}" x2="${w}" y1="${y}" y2="${y}" stroke="#f1f1f4" stroke-dasharray="${i === 4 ? '' : '3 4'}" />
-              <text x="${left - 8}" y="${y + 4}" text-anchor="end" font-size="11" fill="#a1a1aa">${Math.round(max - (max * i) / 4)}</text>
+              <line x1="${left}" x2="${w}" y1="${y}" y2="${y}" stroke="var(--mx-border-subtle)" stroke-dasharray="${i === 4 ? '' : '3 4'}" />
+              <text x="${left - 8}" y="${y + 4}" text-anchor="end" font-size="11" fill="var(--mx-text-faint)">${Math.round(max - (max * i) / 4)}</text>
             `;
           })}
           ${this.labels.map((l, i) => {
             if (this.labels.length > 8 && i % 2 === 1) return null;
             const x = left + (cw * i) / Math.max(1, this.labels.length - 1);
-            return svg`<text x="${x.toFixed(1)}" y="${h - 6}" text-anchor="middle" font-size="11" fill="#a1a1aa">${l}</text>`;
+            return svg`<text x="${x.toFixed(1)}" y="${h - 6}" text-anchor="middle" font-size="11" fill="var(--mx-text-faint)">${l}</text>`;
           })}
           ${this.series.map((s, idx) => {
             const pts = mapPoints(s.values, cw, h - bottom, top, 0, max).map(
@@ -198,8 +198,8 @@ export class MxAreaTrend extends LitElement {
               <path d="${line}" fill="none" stroke="${s.color}" stroke-width="2" stroke-linecap="round" />
               ${focusPt
                 ? svg`
-                    <line x1="${focusPt[0]}" x2="${focusPt[0]}" y1="${top}" y2="${h - bottom}" stroke="#c7d2fe" stroke-dasharray="3 3" />
-                    <circle cx="${focusPt[0]}" cy="${focusPt[1]}" r="4" fill="#ffffff" stroke="${s.color}" stroke-width="2" />
+                    <line x1="${focusPt[0]}" x2="${focusPt[0]}" y1="${top}" y2="${h - bottom}" stroke="var(--mx-primary-border)" stroke-dasharray="3 3" />
+                    <circle cx="${focusPt[0]}" cy="${focusPt[1]}" r="4" fill="var(--mx-surface)" stroke="${s.color}" stroke-width="2" />
                   `
                 : null}
             `;
@@ -249,7 +249,7 @@ export class MxDonutChart extends LitElement {
       <div style="position:relative;width:${this.size}px;height:${this.size}px;">
         <svg width="${this.size}" height="${this.size}" style="transform:rotate(-90deg);display:block">
           ${svg`
-            <circle cx="${this.size / 2}" cy="${this.size / 2}" r="${r}" fill="none" stroke="#f4f4f5" stroke-width="${this.stroke}" />
+            <circle cx="${this.size / 2}" cy="${this.size / 2}" r="${r}" fill="none" stroke="var(--mx-surface-muted)" stroke-width="${this.stroke}" />
             ${this.segments.map((s) => {
               const len = (s.value / total) * circ;
               const segEl = svg`
@@ -282,8 +282,8 @@ export class MxDonutChart extends LitElement {
 export class MxGroupedBars extends LitElement {
   @property({ type: Array }) labels: string[] = ['#1', '#2', '#3', '#4', '#5', '#6'];
   @property({ type: Array }) series: AreaSeries[] = [
-    { color: '#6366F1', values: [12, 8, 15, 6, 9, 14] },
-    { color: '#C4B5FD', values: [2, 1, 3, 1, 1, 2] },
+    { color: 'var(--mx-primary)', values: [12, 8, 15, 6, 9, 14] },
+    { color: 'var(--mx-gold)', values: [2, 1, 3, 1, 1, 2] },
   ];
   @property({ type: Number }) height = 150;
 
@@ -312,14 +312,14 @@ export class MxGroupedBars extends LitElement {
         ${[0, 1, 2, 3, 4].map((i) => {
           const y = top + ((h - top - bottom) * i) / 4;
           return svg`
-            <line x1="${left}" x2="${w}" y1="${y}" y2="${y}" stroke="#f1f1f4" stroke-dasharray="${i === 4 ? '' : '3 4'}" />
-            <text x="${left - 8}" y="${y + 4}" text-anchor="end" font-size="11" fill="#a1a1aa">${Math.round(max - (max * i) / 4)}</text>
+            <line x1="${left}" x2="${w}" y1="${y}" y2="${y}" stroke="var(--mx-border-subtle)" stroke-dasharray="${i === 4 ? '' : '3 4'}" />
+            <text x="${left - 8}" y="${y + 4}" text-anchor="end" font-size="11" fill="var(--mx-text-faint)">${Math.round(max - (max * i) / 4)}</text>
           `;
         })}
         ${this.labels.map((l, i) => {
           const cx = left + groupW * i + groupW / 2;
           return svg`
-            <text x="${cx.toFixed(1)}" y="${h - 6}" text-anchor="middle" font-size="11" fill="#a1a1aa">${l}</text>
+            <text x="${cx.toFixed(1)}" y="${h - 6}" text-anchor="middle" font-size="11" fill="var(--mx-text-faint)">${l}</text>
             ${this.series.map((s, j) => {
               const v = s.values[i] ?? 0;
               const bh = ((h - top - bottom) * v) / max;

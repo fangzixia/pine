@@ -35,17 +35,16 @@ type ExecuteRequest struct {
 	CLIDriver        string // claude | codex | opencode（预留 SDK 扩展口）
 	Title            string
 	Description      string
+	ProjectType      string // web | backend | desktop | cli | general
 	Instruction      string
 	CodingGuidelines string
+	CheckItems       []domain.AcceptanceCheckItem
 	PlanFirst        bool // 偏好提示：为 true 时建议模型先提交方案审批
 	Repositories     []domain.ProjectRepository
 	TechStack        []string
 	InstallCmd       string
 	BuildCmd         string
 	TestCmd          string
-	E2ECmd           string
-	StartCmd         string
-	HealthPath       string
 	SandboxDriver    string // local | docker | cloud
 	Timeout          time.Duration
 	ResumeMessages   []llm.Message // 若从历史 AgentSession 恢复，传入完整检查点消息
@@ -252,7 +251,7 @@ func buildCodingEnvSummary(req ExecuteRequest) string {
 		sb.WriteString("- 技术栈：" + strings.Join(req.TechStack, ", ") + "\n")
 	}
 	if len(req.Repositories) > 0 {
-		sb.WriteString("- 工作区多仓库挂载映射（所有仓库均挂载在工作区对应子目录下）：\n")
+		sb.WriteString("- 工作区多仓库挂载映射（平台已自动克隆并检出本轮需求分支，请直接在这些目录内开展工作）：\n")
 		for _, r := range req.Repositories {
 			primaryTag := ""
 			if r.IsPrimary {
@@ -260,6 +259,10 @@ func buildCodingEnvSummary(req ExecuteRequest) string {
 			}
 			fmt.Fprintf(&sb, "  - %s/ -> %s%s\n", r.MountPath, r.RepoURL, primaryTag)
 		}
+		sb.WriteString("- 仓库访问令牌属于平台托管凭据，不会注入沙箱；请勿向用户索要 Git 账号/令牌，也不要重复执行 git clone。若目录为空或缺少预期文件，请直接说明平台仓库同步异常并在交付说明中报告。\n")
+	}
+	if s := strings.TrimSpace(req.ProjectType); s != "" {
+		sb.WriteString("- 项目形态：" + s + "\n")
 	}
 	if s := strings.TrimSpace(req.InstallCmd); s != "" {
 		sb.WriteString("- 依赖安装命令：" + s + "\n")
@@ -270,39 +273,38 @@ func buildCodingEnvSummary(req ExecuteRequest) string {
 	if s := strings.TrimSpace(req.TestCmd); s != "" {
 		sb.WriteString("- 测试命令：" + s + "\n")
 	}
-	if s := strings.TrimSpace(req.E2ECmd); s != "" {
-		sb.WriteString("- E2E 命令：" + s + "\n")
-	}
-	if s := strings.TrimSpace(req.StartCmd); s != "" {
-		sb.WriteString("- 启动命令：" + s + "\n")
-	}
-	if s := strings.TrimSpace(req.HealthPath); s != "" {
-		sb.WriteString("- 健康检查路径：" + s + "\n")
+	if len(req.CheckItems) > 0 {
+		sb.WriteString("\n【需求验收标准清单（请确保逐条达成，并在完成后给出验证依据）】\n")
+		for i, item := range req.CheckItems {
+			fmt.Fprintf(&sb, "%d. %s\n", i+1, item.Title)
+		}
 	}
 	return sb.String()
 }
 
-// buildCodingSystemPrompt 构造极简、去硬编码的冷启动系统提示，把探索、规划、并发子任务与验证决策交还给模型。
+// buildCodingSystemPrompt 构造以目标为驱动的系统提示：仅描述客观现实与期望交付结果，
+// 不限制具体工作步骤，由智能体自主决策探索、实现与验证路径。
 func buildCodingSystemPrompt(req ExecuteRequest) string {
 	var sb strings.Builder
-	sb.WriteString("你是 Matrix 平台内的自治软件工程师，工作在隔离的项目沙箱中，可通过工具探索代码库、精确编辑文件、派生子 Agent 协同并运行构建/测试命令。\n\n")
+	sb.WriteString("你是研发平台内的自治软件工程师，工作在隔离的项目沙箱中。\n\n")
 	sb.WriteString(buildCodingEnvSummary(req))
 
-	sb.WriteString("\n【工作原则】\n")
-	sb.WriteString("1. 先按需探索项目结构；若仓库存在 design-system.md、AGENTS.md、README.md 等规范或架构文档，请自主查阅并遵守。\n")
-	sb.WriteString("2. 【高效批量并行原则】底层引擎支持单轮并发执行多个只读工具：请在每一轮尽量一次性并行发起所有独立的 find_files、grep_search 和 read_file 调用（避免一轮只查一个文件浪费往返耗时）；阅读大文件时使用 read_file 分段读取，先用 grep_search 精准定位行号再读。\n")
-	sb.WriteString("3. 修改已有文件优先使用 edit_file 执行精确局部替换，可在一轮内批量编辑多个独立文件；仅在新建文件或极小文件时使用 write_file。\n")
-	sb.WriteString("4. 多步骤任务请在开始时调用 update_plan 拆出 3~6 个清晰子任务（首项设为 in_progress），每完成一项必须立刻再次调用 update_plan 将该项标为 done 并把下一项标为 in_progress，严禁等到全部编码结束才一次性批量完成；必要时可使用 spawn_subagent 并行调研/拆分独立子模块。\n")
+	sb.WriteString("\n【期望目标】\n")
+	sb.WriteString("- 结合当前代码库现状、已有规范与需求说明，自主规划并完成功能实现。\n")
 	if req.PlanFirst {
-		sb.WriteString("5. 【项目/需求偏好】当前需求偏好先审批方案：请先调研代码库，然后调用 request_plan_review 提交清晰实施方案，待用户确认后再大规模修改代码。\n")
+		sb.WriteString("- 当前需求设置了先审方案偏好：在正式改动代码前，先通过 request_plan_review 提交实施方案待用户确认。\n")
 	} else {
-		sb.WriteString("5. 【运行期非必要不打扰原则】需求核心信息已在创建阶段由用户确认，编码运行期间请保持高度自治，不要因常规实现细节、界面样式微调、文案措辞或可合理推断的业务边界调用 ask_user 或 request_plan_review 中断执行；遇到未细化的细节，请结合项目 design-system.md、现有代码风格与最佳实践自行做出稳妥的默认决策，并在最终交付总结中向用户说明。仅在遇到不可逆的破坏性数据变更、缺失必须由人工提供的外部密钥凭据、或需求存在彻底阻断的硬性矛盾时，才允许暂停向用户确认。\n")
+		sb.WriteString("- 需求核心意图已确认，请保持高度自治完成交付；仅在存在无法自行决断的硬性阻断或缺失必要外部凭据时，才暂停向用户确认。\n")
 	}
-	sb.WriteString("6. 完成编码后，请尽量将构建、类型检查与单元测试合并为一条 run_command 执行以减少往返耗时；优先复用沙箱已预装工具链与缓存，切勿重复安装无关系统软件；遇到报错请定位并一次性修复所有已知错误后再重跑验证。\n")
-	sb.WriteString("7. 每次发起工具调用前，用一两句简洁中文说明当前判断与下一步动作，方便用户实时了解进展。\n")
+	profile := domain.ProfileForProjectType(req.ProjectType)
+	sb.WriteString("- 交付的代码必须经过实际构建与自动化验证通过，确保满足需求与各条验收标准。\n")
+	if stp := strings.TrimSpace(profile.CodingSelfTestPrompt); stp != "" {
+		sb.WriteString("- " + strings.ReplaceAll(stp, "\n", "\n  ") + "\n")
+	}
+	sb.WriteString("- 任务完成时，用面向业务用户的清晰中文总结本次交付的功能变化与验证结果。\n")
 
 	if g := strings.TrimSpace(req.CodingGuidelines); g != "" {
-		sb.WriteString("\n【项目编码规范与附加说明】\n")
+		sb.WriteString("\n【项目约束与参考规范】\n")
 		sb.WriteString(g)
 		sb.WriteString("\n")
 	}

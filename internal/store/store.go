@@ -61,6 +61,10 @@ type Repository interface {
 	GetDashboard(ctx context.Context, orgID string) (DashboardSummary, error)
 	ListProjects(ctx context.Context, orgID string) ([]domain.Project, error)
 	GetProjectDetail(ctx context.Context, orgID, projectID string) (*ProjectDetail, error)
+	// GetProjectBySlug 按全平台唯一的活跃项目 slug 定位项目（公开托管入口 /apps/{slug} 使用）。
+	GetProjectBySlug(ctx context.Context, slug string) (domain.Project, error)
+	// ProjectSlugExists 判断某个 slug 是否已被任一活跃项目占用。
+	ProjectSlugExists(ctx context.Context, slug string) (bool, error)
 	CreateProject(ctx context.Context, p domain.Project, envs []domain.ProjectEnvironment, res []domain.ProjectResource, targets []domain.ProjectDeployTarget) (domain.Project, error)
 	UpdateProject(ctx context.Context, orgID, projectID string, patch map[string]any) (domain.Project, error)
 	AddProjectRepository(ctx context.Context, repo domain.ProjectRepository) (domain.ProjectRepository, error)
@@ -75,7 +79,6 @@ type Repository interface {
 	ListRequirements(ctx context.Context, orgID, projectID string) ([]domain.Requirement, error)
 	CreateRequirement(ctx context.Context, r domain.Requirement, criteria []string, startNow bool) (domain.Requirement, string, error)
 	GetRequirementDetail(ctx context.Context, orgID, reqID string) (*RequirementDetail, error)
-	UpdateCheckItem(ctx context.Context, orgID, itemID string, confirmed bool) (domain.AcceptanceCheckItem, error)
 	TransitionRequirement(ctx context.Context, orgID, reqID string, target domain.RequirementStatus, note string) (domain.Requirement, string, error)
 
 	ListJobs(ctx context.Context, orgID string) ([]domain.Job, error)
@@ -114,6 +117,8 @@ type Repository interface {
 	DeleteRequirementAttachment(ctx context.Context, orgID, attID string) error
 	UpdateRequirementMeta(ctx context.Context, orgID, reqID string, patch map[string]any) (domain.Requirement, error)
 	SaveAcceptanceArtifact(ctx context.Context, orgID string, art domain.AcceptanceArtifact) (domain.AcceptanceArtifact, error)
+	// GetAcceptanceArtifact 按组织归属查询验收产物记录，用于产物下载接口的租户隔离校验。
+	GetAcceptanceArtifact(ctx context.Context, orgID, name string) (domain.AcceptanceArtifact, error)
 
 	CreatePreviewAnnotation(ctx context.Context, ann domain.PreviewAnnotation) (domain.PreviewAnnotation, error)
 	ListPreviewAnnotations(ctx context.Context, orgID, reqID string) ([]domain.PreviewAnnotation, error)
@@ -129,6 +134,7 @@ type Repository interface {
 	ListNotificationChannels(ctx context.Context, orgID string) ([]domain.NotificationChannel, error)
 	CreateNotificationChannel(ctx context.Context, ch domain.NotificationChannel) (domain.NotificationChannel, error)
 	DeleteNotificationChannel(ctx context.Context, orgID, channelID string) error
+	UpdateNotificationChannelDelivery(ctx context.Context, orgID, channelID, status, errMsg string) error
 
 	ListProjectMemories(ctx context.Context, orgID, projectID string) ([]domain.ProjectMemory, error)
 	CreateProjectMemory(ctx context.Context, mem domain.ProjectMemory) (domain.ProjectMemory, error)
@@ -138,12 +144,21 @@ type Repository interface {
 	ListProjectDomains(ctx context.Context, orgID, projectID string) ([]domain.ProjectDomain, error)
 	CreateProjectDomain(ctx context.Context, d domain.ProjectDomain) (domain.ProjectDomain, error)
 	DeleteProjectDomain(ctx context.Context, orgID, domainID string) error
+	MarkProjectDomainVerified(ctx context.Context, orgID, domainID string) error
 
 	CreateOrgInvitation(ctx context.Context, inv domain.OrgInvitation) (domain.OrgInvitation, error)
 	ListOrgInvitations(ctx context.Context, orgID string) ([]domain.OrgInvitation, error)
 	AcceptOrgInvitation(ctx context.Context, inviteCode, userID string) (domain.OrgInvitation, error)
 	RevokeOrgInvitation(ctx context.Context, orgID, inviteID string) error
 	UpdateOrgMemberRole(ctx context.Context, orgID, userID, role string) error
+	RemoveOrgMember(ctx context.Context, orgID, userID string) error
+	CreateOrgMemberAccount(ctx context.Context, input domain.CreateOrgMemberAccountInput) (*auth.OrgMember, error)
+	// 账号自助：一次性令牌（激活/重置密码）、本人改密与资料更新；账号不归属任何组织。
+	CreateAccountToken(ctx context.Context, userID, purpose string, tokenHash []byte, expiresAt time.Time) error
+	ConsumeAccountToken(ctx context.Context, tokenHash []byte, newPasswordHash string, now time.Time) (string, error)
+	GetUserPasswordHash(ctx context.Context, userID string) (string, error)
+	UpdateUserPassword(ctx context.Context, userID, passwordHash string, keepSessionTokenHash []byte) error
+	UpdateUserProfile(ctx context.Context, userID string, displayName, email *string) (string, string, error)
 	AppendAuditLog(ctx context.Context, entry domain.AuditLog) (domain.AuditLog, error)
 	ListAuditLogs(ctx context.Context, orgID string, limit int) ([]domain.AuditLog, error)
 
@@ -154,9 +169,34 @@ type Repository interface {
 
 	GetProjectStyle(ctx context.Context, orgID, projectID string) (*domain.ProjectStyle, error)
 	UpsertProjectStyle(ctx context.Context, style domain.ProjectStyle) (domain.ProjectStyle, error)
+	UpsertCheckItems(ctx context.Context, orgID, reqID string, items []domain.AcceptanceCheckItem) ([]domain.AcceptanceCheckItem, error)
 
 	RecordAIUsage(ctx context.Context, ev domain.AIUsageEvent) error
 	GetRequirementTokenTotal(ctx context.Context, orgID, reqID string) (tokIn, tokOut int64, err error)
+
+	// 平台管理端与可配置 RBAC 权限策略
+	SetUserPlatformRoleByEmail(ctx context.Context, email, role string) error
+	SetUserPlatformRole(ctx context.Context, userID, role string) (domain.AdminUser, error)
+	ListAdminUsers(ctx context.Context, q string, limit int) ([]domain.AdminUser, error)
+	GetAdminUser(ctx context.Context, userID string) (*domain.AdminUser, error)
+	CreateAdminUser(ctx context.Context, input domain.CreateAdminUserInput) (*domain.AdminUser, error)
+	UpdateAdminUser(ctx context.Context, userID string, input domain.UpdateAdminUserInput) (*domain.AdminUser, error)
+	DeleteAdminUser(ctx context.Context, userID string) (*domain.AdminUser, error)
+	ListAdminOrgs(ctx context.Context, q string, limit int) ([]domain.AdminOrg, error)
+	GetAdminOrg(ctx context.Context, orgID string) (*domain.AdminOrg, error)
+	// CreateAdminOrg 创建组织；若 OwnerEmail 尚未注册，则同时新建待激活的所有者账号（返回值第二项非 nil）。
+	CreateAdminOrg(ctx context.Context, input domain.CreateAdminOrgInput) (*domain.AdminOrg, *domain.AdminUser, error)
+	UpdateAdminOrgProfile(ctx context.Context, orgID string, name, slug *string) error
+	DeleteAdminOrg(ctx context.Context, orgID string) error
+	UpdateOrgStatus(ctx context.Context, orgID, status, reason string) error
+	GetAdminOverview(ctx context.Context) (domain.AdminOverview, error)
+	AppendPlatformAuditLog(ctx context.Context, entry domain.PlatformAuditLog) error
+	ListPlatformAuditLogs(ctx context.Context, limit int) ([]domain.PlatformAuditLog, error)
+	EnsureAuthzCatalog(ctx context.Context, roles []domain.AuthzRole, perms []domain.AuthzPermission, defaultDirect map[string][]string) error
+	GetAuthzPolicy(ctx context.Context) (roles []domain.AuthzRole, perms []domain.AuthzPermission, direct map[string][]string, version int, err error)
+	SaveAuthzPolicy(ctx context.Context, expectedVersion int, direct map[string][]string, actorID, actorEmail, reason, action, summary string) (newVersion int, err error)
+	ListAuthzRevisions(ctx context.Context, limit int) ([]domain.AuthzRevision, error)
+	GetAuthzRevision(ctx context.Context, revisionID string) (*domain.AuthzRevision, error)
 
 	// AdvanceMockJobs 用于在无后台常驻循环时惰性推进模拟任务日志并触发状态机跃迁。
 	AdvanceMockJobs(ctx context.Context, now time.Time) error

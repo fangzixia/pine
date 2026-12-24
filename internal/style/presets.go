@@ -125,7 +125,7 @@ func DefaultCompiledSpec(projectName string, st domain.ProjectStyle) string {
 
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "# %s — 企业级产品视觉与交互设计规范\n\n", strings.TrimSpace(projectName))
-	sb.WriteString("> 本文件由 Matrix 根据业务团队选定的「产品风格」自动生成与维护。所有页面开发、组件新增与需求迭代必须严格遵守，杜绝页面风格割裂、组件重复造轮子与元素随意堆砌。\n\n")
+	sb.WriteString("> 本文件由平台根据业务团队选定的「产品风格」自动生成与维护。所有页面开发、组件新增与需求迭代必须严格遵守，杜绝页面风格割裂、组件重复造轮子与元素随意堆砌。\n\n")
 
 	sb.WriteString("## 1. 视觉系统（Visual Tokens）\n")
 	fmt.Fprintf(&sb, "- **基准风格**：%s（%s）\n", preset.Name, preset.Tagline)

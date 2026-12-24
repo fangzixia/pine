@@ -63,14 +63,17 @@ type Notification struct {
 
 // NotificationChannel 表示组织级外部通知渠道配置（飞书、钉钉、企微、Slack、Webhook）。
 type NotificationChannel struct {
-	ID             string    `json:"id"`
-	OrganizationID string    `json:"organization_id"`
-	ChannelType    string    `json:"channel_type"` // feishu | dingtalk | wecom | slack | webhook
-	Name           string    `json:"name"`
-	WebhookURL     string    `json:"webhook_url"`
-	Events         []string  `json:"events"`
-	Enabled        bool      `json:"enabled"`
-	CreatedAt      time.Time `json:"created_at"`
+	ID                 string     `json:"id"`
+	OrganizationID     string     `json:"organization_id"`
+	ChannelType        string     `json:"channel_type"` // feishu | dingtalk | wecom | slack | webhook
+	Name               string     `json:"name"`
+	WebhookURL         string     `json:"webhook_url"`
+	Events             []string   `json:"events"`
+	Enabled            bool       `json:"enabled"`
+	LastDeliveryStatus string     `json:"last_delivery_status,omitempty"` // succeeded | failed | ""
+	LastDeliveryAt     *time.Time `json:"last_delivery_at,omitempty"`
+	LastDeliveryError  string     `json:"last_delivery_error,omitempty"`
+	CreatedAt          time.Time  `json:"created_at"`
 }
 
 // ProjectMemory 表示项目级长期记忆与设计规范资产条目。
@@ -88,15 +91,17 @@ type ProjectMemory struct {
 
 // ProjectDomain 表示项目绑定的子域名或自定义域名及自动 HTTPS 状态。
 type ProjectDomain struct {
-	ID             string    `json:"id"`
-	OrganizationID string    `json:"organization_id"`
-	ProjectID      string    `json:"project_id"`
-	EnvironmentID  string    `json:"environment_id,omitempty"`
-	Hostname       string    `json:"hostname"`
-	TLSMode        string    `json:"tls_mode"` // auto_https | manual | http
-	Status         string    `json:"status"`   // pending_dns | active | error
-	TargetUpstream string    `json:"target_upstream"`
-	CreatedAt      time.Time `json:"created_at"`
+	ID                string     `json:"id"`
+	OrganizationID    string     `json:"organization_id"`
+	ProjectID         string     `json:"project_id"`
+	EnvironmentID     string     `json:"environment_id,omitempty"`
+	Hostname          string     `json:"hostname"`
+	TLSMode           string     `json:"tls_mode"` // auto_https | manual | http
+	Status            string     `json:"status"`   // pending_dns | active | error
+	TargetUpstream    string     `json:"target_upstream"`
+	VerificationToken string     `json:"verification_token,omitempty"`
+	VerifiedAt        *time.Time `json:"verified_at,omitempty"`
+	CreatedAt         time.Time  `json:"created_at"`
 }
 
 // OrgInvitation 表示组织成员邀请记录。

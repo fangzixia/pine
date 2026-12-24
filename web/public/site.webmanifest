@@ -1,0 +1,13 @@
+{
+  "name": "AI 研发平台",
+  "short_name": "AI 研发平台",
+  "description": "面向业务的 AI 应用构建与交付平台，从需求澄清到人工验收、一键上线全链路完成。",
+  "icons": [
+    { "src": "/favicon-192x192.png", "sizes": "192x192", "type": "image/png" },
+    { "src": "/favicon-512x512.png", "sizes": "512x512", "type": "image/png" },
+    { "src": "/maskable-512x512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" }
+  ],
+  "theme_color": "#1c3145",
+  "background_color": "#1c3145",
+  "display": "standalone"
+}

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	openai "github.com/sashabaranov/go-openai"
+	"matrix/internal/netguard"
 )
 
 // ToolDef 描述提供给大模型调用的函数工具定义。
@@ -50,6 +51,7 @@ type ChatRequest struct {
 	Model        string
 	APIKey       string
 	IsBYOK       bool
+	EngineCode   string // 平台内置引擎编码；BYOK 或 Mock 时为空
 	Messages     []Message
 	Tools        []ToolDef
 	MaxTokens    int
@@ -93,6 +95,8 @@ func (g *Gateway) emitUsage(ctx context.Context, req ChatRequest, resp *ChatResp
 		Scope:       scope,
 		Provider:    req.ProviderType,
 		Model:       req.Model,
+		EngineCode:  req.EngineCode,
+		IsBYOK:      req.IsBYOK,
 		TokenInput:  resp.TokenInput,
 		TokenOutput: resp.TokenOutput,
 		DurationMS:  time.Since(start).Milliseconds(),
@@ -103,7 +107,7 @@ func (g *Gateway) emitUsage(ctx context.Context, req ChatRequest, resp *ChatResp
 // NewGateway 创建统一 LLM 网关（默认对 429/5xx 瞬时异常最多指数退避重试 3 次）。
 func NewGateway() *Gateway {
 	return &Gateway{
-		httpClient:   &http.Client{Timeout: 5 * time.Minute},
+		httpClient:   netguard.NewClient(5 * time.Minute),
 		maxRetries:   3,
 		retryBaseDur: 800 * time.Millisecond,
 	}

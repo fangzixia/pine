@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"matrix/internal/llm"
 )
@@ -518,14 +519,21 @@ func buildErrorSignature(name string, args map[string]any, out string) string {
 }
 
 // TruncateHeadTail 对超长工具输出执行头尾智能截断，保留开头上下文与结尾报错信息。
+// 截断边界按 UTF-8 字符边界回退，避免把中文或多字节字符切碎成乱码。
 func TruncateHeadTail(text string, maxBytes int) string {
 	if maxBytes <= 0 || len(text) <= maxBytes {
 		return text
 	}
-	headBytes := maxBytes / 3
-	tailBytes := maxBytes - headBytes
-	omitted := len(text) - maxBytes
-	return text[:headBytes] + fmt.Sprintf("\n\n... [输出过长，已智能省略中间 %d 字节] ...\n\n", omitted) + text[len(text)-tailBytes:]
+	headBytes := min(maxBytes/3, len(text))
+	for headBytes > 0 && !utf8.RuneStart(text[headBytes]) {
+		headBytes--
+	}
+	tailStart := max(len(text)-(maxBytes-maxBytes/3), 0)
+	for tailStart < len(text) && !utf8.RuneStart(text[tailStart]) {
+		tailStart++
+	}
+	omitted := max(tailStart-headBytes, 0)
+	return text[:headBytes] + fmt.Sprintf("\n\n... [输出过长，已智能省略中间 %d 字节] ...\n\n", omitted) + text[tailStart:]
 }
 
 // TruncateLinesHeadTail 按行数对命令或文件输出执行头尾截断，保留前 headLines 行与后 tailLines 行。

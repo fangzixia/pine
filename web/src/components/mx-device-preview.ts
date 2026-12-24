@@ -16,6 +16,8 @@ export class MxDevicePreview extends LitElement {
   @property({ type: Boolean }) inspectMode = false;
   /** 是否在工具栏展示免登录分享按钮 */
   @property({ type: Boolean }) showShare = false;
+  /** 是否开启全宽沉浸式大视口模式（用于真实验收台） */
+  @property({ type: Boolean, reflect: true }) immersive = false;
 
   @state() private viewport: 'desktop' | 'tablet' | 'mobile' = 'desktop';
   @state() private refreshNonce = 0;
@@ -72,8 +74,9 @@ export class MxDevicePreview extends LitElement {
 
       .env-pill {
         margin-left: auto;
-        background: #fffbeb;
-        color: #b45309;
+        background: var(--mx-warning-soft);
+        color: var(--mx-warning);
+        border: 1px solid var(--mx-warning-border);
         font-family: var(--mx-font-sans);
         font-size: 11px;
         padding: 2px 6px;
@@ -82,11 +85,16 @@ export class MxDevicePreview extends LitElement {
       }
 
       .stage {
-        background: radial-gradient(#e4e4ea 1px, transparent 1px) 0 0 / 16px 16px, #f4f4f7;
-        padding: 28px 18px;
+        background: radial-gradient(var(--mx-border-strong) 1px, transparent 1px) 0 0 / 16px 16px, var(--mx-surface-muted);
+        padding: 24px 18px;
         display: flex;
         justify-content: center;
         min-height: 440px;
+      }
+
+      :host([immersive]) .stage {
+        padding: 16px;
+        min-height: 580px;
       }
 
       .frame-desktop {
@@ -97,6 +105,10 @@ export class MxDevicePreview extends LitElement {
         border-radius: 10px;
         box-shadow: var(--mx-shadow-md);
         overflow: hidden;
+      }
+
+      :host([immersive]) .frame-desktop {
+        height: clamp(560px, calc(100vh - 280px), 840px);
       }
 
       .frame-tablet {
@@ -110,6 +122,10 @@ export class MxDevicePreview extends LitElement {
         overflow: hidden;
       }
 
+      :host([immersive]) .frame-tablet {
+        height: clamp(560px, calc(100vh - 280px), 800px);
+      }
+
       .frame-mobile {
         width: 340px;
         max-width: 100%;
@@ -121,6 +137,10 @@ export class MxDevicePreview extends LitElement {
         overflow: hidden;
         display: flex;
         flex-direction: column;
+      }
+
+      :host([immersive]) .frame-mobile {
+        height: 640px;
       }
 
       .notch-bar {
@@ -288,7 +308,6 @@ export class MxDevicePreview extends LitElement {
                   <div class="empty">
                     ${mxIcon('eye', 28)}
                     <div style="font-weight:600;color:var(--mx-text);">暂无可交互的预览地址</div>
-                    <div style="font-size:12.5px;">AI 完成编码并通过自动化测试后，将自动挂载隔离预览环境。</div>
                   </div>
                 `}
           </div>

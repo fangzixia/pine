@@ -3,7 +3,6 @@ import { customElement, property, state } from 'lit/decorators.js';
 import {
   api,
   ApiClientError,
-  formatTokens,
   type Requirement,
   type RequirementDraftClarifyResult,
 } from '../api/client';
@@ -28,38 +27,38 @@ interface KanbanColumn {
 const KANBAN_COLS: KanbanColumn[] = [
   {
     key: 'draft',
-    label: '草稿 / 规划',
-    dotColor: '#94a3b8',
+    label: '需求对齐',
+    dotColor: 'var(--mx-text-faint)',
     match: (s) => s === 'draft' || s === 'planning' || s === 'plan_review',
   },
   {
     key: 'developing',
-    label: 'AI 开发中',
-    dotColor: '#7c3aed',
+    label: 'AI 制作中',
+    dotColor: 'var(--mx-ai)',
     match: (s) => s === 'developing',
   },
   {
     key: 'testing',
-    label: '自动测试',
-    dotColor: '#0ea5e9',
+    label: '自动自测',
+    dotColor: 'var(--mx-info)',
     match: (s) => s === 'testing' || s === 'failed',
   },
   {
     key: 'reviewing',
-    label: '待验收',
-    dotColor: '#f59e0b',
+    label: '待我验收',
+    dotColor: 'var(--mx-warning)',
     match: (s) => s === 'reviewing',
   },
   {
     key: 'accepted',
-    label: '已验收',
-    dotColor: '#4f46e5',
+    label: '已通过验收',
+    dotColor: 'var(--mx-primary)',
     match: (s) => s === 'accepted' || s === 'deploying',
   },
   {
     key: 'deployed',
-    label: '已部署',
-    dotColor: '#10b981',
+    label: '已上线',
+    dotColor: 'var(--mx-success)',
     match: (s) => s === 'deployed',
   },
 ];
@@ -79,7 +78,7 @@ export class MxRequirementsView extends LitElement {
   @state() private reqTitle = '';
   @state() private description = '';
   @state() private priority: 'P0' | 'P1' | 'P2' = 'P1';
-  @state() private criteriaText = '构建与单元测试全部通过\n隔离预览环境可正常访问交互';
+  @state() private criteriaText = '核心功能按描述正常使用，点击与提交反馈清晰\n在电脑与手机端均可完整展示，无错位与异常提示';
   @state() private startNow = true;
   @state() private creating = false;
   @state() private aiDrafting = false;
@@ -135,8 +134,8 @@ export class MxRequirementsView extends LitElement {
       }
       .kanban-board {
         display: grid;
-        grid-template-columns: repeat(6, minmax(230px, 1fr));
-        gap: 14px;
+        grid-template-columns: repeat(6, minmax(175px, 1fr));
+        gap: 12px;
         overflow-x: auto;
         padding-bottom: 12px;
         align-items: start;
@@ -267,6 +266,7 @@ export class MxRequirementsView extends LitElement {
         border-radius: 10px;
         border: 1px solid var(--mx-border);
         background: var(--mx-surface-subtle);
+        min-width: 0;
       }
       .q-opt {
         display: inline-flex;
@@ -280,6 +280,12 @@ export class MxRequirementsView extends LitElement {
         font-size: 12.5px;
         cursor: pointer;
         font-family: var(--mx-font-sans);
+        max-width: 100%;
+        white-space: normal;
+        text-align: left;
+        line-height: 1.45;
+        overflow-wrap: anywhere;
+        word-break: break-word;
       }
       .q-opt.selected {
         border-color: var(--mx-primary);
@@ -305,22 +311,48 @@ export class MxRequirementsView extends LitElement {
   }
 
   private async aiDecompose(): Promise<void> {
+    const wasOpen = this.showModal;
     this.showModal = true;
-    if (!this.reqTitle.trim()) {
-      this.reqTitle = '优化仪表盘数据加载与空状态引导';
+    const title = this.reqTitle.trim();
+    const desc = this.description.trim();
+    if (!title || desc.length < 2) {
+      if (wasOpen) {
+        appState.showToast('请先填写需求标题和期望效果，再让 AI 帮你补充与澄清', 'warning');
+      }
+      return;
     }
     this.aiDrafting = true;
+    this.clarifyingDraft = true;
     try {
-      const res = await api.aiAssist({
-        project_id: this.projectId,
-        prompt: `请为需求「${this.reqTitle}」生成简洁的技术实现说明和 3 条可验证的验收标准（每条一行）。`,
-      });
-      this.description = res.reply.slice(0, 320);
-      appState.showToast('AI 已生成需求说明建议', 'success');
-    } catch {
-      appState.showToast('AI 拆解暂时不可用，请手动补充', 'warning');
+      const res = await api.clarifyRequirementDraft(this.projectId, { title, description: desc });
+      this.draftClarify = res;
+      const nextAnswers: Record<string, string> = {};
+      for (const q of res.questions ?? []) {
+        const preferred = q.recommended && q.options.includes(q.recommended) ? q.recommended : (q.options[0] ?? '');
+        if (preferred) nextAnswers[q.id] = preferred;
+      }
+      this.draftAnswers = nextAnswers;
+      if (res.refined_description && res.refined_description.trim()) {
+        this.description = res.refined_description.trim();
+      }
+      const suggested = (res.suggested_criteria ?? []).map((s) => s.trim()).filter(Boolean);
+      if (suggested.length > 0) {
+        this.criteriaText = suggested.join('\n');
+      }
+      this.modalStep = 'confirm';
+      if (res.ready && (res.questions ?? []).length === 0) {
+        appState.showToast('需求描述已足够清晰，请确认后交付 AI', 'success');
+      } else {
+        appState.showToast('AI 已整理需求说明与待确认细节，请逐项确认', 'success');
+      }
+    } catch (err) {
+      appState.showToast(
+        err instanceof ApiClientError ? err.message : 'AI 需求澄清暂时不可用，请手动补充',
+        'warning'
+      );
     } finally {
       this.aiDrafting = false;
+      this.clarifyingDraft = false;
     }
   }
 
@@ -475,7 +507,6 @@ export class MxRequirementsView extends LitElement {
       <div class="page-header">
         <div>
           <h1 class="page-title">需求看板</h1>
-          <p class="page-subtitle">通过 6 阶段全生命周期看板追踪需求从 AI 编码、自动化测试到验收部署</p>
         </div>
         <div style="display:flex;gap:10px;flex-wrap:wrap;">
           <button class="btn btn-outline" @click=${this.aiDecompose}>
@@ -498,7 +529,7 @@ export class MxRequirementsView extends LitElement {
             ${mxIcon('search', 14)}
             <input
               class="input"
-              placeholder="搜索需求标题、编号或分支..."
+              placeholder="搜索需求标题、编号或描述..."
               .value=${this.search}
               @input=${(e: Event) => {
                 this.search = (e.target as HTMLInputElement).value;
@@ -585,7 +616,7 @@ export class MxRequirementsView extends LitElement {
                               ${isDev
                                 ? html`
                                     <div style="font-size:11.5px;color:var(--mx-ai);display:flex;align-items:center;gap:4px;">
-                                      ${mxIcon('sparkles', 12)} AI 正在编写代码<span class="caret"></span>
+                                      ${mxIcon('sparkles', 12)} AI 制作中<span class="caret"></span>
                                     </div>
                                   `
                                 : null}
@@ -616,12 +647,7 @@ export class MxRequirementsView extends LitElement {
                                 : null}
 
                               <div class="k-foot">
-                                <span
-                                  class="mono tnum"
-                                  title=${`输入 ${formatTokens(r.token_input)} / 输出 ${formatTokens(r.token_output)}`}
-                                >
-                                  Token ${formatTokens(r.token_total)}
-                                </span>
+                                <span class="tnum">第 ${Math.max(1, r.current_round)} 轮</span>
                                 <span>${formatRelativeTime(r.updated_at)}</span>
                               </div>
                             </div>
@@ -641,15 +667,14 @@ export class MxRequirementsView extends LitElement {
                       <th>编号</th>
                       <th>需求标题</th>
                       <th>优先级</th>
-                      <th>状态</th>
-                      <th>Token 用量</th>
-                      <th>研发分支</th>
+                      <th>当前阶段</th>
+                      <th>验收轮次</th>
                       <th style="text-align:right;">更新时间</th>
                     </tr>
                   </thead>
                   <tbody>
                     ${filtered.length === 0
-                      ? html`<tr><td colspan="7" class="muted" style="text-align:center;padding:36px;">暂无需求记录</td></tr>`
+                      ? html`<tr><td colspan="6" class="muted" style="text-align:center;padding:36px;">暂无需求记录</td></tr>`
                       : filtered.map((r) => {
                           const meta = requirementStatusMeta(r.status);
                           return html`
@@ -660,7 +685,7 @@ export class MxRequirementsView extends LitElement {
                               <td class="mono muted">#${r.seq_number}</td>
                               <td>
                                 <div style="font-weight:600;">${r.title}</div>
-                                <div class="muted truncate" style="font-size:12px;max-width:420px;">
+                                <div class="muted truncate" style="font-size:12px;max-width:460px;">
                                   ${r.description}
                                 </div>
                               </td>
@@ -680,14 +705,9 @@ export class MxRequirementsView extends LitElement {
                                   <span class="dot ${meta.tone === 'ai' ? 'pulse' : ''}"></span>${meta.label}
                                 </span>
                               </td>
-                              <td
-                                class="mono tnum muted"
-                                style="font-size:12px;"
-                                title=${`输入 ${formatTokens(r.token_input)} / 输出 ${formatTokens(r.token_output)}`}
-                              >
-                                ${formatTokens(r.token_total)}
+                              <td class="tnum muted" style="font-size:12.5px;">
+                                第 ${Math.max(1, r.current_round)} 轮
                               </td>
-                              <td class="mono muted" style="font-size:12px;">${r.branch_name}</td>
                               <td class="muted" style="text-align:right;">${formatRelativeTime(r.updated_at)}</td>
                             </tr>
                           `;
@@ -712,11 +732,6 @@ export class MxRequirementsView extends LitElement {
                     <h2 style="margin:0;font-size:16px;font-weight:600;display:flex;align-items:center;gap:8px;">
                       ${mxIcon('sparkles', 16)} ${this.modalStep === 'input' ? '创建新研发需求' : '需求分析 · 请确认以下细节'}
                     </h2>
-                    <div class="muted" style="font-size:12px;margin-top:3px;">
-                      ${this.modalStep === 'input'
-                        ? '提交后 AI 将先自动分析并优化需求；若无歧义直接开始编码，运行期间尽量不打扰。'
-                        : '确认以下关键点后即正式创建并启动 AI 自治开发，运行期间非必要不再打扰。'}
-                    </div>
                   </div>
                   ${this.modalStep === 'input'
                     ? html`
@@ -738,13 +753,12 @@ export class MxRequirementsView extends LitElement {
                         <mx-ai-process-bar
                           active
                           compact
-                          title="AI 正在补充需求说明与验收标准"
+                          title="AI 正在分析需求并检查是否有待确认细节"
                           .steps=${[
-                            { label: '读取项目上下文', status: 'done' },
-                            { label: '梳理业务范围与验收项', status: 'active' },
-                            { label: '填充到需求表单', status: 'pending' },
+                            { label: '读取需求标题与说明', status: 'done' },
+                            { label: '识别歧义、缺失信息与验收标准', status: 'active' },
+                            { label: '生成确认清单', status: 'pending' },
                           ]}
-                          detail="请稍候，马上为你补全结构化说明..."
                         ></mx-ai-process-bar>
                       </div>
                     `
@@ -777,7 +791,7 @@ export class MxRequirementsView extends LitElement {
                       </div>
                       <div class="field">
                         <div class="row-between" style="margin-bottom:6px;">
-                          <label class="field-label" style="margin:0;">参考附件（原型截图 / PRD / 报错日志，可选）</label>
+                          <label class="field-label" style="margin:0;">参考附件（可选）</label>
                           <label class="btn btn-outline btn-sm" style="cursor:pointer;">
                             📎 添加附件（${this.draftAttachments.length}/5）
                             <input
@@ -842,7 +856,7 @@ export class MxRequirementsView extends LitElement {
                                 this.startNow = (e.target as HTMLInputElement).checked;
                               }}
                             />
-                            <span>确认创建后立即启动 AI 自治开发</span>
+                            <span>创建后立即启动 AI 开发</span>
                           </label>
                         </div>
                       </div>
@@ -894,7 +908,7 @@ export class MxRequirementsView extends LitElement {
                                               this.draftAnswers = { ...this.draftAnswers, [q.id]: opt };
                                             }}
                                           >
-                                            ${opt}${q.recommended === opt ? '（推荐）' : ''}
+                                            ${opt}${q.recommended === opt && !opt.includes('推荐') ? '（推荐）' : ''}
                                           </button>
                                         `
                                       )}
@@ -907,7 +921,7 @@ export class MxRequirementsView extends LitElement {
                         : null}
 
                       <div class="field">
-                        <label class="field-label">确认后的需求说明（可微调）</label>
+                        <label class="field-label">需求说明</label>
                         <textarea
                           class="textarea"
                           .value=${this.description}
@@ -917,9 +931,10 @@ export class MxRequirementsView extends LitElement {
                         ></textarea>
                       </div>
                       <div class="field">
-                        <label class="field-label">验收标准（每行一条）</label>
+                        <label class="field-label">验收标准</label>
                         <textarea
                           class="textarea"
+                          placeholder="每行一条"
                           .value=${this.criteriaText}
                           @input=${(e: Event) => {
                             this.criteriaText = (e.target as HTMLTextAreaElement).value;
@@ -934,10 +949,45 @@ export class MxRequirementsView extends LitElement {
                             this.modalStep = 'input';
                           }}
                         >
-                          返回上一步
+                          返回修改想法
                         </button>
-                        <button class="btn btn-primary" ?disabled=${this.creating}>
-                          ${this.creating ? '创建中...' : '确认无误并交付 AI'}
+                        <button
+                          type="button"
+                          class="btn btn-secondary"
+                          ?disabled=${this.clarifyingDraft || this.creating}
+                          @click=${async () => {
+                            this.clarifyingDraft = true;
+                            try {
+                              const res = await api.clarifyRequirementDraft(this.projectId, {
+                                title: this.reqTitle.trim(),
+                                description: this.description.trim(),
+                                previous_answers: this.draftAnswers,
+                              });
+                              this.draftClarify = res;
+                              this.description = res.refined_description || this.description;
+                              if (res.suggested_criteria?.length) {
+                                this.criteriaText = res.suggested_criteria.join('\n');
+                              }
+                              const nextAns: Record<string, string> = {};
+                              for (const q of res.questions ?? []) {
+                                nextAns[q.id] = q.recommended || q.options?.[0] || '';
+                              }
+                              this.draftAnswers = nextAns;
+                              appState.showToast('已按您的选择更新需求说明与验收标准', 'success');
+                            } catch (err) {
+                              appState.showToast(
+                                err instanceof ApiClientError ? err.message : '重新细化失败，请稍后重试',
+                                'danger'
+                              );
+                            } finally {
+                              this.clarifyingDraft = false;
+                            }
+                          }}
+                        >
+                          ${this.clarifyingDraft ? '细化中...' : '按我的选择再细化'}
+                        </button>
+                        <button class="btn btn-primary" ?disabled=${this.creating || this.clarifyingDraft}>
+                          ${this.creating ? '创建中...' : '确认需求并开始制作'}
                         </button>
                       </div>
                     `}

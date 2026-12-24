@@ -1,7 +1,13 @@
 import { LitElement, css, html } from 'lit';
 import { customElement, property, state } from 'lit/decorators.js';
 import type { AgentInteraction, AgentSession, AgentTodo, JobLog } from '../api/client';
-import { mxBadgeStyles, mxButtonStyles, mxCardStyles, mxFormStyles } from '../styles/primitives';
+import {
+  mxBadgeStyles,
+  mxBaseStyles,
+  mxButtonStyles,
+  mxCardStyles,
+  mxFormStyles,
+} from '../styles/primitives';
 import { mxIcon } from './mx-icons';
 import './mx-markdown';
 
@@ -21,11 +27,16 @@ export class MxPlanReviewCard extends LitElement {
   @state() private feedback = '';
 
   static override styles = [
+    mxBaseStyles,
     mxCardStyles,
     mxButtonStyles,
     mxBadgeStyles,
     mxFormStyles,
     css`
+      :host {
+        display: block;
+        min-width: 0;
+      }
       .plan-card {
         border: 1px solid var(--mx-primary);
         background: var(--mx-surface);
@@ -113,7 +124,7 @@ export class MxPlanReviewCard extends LitElement {
                 <textarea
                   class="textarea"
                   rows="3"
-                  placeholder="请输入你希望调整的设计或边界条件..."
+                  placeholder="输入调整意见..."
                   .value=${this.feedback}
                   @input=${(e: Event) => {
                     this.feedback = (e.target as HTMLTextAreaElement).value;
@@ -145,15 +156,22 @@ export class MxAgentQuestionCard extends LitElement {
   @property({ type: Object }) interaction: AgentInteraction | null = null;
   /** 是否处于提交中状态 */
   @property({ type: Boolean }) busy = false;
+  /** 卡片顶部状态标签文案（避免编码阶段提问仍误显示为需求分析） */
+  @property({ type: String }) badge = '需要你确认';
 
   @state() private answer = '';
 
   static override styles = [
+    mxBaseStyles,
     mxCardStyles,
     mxButtonStyles,
     mxBadgeStyles,
     mxFormStyles,
     css`
+      :host {
+        display: block;
+        min-width: 0;
+      }
       .q-card {
         border: 1px solid var(--mx-warning);
         background: var(--mx-surface);
@@ -162,32 +180,65 @@ export class MxAgentQuestionCard extends LitElement {
         display: flex;
         flex-direction: column;
         gap: 10px;
+        min-width: 0;
       }
       .q-head {
         display: flex;
         align-items: center;
         justify-content: space-between;
         gap: 8px;
+        flex-wrap: wrap;
       }
       .q-text {
         font-size: 13.5px;
         font-weight: 600;
         color: var(--mx-text);
         line-height: 1.5;
+        min-width: 0;
+        overflow-wrap: anywhere;
       }
       .q-ctx {
         font-size: 12px;
         color: var(--mx-text-muted);
         white-space: pre-wrap;
+        min-width: 0;
+        overflow-wrap: anywhere;
       }
       .q-opts {
         display: flex;
-        flex-wrap: wrap;
+        flex-direction: column;
+        align-items: stretch;
         gap: 8px;
+        min-width: 0;
+        max-height: 240px;
+        overflow-y: auto;
+      }
+      /* 长选项允许换行并限制在卡片宽度内，避免按钮文字溢出侧栏遮挡后续内容 */
+      .q-opts .q-opt {
+        white-space: normal;
+        height: auto;
+        min-height: 30px;
+        max-width: 100%;
+        padding: 6px 10px;
+        justify-content: flex-start;
+        text-align: left;
+        line-height: 1.45;
+        overflow-wrap: anywhere;
+        word-break: break-word;
+        flex-shrink: 0;
       }
       .q-row {
         display: flex;
         gap: 8px;
+        min-width: 0;
+      }
+      .q-row .input {
+        flex: 1 1 0;
+        width: 0;
+        min-width: 0;
+      }
+      .q-row .btn {
+        flex: 0 0 auto;
       }
     `,
   ];
@@ -205,7 +256,7 @@ export class MxAgentQuestionCard extends LitElement {
     return html`
       <div class="q-card">
         <div class="q-head">
-          <span class="badge st-warn">需求分析 · 请确认细节</span>
+          <span class="badge st-warn">${this.badge}</span>
         </div>
         <div class="q-text">
           <mx-markdown compact .content=${this.interaction.question}></mx-markdown>
@@ -219,7 +270,7 @@ export class MxAgentQuestionCard extends LitElement {
                 ${options.map(
                   (opt) => html`
                     <button
-                      class="btn btn-outline btn-sm"
+                      class="btn btn-outline btn-sm q-opt"
                       ?disabled=${this.busy}
                       @click=${() => this.submitAnswer(opt)}
                     >
@@ -233,7 +284,7 @@ export class MxAgentQuestionCard extends LitElement {
         <div class="q-row">
           <input
             class="input"
-            placeholder="输入你的回复，发送后 AI 将在当前会话继续执行..."
+            placeholder="输入回复..."
             .value=${this.answer}
             @input=${(e: Event) => {
               this.answer = (e.target as HTMLInputElement).value;
@@ -267,9 +318,14 @@ export class MxTodoPanel extends LitElement {
   @property({ type: Array }) todos: AgentTodo[] = [];
 
   static override styles = [
+    mxBaseStyles,
     mxCardStyles,
     mxBadgeStyles,
     css`
+      :host {
+        display: block;
+        min-width: 0;
+      }
       .todo-wrap {
         background: var(--mx-surface);
         border: 1px solid var(--mx-line);
@@ -392,8 +448,13 @@ export class MxSubagentTree extends LitElement {
   @state() private expandedIds: Record<string, boolean> = {};
 
   static override styles = [
+    mxBaseStyles,
     mxBadgeStyles,
     css`
+      :host {
+        display: block;
+        min-width: 0;
+      }
       .tree-wrap {
         display: flex;
         flex-direction: column;
@@ -506,9 +567,14 @@ export class MxAgentControlBar extends LitElement {
   @state() private instruction = '';
 
   static override styles = [
+    mxBaseStyles,
     mxButtonStyles,
     mxFormStyles,
     css`
+      :host {
+        display: block;
+        min-width: 0;
+      }
       .ctrl-bar {
         display: flex;
         flex-direction: column;
@@ -544,7 +610,7 @@ export class MxAgentControlBar extends LitElement {
       <div class="ctrl-bar">
         <input
           class="input"
-          placeholder=${this.running ? '运行中可随时注入纠偏指令（下一轮立即生效）...' : '向当前 AI 会话追加续跑指令...'}
+          placeholder=${this.running ? '输入纠偏指令...' : '输入补充指令...'}
           .value=${this.instruction}
           @input=${(e: Event) => {
             this.instruction = (e.target as HTMLInputElement).value;
@@ -590,12 +656,19 @@ export class MxAgentSessionPanel extends LitElement {
   @property({ type: Boolean }) running = false;
   /** 是否正在提交控制操作 */
   @property({ type: Boolean }) busy = false;
+  /** 为 true 时隐藏底部追加指令控制条（页面已在执行流卡片内提供统一输入框时使用，避免出现两个重复入口） */
+  @property({ type: Boolean }) hideControlBar = false;
 
   static override styles = css`
+    :host {
+      display: block;
+      min-width: 0;
+    }
     .panel-stack {
       display: flex;
       flex-direction: column;
       gap: 12px;
+      min-width: 0;
     }
   `;
 
@@ -622,8 +695,9 @@ export class MxAgentSessionPanel extends LitElement {
     const pending = this.session?.pending_interaction ?? null;
     const showPlan = this.session?.status === 'waiting_approval' && Boolean(this.session.plan_markdown);
     const showQuestion = this.session?.status === 'waiting_answer' && Boolean(pending?.question);
+    const showControlBar = Boolean(this.session) && !this.hideControlBar;
 
-    if (!showPlan && !showQuestion && todos.length === 0 && !hasSubagents && !this.session) {
+    if (!showPlan && !showQuestion && todos.length === 0 && !hasSubagents && !showControlBar) {
       return null;
     }
 
@@ -648,10 +722,10 @@ export class MxAgentSessionPanel extends LitElement {
           : null}
         ${todos.length > 0 ? html`<mx-todo-panel .todos=${todos}></mx-todo-panel>` : null}
         ${hasSubagents ? html`<mx-subagent-tree .logs=${this.logs}></mx-subagent-tree>` : null}
-        ${this.session
+        ${showControlBar
           ? html`
               <mx-agent-control-bar
-                .running=${this.running || this.session.status === 'running'}
+                .running=${this.running || this.session?.status === 'running'}
                 .busy=${this.busy}
               ></mx-agent-control-bar>
             `

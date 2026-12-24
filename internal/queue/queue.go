@@ -69,7 +69,8 @@ func (q *PGQueue) Enqueue(ctx context.Context, job JobRecord) (string, error) {
 	return job.ID, nil
 }
 
-// ClaimNext 使用 FOR UPDATE SKIP LOCKED 原子抢占一条到期可执行任务并设置租约。
+// ClaimNext 使用 FOR UPDATE SKIP LOCKED 原子抢占一条到期可执行任务并设置租约；
+// 同时回收租约已过期的 running 任务，保证 Worker 崩溃后任务可被重新领取。
 func (q *PGQueue) ClaimNext(ctx context.Context, workerID, queueName string, lease time.Duration) (*JobRecord, error) {
 	if queueName == "" {
 		queueName = "default"
@@ -79,8 +80,11 @@ func (q *PGQueue) ClaimNext(ctx context.Context, workerID, queueName string, lea
 			SELECT id
 			FROM jobs
 			WHERE queue_name = $1
-			  AND status = 'queued'
-			  AND run_after <= NOW()
+			  AND attempts < max_attempts
+			  AND (
+			      (status = 'queued' AND run_after <= NOW())
+			      OR (status = 'running' AND lease_expires_at IS NOT NULL AND lease_expires_at < NOW())
+			  )
 			ORDER BY created_at ASC
 			FOR UPDATE SKIP LOCKED
 			LIMIT 1
@@ -111,6 +115,20 @@ func (q *PGQueue) ClaimNext(ctx context.Context, workerID, queueName string, lea
 		return nil, fmt.Errorf("抢占任务失败: %w", err)
 	}
 	return &rec, nil
+}
+
+// RenewLease 为当前 Worker 正在执行的任务续期租约，避免长耗时任务被误判为租约过期而重复领取。
+func (q *PGQueue) RenewLease(ctx context.Context, jobID, workerID string, lease time.Duration) error {
+	_, err := q.pool.Exec(ctx, `
+		UPDATE jobs
+		SET lease_expires_at = NOW() + $3::interval,
+		    updated_at = NOW()
+		WHERE id = $1::uuid AND locked_by = $2 AND status = 'running'
+	`, jobID, workerID, fmt.Sprintf("%d seconds", int(lease.Seconds())))
+	if err != nil {
+		return fmt.Errorf("续期任务租约失败: %w", err)
+	}
+	return nil
 }
 
 // Complete 标记任务完成。

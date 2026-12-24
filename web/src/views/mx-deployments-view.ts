@@ -37,7 +37,6 @@ export class MxDeploymentsView extends LitElement {
   @state() private versionTag = '';
   @state() private deploying = false;
   @state() private showDeployModal = false;
-  @state() private rollbackTarget: Deployment | null = null;
   @state() private expandedDepId = '';
   private stopSSE: (() => void) | null = null;
 
@@ -348,26 +347,24 @@ export class MxDeploymentsView extends LitElement {
     const envMap = new Map((d.env_vars ?? []).map((ev) => [ev.key, ev.value]));
     const sshHost = envMap.get('DEPLOY_SSH_HOST') ?? '';
     const sshUser = envMap.get('DEPLOY_SSH_USER') || 'root';
-    const sshPort = envMap.get('DEPLOY_SSH_PORT') || '22';
     const liveUrl =
       provider === 'docker_ssh'
         ? sshHost
-          ? `http://${sshHost}:${d.project.app_port || 8080}`
+          ? `http://${sshHost}:8080`
           : ''
         : `/apps/${d.project.slug}/`;
 
     return html`
       <div class="page-header">
         <div>
-          <h1 class="page-title">部署与发布</h1>
-          <p class="page-subtitle">真实记录每次合并发布流水线与执行日志；具体部署细节由 AI 按项目配置自动执行</p>
+          <h1 class="page-title">上线发布</h1>
         </div>
         <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
           <button
             class="btn btn-outline"
             @click=${() => appState.navigate(`/projects/${this.projectId}/resources`)}
           >
-            ${mxIcon('sliders', 14)} 部署配置
+            ${mxIcon('sliders', 14)} 高级设置
           </button>
           <button
             class="btn btn-primary"
@@ -388,20 +385,16 @@ export class MxDeploymentsView extends LitElement {
           <div>
             <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
               <span style="font-weight:600;font-size:15px;">
-                ${provider === 'docker_ssh' ? '远程服务器 SSH 部署' : '本平台 Docker 本地托管'}
+                ${provider === 'docker_ssh' ? '自定义服务器托管' : '平台全托管运行'}
               </span>
-              <span class="badge ${latestActive ? 'st-ok' : 'st-muted'}">
+              <span class="badge ${latestActive ? 'st-ok' : 'st-neutral'}">
                 <span class="dot ${latestActive ? 'pulse' : ''}"></span>
                 ${latestActive ? `线上版本 ${latestActive.version_tag}` : '尚未发布'}
               </span>
             </div>
-            <div class="mono muted" style="font-size:12.5px;margin-top:4px;">
-              ${provider === 'docker_ssh'
-                ? sshHost
-                  ? `${sshUser}@${sshHost}:${sshPort} · 容器端口 ${d.project.app_port || 8080}`
-                  : '未配置 SSH 主机，请先前往「配置」填写'
-                : `平台托管路径：/apps/${d.project.slug}/`}
-            </div>
+            ${provider === 'docker_ssh' && sshHost
+              ? html`<div class="muted" style="font-size:12.5px;margin-top:4px;">${sshHost}</div>`
+              : null}
           </div>
         </div>
 
@@ -433,16 +426,14 @@ export class MxDeploymentsView extends LitElement {
 
       <div class="card">
         <div class="card-header">
-          <span style="font-weight:600;">真实部署历史</span>
-          <span class="muted" style="font-size:12px;">点击任意行展开真实步骤与完整执行日志</span>
+          <span style="font-weight:600;">历史发布版本</span>
         </div>
         <div class="table-wrap">
           <table class="mx-table">
             <thead>
               <tr>
-                <th>版本标签</th>
-                <th>提交 SHA</th>
-                <th>部署方式</th>
+                <th>版本号</th>
+                <th>运行方式</th>
                 <th>状态</th>
                 <th>耗时</th>
                 <th>发布时间</th>
@@ -453,8 +444,8 @@ export class MxDeploymentsView extends LitElement {
               ${deps.length === 0
                 ? html`
                     <tr>
-                      <td colspan="7" class="muted" style="text-align:center;padding:36px;">
-                        暂无部署记录；完成需求验收后点击「部署」，或点击右上角「发布新版本」触发真实发布
+                      <td colspan="6" class="muted" style="text-align:center;padding:36px;">
+                        暂无发布记录，需求验收通过后即可点击右上角「发布新版本」
                       </td>
                     </tr>
                   `
@@ -464,6 +455,8 @@ export class MxDeploymentsView extends LitElement {
                     const job = this.findJobForDeployment(dep);
                     const logs = this.logsByDepId[dep.id] ?? [];
                     const steps = dep.steps ?? [];
+                    const rawProv = String(job?.payload?.['provider'] ?? provider);
+                    const provLabel = rawProv === 'docker_ssh' ? '自定义服务器' : '平台全托管';
                     return html`
                       <tr
                         style="cursor:pointer;"
@@ -477,8 +470,7 @@ export class MxDeploymentsView extends LitElement {
                         <td class="mono" style="font-weight:600;">
                           ${mxIcon(isExpanded ? 'chevron-down' : 'chevron-right', 13)} ${dep.version_tag}
                         </td>
-                        <td class="mono muted">${dep.commit_sha ? dep.commit_sha.slice(0, 8) : '—'}</td>
-                        <td class="mono muted">${String(job?.payload?.['provider'] ?? provider)}</td>
+                        <td class="muted">${provLabel}</td>
                         <td>
                           <span class="badge ${badge.cls}">
                             <span class="dot ${dep.status === 'deploying' ? 'pulse' : ''}"></span>${badge.label}
@@ -489,19 +481,28 @@ export class MxDeploymentsView extends LitElement {
                         <td style="text-align:right;">
                           <button
                             class="btn btn-secondary btn-sm"
-                            @click=${(e: Event) => {
+                            ?disabled=${this.deploying}
+                            @click=${async (e: Event) => {
                               e.stopPropagation();
-                              this.rollbackTarget = dep;
+                              const ok = await appState.confirm({
+                                title: `确认回退至 ${dep.version_tag}？`,
+                                message: '当前线上应用将切换回该历史版本，切换过程约需数秒。',
+                                confirmText: '确认回退',
+                                tone: 'danger',
+                              });
+                              if (ok) {
+                                await this.rollback(e, dep);
+                              }
                             }}
                           >
-                            回滚到此版本
+                            回退到此版本
                           </button>
                         </td>
                       </tr>
                       ${isExpanded
                         ? html`
                             <tr class="expand-row">
-                              <td colspan="7">
+                              <td colspan="6">
                                 <div class="expand-inner">
                                   <div>
                                     <div
@@ -514,7 +515,7 @@ export class MxDeploymentsView extends LitElement {
                                           <div class="muted" style="font-size:12.5px;padding:8px 0;">
                                             ${dep.status === 'deploying'
                                               ? '部署任务正在执行中...'
-                                              : '无细分步骤记录，请查看右侧完整执行日志'}
+                                              : '暂无步骤记录'}
                                           </div>
                                         `
                                       : steps.map(
@@ -603,50 +604,14 @@ export class MxDeploymentsView extends LitElement {
         </div>
       </div>
 
-      <mx-project-ops-panel mode="deploy" .projectId=${this.projectId}></mx-project-ops-panel>
-
-      ${this.rollbackTarget
-        ? html`
-            <div
-              class="modal-backdrop"
-              @click=${(e: Event) => {
-                if (e.target === e.currentTarget) this.rollbackTarget = null;
-              }}
-            >
-              <div class="modal">
-                <h2 style="margin:0 0 10px;font-size:16px;">确认回滚至历史版本？</h2>
-                <p class="muted" style="font-size:13px;line-height:1.6;margin:0 0 16px;">
-                  将直接把当前运行容器切换回历史版本
-                  <strong class="mono">${this.rollbackTarget.version_tag}</strong>
-                  （提交 <span class="mono">${this.rollbackTarget.commit_sha ? this.rollbackTarget.commit_sha.slice(0, 8) : 'HEAD'}</span>），无需重新构建代码。
-                </p>
-                <div style="display:flex;justify-content:flex-end;gap:8px;">
-                  <button
-                    type="button"
-                    class="btn btn-secondary"
-                    @click=${() => {
-                      this.rollbackTarget = null;
-                    }}
-                  >
-                    取消
-                  </button>
-                  <button
-                    type="button"
-                    class="btn btn-primary"
-                    ?disabled=${this.deploying}
-                    @click=${async (e: Event) => {
-                      const target = this.rollbackTarget;
-                      this.rollbackTarget = null;
-                      if (target) await this.rollback(e, target);
-                    }}
-                  >
-                    确认回滚
-                  </button>
-                </div>
-              </div>
-            </div>
-          `
-        : null}
+      <details style="margin-top:20px;border:1px solid var(--mx-border);border-radius:12px;background:var(--mx-surface);overflow:hidden;">
+        <summary style="padding:14px 18px;cursor:pointer;font-size:13.5px;font-weight:600;color:var(--mx-text-secondary);user-select:none;">
+          域名与运维
+        </summary>
+        <div style="padding:0 18px 18px;border-top:1px solid var(--mx-border-subtle);">
+          <mx-project-ops-panel mode="deploy" .projectId=${this.projectId}></mx-project-ops-panel>
+        </div>
+      </details>
 
       ${this.showDeployModal
         ? html`

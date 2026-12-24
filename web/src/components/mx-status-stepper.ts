@@ -92,10 +92,10 @@ export class MxStatusStepper extends LitElement {
     }
 
     .step.current .dot {
-      background: var(--mx-primary);
-      border-color: var(--mx-primary);
+      background: var(--mx-primary-solid);
+      border-color: var(--mx-primary-solid);
       color: #ffffff;
-      box-shadow: 0 0 0 3px rgba(79, 70, 229, 0.16);
+      box-shadow: 0 0 0 3px var(--mx-focus-ring);
     }
 
     .step.failed .dot {

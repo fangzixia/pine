@@ -107,7 +107,7 @@ func RegisterCollabTools(reg *Registry, opts CollabOptions) {
 		ReadOnly: false,
 		Def: llm.ToolDef{
 			Name:        "ask_user",
-			Description: "当需求存在关键歧义、缺少必要环境变量/凭据，或即将执行高风险操作需要用户确认时调用此工具向用户提问并暂停等待答复。",
+			Description: "当需求存在关键歧义、缺少用户自有的外部服务密钥，或即将执行高风险操作需要用户确认时调用此工具向用户提问并暂停等待答复；平台托管的代码仓库与 Git 凭据已由平台自动配置，禁止向用户索要。",
 			Parameters: map[string]any{
 				"type":     "object",
 				"required": []string{"question"},
@@ -115,7 +115,7 @@ func RegisterCollabTools(reg *Registry, opts CollabOptions) {
 					"question": map[string]any{"type": "string", "description": "需要用户明确回答的中文问题"},
 					"options": map[string]any{
 						"type":        "array",
-						"description": "可选建议选项列表，便于用户快速选择",
+						"description": "可选建议选项列表，便于用户一键点击；每项应为 30 字以内的简短结论，详细背景放到 context 字段，避免超长选项撑破侧栏",
 						"items":       map[string]any{"type": "string"},
 					},
 					"context": map[string]any{"type": "string", "description": "可选背景说明，帮助用户做决策"},

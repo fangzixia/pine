@@ -11,13 +11,15 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"matrix/internal/apperr"
 	"matrix/internal/auth"
+	"matrix/internal/crypto"
 	"matrix/internal/db"
 	"matrix/internal/domain"
 )
 
 // PGStore 基于 PostgreSQL pgxpool 实现全量多租户核心持久化仓储。
 type PGStore struct {
-	pool *pgxpool.Pool
+	pool   *pgxpool.Pool
+	cipher *crypto.Cipher
 }
 
 // NewPGStore 创建 PostgreSQL 仓储实例。
@@ -41,7 +43,7 @@ func (p *PGStore) RegisterUserWithDefaultOrg(ctx context.Context, email, passwor
 		return "", "", apperr.Conflict("EMAIL_EXISTS", "该邮箱已注册")
 	}
 	if _, err := tx.Exec(ctx, `
-		INSERT INTO organizations (id, slug, name, credits_balance_micros, created_by) VALUES ($1, $2, $3, $4, $5)
+		INSERT INTO organizations (id, slug, name, credits_balance_micros, created_by, is_personal) VALUES ($1, $2, $3, $4, $5, TRUE)
 	`, orgID, orgSlug, orgName, initialCreditsMicros, userID); err != nil {
 		return "", "", fmt.Errorf("初始化默认组织失败: %w", err)
 	}
@@ -93,13 +95,13 @@ func (p *PGStore) CreateSession(ctx context.Context, userID, orgID string, token
 func (p *PGStore) ResolveSession(ctx context.Context, tokenHash []byte) (*auth.OrgContext, error) {
 	var out auth.OrgContext
 	err := p.pool.QueryRow(ctx, `
-		SELECT u.id::text, u.email, u.display_name, o.id::text, o.name, om.role
+		SELECT u.id::text, u.email, u.display_name, u.platform_role, o.id::text, o.name, o.status, om.role
 		FROM sessions s
 		JOIN users u ON u.id = s.user_id
 		JOIN organizations o ON o.id = s.active_organization_id
 		JOIN organization_members om ON om.organization_id = o.id AND om.user_id = u.id
 		WHERE s.token_hash = $1 AND s.expires_at > NOW() AND u.deleted_at IS NULL AND o.deleted_at IS NULL
-	`, tokenHash).Scan(&out.UserID, &out.Email, &out.DisplayName, &out.OrganizationID, &out.OrgName, &out.Role)
+	`, tokenHash).Scan(&out.UserID, &out.Email, &out.DisplayName, &out.PlatformRole, &out.OrganizationID, &out.OrgName, &out.OrgStatus, &out.Role)
 	if err != nil {
 		return nil, apperr.Unauthorized("登录会话无效")
 	}
@@ -107,8 +109,23 @@ func (p *PGStore) ResolveSession(ctx context.Context, tokenHash []byte) (*auth.O
 }
 
 func (p *PGStore) SwitchSessionOrg(ctx context.Context, tokenHash []byte, orgID string) error {
-	_, err := p.pool.Exec(ctx, `UPDATE sessions SET active_organization_id = $2::uuid WHERE token_hash = $1`, tokenHash, orgID)
-	return err
+	// 仅允许切换到当前用户仍是成员且未删除的组织。
+	ct, err := p.pool.Exec(ctx, `
+		UPDATE sessions s SET active_organization_id = $2::uuid
+		WHERE s.token_hash = $1
+		  AND EXISTS (
+			SELECT 1 FROM organization_members om
+			JOIN organizations o ON o.id = om.organization_id AND o.deleted_at IS NULL
+			WHERE om.organization_id = $2::uuid AND om.user_id = s.user_id
+		  )
+	`, tokenHash, orgID)
+	if err != nil {
+		return err
+	}
+	if ct.RowsAffected() == 0 {
+		return apperr.Forbidden("您不是目标组织的成员，无法切换")
+	}
+	return nil
 }
 
 func (p *PGStore) DeleteSession(ctx context.Context, tokenHash []byte) error {
@@ -142,10 +159,12 @@ func (p *PGStore) ListUserOrgs(ctx context.Context, userID string) ([]domain.Org
 
 func (p *PGStore) ListOrgMembers(ctx context.Context, orgID string) ([]auth.OrgMember, error) {
 	rows, err := p.pool.Query(ctx, `
-		SELECT u.id::text, u.email, u.display_name, om.role, om.created_at
+		SELECT u.id::text, u.email, u.display_name, om.role, om.created_at,
+		       (u.password_hash IS NULL) AS pending_activation
 		FROM organization_members om
 		JOIN users u ON u.id = om.user_id
 		WHERE om.organization_id = $1::uuid AND u.deleted_at IS NULL
+		ORDER BY om.created_at ASC
 	`, orgID)
 	if err != nil {
 		return nil, err
@@ -154,7 +173,7 @@ func (p *PGStore) ListOrgMembers(ctx context.Context, orgID string) ([]auth.OrgM
 	var out []auth.OrgMember
 	for rows.Next() {
 		var mem auth.OrgMember
-		if err := rows.Scan(&mem.UserID, &mem.Email, &mem.DisplayName, &mem.Role, &mem.JoinedAt); err != nil {
+		if err := rows.Scan(&mem.UserID, &mem.Email, &mem.DisplayName, &mem.Role, &mem.JoinedAt, &mem.PendingActivation); err != nil {
 			return nil, err
 		}
 		out = append(out, mem)

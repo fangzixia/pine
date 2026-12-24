@@ -111,7 +111,7 @@ func (c *Client) CommitAll(ctx context.Context, repoDir, message string) (string
 		return "", err
 	}
 	if strings.TrimSpace(status) != "" {
-		if _, err := c.runGit(ctx, repoDir, "", "-c", "user.name=Matrix Bot", "-c", "user.email=bot@matrix.local", "commit", "-m", message); err != nil {
+		if _, err := c.runGit(ctx, repoDir, "", "-c", "user.name=Platform Bot", "-c", "user.email=bot@platform.local", "commit", "-m", message); err != nil {
 			return "", err
 		}
 	}
@@ -160,7 +160,7 @@ func (c *Client) MergeAndTag(ctx context.Context, repoURL, defaultBranch, featur
 	if err := c.Clone(ctx, repoURL, defaultBranch, tmpDir, token); err != nil {
 		return "", fmt.Errorf("克隆主分支 %s 失败: %w", defaultBranch, err)
 	}
-	_, _ = c.runGit(ctx, tmpDir, "", "config", "user.name", "Matrix Release Bot")
+	_, _ = c.runGit(ctx, tmpDir, "", "config", "user.name", "Release Bot")
 	_, _ = c.runGit(ctx, tmpDir, "", "config", "user.email", "release@matrix.local")
 
 	if fb := strings.TrimSpace(featureBranch); fb != "" && fb != defaultBranch {
@@ -180,8 +180,12 @@ func (c *Client) MergeAndTag(ctx context.Context, repoURL, defaultBranch, featur
 		return "", err
 	}
 	if tag := strings.TrimSpace(tagName); tag != "" {
-		_, _ = c.runGit(ctx, tmpDir, "", "tag", "-f", "-a", tag, "-m", "Matrix 验收通过发布标签 "+tag)
-		if _, err := c.runGit(ctx, tmpDir, token, "push", "-f", "origin", "refs/tags/"+tag); err != nil {
+		// 不可变版本标签：禁止使用 tag -f / push -f 覆盖已存在的发布标签，
+		// 若同名标签已存在则直接报错，确保“验收版本即上线版本”的历史不可被改写。
+		if _, terr := c.runGit(ctx, tmpDir, "", "tag", "-a", tag, "-m", "验收通过发布标签 "+tag); terr != nil {
+			return strings.TrimSpace(sha), fmt.Errorf("创建版本标签 %s 失败（同名标签可能已存在，禁止覆盖）: %w", tag, terr)
+		}
+		if _, err := c.runGit(ctx, tmpDir, token, "push", "origin", "refs/tags/"+tag); err != nil {
 			return strings.TrimSpace(sha), fmt.Errorf("推送版本标签 %s 失败: %w", tag, err)
 		}
 	}

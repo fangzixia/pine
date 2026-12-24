@@ -18,3 +18,9 @@ web/dist/
 Thumbs.db
 *.swp
 .idea/
+
+# Local agent skills, design explorations & session data
+.agents/
+.oil-ui/
+.workbuddy/
+skills-lock.json

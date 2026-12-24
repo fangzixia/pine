@@ -1,5 +1,5 @@
 /**
- * Matrix 平台前端 REST & SSE API 客户端（字段严格对齐 Go 后端 domain/store JSON 契约）。
+ * 前端 REST & SSE API 客户端（字段严格对齐 Go 后端 domain/store JSON 契约）。
  */
 
 export interface ApiMeta {
@@ -25,6 +25,165 @@ export interface OrgContext {
   organization_id: string;
   org_name: string;
   role: string;
+  platform_role?: string;
+  org_status?: string;
+  /** 当前角色生效权限点（仅 /auth/me 返回），前端据此控制界面显隐。 */
+  permissions?: string[];
+  authz_version?: number;
+}
+
+export type PlatformRole = '' | 'system_admin';
+
+export interface AuthzPermission {
+  code: string;
+  module: string;
+  label: string;
+  description?: string;
+  risk: 'normal' | 'high' | string;
+  lock_owner: boolean;
+  sort_order: number;
+}
+
+export interface AuthzRole {
+  code: string;
+  name: string;
+  description: string;
+  rank: number;
+  parent_code?: string;
+  is_system: boolean;
+}
+
+export interface AuthzMatrix {
+  roles: AuthzRole[];
+  permissions: AuthzPermission[];
+  direct: Record<string, string[]>;
+  effective: Record<string, string[]>;
+  locked_owner: string[];
+  version: number;
+  module_labels?: Record<string, string>;
+}
+
+export interface AuthzRevision {
+  id: string;
+  version: number;
+  snapshot: Record<string, string[]>;
+  reason: string;
+  actor_user_id: string;
+  actor_email: string;
+  created_at: string;
+}
+
+export interface OrgRolesReadonly {
+  roles: AuthzRole[];
+  permissions: AuthzPermission[];
+  effective: Record<string, string[]>;
+  module_labels?: Record<string, string>;
+  version: number;
+}
+
+export interface PlatformAuditLog {
+  id: string;
+  actor_user_id: string;
+  actor_email: string;
+  action: string;
+  target_type: string;
+  target_id: string;
+  summary: string;
+  metadata?: Record<string, unknown>;
+  created_at: string;
+}
+
+export interface AdminOverview {
+  organization_count: number;
+  active_orgs: number;
+  suspended_orgs: number;
+  user_count: number;
+  system_admin_count: number;
+  project_count: number;
+  plan_distribution: Array<{ plan_code: string; count: number }>;
+}
+
+export interface AdminOrg {
+  id: string;
+  slug: string;
+  name: string;
+  status: 'active' | 'suspended' | string;
+  suspended_reason?: string;
+  plan_code: string;
+  subscription_status?: string;
+  auto_overage: boolean;
+  monthly_cap_micros: number;
+  member_count: number;
+  project_count: number;
+  created_at: string;
+  /** 仅创建组织的响应返回：未注册的所有者邮箱已自动创建待激活账号并发送激活邮件。 */
+  owner_pending_activation?: boolean;
+}
+
+export interface AdminUser {
+  id: string;
+  email: string;
+  display_name: string;
+  platform_role: PlatformRole | string;
+  org_count: number;
+  /** 担任所有者/管理员的团队组织数量（不含个人工作区） */
+  admin_org_count: number;
+  /** 是否属于平台系统管理员可管理的“管理员账号” */
+  admin_account: boolean;
+  /** 账号尚未激活（密码由账号本人通过激活邮件设置） */
+  pending_activation?: boolean;
+  created_at: string;
+}
+
+export interface AdminOrgPatch {
+  name?: string;
+  slug?: string;
+  status?: 'active' | 'suspended';
+  reason?: string;
+  plan_code?: string;
+  auto_overage?: boolean;
+  monthly_cap_micros?: number;
+}
+
+export interface CreateAdminOrgPayload {
+  name: string;
+  slug: string;
+  owner_email?: string;
+  plan_code?: string;
+  reason?: string;
+}
+
+export interface CreateAdminUserPayload {
+  email: string;
+  display_name?: string;
+  /** 平台端创建的账号固定为非系统管理员，并在所选组织中担任所有者（owner） */
+  organization_id: string;
+  reason?: string;
+}
+
+export interface AdminUserPatch {
+  platform_role: PlatformRole;
+  reason?: string;
+}
+
+export interface LoginOrgOption {
+  id: string;
+  slug: string;
+  name: string;
+}
+
+export interface LoginOrgSelection {
+  requires_org_selection: true;
+  organizations: LoginOrgOption[];
+}
+
+export type LoginResult = OrgContext | LoginOrgSelection;
+
+export interface AdminAuthzSavePayload {
+  version: number;
+  direct: Record<string, string[]>;
+  reason: string;
+  confirm?: boolean;
 }
 
 export type RequirementStatus =
@@ -78,12 +237,40 @@ export function primaryRepoDisplay(p: Project): string {
   return repos.length > 1 ? `${primary.repo_url} (+${repos.length - 1})` : primary.repo_url;
 }
 
+export type ProjectType = 'web' | 'backend' | 'desktop' | 'cli' | 'general';
+
+/** 项目类型选项列表（供新建项目与存量项目设置共用）。 */
+export const PROJECT_TYPE_OPTIONS: ReadonlyArray<{ value: ProjectType; label: string }> = [
+  { value: 'general', label: '通用软件' },
+  { value: 'web', label: 'Web 应用' },
+  { value: 'backend', label: '后端服务 / API' },
+  { value: 'desktop', label: '桌面端应用' },
+  { value: 'cli', label: 'CLI 工具' },
+];
+
+/** 将项目类型枚举转换为中文展示标签。 */
+export function projectTypeLabel(pt?: string): string {
+  switch (pt) {
+    case 'web':
+      return 'Web 应用';
+    case 'backend':
+      return '后端服务 / API';
+    case 'desktop':
+      return '桌面端应用';
+    case 'cli':
+      return 'CLI 工具';
+    default:
+      return '通用软件';
+  }
+}
+
 export interface Project {
   id: string;
   organization_id: string;
   slug: string;
   name: string;
   description: string;
+  project_type?: ProjectType;
   avatar_color: string;
   tech_stack: string[];
   repo_provider: string;
@@ -98,10 +285,6 @@ export interface Project {
   install_cmd: string;
   build_cmd: string;
   test_cmd: string;
-  e2e_cmd: string;
-  start_cmd: string;
-  app_port: number;
-  health_path: string;
   dockerfile_mode: string;
   coding_guidelines: string;
   managed_mode?: boolean;
@@ -305,6 +488,7 @@ export interface AcceptanceCheckItem {
   sort_order: number;
   title: string;
   ai_status: string;
+  evidence?: string;
   confirmed: boolean;
   fixed_in_round?: number;
   checked_at?: string;
@@ -466,7 +650,6 @@ export interface UIReviewReport {
   summary: string;
   highlights: string[];
   issues: UIReviewIssue[];
-  fix_prompt: string;
   evaluated_at?: string;
 }
 
@@ -574,6 +757,9 @@ export interface NotificationChannel {
   webhook_url: string;
   events: string[];
   enabled: boolean;
+  last_delivery_status?: string;
+  last_delivery_at?: string;
+  last_delivery_error?: string;
   created_at: string;
 }
 
@@ -664,6 +850,28 @@ export interface RequirementDraftQuestion {
   recommended: string;
 }
 
+export interface AcceptanceTrialResult {
+  command: string;
+  exit_code: number;
+  stdout: string;
+  stderr: string;
+  duration_ms: number;
+  passed: boolean;
+}
+
+export interface SelfTestCheck {
+  id?: string;
+  title?: string;
+  name?: string;
+  category?: string;
+  status?: string;
+  summary?: string;
+  duration_ms?: number;
+  command?: string;
+  output?: string;
+  error?: string;
+}
+
 export interface RequirementDraftClarifyResult {
   ready: boolean;
   summary: string;
@@ -719,27 +927,93 @@ export interface OrgMember {
   email: string;
   display_name: string;
   role: 'owner' | 'admin' | 'member';
+  /** 账号待激活（尚未通过激活邮件设置密码） */
+  pending_activation?: boolean;
   joined_at: string;
 }
 
-export interface UsageLedgerEntry {
+export interface CreateOrgMemberAccountPayload {
+  email: string;
+  display_name?: string;
+  /** 开户时分配的组织角色（管理员/成员，默认成员；权限随角色自动生效） */
+  role?: 'admin' | 'member';
+  reason?: string;
+}
+
+export interface BillingPlan {
+  code: string;
+  name: string;
+  description: string;
+  monthly_price_micros: number;
+  included_usage_micros: number;
+  max_apps: number;
+  max_members: number;
+  max_concurrency: number;
+  trial_days: number;
+  features: string[];
+  sort_order: number;
+}
+
+export interface OrgSubscription {
   id: string;
   organization_id: string;
-  entry_type: string;
+  plan_code: string;
+  status: 'trialing' | 'active' | 'past_due' | 'canceled' | string;
+  period_start: string;
+  period_end: string;
+  auto_overage: boolean;
+  monthly_cap_micros: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface UsageCharge {
+  id: string;
+  organization_id: string;
+  project_id?: string;
+  requirement_id?: string;
+  job_id?: string;
+  engine_code: string;
+  engine_id?: string;
+  phase: string;
+  model: string;
+  token_input: number;
+  token_output: number;
+  input_price_micros_per_million: number;
+  output_price_micros_per_million: number;
   amount_micros: number;
-  balance_after_micros: number;
-  is_byok: boolean;
-  provider?: string;
-  model?: string;
-  quantity: number;
-  unit: string;
+  platform_cost_micros: number;
   idempotency_key: string;
   created_at: string;
 }
 
-export interface LedgerResponse {
-  balance_micros: number;
-  entries: UsageLedgerEntry[];
+export interface BillingSummary {
+  plan: BillingPlan;
+  subscription: OrgSubscription;
+  period_start: string;
+  period_end: string;
+  used_micros: number;
+  included_micros: number;
+  overage_micros: number;
+  remaining_micros: number;
+  usage_percent: number;
+  auto_overage: boolean;
+  monthly_cap_micros: number;
+  charges: UsageCharge[];
+}
+
+export interface PlatformEngineView {
+  code: string;
+  display_name: string;
+  tier: string;
+  enabled: boolean;
+  configured: boolean;
+  capabilities: string[];
+}
+
+export interface BillingCatalog {
+  plans: BillingPlan[];
+  engines: PlatformEngineView[];
 }
 
 export interface SSHTestResult {
@@ -752,6 +1026,7 @@ export interface SSHTestResult {
 export interface RepoTestResult {
   connected: boolean;
   default_branch?: string;
+  branches?: string[];
   message?: string;
   tech_stack?: string[];
   install_cmd?: string;
@@ -783,11 +1058,23 @@ export function setUnauthorizedHandler(fn: () => void): void {
   unauthorizedHandler = fn;
 }
 
+/** 读取 CSRF 双提交 Cookie，并在写请求中回传 X-CSRF-Token 请求头。 */
+function applyCSRFHeader(headers: Headers, method: string | undefined): void {
+  const upper = (method ?? 'GET').toUpperCase();
+  if (upper === 'GET' || upper === 'HEAD' || upper === 'OPTIONS') return;
+  const match = document.cookie.split('; ').find((item) => item.startsWith('matrix_csrf='));
+  const token = match ? decodeURIComponent(match.slice('matrix_csrf='.length)) : '';
+  if (token && !headers.has('X-CSRF-Token')) {
+    headers.set('X-CSRF-Token', token);
+  }
+}
+
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const headers = new Headers(init?.headers);
   if (init?.body && !headers.has('Content-Type')) {
     headers.set('Content-Type', 'application/json');
   }
+  applyCSRFHeader(headers, init?.method);
   const resp = await fetch(path, {
     credentials: 'include',
     ...init,
@@ -813,21 +1100,50 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
       resp.status
     );
   }
-  const envelope = parsed as ApiResponse<T>;
-  return envelope.data;
+  // 204 No Content 等空响应体场景下 parsed 为 null，统一返回 undefined as T。
+  const envelope = parsed as ApiResponse<T> | null;
+  return envelope?.data as T;
 }
 
 export const api = {
   me: () => request<OrgContext>('/api/v1/auth/me'),
-  login: (email: string, password: string) =>
-    request<OrgContext>('/api/v1/auth/login', {
+  /** 登录：账号属于多个组织且未指定组织时返回 requires_org_selection 与可选组织列表，不创建会话 */
+  login: (email: string, password: string, organizationId?: string) =>
+    request<LoginResult>('/api/v1/auth/login', {
       method: 'POST',
-      body: JSON.stringify({ email, password }),
+      body: JSON.stringify({
+        email,
+        password,
+        ...(organizationId ? { organization_id: organizationId } : {}),
+      }),
     }),
-  register: (email: string, password: string, display_name: string) =>
-    request<OrgContext>('/api/v1/auth/register', {
+  logout: () =>
+    request<{ ok: boolean }>('/api/v1/auth/logout', {
       method: 'POST',
-      body: JSON.stringify({ email, password, display_name }),
+    }),
+  /** 忘记密码：发送一次性重置密码邮件（无论邮箱是否存在均返回成功） */
+  forgotPassword: (email: string) =>
+    request<{ ok: boolean }>('/api/v1/auth/password/forgot', {
+      method: 'POST',
+      body: JSON.stringify({ email }),
+    }),
+  /** 使用激活/重置密码令牌设置新密码（账号本人操作，令牌一次性） */
+  resetPassword: (token: string, password: string) =>
+    request<{ ok: boolean }>('/api/v1/auth/password/reset', {
+      method: 'POST',
+      body: JSON.stringify({ token, password }),
+    }),
+  /** 账号本人修改密码（需校验当前密码，成功后吊销其他会话） */
+  changePassword: (current_password: string, new_password: string) =>
+    request<{ ok: boolean }>('/api/v1/auth/password/change', {
+      method: 'POST',
+      body: JSON.stringify({ current_password, new_password }),
+    }),
+  /** 账号本人修改显示名或登录邮箱（修改邮箱需校验当前密码） */
+  updateProfile: (payload: { display_name?: string; email?: string; current_password?: string }) =>
+    request<{ user_id: string; email: string; display_name: string }>('/api/v1/auth/profile', {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
     }),
 
   dashboard: () => request<DashboardSummary>('/api/v1/dashboard'),
@@ -837,6 +1153,7 @@ export const api = {
     name?: string;
     slug?: string;
     description?: string;
+    project_type?: 'web' | 'backend' | 'desktop' | 'cli' | 'general';
     managed_mode?: boolean;
     template_id?: string;
     detected_summary?: string;
@@ -849,9 +1166,6 @@ export const api = {
     install_cmd?: string;
     build_cmd?: string;
     test_cmd?: string;
-    start_cmd?: string;
-    app_port?: number;
-    health_path?: string;
     deploy_provider?: 'docker_local' | 'docker_ssh';
     deploy_config?: {
       host?: string;
@@ -941,7 +1255,7 @@ export const api = {
     request<Requirement[]>(`/api/v1/projects/${encodeURIComponent(projectId)}/requirements`),
   clarifyRequirementDraft: (
     projectId: string,
-    payload: { title: string; description: string }
+    payload: { title: string; description: string; previous_answers?: Record<string, string> }
   ) =>
     request<RequirementDraftClarifyResult>(
       `/api/v1/projects/${encodeURIComponent(projectId)}/requirements/clarify-draft`,
@@ -949,6 +1263,19 @@ export const api = {
         method: 'POST',
         body: JSON.stringify(payload),
       }
+    ),
+  retestRequirement: (reqId: string) =>
+    request<{ job_id: string; status: string }>(
+      `/api/v1/requirements/${encodeURIComponent(reqId)}/retest`,
+      { method: 'POST', body: '{}' }
+    ),
+  tryAcceptRequirement: (
+    reqId: string,
+    payload: { mode?: 'command' | 'http'; command?: string; method?: string; path?: string; body?: string }
+  ) =>
+    request<AcceptanceTrialResult>(
+      `/api/v1/requirements/${encodeURIComponent(reqId)}/try-accept`,
+      { method: 'POST', body: JSON.stringify(payload) }
     ),
   createRequirement: (
     projectId: string,
@@ -985,11 +1312,6 @@ export const api = {
         body: JSON.stringify({ target_status, note }),
       }
     ),
-  confirmCheckItem: (id: string, confirmed: boolean) =>
-    request<AcceptanceCheckItem>(`/api/v1/check-items/${encodeURIComponent(id)}`, {
-      method: 'PATCH',
-      body: JSON.stringify({ confirmed }),
-    }),
 
   listJobs: () => request<Job[]>('/api/v1/jobs'),
   getJob: (id: string, since = 0) =>
@@ -1090,11 +1412,23 @@ export const api = {
       body: JSON.stringify(payload),
     }),
   listMembers: () => request<OrgMember[]>('/api/v1/org/members'),
-  listLedger: () => request<LedgerResponse>('/api/v1/org/ledger'),
-  topUpCredits: (credits: number) =>
-    request<UsageLedgerEntry>('/api/v1/org/credits/topup', {
+  /** 组织管理员为未注册邮箱开户并建立成员关系（账号待激活，密码由本人在激活邮件中设置） */
+  createOrgMemberAccount: (payload: CreateOrgMemberAccountPayload) =>
+    request<OrgMember>('/api/v1/org/members', {
       method: 'POST',
-      body: JSON.stringify({ credits }),
+      body: JSON.stringify(payload),
+    }),
+  /** 为仍处于待激活状态的成员重新发送激活邮件 */
+  resendOrgMemberActivation: (userId: string) =>
+    request<{ ok: boolean }>(`/api/v1/org/members/${encodeURIComponent(userId)}/activation`, {
+      method: 'POST',
+    }),
+  getBillingCatalog: () => request<BillingCatalog>('/api/v1/billing/plans'),
+  getBillingSummary: () => request<BillingSummary>('/api/v1/billing/summary'),
+  changeSubscription: (payload: { plan_code?: string; auto_overage?: boolean; monthly_cap_micros?: number }) =>
+    request<BillingSummary>('/api/v1/billing/subscription', {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
     }),
 
   aiAssist: (payload: {
@@ -1390,6 +1724,63 @@ export const api = {
   /** 获取组织操作审计日志 */
   listAuditLogs: () => request<AuditLogItem[]>('/api/v1/org/audit-logs'),
 
+  /** 获取组织角色与权限矩阵说明（只读，所有成员可查看） */
+  getOrgRoles: () => request<OrgRolesReadonly>('/api/v1/org/roles'),
+
+  // --- 平台管理端（系统管理员） ---
+  adminOverview: () => request<AdminOverview>('/api/v1/admin/overview'),
+  adminListOrgs: (q = '') =>
+    request<AdminOrg[]>(q ? `/api/v1/admin/orgs?q=${encodeURIComponent(q)}` : '/api/v1/admin/orgs'),
+  adminGetOrg: (id: string) => request<AdminOrg>(`/api/v1/admin/orgs/${encodeURIComponent(id)}`),
+  adminCreateOrg: (payload: CreateAdminOrgPayload) =>
+    request<AdminOrg>('/api/v1/admin/orgs', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  adminUpdateOrg: (id: string, payload: AdminOrgPatch) =>
+    request<AdminOrg>(`/api/v1/admin/orgs/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+  adminDeleteOrg: (id: string, reason: string) =>
+    request<void>(`/api/v1/admin/orgs/${encodeURIComponent(id)}?reason=${encodeURIComponent(reason)}`, {
+      method: 'DELETE',
+    }),
+  adminListUsers: (q = '') =>
+    request<AdminUser[]>(q ? `/api/v1/admin/users?q=${encodeURIComponent(q)}` : '/api/v1/admin/users'),
+  adminCreateUser: (payload: CreateAdminUserPayload) =>
+    request<AdminUser>('/api/v1/admin/users', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  adminUpdateUser: (id: string, payload: AdminUserPatch) =>
+    request<AdminUser>(`/api/v1/admin/users/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+  adminDeleteUser: (id: string, reason: string) =>
+    request<void>(`/api/v1/admin/users/${encodeURIComponent(id)}?reason=${encodeURIComponent(reason)}`, {
+      method: 'DELETE',
+    }),
+  adminSendUserPasswordReset: (id: string, reason: string) =>
+    request<{ ok: boolean }>(`/api/v1/admin/users/${encodeURIComponent(id)}/password-reset`, {
+      method: 'POST',
+      body: JSON.stringify({ reason }),
+    }),
+  adminGetAuthz: () => request<AuthzMatrix>('/api/v1/admin/authz'),
+  adminSaveAuthz: (payload: AdminAuthzSavePayload) =>
+    request<AuthzMatrix>('/api/v1/admin/authz', {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
+  adminListAuthzRevisions: () => request<AuthzRevision[]>('/api/v1/admin/authz/revisions'),
+  adminRollbackAuthz: (revisionId: string, reason: string) =>
+    request<AuthzMatrix>(`/api/v1/admin/authz/revisions/${encodeURIComponent(revisionId)}/rollback`, {
+      method: 'POST',
+      body: JSON.stringify({ reason }),
+    }),
+  adminListAudit: (limit = 100) => request<PlatformAuditLog[]>(`/api/v1/admin/audit?limit=${limit}`),
+
   /** 为外部 Git 需求自动创建 Pull Request */
   createRequirementPR: (reqId: string) =>
     request<{ pr: { pr_number: number; pr_url: string; state: string }; requirement: Requirement }>(
@@ -1486,10 +1877,12 @@ export const api = {
     onDelta: (delta: { kind: string; text: string }) => void,
     onDone?: (info: { mutated?: boolean }) => void
   ): Promise<void> => {
+    const streamHeaders = new Headers({ 'Content-Type': 'application/json' });
+    applyCSRFHeader(streamHeaders, 'POST');
     const resp = await fetch('/api/v1/ai/assist/stream', {
       method: 'POST',
       credentials: 'include',
-      headers: { 'Content-Type': 'application/json' },
+      headers: streamHeaders,
       body: JSON.stringify(payload),
     });
     if (!resp.ok || !resp.body) {

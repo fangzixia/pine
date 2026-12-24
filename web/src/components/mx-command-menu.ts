@@ -99,7 +99,7 @@ export class MxCommandMenu extends LitElement {
       { id: 'proj', label: '前往 项目列表', hint: '/projects', run: () => appState.navigate('/projects') },
       { id: 'new', label: '新建接入项目', hint: '/projects/new', run: () => appState.navigate('/projects/new') },
       { id: 'jobs', label: '前往 AI 任务队列中心', hint: '/jobs', run: () => appState.navigate('/jobs') },
-      { id: 'settings', label: '前往 平台设置与额度', hint: '/settings', run: () => appState.navigate('/settings') },
+      { id: 'settings', label: '前往 平台设置与套餐用量', hint: '/settings', run: () => appState.navigate('/settings') },
       { id: 'showcase', label: '打开 UI 组件规范预览', hint: '/dev/components', run: () => appState.navigate('/dev/components') },
       {
         id: 'theme',
@@ -142,7 +142,7 @@ export class MxCommandMenu extends LitElement {
             ${mxIcon('search', 16)}
             <input
               autofocus
-              placeholder="搜索项目、视图或快捷操作... (ESC 关闭)"
+              placeholder="搜索项目、视图或快捷操作..."
               .value=${this.query}
               @input=${(e: Event) => {
                 this.query = (e.target as HTMLInputElement).value;

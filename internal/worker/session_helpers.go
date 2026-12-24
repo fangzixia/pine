@@ -39,8 +39,13 @@ func (w *Worker) ensureRequirementSandbox(
 		if alive, err := sbx.Exists(ctx, candidateID); err == nil && alive {
 			workDir := "/workspace"
 			if sbx.Name() == "local" {
-				// Local 沙箱的 WorkDir 由驱动内部维护，通过安全路径探测。
+				// Local 沙箱的 WorkDir 由驱动内部维护，通过可选定位接口恢复真实目录，避免复用沙箱时找不到工作区。
 				workDir = ""
+				if loc, ok := sbx.(sandbox.WorkDirLocator); ok {
+					if wd, found := loc.WorkDir(candidateID); found {
+						workDir = wd
+					}
+				}
 			}
 			logFn("ok", fmt.Sprintf("♻ 已复用同需求隔离沙箱 %s（保留依赖缓存与工作区状态）", candidateID[:min(8, len(candidateID))]))
 			return &sandbox.Instance{
@@ -52,6 +57,33 @@ func (w *Worker) ensureRequirementSandbox(
 		}
 	}
 
+	// 若项目尚未记录有效技术栈/镜像（或仍为历史默认占位），在拉起容器前先轻量探测主仓库特征文件，避免用错运行镜像。
+	if needsRuntimeProbe(projDet) && w.deps.Git != nil {
+		if primary, ok := projDet.PrimaryRepository(); ok && strings.TrimSpace(primary.RepoURL) != "" {
+			gitToken := w.resolveProjectGitToken(ctx, job.OrganizationID, job.ProjectID)
+			branch := strings.TrimSpace(projDet.DefaultBranch)
+			if branch == "" {
+				branch = "main"
+			}
+			probeCtx, cancelProbe := context.WithTimeout(ctx, 20*time.Second)
+			img, stack := probeRuntimeFromRepo(probeCtx, w.deps.Git, primary.RepoURL, branch, gitToken)
+			cancelProbe()
+			if img != "" {
+				projDet.RuntimeImage = img
+				if len(stack) > 0 {
+					projDet.TechStack = stack
+				}
+				patch := map[string]any{"runtime_image": img}
+				if len(stack) > 0 {
+					patch["tech_stack"] = stack
+				}
+				_, _ = w.deps.Repo.UpdateProject(ctx, job.OrganizationID, job.ProjectID, patch)
+				logFn("ok", fmt.Sprintf("✓ 自动识别仓库技术栈（%s），匹配运行镜像：%s", strings.Join(stack, ", "), img))
+			}
+		}
+	}
+
+	runtimeImg := resolveSmartRuntimeImage(projDet)
 	sandboxID := db.NewUUIDv7()
 	inst, err := sbx.Create(ctx, sandbox.CreateSpec{
 		SandboxID:      sandboxID,
@@ -60,46 +92,218 @@ func (w *Worker) ensureRequirementSandbox(
 		RequirementID:  job.RequirementID,
 		Repositories:   projDet.Repositories,
 		Branch:         req.BranchName,
-		RuntimeImage:   resolveSmartRuntimeImage(projDet),
+		RuntimeImage:   runtimeImg,
 		Resources:      resources,
 		EnvVars:        envMap,
 	})
 	if err != nil {
 		return nil, false, err
 	}
-	logFn("ok", fmt.Sprintf("已拉起 %s 隔离沙箱 %s（镜像：%s）", sbx.Name(), inst.ID[:min(8, len(inst.ID))], resolveSmartRuntimeImage(projDet)))
+	logFn("ok", fmt.Sprintf("已拉起 %s 隔离沙箱 %s（镜像：%s）", sbx.Name(), inst.ID[:min(8, len(inst.ID))], runtimeImg))
 	return inst, false, nil
+}
+
+func needsRuntimeProbe(proj *domain.Project) bool {
+	if proj == nil || len(proj.Repositories) == 0 {
+		return false
+	}
+	img := strings.TrimSpace(proj.RuntimeImage)
+	if len(proj.TechStack) > 0 {
+		return img == ""
+	}
+	// 已知技术栈但镜像仍是通用占位，或尚未识别技术栈时，都需要探测仓库真实特征文件。
+	return img == "" || img == "golang:1.27-bookworm" || img == "debian:bookworm-slim"
+}
+
+// probeRuntimeFromRepo 浅克隆目标仓库至临时目录并按根/一级子目录特征文件识别真实技术栈与运行镜像。
+func probeRuntimeFromRepo(ctx context.Context, gitClient interface {
+	Clone(ctx context.Context, repoURL, branch, destDir, token string) error
+}, repoURL, branch, token string) (string, []string) {
+	tmpDir, err := os.MkdirTemp("", "matrix-runtime-probe-*")
+	if err != nil {
+		return "", nil
+	}
+	defer func() { _ = os.RemoveAll(tmpDir) }()
+	cloneDir := filepath.Join(tmpDir, "repo")
+	if err := gitClient.Clone(ctx, repoURL, branch, cloneDir, token); err != nil {
+		// 指定分支可能不存在或项目默认分支配置不一致，去掉分支限制再试一次，避免误判为裸镜像。
+		_ = os.RemoveAll(cloneDir)
+		_ = os.MkdirAll(cloneDir, 0o755)
+		if err := gitClient.Clone(ctx, repoURL, "", cloneDir, token); err != nil {
+			return "", nil
+		}
+	}
+	return detectRuntimeFromDir(cloneDir)
+}
+
+// detectRuntimeFromDir 扫描仓库根目录与一级子目录的工程特征文件，推断最匹配的沙箱基础镜像与技术栈。
+func detectRuntimeFromDir(dir string) (string, []string) {
+	findFile := func(name string) string {
+		p := filepath.Join(dir, name)
+		if info, err := os.Stat(p); err == nil && !info.IsDir() {
+			return p
+		}
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			return ""
+		}
+		for _, e := range entries {
+			if !e.IsDir() || strings.HasPrefix(e.Name(), ".") {
+				continue
+			}
+			sub := filepath.Join(dir, e.Name(), name)
+			if info, err := os.Stat(sub); err == nil && !info.IsDir() {
+				return sub
+			}
+		}
+		return ""
+	}
+
+	if pomPath := findFile("pom.xml"); pomPath != "" {
+		raw, _ := os.ReadFile(pomPath)
+		ver := detectJavaVersionFromPom(string(raw))
+		switch ver {
+		case "8":
+			return "maven:3.9-eclipse-temurin-8", []string{"Java 8", "Maven"}
+		case "11":
+			return "maven:3.9-eclipse-temurin-11", []string{"Java 11", "Maven"}
+		case "21":
+			return "maven:3.9-eclipse-temurin-21", []string{"Java 21", "Maven"}
+		default:
+			return "maven:3.9-eclipse-temurin-17", []string{"Java 17", "Maven"}
+		}
+	}
+	if findFile("build.gradle") != "" || findFile("build.gradle.kts") != "" {
+		return "gradle:8-jdk17", []string{"Java", "Gradle"}
+	}
+	if findFile("go.mod") != "" {
+		return "golang:1.27-bookworm", []string{"Go"}
+	}
+	if findFile("package.json") != "" {
+		return "node:22-bookworm-slim", []string{"Node.js"}
+	}
+	if findFile("pyproject.toml") != "" || findFile("requirements.txt") != "" {
+		return "python:3.12-slim", []string{"Python"}
+	}
+	if findFile("Cargo.toml") != "" {
+		return "rust:1.85-bookworm", []string{"Rust"}
+	}
+	return "", nil
+}
+
+func detectJavaVersionFromPom(pom string) string {
+	lower := strings.ToLower(pom)
+	for _, tag := range []string{"<java.version>", "<maven.compiler.source>", "<maven.compiler.target>", "<maven.compiler.release>", "<release>"} {
+		_, rest, ok := strings.Cut(lower, tag)
+		if !ok {
+			continue
+		}
+		val, _, found := strings.Cut(rest, "<")
+		if !found {
+			continue
+		}
+		val = strings.TrimSpace(val)
+		switch {
+		case val == "1.8" || val == "8":
+			return "8"
+		case val == "11":
+			return "11"
+		case val == "21":
+			return "21"
+		case val == "17":
+			return "17"
+		}
+	}
+	return "17"
 }
 
 // resolveSmartRuntimeImage 根据项目技术栈与构建命令自动匹配预装对应工具链的沙箱镜像，
 // 避免在裸容器里临时下载安装 JDK/Maven/Node/Python 拖慢 AI 执行速度。
 func resolveSmartRuntimeImage(proj *domain.Project) string {
 	if proj == nil {
-		return "golang:1.27-bookworm"
+		return "debian:bookworm-slim"
 	}
 	explicit := strings.TrimSpace(proj.RuntimeImage)
 	if explicit != "" && explicit != "golang:1.27-bookworm" {
 		return explicit
 	}
-	joined := strings.ToLower(strings.Join(proj.TechStack, " ") + " " + proj.BuildCmd + " " + proj.TestCmd + " " + proj.InstallCmd + " " + proj.StartCmd)
+	joined := strings.ToLower(strings.Join(proj.TechStack, " ") + " " + proj.BuildCmd + " " + proj.TestCmd + " " + proj.InstallCmd)
 	switch {
+	case strings.Contains(joined, "gradle"):
+		return "gradle:8-jdk17"
 	case strings.Contains(joined, "java") || strings.Contains(joined, "spring") || strings.Contains(joined, "mvn") || strings.Contains(joined, "maven"):
-		if strings.Contains(joined, "java 8") || strings.Contains(joined, "jdk8") || strings.Contains(joined, "jdk 8") {
+		if strings.Contains(joined, "java 8") || strings.Contains(joined, "jdk8") || strings.Contains(joined, "jdk 8") || strings.Contains(joined, "1.8") {
 			return "maven:3.9-eclipse-temurin-8"
 		}
+		if strings.Contains(joined, "java 11") || strings.Contains(joined, "jdk11") || strings.Contains(joined, "jdk 11") {
+			return "maven:3.9-eclipse-temurin-11"
+		}
+		if strings.Contains(joined, "java 21") || strings.Contains(joined, "jdk21") || strings.Contains(joined, "jdk 21") {
+			return "maven:3.9-eclipse-temurin-21"
+		}
 		return "maven:3.9-eclipse-temurin-17"
+	case strings.Contains(joined, "go") && (strings.Contains(joined, "golang") || strings.Contains(joined, "go ") || strings.Contains(joined, "go.") || strings.TrimSpace(joined) == "go"):
+		return "golang:1.27-bookworm"
 	case strings.Contains(joined, "python") || strings.Contains(joined, "pytest") || strings.Contains(joined, "pip") || strings.Contains(joined, "fastapi") || strings.Contains(joined, "django"):
 		return "python:3.12-slim"
 	case strings.Contains(joined, "node") || strings.Contains(joined, "npm") || strings.Contains(joined, "vite") || strings.Contains(joined, "react") || strings.Contains(joined, "vue") || strings.Contains(joined, "next") || strings.Contains(joined, "typescript"):
 		return "node:22-bookworm-slim"
+	case strings.Contains(joined, "rust") || strings.Contains(joined, "cargo"):
+		return "rust:1.85-bookworm"
 	case explicit != "":
 		return explicit
 	default:
-		return "golang:1.27-bookworm"
+		return "debian:bookworm-slim"
 	}
 }
 
-// syncDockerSandboxGit 在 Docker 沙箱容器内的指定子目录拉取或初始化 Git 仓库并检出需求分支（凭据用后即焚，不落盘 .git/config）。
+// shellQuote 使用 POSIX 单引号转义，避免仓库地址、分支名或令牌中的特殊字符被 Shell 解释。
+func shellQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+// ensureDockerSandboxGit 确保 Docker 沙箱内可用 git：精简基础镜像（debian-slim / maven / node-slim 等）
+// 通常未预装 git，此前会导致仓库同步静默失败、AI 只能看到空工作区；这里按镜像包管理器自动补齐。
+func ensureDockerSandboxGit(ctx context.Context, sbx sandbox.Provider, sandboxID string, logFn func(kind, text string)) bool {
+	checkCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	check, err := sbx.Exec(checkCtx, sandboxID, sandbox.ExecCmd{
+		Command: "command -v git >/dev/null 2>&1 && echo GIT_OK",
+		Timeout: 10 * time.Second,
+	}, nil)
+	cancel()
+	if err == nil && check != nil && check.ExitCode == 0 && strings.Contains(check.Stdout, "GIT_OK") {
+		return true
+	}
+	const installScript = `set -e
+if command -v apt-get >/dev/null 2>&1; then
+  DEBIAN_FRONTEND=noninteractive apt-get update -qq >/dev/null 2>&1
+  DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends git ca-certificates >/dev/null 2>&1
+elif command -v apk >/dev/null 2>&1; then
+  apk add --no-cache git ca-certificates >/dev/null 2>&1
+elif command -v microdnf >/dev/null 2>&1; then
+  microdnf install -y git ca-certificates >/dev/null 2>&1
+elif command -v dnf >/dev/null 2>&1; then
+  dnf install -y git ca-certificates >/dev/null 2>&1
+elif command -v yum >/dev/null 2>&1; then
+  yum install -y git ca-certificates >/dev/null 2>&1
+else
+  echo "no supported package manager" >&2
+  exit 1
+fi
+command -v git >/dev/null 2>&1`
+	installCtx, installCancel := context.WithTimeout(ctx, 180*time.Second)
+	defer installCancel()
+	install, ierr := sbx.Exec(installCtx, sandboxID, sandbox.ExecCmd{Command: installScript, Timeout: 180 * time.Second}, nil)
+	if ierr != nil || install == nil || install.ExitCode != 0 {
+		return false
+	}
+	logFn("cmd", "沙箱镜像未预装 git，已自动安装 git 用于同步项目仓库")
+	return true
+}
+
+// syncDockerSandboxGit 在 Docker 沙箱容器内的指定子目录拉取仓库并检出需求分支（凭据仅用于命令执行，不写入 .git/config）。
+// 与旧实现不同：远程非空仓库克隆失败时直接返回明确错误，不再静默 git init 伪装成功；
+// 若目标目录已是完整仓库则跳过，支持复用沙箱时自动补齐之前同步失败的仓库。
 func syncDockerSandboxGit(
 	ctx context.Context,
 	sbx sandbox.Provider,
@@ -119,36 +323,79 @@ func syncDockerSandboxGit(
 	if mp == "" {
 		mp = domain.DeriveRepoMountPath(repoURL, "repo")
 	}
-	authURL := injectGitTokenIntoURL(repoURL, gitToken)
-	cmd := fmt.Sprintf(
-		`set -e
-mkdir -p %q
-cd %q
-if [ -d .git ]; then
-  git checkout %q 2>/dev/null || git checkout -b %q
-else
-  if git clone --branch %q --single-branch %q . 2>/dev/null || git clone %q . 2>/dev/null; then
-    git remote set-url origin %q
-    git checkout %q 2>/dev/null || git checkout -b %q
-  else
-    git init -b %q
-    git remote add origin %q
-    git checkout -b %q 2>/dev/null || true
-  fi
-fi
-git config user.name "Matrix AI"
-git config user.email "ai@matrix.dev"`,
-		mp, mp,
-		branchName, branchName,
-		branchName, authURL, authURL,
-		repoURL,
-		branchName, branchName,
-		defaultBranch, repoURL, branchName,
-	)
-	res, err := sbx.Exec(ctx, sandboxID, sandbox.ExecCmd{Command: cmd, Timeout: 45 * time.Second}, nil)
-	if err != nil || res.ExitCode != 0 {
-		logFn("cmd", fmt.Sprintf("Docker 沙箱同步仓库 [%s] 提示（将在子目录继续）", mp))
+	if !ensureDockerSandboxGit(ctx, sbx, sandboxID, logFn) {
+		logFn("err", fmt.Sprintf("Docker 沙箱缺少 git 且自动安装失败，无法同步仓库 [%s/]", mp))
 		return false
+	}
+	authURL := injectGitTokenIntoURL(repoURL, gitToken)
+	cmd := fmt.Sprintf(`set -u
+mkdir -p %s || exit 1
+cd %s || exit 1
+if [ -d .git ]; then
+  echo "SYNC_READY"
+  exit 0
+fi
+find . -mindepth 1 -maxdepth 1 -exec rm -rf -- {} + 2>/dev/null || true
+if ! ls_out=$(git ls-remote --heads %s 2>&1); then
+  echo "SYNC_ERR=$ls_out" >&2
+  exit 2
+fi
+heads=$(printf '%%s\n' "$ls_out" | grep -c . || true)
+if [ "$heads" = "0" ]; then
+  git init -b %s >/dev/null 2>&1 || git init >/dev/null 2>&1 || { echo "SYNC_ERR=初始化空仓库失败" >&2; exit 4; }
+  git checkout -b %s >/dev/null 2>&1 || true
+  git remote add origin %s 2>/dev/null || git remote set-url origin %s
+  echo "SYNC_OK_EMPTY"
+else
+  if ! clone_err=$(git clone --branch %s --single-branch %s . 2>&1); then
+    find . -mindepth 1 -maxdepth 1 -exec rm -rf -- {} + 2>/dev/null || true
+    if ! clone_err=$(git clone %s . 2>&1); then
+      echo "SYNC_ERR=$clone_err" >&2
+      exit 3
+    fi
+    git checkout %s >/dev/null 2>&1 || git checkout -b %s >/dev/null 2>&1 || true
+  fi
+  git remote set-url origin %s >/dev/null 2>&1 || true
+  echo "SYNC_OK"
+fi
+git config user.name "AI Agent"
+git config user.email "ai-agent@platform.local"
+exit 0`,
+		shellQuote(mp), shellQuote(mp),
+		shellQuote(authURL),
+		shellQuote(defaultBranch),
+		shellQuote(branchName), shellQuote(repoURL), shellQuote(repoURL),
+		shellQuote(branchName), shellQuote(authURL),
+		shellQuote(authURL),
+		shellQuote(branchName), shellQuote(branchName),
+		shellQuote(repoURL),
+	)
+	res, err := sbx.Exec(ctx, sandboxID, sandbox.ExecCmd{Command: cmd, Timeout: 75 * time.Second}, nil)
+	if err != nil || res == nil || res.ExitCode != 0 {
+		detail := ""
+		switch {
+		case err != nil:
+			detail = err.Error()
+		case res != nil:
+			detail = strings.TrimSpace(res.Stderr)
+			if detail == "" {
+				detail = strings.TrimSpace(res.Stdout)
+			}
+		}
+		detail = strings.TrimPrefix(detail, "SYNC_ERR=")
+		detail = strings.TrimSpace(maskGitToken(detail, gitToken))
+		if detail == "" {
+			detail = "未知错误"
+		}
+		logFn("err", fmt.Sprintf("Docker 沙箱同步仓库 [%s/] 失败: %s", mp, detail))
+		return false
+	}
+	if strings.Contains(res.Stdout, "SYNC_READY") {
+		return true
+	}
+	if strings.Contains(res.Stdout, "SYNC_OK_EMPTY") {
+		logFn("ok", fmt.Sprintf("✓ 仓库 [%s/] 为空仓库，已在 Docker 沙箱初始化分支 %s", mp, branchName))
+		return true
 	}
 	logFn("ok", fmt.Sprintf("✓ 已在 Docker 沙箱子目录 %s/ 同步仓库并检出分支 %s", mp, branchName))
 	return true
@@ -212,7 +459,9 @@ fi`,
 	return sha
 }
 
-// syncWorkspaceRepositories 将项目下的所有 Git 仓库依次拉取到沙箱的 <mount_path>/ 子目录中。
+// syncWorkspaceRepositories 将项目下的所有 Git 仓库同步到沙箱的 <mount_path>/ 子目录中。
+// 对已初始化的仓库（存在 .git）直接跳过，既支持新建沙箱首次拉取，也支持复用沙箱时自动补齐缺失仓库；
+// 返回 true 表示全部已配置仓库均处于可用状态（任一仓库同步失败即返回 false，由调用方中止本轮编码并给出明确提示）。
 func (w *Worker) syncWorkspaceRepositories(
 	ctx context.Context,
 	sbx sandbox.Provider,
@@ -224,7 +473,7 @@ func (w *Worker) syncWorkspaceRepositories(
 	if len(proj.Repositories) == 0 {
 		return false
 	}
-	anyReady := false
+	allReady := true
 	for _, repo := range proj.Repositories {
 		mp := domain.NormalizeMountPath(repo.MountPath)
 		if mp == "" {
@@ -232,8 +481,11 @@ func (w *Worker) syncWorkspaceRepositories(
 		}
 		if inst.Driver == "local" && w.deps.Git != nil && inst.WorkDir != "" {
 			destDir := filepath.Join(inst.WorkDir, filepath.FromSlash(mp))
+			if isGitRepoDir(destDir) {
+				continue
+			}
 			_ = os.MkdirAll(destDir, 0o755)
-			cloneCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+			cloneCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 			_, isEmpty, cerr := w.deps.Git.CloneOrInit(
 				cloneCtx,
 				repo.RepoURL,
@@ -244,22 +496,47 @@ func (w *Worker) syncWorkspaceRepositories(
 			)
 			cancel()
 			if cerr != nil {
-				logFn("cmd", fmt.Sprintf("仓库 [%s/] 拉取提示（将在本地子目录继续）: %v", mp, cerr))
+				allReady = false
+				logFn("err", fmt.Sprintf("仓库 [%s/] 拉取失败: %v", mp, maskGitToken(cerr.Error(), gitToken)))
+			} else if isEmpty {
+				logFn("ok", fmt.Sprintf("✓ 仓库 [%s/] 为空仓库，已初始化分支 %s", mp, branchName))
 			} else {
-				anyReady = true
-				if isEmpty {
-					logFn("ok", fmt.Sprintf("✓ 仓库 [%s/] 为空仓库，已初始化分支 %s", mp, branchName))
-				} else {
-					logFn("ok", fmt.Sprintf("✓ 仓库 [%s/] 已同步并检出分支 %s", mp, branchName))
-				}
+				logFn("ok", fmt.Sprintf("✓ 仓库 [%s/] 已同步并检出分支 %s", mp, branchName))
 			}
 		} else if inst.Driver == "docker" {
-			if syncDockerSandboxGit(ctx, sbx, inst.ID, mp, repo.RepoURL, proj.DefaultBranch, branchName, gitToken, logFn) {
-				anyReady = true
+			if !syncDockerSandboxGit(ctx, sbx, inst.ID, mp, repo.RepoURL, proj.DefaultBranch, branchName, gitToken, logFn) {
+				allReady = false
 			}
+		} else {
+			allReady = false
+			logFn("err", fmt.Sprintf("当前沙箱驱动 [%s] 不支持自动同步仓库 [%s/]", inst.Driver, mp))
 		}
 	}
-	return anyReady
+	return allReady
+}
+
+func isGitRepoDir(dir string) bool {
+	if strings.TrimSpace(dir) == "" {
+		return false
+	}
+	info, err := os.Stat(filepath.Join(dir, ".git"))
+	return err == nil && info.IsDir()
+}
+
+// maskGitToken 将日志中的明文令牌（含 URL 编码形式）替换为掩码，避免凭据泄露到任务日志。
+func maskGitToken(text, token string) string {
+	token = strings.TrimSpace(token)
+	if token == "" || text == "" {
+		return text
+	}
+	out := strings.ReplaceAll(text, token, "***")
+	if escaped := url.QueryEscape(token); escaped != token {
+		out = strings.ReplaceAll(out, escaped, "***")
+	}
+	if escaped := url.PathEscape(token); escaped != token {
+		out = strings.ReplaceAll(out, escaped, "***")
+	}
+	return out
 }
 
 // commitAndPushWorkspaceRepositories 遍历项目下所有仓库，仅对有实际变更的仓库执行 commit 与 push。

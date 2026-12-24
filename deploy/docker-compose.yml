@@ -6,7 +6,7 @@ services:
       POSTGRES_PASSWORD: matrix_dev_password
       POSTGRES_DB: matrix
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
     healthcheck:
@@ -26,12 +26,27 @@ services:
       TZ: "Asia/Shanghai"
       MATRIX_LISTEN_ADDR: ":8080"
       MATRIX_DATABASE_URL: "postgres://matrix:matrix_dev_password@postgres:5432/matrix?sslmode=disable"
-      MATRIX_MASTER_KEY: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+      MATRIX_ENV: "production"
+      MATRIX_SANDBOX_DRIVER: "docker"
+      # 主密钥必须由部署环境注入，禁止在编排文件中硬编码。
+      MATRIX_MASTER_KEY: "${MATRIX_MASTER_KEY:?请设置 MATRIX_MASTER_KEY（64 位十六进制，32 字节）}"
       MATRIX_PREVIEW_BASE_DOMAIN: "lvh.me"
+      # 可选：引导系统管理员邮箱（逗号分隔），也可在启动后用 `matrix admin grant` 授予。
+      MATRIX_SYSTEM_ADMIN_EMAILS: "${MATRIX_SYSTEM_ADMIN_EMAILS:-}"
+      # 激活 / 重置密码邮件中链接的前端地址（如 https://matrix.example.com）。
+      MATRIX_PUBLIC_BASE_URL: "${MATRIX_PUBLIC_BASE_URL:-http://localhost:8080}"
+      # 可选：SMTP 发信配置；未配置时邮件内容（含一次性链接）仅写入容器日志，由管理员转交。
+      MATRIX_SMTP_HOST: "${MATRIX_SMTP_HOST:-}"
+      MATRIX_SMTP_PORT: "${MATRIX_SMTP_PORT:-587}"
+      MATRIX_SMTP_USERNAME: "${MATRIX_SMTP_USERNAME:-}"
+      MATRIX_SMTP_PASSWORD: "${MATRIX_SMTP_PASSWORD:-}"
+      MATRIX_SMTP_FROM: "${MATRIX_SMTP_FROM:-}"
     ports:
       - "8080:8080"
     volumes:
       - sandboxes:/tmp/matrix-sandboxes
+      # 沙箱容器通过宿主机 Docker 守护进程创建（docker 驱动），缺少该挂载时部署与沙箱均不可用。
+      - /var/run/docker.sock:/var/run/docker.sock
 
 volumes:
   pgdata:

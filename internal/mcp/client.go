@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
-	"os"
 	"os/exec"
 	"strings"
 	"sync"
@@ -17,6 +16,8 @@ import (
 	"matrix/internal/agent/harness"
 	"matrix/internal/domain"
 	"matrix/internal/llm"
+	"matrix/internal/netguard"
+	"matrix/internal/sysenv"
 )
 
 // Credentials 表示经 AES-256-GCM 密钥库解密后的 MCP 运行期敏感凭据（绝不落明文或回显前端）。
@@ -69,10 +70,10 @@ func (rt *headerRoundTripper) RoundTrip(req *http.Request) (*http.Response, erro
 }
 
 func buildHTTPClient(authHeader string) *http.Client {
-	base := http.DefaultTransport
+	base := netguard.NewTransport(netguard.AllowPrivate())
 	h := strings.TrimSpace(authHeader)
 	if h == "" {
-		return &http.Client{Timeout: 30 * time.Second}
+		return &http.Client{Timeout: 30 * time.Second, Transport: base}
 	}
 	name := "Authorization"
 	val := h
@@ -126,15 +127,15 @@ func buildTransport(srv domain.MCPServer, creds Credentials) (sdkmcp.Transport, 
 			return nil, fmt.Errorf("Stdio 模式缺少可执行命令 command")
 		}
 		cmd := exec.Command(cmdName, srv.Args...)
-		if len(creds.Env) > 0 {
-			env := os.Environ()
-			for k, v := range creds.Env {
-				if strings.TrimSpace(k) != "" {
-					env = append(env, k+"="+v)
-				}
+		// stdio 模式在控制面宿主机直接启动子进程，必须剥离 MATRIX_*/密钥/数据库连接等敏感环境变量，
+		// 仅保留基础运行环境与用户在 MCP 凭证中显式配置的变量。
+		env := sysenv.SanitizedEnviron()
+		for k, v := range creds.Env {
+			if strings.TrimSpace(k) != "" {
+				env = append(env, k+"="+v)
 			}
-			cmd.Env = env
 		}
+		cmd.Env = env
 		return &sdkmcp.CommandTransport{
 			Command:           cmd,
 			TerminateDuration: 3 * time.Second,

@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"golang.org/x/crypto/ssh"
+	"golang.org/x/crypto/ssh/knownhosts"
 )
 
 // Request 描述一次向目标环境发起的部署请求。
@@ -274,6 +275,15 @@ func NewSSHRunner(host, port, user, credential string) (*SSHRunner, error) {
 		}
 	}
 
+	// 若运维配置了已知主机公钥文件（MATRIX_SSH_KNOWN_HOSTS），启用严格的主机密钥校验以防止中间人攻击；
+	// 未配置时保持兼容模式并允许部署侧在首次连接后固定主机指纹。
+	hostKeyCallback := ssh.InsecureIgnoreHostKey()
+	if khPath := strings.TrimSpace(os.Getenv("MATRIX_SSH_KNOWN_HOSTS")); khPath != "" {
+		if cb, kerr := knownhosts.New(khPath); kerr == nil {
+			hostKeyCallback = cb
+		}
+	}
+
 	return &SSHRunner{
 		addr:     addr,
 		target:   user + "@" + hostOnly,
@@ -281,7 +291,7 @@ func NewSSHRunner(host, port, user, credential string) (*SSHRunner, error) {
 		cfg: &ssh.ClientConfig{
 			User:            user,
 			Auth:            authMethods,
-			HostKeyCallback: ssh.InsecureIgnoreHostKey(), //nolint:gosec // 面向动态租户自备宿主机，由调用方隔离控制
+			HostKeyCallback: hostKeyCallback,
 			Timeout:         12 * time.Second,
 		},
 	}, nil
@@ -384,8 +394,15 @@ func packTarGz(srcDir string, dst io.Writer) error {
 		if err != nil {
 			return err
 		}
+		// 跳过符号链接与设备文件，避免链接目标泄漏到远端部署包。
+		if d.Type()&os.ModeSymlink != 0 {
+			return nil
+		}
 		if d.IsDir() && (d.Name() == ".git" || d.Name() == "node_modules") {
 			return filepath.SkipDir
+		}
+		if !d.IsDir() && !d.Type().IsRegular() {
+			return nil
 		}
 		rel, err := filepath.Rel(srcDir, path)
 		if err != nil || rel == "." {
@@ -394,6 +411,9 @@ func packTarGz(srcDir string, dst io.Writer) error {
 		info, err := d.Info()
 		if err != nil {
 			return err
+		}
+		if !d.IsDir() && info.Mode()&os.ModeSymlink != 0 {
+			return nil
 		}
 		hdr, err := tar.FileInfoHeader(info, "")
 		if err != nil {
@@ -410,9 +430,9 @@ func packTarGz(srcDir string, dst io.Writer) error {
 		if err != nil {
 			return err
 		}
-		defer f.Close()
-		_, err = io.Copy(tw, f)
-		return err
+		_, copyErr := io.Copy(tw, f)
+		_ = f.Close()
+		return copyErr
 	})
 }
 

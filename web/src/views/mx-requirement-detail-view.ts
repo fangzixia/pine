@@ -4,6 +4,7 @@ import {
   api,
   ApiClientError,
   formatTokens,
+  type AcceptanceTrialResult,
   type ActionDescriptor,
   type AgentSession,
   type FileChange,
@@ -28,13 +29,23 @@ import '../components/mx-ai-process-bar';
 import type { AiProcessStep } from '../components/mx-ai-process-bar';
 import '../components/mx-charts';
 import '../components/mx-agent-panel';
-import './mx-requirement-collab-panel';
 import '../components/mx-markdown';
+import '../components/mx-self-test-card';
+import type { SelfTestCheckView } from '../components/mx-self-test-card';
+import '../components/mx-nonweb-acceptance';
+import type {
+  AcceptanceTrialEventDetail,
+  APIEndpointItem,
+  DesktopDeliverableItem,
+  GeneralDeliverableInfo,
+  NonWebSampleRun,
+} from '../components/mx-nonweb-acceptance';
 
-type DetailTab = 'spec' | 'dev' | 'test' | 'review' | 'deploy';
+type DetailTab = 'acceptance' | 'align' | 'progress';
+type AcceptanceDrawer = 'none' | 'summary' | 'feedback';
 
 /**
- * 需求详情、AI 开发实时工作台与多设备预览验收视图（1:1 对齐 requirement-dev.html + requirement-review.html）。
+ * 需求详情、AI 制作自测与全宽沉浸式真实验收工作台。
  */
 @customElement('mx-requirement-detail-view')
 export class MxRequirementDetailView extends LitElement {
@@ -47,16 +58,49 @@ export class MxRequirementDetailView extends LitElement {
   @state() private deploySession: AgentSession | null = null;
   @state() private deployRunning = false;
   @state() private logs: JobLog[] = [];
-  @state() private tab: DetailTab = 'dev';
+  @state() private tab: DetailTab = 'acceptance';
+  @state() private acceptanceDrawer: AcceptanceDrawer = 'none';
   @state() private selectedFileIdx = 0;
   @state() private followUpNote = '';
   @state() private reviewNote = '';
   @state() private lightboxUrl = '';
   @state() private busyAction = false;
   @state() private uploadingAtt = false;
+  @state() private inspectMode = false;
+  @state() private annLabel = '';
+  @state() private annSelector = '';
+  @state() private annPosX = 50;
+  @state() private annPosY = 50;
+  @state() private annComment = '';
+  @state() private clarifyAnswers = '';
+  @state() private clarifyQuestions: string[] = [];
+  @state() private clarifyPrdDraft = '';
+  @state() private clarifyCriteria: string[] = [];
+  @state() private clarifying = false;
+  @state() private trialBusy = false;
+  @state() private trialResult: AcceptanceTrialResult | null = null;
   @state() private liveStats = { turns: 0, toolCalls: 0, additions: 0, deletions: 0 };
 
   private stopSSE: (() => void) | null = null;
+
+  private readonly onInspectorMessage = (e: MessageEvent): void => {
+    if (e.origin !== window.location.origin) return;
+    const data = e.data as {
+      type?: string;
+      selector?: string;
+      element_label?: string;
+      pos_x?: number;
+      pos_y?: number;
+    } | null;
+    if (data?.type !== 'mx-inspect-select') return;
+    this.tab = 'acceptance';
+    this.acceptanceDrawer = 'feedback';
+    this.annLabel = data.element_label || '页面元素';
+    this.annSelector = data.selector || '';
+    this.annPosX = typeof data.pos_x === 'number' ? data.pos_x : 50;
+    this.annPosY = typeof data.pos_y === 'number' ? data.pos_y : 50;
+    appState.showToast(`已选中「${this.annLabel}」，请在下方填写修改意见`, 'info');
+  };
 
   static override styles = [
     mxBaseStyles,
@@ -66,17 +110,79 @@ export class MxRequirementDetailView extends LitElement {
     mxFormStyles,
     mxLogStyles,
     css`
-      .dev-grid {
-        display: grid;
-        grid-template-columns: minmax(0, 1fr) 320px;
-        gap: 20px;
-        align-items: start;
+      .acceptance-stage {
+        display: flex;
+        flex-direction: column;
+        gap: 16px;
+        padding-bottom: 12px;
       }
-      .review-grid {
-        display: grid;
-        grid-template-columns: minmax(0, 1fr) 340px;
-        gap: 20px;
-        align-items: start;
+      .sticky-dock {
+        position: sticky;
+        bottom: 14px;
+        z-index: 40;
+        display: flex;
+        flex-direction: column;
+        gap: 10px;
+        /* 为全局右下角悬浮 AI 助手按钮预留安全避让空间，避免遮挡「通过验收」主按钮 */
+        margin-right: 132px;
+      }
+      @media (max-width: 760px) {
+        .sticky-dock {
+          margin-right: 0;
+          bottom: 74px;
+        }
+      }
+      .dock-drawer {
+        background: var(--mx-surface);
+        border: 1px solid var(--mx-border-strong);
+        border-radius: var(--mx-radius-lg);
+        box-shadow: var(--mx-shadow-lg);
+        padding: 16px 18px;
+        max-height: 52vh;
+        overflow-y: auto;
+      }
+      .dock-bar {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+        flex-wrap: wrap;
+        padding: 11px 16px;
+        background: var(--mx-surface);
+        border: 1px solid var(--mx-border-strong);
+        border-radius: var(--mx-radius-lg);
+        box-shadow: var(--mx-shadow-md);
+      }
+      .dock-group {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        flex-wrap: wrap;
+      }
+      .criteria-readonly-row {
+        display: flex;
+        align-items: flex-start;
+        gap: 10px;
+        padding: 10px 0;
+        border-bottom: 1px solid var(--mx-line-soft);
+      }
+      .criteria-readonly-row:last-child {
+        border-bottom: none;
+      }
+      .criteria-index {
+        width: 22px;
+        height: 22px;
+        border-radius: 9999px;
+        background: var(--mx-surface-subtle);
+        border: 1px solid var(--mx-border);
+        color: var(--mx-text-secondary);
+        font-size: 11.5px;
+        font-weight: 600;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        flex-shrink: 0;
+        margin-top: 1px;
       }
       .col-stack {
         display: flex;
@@ -132,27 +238,57 @@ export class MxRequirementDetailView extends LitElement {
         white-space: pre;
       }
       .diff-line.add {
-        background: rgba(16, 185, 129, 0.1);
-        color: #065f46;
+        background: var(--mx-success-soft);
+        color: var(--mx-success);
       }
       .diff-line.del {
-        background: rgba(244, 63, 94, 0.1);
-        color: #9f1239;
+        background: var(--mx-danger-soft);
+        color: var(--mx-danger);
       }
       .diff-line.hunk {
         background: var(--mx-primary-soft);
         color: var(--mx-primary);
+      }
+      .tech-drawer {
+        border: 1px solid var(--mx-border);
+        border-radius: var(--mx-radius-lg);
+        background: var(--mx-surface);
+        overflow: hidden;
+      }
+      .tech-drawer > summary {
+        padding: 14px 18px;
+        cursor: pointer;
+        font-size: 13.5px;
+        font-weight: 600;
+        color: var(--mx-text-secondary);
+        user-select: none;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+      }
+      .tech-drawer > summary:hover {
+        background: var(--mx-surface-subtle);
+      }
+      .tech-drawer-body {
+        padding: 0 18px 18px;
+        border-top: 1px solid var(--mx-border-subtle);
+        display: flex;
+        flex-direction: column;
+        gap: 16px;
+        padding-top: 16px;
+      }
+      .ann-row {
+        padding: 10px 12px;
+        border-radius: 9px;
+        border: 1px solid var(--mx-border);
+        background: var(--mx-surface-subtle);
+        font-size: 12.5px;
       }
       .diff-ln {
         width: 38px;
         flex-shrink: 0;
         color: var(--mx-text-subtle);
         user-select: none;
-      }
-      .stats-2x2 {
-        display: grid;
-        grid-template-columns: repeat(2, minmax(0, 1fr));
-        gap: 10px;
       }
       .stat-box {
         padding: 12px;
@@ -162,36 +298,23 @@ export class MxRequirementDetailView extends LitElement {
       }
       .composer {
         display: flex;
-        gap: 10px;
-        padding: 14px 16px;
+        align-items: center;
+        gap: 8px;
+        min-width: 0;
+        padding: 12px 14px;
         border-top: 1px solid var(--mx-line);
         background: var(--mx-bg-subtle);
-        border-radius: 0 0 var(--mx-radius-lg) var(--mx-radius-lg);
+        border-radius: 0 0 calc(var(--mx-radius-lg) - 1px) calc(var(--mx-radius-lg) - 1px);
       }
-      .check-row {
-        display: flex;
-        align-items: flex-start;
-        gap: 10px;
-        padding: 11px 0;
-        border-bottom: 1px solid var(--mx-line-soft);
-        cursor: pointer;
+      .composer .composer-input {
+        flex: 1 1 0;
+        width: 0;
+        min-width: 0;
       }
-      .check-row:last-child {
-        border-bottom: none;
-      }
-      .info-row {
-        display: flex;
-        justify-content: space-between;
-        padding: 8px 0;
-        border-bottom: 1px solid var(--mx-line-soft);
-        font-size: 12.5px;
-      }
-      .info-row:last-child {
-        border-bottom: none;
+      .composer .composer-action {
+        flex: 0 0 auto;
       }
       @media (max-width: 1080px) {
-        .dev-grid,
-        .review-grid,
         .diff-split {
           grid-template-columns: 1fr;
         }
@@ -203,8 +326,14 @@ export class MxRequirementDetailView extends LitElement {
     `,
   ];
 
+  override connectedCallback(): void {
+    super.connectedCallback();
+    window.addEventListener('message', this.onInspectorMessage);
+  }
+
   override disconnectedCallback(): void {
     super.disconnectedCallback();
+    window.removeEventListener('message', this.onInspectorMessage);
     this.stopSSE?.();
     this.stopSSE = null;
   }
@@ -213,6 +342,19 @@ export class MxRequirementDetailView extends LitElement {
     if (changed.has('requirementId') && this.requirementId) {
       this.stopSSE?.();
       this.stopSSE = null;
+      this.acceptanceDrawer = 'none';
+      this.inspectMode = false;
+      this.annLabel = '';
+      this.annSelector = '';
+      this.annComment = '';
+      this.reviewNote = '';
+      this.followUpNote = '';
+      this.clarifyAnswers = '';
+      this.clarifyQuestions = [];
+      this.clarifyPrdDraft = '';
+      this.clarifyCriteria = [];
+      this.trialResult = null;
+      this.lightboxUrl = '';
       void this.load(true);
     }
   }
@@ -223,14 +365,12 @@ export class MxRequirementDetailView extends LitElement {
       this.detail = d;
       void this.refreshAgentSession();
       if (autoPickTab) {
-        if (d.requirement.status === 'reviewing' || d.requirement.status === 'accepted') {
-          this.tab = 'review';
-        } else if (d.requirement.status === 'deploying' || d.requirement.status === 'deployed') {
-          this.tab = 'deploy';
-        } else if (d.requirement.status === 'testing') {
-          this.tab = 'test';
+        if (d.requirement.status === 'reviewing' || d.requirement.status === 'accepted' || d.requirement.status === 'deployed') {
+          this.tab = 'acceptance';
+        } else if (d.requirement.status === 'draft' || d.requirement.status === 'planning' || d.requirement.status === 'plan_review') {
+          this.tab = 'align';
         } else {
-          this.tab = 'dev';
+          this.tab = 'progress';
         }
       }
       const jobId = d.active_job_id;
@@ -552,7 +692,7 @@ export class MxRequirementDetailView extends LitElement {
 
   private async handleAction(act: ActionDescriptor): Promise<void> {
     if (act.action === 'view_logs') {
-      this.tab = 'dev';
+      this.tab = 'progress';
       return;
     }
     const statusMap: Record<string, RequirementStatus> = {
@@ -569,8 +709,9 @@ export class MxRequirementDetailView extends LitElement {
     const targetStatus = statusMap[act.action];
     if (!targetStatus) return;
     if (act.action === 'reject' && !this.reviewNote.trim()) {
-      this.tab = 'review';
-      appState.showToast('退回修改时请在右侧「验收决定」中填写修改意见', 'warning');
+      this.tab = 'acceptance';
+      this.acceptanceDrawer = 'feedback';
+      appState.showToast('退回修改时请在下方反馈面板中填写修改意见', 'warning');
       return;
     }
     await this.transition(targetStatus, this.reviewNote.trim(), act.label);
@@ -584,16 +725,256 @@ export class MxRequirementDetailView extends LitElement {
       this.followUpNote = '';
       appState.showToast(`操作「${label}」成功`, 'success');
       await this.load(false);
-      if (target === 'deploying') {
-        this.tab = 'deploy';
-      } else if (res.job_id) {
-        this.tab = 'dev';
+      if (target === 'deploying' || res.job_id) {
+        this.tab = 'progress';
       }
     } catch (err) {
       appState.showToast(err instanceof ApiClientError ? err.message : '操作失败', 'danger');
     } finally {
       this.busyAction = false;
     }
+  }
+
+  private async handleRetest(): Promise<void> {
+    if (!this.requirementId) return;
+    this.busyAction = true;
+    try {
+      await api.retestRequirement(this.requirementId);
+      appState.showToast('已启动自动化自测，完成后将刷新体检报告', 'success');
+      await this.load(false);
+    } catch (err) {
+      appState.showToast(err instanceof ApiClientError ? err.message : '启动重新自测失败', 'danger');
+    } finally {
+      this.busyAction = false;
+    }
+  }
+
+  private async handleRunTrial(e: CustomEvent<AcceptanceTrialEventDetail>): Promise<void> {
+    if (!this.requirementId) return;
+    this.trialBusy = true;
+    try {
+      this.trialResult = await api.tryAcceptRequirement(this.requirementId, e.detail);
+    } catch (err) {
+      appState.showToast(err instanceof ApiClientError ? err.message : '试跑执行失败', 'danger');
+    } finally {
+      this.trialBusy = false;
+    }
+  }
+
+  private handleExportSource(): void {
+    if (!this.projectId) return;
+    window.open(`/api/v1/projects/${encodeURIComponent(this.projectId)}/export.zip`, '_blank', 'noopener');
+  }
+
+  private extractBackendEndpoints(): APIEndpointItem[] {
+    const raw = this.detail?.reports?.[0]?.gate_results?.['api_verification'] as
+      | { endpoints?: Array<Record<string, unknown>> }
+      | undefined;
+    if (!raw || !Array.isArray(raw.endpoints)) return [];
+    return raw.endpoints.map((ep) => ({
+      method: String(ep['method'] ?? 'GET'),
+      path: String(ep['path'] ?? '/'),
+      description: typeof ep['description'] === 'string' ? ep['description'] : undefined,
+      status_code: typeof ep['status_code'] === 'number' ? ep['status_code'] : undefined,
+      latency_ms: typeof ep['latency_ms'] === 'number' ? ep['latency_ms'] : undefined,
+      response_preview: typeof ep['response_preview'] === 'string' ? ep['response_preview'] : undefined,
+      passed: Boolean(ep['passed']),
+    }));
+  }
+
+  private extractDesktopVerification(): { framework: string; artifacts: DesktopDeliverableItem[] } {
+    const raw = this.detail?.reports?.[0]?.gate_results?.['desktop_verification'] as
+      | { framework?: string; artifacts?: Array<Record<string, unknown>> }
+      | undefined;
+    const artifacts: DesktopDeliverableItem[] = Array.isArray(raw?.artifacts)
+      ? raw.artifacts.map((a) => ({
+          name: String(a['name'] ?? ''),
+          rel_path: String(a['rel_path'] ?? ''),
+          size_bytes: typeof a['size_bytes'] === 'number' ? a['size_bytes'] : 0,
+          platform: String(a['platform'] ?? 'Desktop'),
+        }))
+      : [];
+    return { framework: typeof raw?.framework === 'string' ? raw.framework : '', artifacts };
+  }
+
+  private extractGeneralVerification(): GeneralDeliverableInfo | null {
+    const raw = this.detail?.reports?.[0]?.gate_results?.['general_verification'] as
+      | { summary?: Record<string, unknown> }
+      | undefined;
+    if (!raw?.summary) return null;
+    const s = raw.summary;
+    return {
+      has_readme: Boolean(s['has_readme']),
+      test_file_count: typeof s['test_file_count'] === 'number' ? s['test_file_count'] : 0,
+      doc_files: Array.isArray(s['doc_files']) ? s['doc_files'].map(String) : [],
+      output_files: Array.isArray(s['output_files']) ? s['output_files'].map(String) : [],
+    };
+  }
+
+  private resolveProjectType(): string {
+    const repType = this.detail?.reports?.[0]?.gate_results?.['project_type'];
+    if (typeof repType === 'string' && repType) return repType;
+    const proj = appState.projects.find((p) => p.id === this.projectId);
+    return proj?.project_type || 'general';
+  }
+
+  private projectTypeLabel(pt: string): string {
+    switch (pt) {
+      case 'web':
+        return 'Web 应用';
+      case 'cli':
+        return '命令行工具';
+      case 'backend':
+        return '后端服务';
+      case 'desktop':
+        return '桌面端应用';
+      default:
+        return '通用软件';
+    }
+  }
+
+  private extractCLISamples(): NonWebSampleRun[] {
+    const raw = this.detail?.reports?.[0]?.gate_results?.['cli_verification'];
+    if (!Array.isArray(raw)) return [];
+    return raw.map((item) => {
+      const obj = item as Record<string, unknown>;
+      return {
+        label: String(obj['label'] ?? '命令验证'),
+        command: String(obj['command'] ?? ''),
+        exit_code: typeof obj['exit_code'] === 'number' ? obj['exit_code'] : 0,
+        output: String(obj['output'] ?? ''),
+        duration_ms: typeof obj['duration_ms'] === 'number' ? obj['duration_ms'] : 0,
+        passed: Boolean(obj['passed']),
+      };
+    });
+  }
+
+  private async handleSaveAnnotation(): Promise<void> {
+    if (!this.detail || !this.annComment.trim()) return;
+    this.busyAction = true;
+    try {
+      await api.createPreviewAnnotation(this.detail.requirement.id, {
+        selector: this.annSelector,
+        element_label: this.annLabel || '页面位置',
+        pos_x: this.annPosX,
+        pos_y: this.annPosY,
+        comment: this.annComment.trim(),
+      });
+      this.annComment = '';
+      this.annLabel = '';
+      this.annSelector = '';
+      appState.showToast('已保存视觉标注，可继续标注或一键交给 AI 修改', 'success');
+      await this.load(false);
+    } catch (err) {
+      appState.showToast(err instanceof ApiClientError ? err.message : '保存标注失败', 'danger');
+    } finally {
+      this.busyAction = false;
+    }
+  }
+
+  private async handleApplyAnnotations(): Promise<void> {
+    if (!this.detail) return;
+    this.busyAction = true;
+    try {
+      const res = await api.applyPreviewAnnotations(this.detail.requirement.id);
+      appState.showToast(`已将 ${res.applied_count} 条视觉标注提交给 AI 修改`, 'success');
+      this.tab = 'progress';
+      await this.load(false);
+    } catch (err) {
+      appState.showToast(err instanceof ApiClientError ? err.message : '提交标注失败', 'danger');
+    } finally {
+      this.busyAction = false;
+    }
+  }
+
+  private async handleClarifyExisting(): Promise<void> {
+    if (!this.detail) return;
+    this.clarifying = true;
+    try {
+      const res = await api.clarifyRequirement(this.detail.requirement.id, this.clarifyAnswers);
+      this.clarifyQuestions = res.clarifying_questions ?? [];
+      this.clarifyPrdDraft = res.clarified_prd || '';
+      this.clarifyCriteria = res.suggested_criteria ?? [];
+      appState.showToast('AI 已整理产品需求草案与建议验收标准', 'success');
+    } catch (err) {
+      appState.showToast(err instanceof ApiClientError ? err.message : '需求澄清失败', 'danger');
+    } finally {
+      this.clarifying = false;
+    }
+  }
+
+  private async handleConfirmClarified(startNow: boolean): Promise<void> {
+    if (!this.detail) return;
+    const prd = this.clarifyPrdDraft.trim() || this.detail.requirement.clarified_prd || this.detail.requirement.description;
+    const criteria = this.clarifyCriteria.length > 0
+      ? this.clarifyCriteria
+      : (this.detail.check_items ?? []).map((c) => c.title);
+    this.busyAction = true;
+    try {
+      await api.confirmRequirementPRD(this.detail.requirement.id, {
+        clarified_prd: prd,
+        criteria,
+        start_develop: startNow,
+      });
+      this.clarifyPrdDraft = '';
+      this.clarifyQuestions = [];
+      this.clarifyAnswers = '';
+      appState.showToast(startNow ? '已确认需求并启动 AI 制作' : '已保存对齐后的需求与验收标准', 'success');
+      if (startNow) this.tab = 'progress';
+      await this.load(false);
+    } catch (err) {
+      appState.showToast(err instanceof ApiClientError ? err.message : '保存需求失败', 'danger');
+    } finally {
+      this.busyAction = false;
+    }
+  }
+
+  private buildSelfTestData(): { status: string; summary: string; checks: SelfTestCheckView[]; durationMs: number } {
+    const d = this.detail;
+    if (!d) return { status: 'pending', summary: '', checks: [], durationMs: 0 };
+    if (d.requirement.status === 'testing') {
+      return { status: 'running', summary: '系统正在隔离环境中自动验证构建与核心功能，请稍候…', checks: [], durationMs: 0 };
+    }
+    const latestReport = d.reports?.[0];
+    const latestTest = d.test_runs?.[0];
+    const rawChecks = (latestReport?.gate_results?.['checks'] as Array<Record<string, unknown>> | undefined)
+      ?? (latestTest?.suites as Array<Record<string, unknown>> | undefined)
+      ?? [];
+
+    const checks: SelfTestCheckView[] = rawChecks.map((item, idx) => {
+      const st = String(item['status'] ?? 'passed');
+      const normStatus: SelfTestCheckView['status'] =
+        st === 'failed' ? 'failed' : st === 'skipped' || st === 'unverified' ? 'skipped' : 'passed';
+      return {
+        id: String(item['id'] ?? `ck-${idx}`),
+        title: String(item['title'] ?? item['name'] ?? `检查项 ${idx + 1}`),
+        category: String(item['category'] ?? 'test'),
+        status: normStatus,
+        summary: String(
+          item['summary'] ??
+            (normStatus === 'passed'
+              ? '检查已通过，功能运行正常。'
+              : normStatus === 'failed'
+                ? String(item['error'] ?? '该项检查未通过，请展开技术详情或交由 AI 修复。')
+                : '暂未自动验证，建议在下方预览中人工核对。')
+        ),
+        durationMs: typeof item['duration_ms'] === 'number' ? item['duration_ms'] : undefined,
+        command: typeof item['command'] === 'string' ? item['command'] : undefined,
+        output: typeof item['output'] === 'string'
+          ? item['output']
+          : typeof item['error'] === 'string'
+            ? item['error']
+            : undefined,
+      };
+    });
+
+    const summary =
+      typeof latestReport?.gate_results?.['business_summary'] === 'string'
+        ? String(latestReport.gate_results['business_summary'])
+        : '';
+    const status = latestTest?.status
+      ?? (latestReport?.gate_results?.['unverified'] ? 'unverified' : latestReport ? 'passed' : 'pending');
+    return { status, summary, checks, durationMs: latestTest?.duration_ms ?? 0 };
   }
 
   private async sendFollowUp(e: Event): Promise<void> {
@@ -659,6 +1040,8 @@ export class MxRequirementDetailView extends LitElement {
         detail: lastLog || '正在准备发布流水线...',
       };
     }
+    const isIndependentVerifying =
+      status === 'testing' && this.logs.some((lg) => lg.text.includes('[独立验收]'));
     const steps: AiProcessStep[] = [
       {
         label: '需求分析与优化',
@@ -670,18 +1053,18 @@ export class MxRequirementDetailView extends LitElement {
       },
       {
         label: '自动门禁与预览',
-        status: status === 'testing' ? 'active' : 'pending',
+        status: status === 'testing' ? (isIndependentVerifying ? 'done' : 'active') : 'pending',
       },
       {
-        label: 'AI 界面一致性体检',
-        status: 'pending',
+        label: '独立验收智能体自检',
+        status: isIndependentVerifying ? 'active' : 'pending',
       },
     ];
     const titleMap: Record<string, string> = {
-      planning: 'AI 正在分析并优化需求细节（清晰则直通编码，有歧义将一次性请您确认）',
-      plan_review: '需求分析完成，请在下方确认关键细节后自动开始编码',
-      developing: 'AI 正在沙箱内自治编码与自测验证',
-      testing: 'AI 正在执行自动化门禁测试、多端截图与界面体检',
+      planning: 'AI 正在分析需求细节',
+      plan_review: '需求分析完成，请确认关键细节',
+      developing: 'AI 正在编码与自测验证',
+      testing: 'AI 正在执行自动化门禁并整理验收证据',
     };
     return {
       active,
@@ -702,17 +1085,32 @@ export class MxRequirementDetailView extends LitElement {
       summary: typeof obj.summary === 'string' ? obj.summary : '',
       highlights: Array.isArray(obj.highlights) ? obj.highlights.map(String) : [],
       issues: Array.isArray(obj.issues) ? obj.issues : [],
-      fix_prompt: typeof obj.fix_prompt === 'string' ? obj.fix_prompt : '',
       evaluated_at: typeof obj.evaluated_at === 'string' ? obj.evaluated_at : undefined,
     };
   }
 
-  private renderUIReviewCard(review: UIReviewReport) {
+  private verificationMethodLabel(method?: string): string {
+    switch (method) {
+      case 'unit_test':
+        return '单元测试核验';
+      case 'api_probe':
+        return '接口探测核验';
+      case 'cli_check':
+        return '命令行核验';
+      case 'web_preview':
+        return '真实预览核验';
+      default:
+        return '综合核验';
+    }
+  }
+
+  /** 在「制作与自测」中只读展示独立验收智能体的界面视觉体检记录（无一键优化按钮）。 */
+  private renderReadOnlyUIReviewCard(review: UIReviewReport) {
     const badgeCls = review.score >= 85 ? 'st-ok' : review.score >= 70 ? 'st-info' : 'st-warn';
     return html`
       <div class="card card-pad">
         <div class="section-head">
-          <h2>AI 界面一致性体检</h2>
+          <h2>独立视觉体检记录</h2>
           <span class="badge ${badgeCls} tnum">${review.score} 分 · ${review.verdict}</span>
         </div>
         ${review.summary
@@ -721,7 +1119,7 @@ export class MxRequirementDetailView extends LitElement {
         ${review.highlights.length > 0
           ? html`
               <div style="margin-bottom:12px;">
-                <div class="muted" style="font-size:12px;font-weight:600;margin-bottom:6px;">做得好的地方</div>
+                <div class="muted" style="font-size:12px;font-weight:600;margin-bottom:6px;">核验通过要点</div>
                 <div style="display:flex;flex-wrap:wrap;gap:6px;">
                   ${review.highlights.map((h) => html`<span class="badge st-ok">✓ ${h}</span>`)}
                 </div>
@@ -730,8 +1128,8 @@ export class MxRequirementDetailView extends LitElement {
           : null}
         ${review.issues.length > 0
           ? html`
-              <div style="margin-bottom:12px;">
-                <div class="muted" style="font-size:12px;font-weight:600;margin-bottom:6px;">可优化项（不阻断验收，可按需一键优化）</div>
+              <div>
+                <div class="muted" style="font-size:12px;font-weight:600;margin-bottom:6px;">体检发现项</div>
                 <div style="display:flex;flex-direction:column;gap:8px;">
                   ${review.issues.map(
                     (iss) => html`
@@ -748,34 +1146,14 @@ export class MxRequirementDetailView extends LitElement {
                   )}
                 </div>
               </div>
-              ${review.fix_prompt
-                ? html`
-                    <button
-                      type="button"
-                      class="btn btn-outline btn-sm"
-                      ?disabled=${this.busyAction || !['reviewing', 'accepted', 'deployed', 'failed'].includes(this.detail?.requirement.status ?? '')}
-                      @click=${() => {
-                        this.reviewNote = review.fix_prompt;
-                        void this.transition('developing', review.fix_prompt, '按界面体检建议优化');
-                      }}
-                    >
-                      ${mxIcon('sparkles', 13)} 一键让 AI 按建议优化界面
-                    </button>
-                  `
-                : null}
             `
-          : html`<div class="muted" style="font-size:12.5px;">未发现明显的风格不统一或元素堆砌问题。</div>`}
+          : html`<div class="muted" style="font-size:12.5px;">未发现视觉异常</div>`}
       </div>
     `;
   }
 
-  private async toggleCheck(itemId: string, confirmed: boolean): Promise<void> {
-    try {
-      await api.confirmCheckItem(itemId, confirmed);
-      await this.load(false);
-    } catch (err) {
-      appState.showToast(err instanceof ApiClientError ? err.message : '更新验收项失败', 'danger');
-    }
+  private toggleAcceptanceDrawer(next: AcceptanceDrawer): void {
+    this.acceptanceDrawer = this.acceptanceDrawer === next ? 'none' : next;
   }
 
   private renderDiff(fc: FileChange | undefined) {
@@ -818,25 +1196,49 @@ export class MxRequirementDetailView extends LitElement {
     const reports = d.reports ?? [];
     const testRuns = d.test_runs ?? [];
     const deps = d.deployments ?? [];
-    const latestTest = testRuns[0];
+    const projectType = this.resolveProjectType();
+    const isWebProject = projectType === 'web' || Boolean(reports[0]?.preview_url);
+    const cliSamples = this.extractCLISamples();
+    const apiEndpoints = this.extractBackendEndpoints();
+    const desktopVer = this.extractDesktopVerification();
+    const generalVer = this.extractGeneralVerification();
     const latestPreview =
-      reports[0]?.preview_url || (r.status === 'reviewing' || r.status === 'accepted' ? `/preview/${r.id}/` : '');
+      reports[0]?.preview_url || (isWebProject && (r.status === 'reviewing' || r.status === 'accepted' || r.status === 'deployed') ? `/preview/${r.id}/` : '');
     const isMockLLM = latestRun?.llm_provider === 'mock' || latestRun?.llm_model === 'mock-coder';
     const isRunning = Boolean(d.active_job_id) || r.status === 'developing';
-    const confirmedCount = checkItems.filter((c) => c.confirmed).length;
+    const annotations = d.annotations ?? [];
+    const openAnnotations = annotations.filter((a) => a.status === 'open');
+    const attachments = d.attachments ?? [];
+    const selfTest = this.buildSelfTestData();
+    const canRetest = !['draft', 'planning', 'plan_review', 'developing', 'testing', 'deploying'].includes(r.status);
+    const snapshotArtifacts = (this.detail?.artifacts ?? []).filter(
+      (a) =>
+        typeof a['storage_path'] === 'string' &&
+        String(a['storage_path']).startsWith('/api/v1/artifacts/file/')
+    );
+    const isPipelineBusy = ['developing', 'planning', 'testing', 'deploying'].includes(r.status);
+    const canSubmitFeedback = ['reviewing', 'accepted', 'deployed', 'failed'].includes(r.status);
+    const deployedSlug = appState.projects.find((p) => p.id === this.projectId)?.slug || '';
+    const criteriaVerification = reports[0]?.gate_results?.['criteria_verification'] as
+      | { summary?: string; verification_method?: string }
+      | undefined;
+    const uiReview = this.extractUIReview(reports[0]);
 
     return html`
       <div class="page-header">
         <div>
-          <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+          <div class="page-back" style="margin-bottom:8px;">
             <button
               class="btn btn-ghost btn-sm"
               @click=${() => appState.navigate(`/projects/${this.projectId}/requirements`)}
             >
-              ${mxIcon('arrow-left', 14)} 返回看板
+              ${mxIcon('arrow-left', 14)} 返回需求列表
             </button>
+          </div>
+          <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
             <span class="mono muted">#${r.seq_number}</span>
             <h1 class="page-title">${r.title}</h1>
+            <span class="badge st-neutral">${this.projectTypeLabel(projectType)}</span>
             <span class="badge ${r.priority === 'P0' ? 'tag-p0' : r.priority === 'P1' ? 'tag-p1' : 'tag-p2'}">
               ${r.priority}
             </span>
@@ -844,7 +1246,9 @@ export class MxRequirementDetailView extends LitElement {
               <span class="dot ${meta.tone === 'ai' ? 'pulse' : ''}"></span>${meta.label}
             </span>
           </div>
-          <p class="page-subtitle">${r.description || '暂无详细描述'}</p>
+          ${r.business_summary || r.description
+            ? html`<p class="page-subtitle">${r.business_summary || r.description}</p>`
+            : null}
         </div>
 
         <div style="display:flex;gap:8px;flex-wrap:wrap;">
@@ -890,30 +1294,28 @@ export class MxRequirementDetailView extends LitElement {
         ? html`
             <div
               class="card"
-              style="margin-bottom:18px;padding:12px 16px;background:#fffbeb;border-color:#fde68a;display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;"
+              style="margin-bottom:18px;padding:12px 16px;background:var(--mx-warning-soft);border-color:var(--mx-warning-border);display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;"
             >
-              <div style="font-size:13px;color:#92400e;">
-                <strong>当前正在使用内置模拟引擎（mock-coder）</strong>：尚未配置真实大模型 API Key，因此本次未实际写入业务代码文件。
+              <div style="font-size:13px;color:var(--mx-warning);">
+                <strong>当前处于体验演示模式</strong>：尚未配置真实 AI 模型渠道，因此暂未生成实际业务代码。
               </div>
               <button
                 class="btn btn-primary btn-sm"
                 @click=${() => appState.navigate('/settings')}
               >
-                前往配置 LLM 模型渠道 ${mxIcon('arrow-right', 13)}
+                前往配置 AI 引擎 ${mxIcon('arrow-right', 13)}
               </button>
             </div>
           `
         : null}
 
-      <div style="display:flex;align-items:center;justify-content:space-between;border-bottom:1px solid var(--mx-line);margin-bottom:20px;flex-wrap:wrap;gap:12px;">
+      <div style="display:flex;align-items:center;justify-content:space-between;border-bottom:1px solid var(--mx-border);margin-bottom:20px;flex-wrap:wrap;gap:12px;">
         <div class="tabs" style="border-bottom:none;">
           ${(
             [
-              { k: 'spec', l: '需求说明', c: null },
-              { k: 'dev', l: 'AI 开发', c: fileChanges.length || null },
-              { k: 'test', l: '测试门禁', c: testRuns.length || null },
-              { k: 'review', l: '预览与验收', c: checkItems.length || null },
-              { k: 'deploy', l: '部署记录', c: deps.length || null },
+              { k: 'acceptance', l: '真实验收台', c: openAnnotations.length || null },
+              { k: 'align', l: '需求与对齐', c: checkItems.length || attachments.length || null },
+              { k: 'progress', l: '制作与自测', c: testRuns.length || null },
             ] as const
           ).map(
             (t) => html`
@@ -929,482 +1331,295 @@ export class MxRequirementDetailView extends LitElement {
             `
           )}
         </div>
-        <div class="mono muted" style="font-size:12px;padding-bottom:8px;">
-          ${mxIcon('git', 13)} ${r.branch_name} · 第 ${Math.max(1, r.current_round)} 轮
+        <div class="muted tnum" style="font-size:12px;padding-bottom:8px;">
+          第 ${Math.max(1, r.current_round)} 轮迭代 · 更新于 ${formatRelativeTime(r.updated_at)}
         </div>
       </div>
 
-      ${this.tab === 'spec'
+      ${this.tab === 'acceptance'
         ? html`
-            <div class="grid-2">
-              <div class="card card-pad">
-                <div class="section-head"><h2>需求描述与实现计划</h2></div>
-                ${r.description
-                  ? html`<mx-markdown .content=${r.description}></mx-markdown>`
-                  : html`<div class="muted" style="font-size:13px;">暂无需求描述</div>`}
-                ${r.plan_markdown
-                  ? html`
-                      <div style="margin-top:16px;padding-top:14px;border-top:1px solid var(--mx-line);">
-                        <div class="muted" style="font-size:12px;font-weight:600;margin-bottom:8px;">实施方案</div>
-                        <mx-markdown .content=${r.plan_markdown}></mx-markdown>
-                      </div>
-                    `
-                  : null}
-              </div>
-              <div class="card card-pad">
-                <div class="section-head"><h2>验收标准</h2></div>
-                ${checkItems.length === 0
-                  ? html`<div class="muted" style="font-size:13px;">暂无预设验收标准</div>`
-                  : checkItems.map(
-                      (item) => html`
-                        <div class="check-row" @click=${() => this.toggleCheck(item.id, !item.confirmed)}>
-                          <span class="cb ${item.confirmed ? 'checked' : ''}">${item.confirmed ? '✓' : ''}</span>
-                          <div style="flex:1;font-size:13px;">${item.title}</div>
-                        </div>
-                      `
-                    )}
-              </div>
-            </div>
-          `
-        : null}
-
-      ${this.tab === 'dev'
-        ? html`
-            <div class="dev-grid">
-              <div class="col-stack">
-                <div class="card ${isRunning ? 'ai-flow' : ''}">
-                  <div class="card-header">
-                    <div style="display:flex;align-items:center;gap:8px;">
-                      <span class="tile tile-sm tile-violet">${mxIcon('terminal', 13)}</span>
-                      <span style="font-weight:600;">AI 编码执行流</span>
-                    </div>
-                    <span class="badge ${isRunning ? 'st-ai' : 'st-ok'}">
-                      <span class="dot ${isRunning ? 'pulse' : ''}"></span>
-                      ${isRunning ? '执行中' : '已就绪'}
-                    </span>
-                  </div>
-                  <div class="log" style="border-radius:0;min-height:240px;max-height:340px;">
-                    ${this.logs.length === 0
-                      ? html`<div class="log-line"><span class="log-dim">暂无日志，点击右上角操作启动 AI 编码</span></div>`
-                      : this.logs.map(
-                          (l) => html`
-                            <div class="log-line">
-                              <span class="log-ts">${formatLocalTime(l.ts)}</span>
-                              <span
-                                class="${l.kind === 'error' || l.kind === 'err'
-                                  ? 'log-err'
-                                  : l.kind === 'tool' || l.kind === 'ai'
-                                    ? 'log-tool'
-                                    : l.kind === 'cmd'
-                                      ? 'log-cmd'
-                                      : l.kind === 'success' || l.kind === 'ok'
-                                        ? 'log-ok'
-                                        : ''}"
-                                >${l.text}</span
-                              >
-                            </div>
-                          `
-                        )}
-                    ${isRunning
-                      ? html`<div class="log-line"><span class="log-dim">AI 思考与写入中</span><span class="caret"></span></div>`
-                      : null}
-                  </div>
-                  <form class="composer" @submit=${this.sendFollowUp}>
-                    <label
-                      class="btn btn-outline btn-sm"
-                      style="cursor:pointer;flex-shrink:0;"
-                      title="上传参考截图、文档或报错日志"
-                    >
-                      ${this.uploadingAtt ? '上传中...' : '📎 附件'}
-                      <input
-                        type="file"
-                        style="display:none;"
-                        ?disabled=${this.uploadingAtt}
-                        @change=${(e: Event) => this.handleQuickAttach(e, 'followup')}
-                      />
-                    </label>
-                    <input
-                      class="input"
-                      style="flex:1;"
-                      placeholder="向 AI 发送补充指令（如：补充边界条件单测并重新运行门禁）..."
-                      .value=${this.followUpNote}
-                      @input=${(e: Event) => {
-                        this.followUpNote = (e.target as HTMLInputElement).value;
+            <div class="acceptance-stage">
+              ${isWebProject && latestPreview
+                ? html`
+                    <mx-device-preview
+                      immersive
+                      .url=${latestPreview}
+                      .title=${r.title}
+                      .inspectMode=${this.inspectMode}
+                      showShare
+                      @toggle-inspect=${(e: CustomEvent<{ active: boolean }>) => {
+                        this.inspectMode = e.detail.active;
                       }}
-                    />
-                    <button class="btn btn-primary btn-sm" ?disabled=${this.busyAction || !this.followUpNote.trim()}>
-                      ${mxIcon('arrow-up', 13)} 发送指令
-                    </button>
-                  </form>
-                </div>
-
-                <div class="card">
-                  <div class="card-header">
-                    <span style="font-weight:600;">代码变更 Diff（${fileChanges.length} 个文件）</span>
-                    <span class="mono muted" style="font-size:12px;">${r.latest_commit_sha || r.branch_name}</span>
-                  </div>
-                  <div class="diff-split">
-                    <div class="diff-files">
-                      ${fileChanges.length === 0
-                        ? html`<div class="muted" style="padding:18px;font-size:12px;">暂无变更文件</div>`
-                        : fileChanges.map(
-                            (fc, idx) => html`
-                              <button
-                                class="diff-file-btn ${this.selectedFileIdx === idx ? 'active' : ''}"
-                                @click=${() => {
-                                  this.selectedFileIdx = idx;
-                                }}
-                              >
-                                <span class="mono truncate">${fc.path}</span>
-                                <span class="tnum" style="font-size:11px;flex-shrink:0;">
-                                  <span style="color:var(--mx-ok);">+${fc.additions}</span>
-                                  <span style="color:var(--mx-err);margin-left:3px;">-${fc.deletions}</span>
-                                </span>
-                              </button>
-                            `
-                          )}
-                    </div>
-                    ${this.renderDiff(fileChanges[this.selectedFileIdx])}
-                  </div>
-                </div>
-              </div>
-
-              <div class="col-stack">
-                <mx-agent-session-panel
-                  .session=${this.agentSession}
-                  .logs=${this.logs}
-                  .running=${this.agentRunning}
-                  .busy=${this.busyAction}
-                  @approve-plan=${this.onApprovePlan}
-                  @revise-plan=${this.onRevisePlan}
-                  @answer-question=${this.onAnswerQuestion}
-                  @steer-agent=${this.onSteerAgent}
-                  @stop-agent=${this.onStopAgent}
-                ></mx-agent-session-panel>
-                <div class="card card-pad">
-                  <div class="section-head"><h2>本轮统计</h2></div>
-                  <div class="stats-2x2">
-                    <div class="stat-box">
-                      <div class="muted" style="font-size:11.5px;">执行轮次</div>
-                      <div class="tnum" style="font-size:20px;font-weight:700;margin-top:2px;">
-                        ${Math.max(1, r.current_round, this.liveStats.turns)}
-                      </div>
-                    </div>
-                    <div class="stat-box">
-                      <div class="muted" style="font-size:11.5px;">工具调用</div>
-                      <div class="tnum" style="font-size:20px;font-weight:700;margin-top:2px;">
-                        ${Math.max(latestRun?.tool_calls ?? 0, this.liveStats.toolCalls)}
-                      </div>
-                    </div>
-                    <div class="stat-box">
-                      <div class="muted" style="font-size:11.5px;">新增代码行</div>
-                      <div class="tnum" style="font-size:20px;font-weight:700;margin-top:2px;color:var(--mx-ok);">
-                        +${Math.max(latestRun?.additions ?? fileChanges.reduce((a, b) => a + b.additions, 0), this.liveStats.additions)}
-                      </div>
-                    </div>
-                    <div class="stat-box">
-                      <div class="muted" style="font-size:11.5px;">删除代码行</div>
-                      <div class="tnum" style="font-size:20px;font-weight:700;margin-top:2px;color:var(--mx-err);">
-                        -${Math.max(latestRun?.deletions ?? fileChanges.reduce((a, b) => a + b.deletions, 0), this.liveStats.deletions)}
-                      </div>
-                    </div>
-                  </div>
-                  <div
-                    class="stat-box"
-                    style="margin-top:10px;display:flex;align-items:baseline;justify-content:space-between;gap:8px;"
-                  >
-                    <div>
-                      <div class="muted" style="font-size:11.5px;">需求累计 Token</div>
-                      <div class="tnum mono" style="font-size:18px;font-weight:700;margin-top:2px;">
-                        ${formatTokens(r.token_total)}
-                      </div>
-                    </div>
-                    <div class="muted mono tnum" style="font-size:11.5px;text-align:right;">
-                      输入 ${formatTokens(r.token_input)}<br />输出 ${formatTokens(r.token_output)}
-                    </div>
-                  </div>
-                </div>
-
-                <div class="card card-pad">
-                  <div class="section-head"><h2>需求元信息</h2></div>
-                  <div class="info-row">
-                    <span class="muted">研发分支</span>
-                    <span class="mono">${r.branch_name}</span>
-                  </div>
-                  <div class="info-row">
-                    <span class="muted">执行模型</span>
-                    <span class="mono">${latestRun?.llm_model || '默认路由'}</span>
-                  </div>
-                  <div class="info-row">
-                    <span class="muted">最新提交</span>
-                    <span class="mono">${r.latest_commit_sha ? r.latest_commit_sha.slice(0, 8) : '待提交'}</span>
-                  </div>
-                  ${r.release_tag
-                    ? html`
-                        <div class="info-row">
-                          <span class="muted">验收版本标签</span>
-                          <span class="badge st-ok mono">${r.release_tag}</span>
-                        </div>
-                      `
-                    : null}
-                  ${r.merged_commit_sha
-                    ? html`
-                        <div class="info-row">
-                          <span class="muted">主分支合并</span>
-                          <span class="mono">${r.merged_commit_sha.slice(0, 8)}</span>
-                        </div>
-                      `
-                    : null}
-                  <div class="info-row">
-                    <span class="muted">更新时间</span>
-                    <span>${formatRelativeTime(r.updated_at)}</span>
-                  </div>
-                </div>
-              </div>
-            </div>
-          `
-        : null}
-
-      ${this.tab === 'test'
-        ? html`
-            <div class="grid-2">
-              <div class="card card-pad">
-                <div class="section-head"><h2>自动化测试门禁记录</h2></div>
-                ${testRuns.length === 0
-                  ? html`<div class="muted" style="font-size:13px;padding:18px 0;">暂无测试运行记录</div>`
-                  : testRuns.map((tr) => {
-                      const errText = (tr.suites ?? [])
-                        .map((s) => (typeof s['error'] === 'string' ? s['error'] : ''))
-                        .filter(Boolean)
-                        .join('\n');
-                      return html`
-                        <div style="padding:10px 0;border-bottom:1px solid var(--mx-border-subtle);">
-                          <div style="display:flex;justify-content:space-between;align-items:center;">
-                            <div>
-                              <strong>第 ${tr.attempt} 次测试</strong>
-                              <div class="muted" style="font-size:11.5px;">
-                                ${tr.passed}/${tr.total} 用例通过 · ${Math.round(tr.duration_ms / 1000)}s
-                              </div>
-                            </div>
-                            <span
-                              class="badge ${tr.status === 'passed'
-                                ? 'st-ok'
-                                : tr.status === 'failed'
-                                  ? 'st-err'
-                                  : 'st-ai'}"
-                            >
-                              ${tr.status}
-                            </span>
-                          </div>
-                          ${errText
-                            ? html`<pre class="code-block" style="margin:8px 0 0;color:var(--mx-danger);font-size:11.5px;white-space:pre-wrap;">${errText}</pre>`
-                            : null}
-                        </div>
-                      `;
-                    })}
-              </div>
-              <div class="card card-pad" style="display:flex;align-items:center;justify-content:center;gap:24px;">
-                <mx-donut-chart
-                  .segments=${latestTest
-                    ? [
-                        { value: Math.max(1, latestTest.passed), color: '#10b981' },
-                        { value: Math.max(0, latestTest.failed), color: '#f43f5e' },
-                      ]
-                    : [{ value: 1, color: '#e2e8f0' }]}
-                  .size=${130}
-                  .stroke=${14}
-                >
-                  <div class="tnum" style="font-size:20px;font-weight:700;">
-                    ${latestTest && latestTest.total > 0
-                      ? `${Math.round((latestTest.passed / latestTest.total) * 100)}%`
-                      : '—'}
-                  </div>
-                  <div class="muted" style="font-size:11px;">通过率</div>
-                </mx-donut-chart>
-                <div>
-                  <div style="font-weight:600;font-size:15px;">门禁健康度</div>
-                  <div class="muted" style="font-size:12.5px;margin-top:4px;">
-                    ${latestTest ? `最新一次共执行 ${latestTest.total} 项测试，失败 ${latestTest.failed} 项` : '等待测试执行'}
-                  </div>
-                </div>
-              </div>
-            </div>
-          `
-        : null}
-
-      ${this.tab === 'review'
-        ? html`
-            <div class="review-grid">
-              <div class="col-stack">
-                <mx-device-preview
-                  .url=${latestPreview}
-                  .title=${r.title}
-                  showShare
-                  @share-preview=${async () => {
-                    try {
-                      const res = await api.createPreviewShareLink(r.project_id, {
-                        requirement_id: r.id,
-                        sandbox_id: r.active_sandbox_id || r.id,
-                        label: `需求 #${r.seq_number} ${r.title}`,
-                        expires_hours: 72,
-                      });
-                      const fullUrl = `${window.location.origin}${res.share_url}`;
-                      await navigator.clipboard.writeText(fullUrl).catch(() => {});
-                      appState.showToast(`已生成 72h 免登录预览链接并复制：${fullUrl}`, 'success');
-                    } catch (err) {
-                      appState.showToast(err instanceof ApiClientError ? err.message : '生成分享链接失败', 'danger');
-                    }
-                  }}
-                ></mx-device-preview>
-
-                ${(this.detail?.artifacts ?? []).filter(
-                  (a) =>
-                    typeof a['storage_path'] === 'string' &&
-                    String(a['storage_path']).startsWith('/api/v1/artifacts/file/')
-                ).length > 0
+                      @share-preview=${async () => {
+                        try {
+                          const res = await api.createPreviewShareLink(r.project_id, {
+                            requirement_id: r.id,
+                            sandbox_id: r.active_sandbox_id || r.id,
+                            label: `需求 #${r.seq_number} ${r.title}`,
+                            expires_hours: 72,
+                          });
+                          const fullUrl = `${window.location.origin}${res.share_url}`;
+                          await navigator.clipboard.writeText(fullUrl).catch(() => {});
+                          appState.showToast(`已生成 72h 免登录体验链接并复制：${fullUrl}`, 'success');
+                        } catch (err) {
+                          appState.showToast(err instanceof ApiClientError ? err.message : '生成分享链接失败', 'danger');
+                        }
+                      }}
+                    ></mx-device-preview>
+                  `
+                : isWebProject && snapshotArtifacts.length > 0
                   ? html`
                       <div class="card card-pad">
                         <div class="section-head">
-                          <h2>自动化门禁多端截图</h2>
-                          <span class="badge st-ok">真实无头浏览器采集</span>
+                          <h2>界面静态快照</h2>
+                          <span class="badge st-neutral">实时预览暂不可用</span>
                         </div>
                         <div class="grid-2" style="gap:12px;">
-                          ${(this.detail?.artifacts ?? [])
-                            .filter(
-                              (a) =>
-                                typeof a['storage_path'] === 'string' &&
-                                String(a['storage_path']).startsWith('/api/v1/artifacts/file/')
-                            )
-                            .map((a) => {
-                              const imgUrl = String(a['storage_path']);
-                              const label = String(a['route_or_label'] || a['name'] || '验收截图');
-                              return html`
-                                <div
-                                  style="border:1px solid var(--mx-border);border-radius:10px;overflow:hidden;cursor:pointer;background:var(--mx-bg-subtle);"
-                                  @click=${() => (this.lightboxUrl = imgUrl)}
-                                  title="点击查看大图"
-                                >
-                                  <img
-                                    src=${imgUrl}
-                                    alt=${label}
-                                    style="width:100%;height:150px;object-fit:cover;object-position:top;display:block;"
-                                  />
-                                  <div style="padding:8px 10px;font-size:12px;font-weight:500;">${label}</div>
-                                </div>
-                              `;
-                            })}
+                          ${snapshotArtifacts.map((a) => {
+                            const imgUrl = String(a['storage_path']);
+                            const label = String(a['route_or_label'] || a['name'] || '验收快照');
+                            return html`
+                              <div
+                                style="border:1px solid var(--mx-border);border-radius:10px;overflow:hidden;cursor:pointer;background:var(--mx-surface-subtle);"
+                                @click=${() => (this.lightboxUrl = imgUrl)}
+                                title="点击查看大图"
+                              >
+                                <img
+                                  src=${imgUrl}
+                                  alt=${label}
+                                  style="width:100%;height:220px;object-fit:cover;object-position:top;display:block;"
+                                />
+                                <div style="padding:8px 10px;font-size:12px;font-weight:500;">${label}</div>
+                              </div>
+                            `;
+                          })}
                         </div>
                       </div>
                     `
-                  : null}
+                  : html`
+                      <mx-nonweb-acceptance
+                        .projectType=${projectType}
+                        .samples=${cliSamples}
+                        .endpoints=${apiEndpoints}
+                        .desktopFramework=${desktopVer.framework}
+                        .desktopArtifacts=${desktopVer.artifacts}
+                        .generalSummary=${generalVer}
+                        .trialResult=${this.trialResult}
+                        .busy=${this.trialBusy}
+                        @run-trial=${this.handleRunTrial}
+                        @export-source=${this.handleExportSource}
+                      ></mx-nonweb-acceptance>
+                    `}
 
-                ${this.lightboxUrl
+              <div class="sticky-dock">
+                ${this.acceptanceDrawer === 'summary'
                   ? html`
-                      <div
-                        style="position:fixed;inset:0;z-index:120;background:rgba(15,23,42,0.78);display:grid;place-items:center;padding:24px;cursor:zoom-out;"
-                        @click=${() => (this.lightboxUrl = '')}
-                      >
-                        <img
-                          src=${this.lightboxUrl}
-                          alt="验收截图大图"
-                          style="max-width:92vw;max-height:88vh;border-radius:12px;box-shadow:0 24px 60px rgba(0,0,0,0.45);background:#fff;"
-                        />
+                      <div class="dock-drawer">
+                        <div class="section-head" style="margin-bottom:10px;">
+                          <div style="display:flex;align-items:center;gap:8px;">
+                            <h2>本轮交付说明</h2>
+                            <span class="badge st-ai">第 ${Math.max(1, r.current_round)} 轮</span>
+                          </div>
+                          <button
+                            type="button"
+                            class="btn btn-ghost btn-sm"
+                            @click=${() => (this.acceptanceDrawer = 'none')}
+                          >
+                            收起
+                          </button>
+                        </div>
+                        <mx-markdown
+                          compact
+                          .content=${reports[0]?.ai_change_summary || latestRun?.summary || '暂无交付说明'}
+                        ></mx-markdown>
                       </div>
                     `
                   : null}
 
-                <div class="card card-pad">
-                  <div class="section-head">
-                    <h2>AI 变更说明</h2>
-                    <span class="badge st-ai">第 ${Math.max(1, r.current_round)} 轮</span>
-                  </div>
-                  <mx-markdown
-                    compact
-                    .content=${reports[0]?.ai_change_summary ||
-                    latestRun?.summary ||
-                    '已完成代码变更与自动化测试门禁验证，请在上方多设备预览窗口中检查交互细节。'}
-                  ></mx-markdown>
-                </div>
-
-                ${(() => {
-                  const uiReview = this.extractUIReview(reports[0]);
-                  return uiReview ? this.renderUIReviewCard(uiReview) : null;
-                })()}
-              </div>
-
-              <div class="col-stack">
-                <mx-agent-session-panel
-                  .session=${this.agentSession}
-                  .logs=${this.logs}
-                  .running=${this.agentRunning}
-                  .busy=${this.busyAction}
-                  @approve-plan=${this.onApprovePlan}
-                  @revise-plan=${this.onRevisePlan}
-                  @answer-question=${this.onAnswerQuestion}
-                  @steer-agent=${this.onSteerAgent}
-                  @stop-agent=${this.onStopAgent}
-                ></mx-agent-session-panel>
-                <div class="card card-pad">
-                  <div class="section-head">
-                    <h2>验收清单</h2>
-                    <span class="badge st-info tnum">${confirmedCount}/${checkItems.length}</span>
-                  </div>
-                  ${checkItems.length === 0
-                    ? html`<div class="muted" style="font-size:12.5px;">暂无验收清单</div>`
-                    : checkItems.map(
-                        (item) => html`
-                          <div class="check-row" @click=${() => this.toggleCheck(item.id, !item.confirmed)}>
-                            <span class="cb ${item.confirmed ? 'checked' : ''}">${item.confirmed ? '✓' : ''}</span>
-                            <div style="flex:1;min-width:0;">
-                              <div style="font-size:13px;font-weight:500;${item.confirmed ? 'text-decoration:line-through;color:var(--mx-text-muted);' : ''}">
-                                ${item.title}
-                              </div>
-                              <div class="muted" style="font-size:11.5px;margin-top:2px;">
-                                AI 检查：${item.ai_status}
-                              </div>
-                            </div>
+                ${this.acceptanceDrawer === 'feedback'
+                  ? html`
+                      <div class="dock-drawer">
+                        <div class="section-head" style="margin-bottom:12px;">
+                          <div style="display:flex;align-items:center;gap:8px;">
+                            <h2>体验反馈与视觉批注</h2>
+                            ${openAnnotations.length > 0
+                              ? html`<span class="badge st-warn tnum">${openAnnotations.length} 条待改批注</span>`
+                              : null}
                           </div>
-                        `
-                      )}
-                </div>
-
-                <div class="card card-pad">
-                  <div class="section-head"><h2>验收决定</h2></div>
-                  ${r.status === 'developing' || r.status === 'planning' || r.status === 'testing' || r.status === 'deploying'
-                    ? html`
-                        <div class="muted" style="font-size:13px;line-height:1.6;">
-                          当前需求处于「${meta.label}」阶段，暂不可执行验收通过或退回修改。如需在运行中补充要求，请在「AI 开发」页使用实时纠偏或等待本轮完成后验收。
+                          <button
+                            type="button"
+                            class="btn btn-ghost btn-sm"
+                            @click=${() => (this.acceptanceDrawer = 'none')}
+                          >
+                            收起
+                          </button>
                         </div>
-                      `
-                    : html`
-                        <div class="field">
-                          <div class="row-between" style="margin-bottom:6px;">
-                            <label class="field-label" style="margin:0;">验收意见 / 退回修改指令</label>
-                            <label class="btn btn-ghost btn-sm" style="cursor:pointer;">
-                              ${this.uploadingAtt ? '上传中...' : '📎 附截图/文档'}
-                              <input
-                                type="file"
-                                style="display:none;"
-                                ?disabled=${this.uploadingAtt}
-                                @change=${(e: Event) => this.handleQuickAttach(e, 'review')}
-                              />
-                            </label>
-                          </div>
-                          <textarea
-                            class="textarea"
-                            placeholder="填写验收通过备注，或描述需要 AI 调整的细节..."
-                            .value=${this.reviewNote}
-                            @input=${(e: Event) => {
-                              this.reviewNote = (e.target as HTMLTextAreaElement).value;
+
+                        ${this.annLabel
+                          ? html`
+                              <div class="field" style="padding:12px;border-radius:10px;border:1px solid var(--mx-border);background:var(--mx-surface-subtle);margin-bottom:14px;">
+                                <div class="row-between" style="margin-bottom:8px;">
+                                  <span class="badge st-ai">已选中元素：${this.annLabel}</span>
+                                  <button
+                                    type="button"
+                                    class="btn btn-ghost btn-sm"
+                                    @click=${() => {
+                                      this.annLabel = '';
+                                      this.annComment = '';
+                                    }}
+                                  >
+                                    取消选中
+                                  </button>
+                                </div>
+                                <textarea
+                                  class="textarea"
+                                  style="min-height:68px;"
+                                  placeholder="描述希望这里改成什么效果..."
+                                  .value=${this.annComment}
+                                  @input=${(e: Event) => {
+                                    this.annComment = (e.target as HTMLTextAreaElement).value;
+                                  }}
+                                ></textarea>
+                                <div style="display:flex;justify-content:flex-end;margin-top:8px;">
+                                  <button
+                                    type="button"
+                                    class="btn btn-primary btn-sm"
+                                    ?disabled=${this.busyAction || !this.annComment.trim()}
+                                    @click=${this.handleSaveAnnotation}
+                                  >
+                                    保存这条标注
+                                  </button>
+                                </div>
+                              </div>
+                            `
+                          : null}
+
+                        ${openAnnotations.length > 0
+                          ? html`
+                              <div class="stack-sm" style="margin-bottom:14px;">
+                                ${openAnnotations.map(
+                                  (a) => html`
+                                    <div class="ann-row">
+                                      <div style="font-weight:600;margin-bottom:2px;">${a.element_label || '页面位置'}</div>
+                                      <div class="muted">${a.comment}</div>
+                                    </div>
+                                  `
+                                )}
+                                <button
+                                  type="button"
+                                  class="btn btn-primary btn-sm"
+                                  ?disabled=${this.busyAction}
+                                  @click=${this.handleApplyAnnotations}
+                                >
+                                  ${mxIcon('sparkles', 13)} 一键把 ${openAnnotations.length} 条标注交给 AI 修改
+                                </button>
+                              </div>
+                            `
+                          : null}
+
+                        ${canSubmitFeedback
+                          ? html`
+                              <div class="field" style="margin-bottom:10px;">
+                                <div class="row-between" style="margin-bottom:6px;">
+                                  <label class="field-label" style="margin:0;">修改意见</label>
+                                  <label class="btn btn-ghost btn-sm" style="cursor:pointer;">
+                                    ${this.uploadingAtt ? '上传中...' : '📎 附截图参考'}
+                                    <input
+                                      type="file"
+                                      style="display:none;"
+                                      ?disabled=${this.uploadingAtt}
+                                      @change=${(e: Event) => this.handleQuickAttach(e, 'review')}
+                                    />
+                                  </label>
+                                </div>
+                                <textarea
+                                  class="textarea"
+                                  style="min-height:76px;"
+                                  placeholder="填写具体体验问题或修改要求..."
+                                  .value=${this.reviewNote}
+                                  @input=${(e: Event) => {
+                                    this.reviewNote = (e.target as HTMLTextAreaElement).value;
+                                  }}
+                                ></textarea>
+                              </div>
+                              <div style="display:flex;justify-content:flex-end;gap:8px;">
+                                <button
+                                  type="button"
+                                  class="btn btn-primary btn-sm"
+                                  ?disabled=${this.busyAction || !this.reviewNote.trim()}
+                                  @click=${() => {
+                                    if (!this.reviewNote.trim()) {
+                                      appState.showToast('请先填写希望 AI 调整的地方', 'warning');
+                                      return;
+                                    }
+                                    this.acceptanceDrawer = 'none';
+                                    void this.transition('developing', this.reviewNote.trim(), '按意见继续修改');
+                                  }}
+                                >
+                                  ${r.status === 'reviewing' ? '提交修改意见' : '继续优化一轮'}
+                                </button>
+                              </div>
+                            `
+                          : null}
+                      </div>
+                    `
+                  : null}
+
+                <div class="dock-bar">
+                  <div class="dock-group">
+                    <button
+                      type="button"
+                      class="btn ${this.acceptanceDrawer === 'summary' ? 'btn-secondary' : 'btn-ghost'} btn-sm"
+                      @click=${() => this.toggleAcceptanceDrawer('summary')}
+                    >
+                      本轮交付说明 · 第 ${Math.max(1, r.current_round)} 轮
+                    </button>
+                    <button
+                      type="button"
+                      class="btn ${this.acceptanceDrawer === 'feedback' ? 'btn-secondary' : 'btn-ghost'} btn-sm"
+                      @click=${() => this.toggleAcceptanceDrawer('feedback')}
+                    >
+                      视觉批注
+                      ${openAnnotations.length > 0
+                        ? html`<span class="badge st-warn tnum" style="margin-left:4px;">${openAnnotations.length}</span>`
+                        : null}
+                    </button>
+                  </div>
+
+                  <div class="dock-group">
+                    ${isPipelineBusy
+                      ? html`
+                          <span class="badge st-ai">
+                            <span class="dot pulse"></span>${meta.label}
+                          </span>
+                          <button
+                            type="button"
+                            class="btn btn-outline btn-sm"
+                            @click=${() => {
+                              this.tab = 'progress';
                             }}
-                          ></textarea>
-                        </div>
-                        <div style="display:flex;gap:10px;">
+                          >
+                            查看制作与自测
+                          </button>
+                        `
+                      : html`
+                          ${['reviewing', 'accepted', 'deployed', 'failed'].includes(r.status)
+                            ? html`
+                                <button
+                                  type="button"
+                                  class="btn btn-outline btn-sm"
+                                  ?disabled=${this.busyAction}
+                                  @click=${() => this.toggleAcceptanceDrawer('feedback')}
+                                >
+                                  ${r.status === 'reviewing' ? '提出修改意见' : '继续优化一轮'}
+                                </button>
+                              `
+                            : null}
                           ${r.status === 'reviewing'
                             ? html`
                                 <button
-                                  class="btn btn-primary"
-                                  style="flex:1;"
+                                  type="button"
+                                  class="btn btn-primary btn-sm"
                                   ?disabled=${this.busyAction}
                                   @click=${() => this.transition('accepted', this.reviewNote.trim() || '验收通过', '通过验收')}
                                 >
@@ -1412,177 +1627,519 @@ export class MxRequirementDetailView extends LitElement {
                                 </button>
                               `
                             : null}
-                          ${['reviewing', 'accepted', 'deployed', 'failed'].includes(r.status)
+                          ${r.status === 'deployed' && deployedSlug
                             ? html`
-                                <button
-                                  class="btn btn-outline"
-                                  style="flex:1;"
-                                  ?disabled=${this.busyAction}
-                                  @click=${() => {
-                                    if (!this.reviewNote.trim()) {
-                                      appState.showToast('请先填写需要 AI 修改的意见', 'warning');
-                                      return;
-                                    }
-                                    void this.transition('developing', this.reviewNote.trim(), '退回 AI 修改');
-                                  }}
+                                <a
+                                  class="btn btn-secondary btn-sm"
+                                  href="/apps/${deployedSlug}/"
+                                  target="_blank"
+                                  rel="noopener noreferrer"
                                 >
-                                  ${r.status === 'reviewing' ? '退回修改' : '发起新一轮修改'}
-                                </button>
+                                  ${mxIcon('external', 14)} 打开已上线应用
+                                </a>
                               `
                             : null}
-                        </div>
-                      `}
+                        `}
+                  </div>
                 </div>
               </div>
             </div>
           `
         : null}
 
-      ${this.tab === 'deploy'
+      ${this.tab === 'align'
         ? html`
             <div class="col-stack">
               <mx-agent-session-panel
-                .session=${this.deploySession}
+                .session=${this.agentSession}
                 .logs=${this.logs}
-                .running=${this.deployRunning}
+                .running=${this.agentRunning}
                 .busy=${this.busyAction}
-                @approve-plan=${(e: CustomEvent<{ note?: string }>) =>
-                  void this.runSessionAction(this.deploySession, 'approve', e.detail?.note ?? '')}
-                @revise-plan=${(e: CustomEvent<{ feedback: string }>) =>
-                  void this.runSessionAction(this.deploySession, 'revise', e.detail.feedback)}
-                @answer-question=${(e: CustomEvent<{ answer: string }>) =>
-                  void this.runSessionAction(this.deploySession, 'answer', e.detail.answer)}
-                @steer-agent=${(e: CustomEvent<{ instruction: string }>) =>
-                  void this.runSessionAction(this.deploySession, 'steer', e.detail.instruction)}
-                @stop-agent=${() => void this.runSessionAction(this.deploySession, 'stop')}
+                @approve-plan=${this.onApprovePlan}
+                @revise-plan=${this.onRevisePlan}
+                @answer-question=${this.onAnswerQuestion}
+                @steer-agent=${this.onSteerAgent}
+                @stop-agent=${this.onStopAgent}
               ></mx-agent-session-panel>
 
-              ${r.status === 'deploying' || this.logs.length > 0
-                ? html`
-                    <div class="card ${r.status === 'deploying' && this.deploySession?.status !== 'waiting_answer' && this.deploySession?.status !== 'waiting_approval' ? 'ai-flow' : ''}">
-                      <div class="card-header">
-                        <div style="display:flex;align-items:center;gap:8px;">
-                          <span class="tile tile-sm tile-emerald">${mxIcon('rocket', 13)}</span>
-                          <span style="font-weight:600;">真实部署执行流</span>
+              <div class="grid-2">
+                <div class="card card-pad">
+                  <div class="section-head">
+                    <h2>产品需求说明与 AI 对齐</h2>
+                    <button
+                      type="button"
+                      class="btn btn-outline btn-sm"
+                      ?disabled=${this.clarifying || this.busyAction}
+                      @click=${this.handleClarifyExisting}
+                    >
+                      ${mxIcon('sparkles', 13)} ${this.clarifying ? 'AI 梳理中...' : 'AI 帮我细化需求'}
+                    </button>
+                  </div>
+                  ${r.clarified_prd || r.description
+                    ? html`<mx-markdown .content=${r.clarified_prd || r.description}></mx-markdown>`
+                    : html`<div class="muted" style="font-size:13px;">暂无详细需求说明，点击右上角让 AI 帮您梳理。</div>`}
+                  ${r.plan_markdown
+                    ? html`
+                        <div style="margin-top:16px;padding-top:14px;border-top:1px solid var(--mx-border);">
+                          <div class="muted" style="font-size:12px;font-weight:600;margin-bottom:8px;">已确认的实现方案</div>
+                          <mx-markdown .content=${r.plan_markdown}></mx-markdown>
                         </div>
-                        <span class="badge ${this.deploySession?.status === 'waiting_answer' || this.deploySession?.status === 'waiting_approval' ? 'st-warn' : r.status === 'deploying' ? 'st-ai' : r.status === 'deployed' ? 'st-ok' : r.status === 'failed' ? 'st-err' : 'st-muted'}">
-                          <span class="dot ${r.status === 'deploying' && this.deploySession?.status !== 'waiting_answer' && this.deploySession?.status !== 'waiting_approval' ? 'pulse' : ''}"></span>
-                          ${this.deploySession?.status === 'waiting_answer'
-                            ? '等待你的答复'
-                            : this.deploySession?.status === 'waiting_approval'
-                              ? '等待确认方案'
-                              : r.status === 'deploying'
-                                ? '部署中'
-                                : r.status === 'deployed'
-                                  ? '已上线'
-                                  : r.status === 'failed'
-                                    ? '部署失败'
-                                    : '已结束'}
-                        </span>
-                      </div>
-                      <div class="log" style="border-radius:0;min-height:140px;max-height:280px;">
-                        ${this.logs.map(
-                          (l) => html`
-                            <div class="log-line">
-                              <span class="log-ts">${formatLocalTime(l.ts)}</span>
-                              <span
-                                class="${l.kind === 'error' || l.kind === 'err'
-                                  ? 'log-err'
-                                  : l.kind === 'success' || l.kind === 'ok'
-                                    ? 'log-ok'
-                                    : l.kind === 'cmd'
-                                      ? 'log-cmd'
-                                      : ''}"
-                                >${l.text}</span
-                              >
+                      `
+                    : null}
+
+                  <div style="margin-top:16px;padding-top:14px;border-top:1px solid var(--mx-border);">
+                    <div class="field">
+                      <label class="field-label">补充你的产品想法或回答 AI 澄清问题</label>
+                      <textarea
+                        class="textarea"
+                        style="min-height:74px;"
+                        placeholder="补充需求细节或回答澄清问题"
+                        .value=${this.clarifyAnswers}
+                        @input=${(e: Event) => {
+                          this.clarifyAnswers = (e.target as HTMLTextAreaElement).value;
+                        }}
+                      ></textarea>
+                    </div>
+                    ${this.clarifyQuestions.length > 0
+                      ? html`
+                          <div class="ann-row" style="margin-bottom:12px;">
+                            <div style="font-weight:600;margin-bottom:6px;">建议确认的产品细节：</div>
+                            ${this.clarifyQuestions.map((q, idx) => html`<div class="muted" style="margin-bottom:3px;">${idx + 1}. ${q}</div>`)}
+                          </div>
+                        `
+                      : null}
+                    ${this.clarifyPrdDraft
+                      ? html`
+                          <div class="field">
+                            <label class="field-label">AI 整理后的需求草案（可修改）</label>
+                            <textarea
+                              class="textarea"
+                              style="min-height:110px;"
+                              .value=${this.clarifyPrdDraft}
+                              @input=${(e: Event) => {
+                                this.clarifyPrdDraft = (e.target as HTMLTextAreaElement).value;
+                              }}
+                            ></textarea>
+                          </div>
+                          <div class="form-actions">
+                            <button
+                              type="button"
+                              class="btn btn-outline btn-sm"
+                              ?disabled=${this.busyAction}
+                              @click=${() => this.handleConfirmClarified(false)}
+                            >
+                              保存需求与验收标准
+                            </button>
+                            ${r.status === 'draft'
+                              ? html`
+                                  <button
+                                    type="button"
+                                    class="btn btn-primary btn-sm"
+                                    ?disabled=${this.busyAction}
+                                    @click=${() => this.handleConfirmClarified(true)}
+                                  >
+                                    确认并开始制作
+                                  </button>
+                                `
+                              : null}
+                          </div>
+                        `
+                      : null}
+                  </div>
+                </div>
+
+                <div class="col-stack">
+                  <div class="card card-pad">
+                    <div class="section-head">
+                      <h2>验收标准</h2>
+                      <span class="badge ${this.clarifyCriteria.length > 0 ? 'st-ai' : 'st-neutral'} tnum">
+                        ${this.clarifyCriteria.length > 0
+                          ? `待保存草案 · 只读（${this.clarifyCriteria.length}）`
+                          : `AI 生成 · 只读（${checkItems.length}）`}
+                      </span>
+                    </div>
+                    ${this.clarifyCriteria.length > 0
+                      ? this.clarifyCriteria.map(
+                          (title, idx) => html`
+                            <div class="criteria-readonly-row">
+                              <span class="criteria-index tnum">${idx + 1}</span>
+                              <div style="flex:1;font-size:13px;line-height:1.55;">${title}</div>
                             </div>
                           `
-                        )}
-                        ${r.status === 'deploying' &&
-                        this.deploySession?.status !== 'waiting_answer' &&
-                        this.deploySession?.status !== 'waiting_approval'
-                          ? html`<div class="log-line"><span class="log-dim">正在合并代码并执行发布流程</span><span class="caret"></span></div>`
-                          : null}
+                        )
+                      : checkItems.length === 0
+                        ? html`<div class="muted" style="font-size:13px;">点击左侧「AI 帮我细化需求」自动生成验收标准。</div>`
+                        : checkItems.map(
+                            (item, idx) => html`
+                              <div class="criteria-readonly-row">
+                                <span class="criteria-index tnum">${idx + 1}</span>
+                                <div style="flex:1;font-size:13px;line-height:1.55;">${item.title}</div>
+                              </div>
+                            `
+                          )}
+                  </div>
+
+                  <div class="card card-pad">
+                    <div class="section-head">
+                      <h2>参考图片与文档</h2>
+                      <label class="btn btn-outline btn-sm" style="cursor:pointer;">
+                        ${this.uploadingAtt ? '上传中...' : '📎 上传参考'}
+                        <input
+                          type="file"
+                          style="display:none;"
+                          ?disabled=${this.uploadingAtt}
+                          @change=${(e: Event) => this.handleQuickAttach(e, 'followup')}
+                        />
+                      </label>
+                    </div>
+                    ${attachments.length === 0
+                      ? html`<div class="muted" style="font-size:12.5px;">可上传手绘草图、参考网站截图或文档，帮助 AI 更精准理解预期。</div>`
+                      : html`
+                          <div class="stack-sm">
+                            ${attachments.map(
+                              (att) => html`
+                                <div class="ann-row" style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+                                  <span class="truncate" style="font-weight:500;">${att.name}</span>
+                                  <span class="muted" style="font-size:11.5px;flex-shrink:0;">${att.kind === 'image' ? '参考图' : '文档'}</span>
+                                </div>
+                              `
+                            )}
+                          </div>
+                        `}
+                  </div>
+                </div>
+              </div>
+            </div>
+          `
+        : null}
+
+      ${this.tab === 'progress'
+        ? html`
+            <div class="col-stack">
+              <mx-self-test-card
+                .status=${selfTest.status}
+                .summary=${selfTest.summary}
+                .checks=${selfTest.checks}
+                .durationMs=${selfTest.durationMs}
+                .canRetest=${canRetest}
+                .busy=${this.busyAction}
+                @retest=${this.handleRetest}
+              ></mx-self-test-card>
+
+              ${checkItems.length > 0 || criteriaVerification?.summary
+                ? html`
+                    <div class="card card-pad">
+                      <div class="section-head">
+                        <h2>独立验收智能体自检结论</h2>
+                        ${criteriaVerification?.verification_method
+                          ? html`<span class="badge st-info">${this.verificationMethodLabel(criteriaVerification.verification_method)}</span>`
+                          : html`<span class="badge st-neutral tnum">${checkItems.length} 项</span>`}
+                      </div>
+                      ${criteriaVerification?.summary
+                        ? html`<p style="margin:0 0 12px;font-size:13.5px;line-height:1.65;">${criteriaVerification.summary}</p>`
+                        : null}
+                      ${checkItems.map(
+                        (item, idx) => html`
+                          <div class="criteria-readonly-row">
+                            <span class="criteria-index tnum">${idx + 1}</span>
+                            <div style="flex:1;min-width:0;">
+                              <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                                <span style="font-size:13px;font-weight:500;">${item.title}</span>
+                                <span
+                                  class="badge ${item.ai_status === 'passed'
+                                    ? 'st-ok'
+                                    : item.ai_status === 'failed'
+                                      ? 'st-err'
+                                      : item.ai_status === 'needs_review'
+                                        ? 'st-warn'
+                                        : 'st-neutral'}"
+                                  style="font-size:11px;"
+                                >
+                                  ${item.ai_status === 'passed'
+                                    ? '独立自检通过'
+                                    : item.ai_status === 'failed'
+                                      ? '独立自检未通过'
+                                      : item.ai_status === 'needs_review'
+                                        ? '待人工核对'
+                                        : '待自检'}
+                                </span>
+                              </div>
+                              ${item.evidence
+                                ? html`
+                                    <div class="muted" style="font-size:12px;margin-top:4px;line-height:1.5;">
+                                      ${item.evidence}
+                                    </div>
+                                  `
+                                : null}
+                            </div>
+                          </div>
+                        `
+                      )}
+                    </div>
+                  `
+                : null}
+
+              ${uiReview ? this.renderReadOnlyUIReviewCard(uiReview) : null}
+
+              ${snapshotArtifacts.length > 0
+                ? html`
+                    <div class="card card-pad">
+                      <div class="section-head">
+                        <h2>自检采集的界面快照</h2>
+                        <span class="badge st-ok">真实渲染证据</span>
+                      </div>
+                      <div class="grid-2" style="gap:12px;">
+                        ${snapshotArtifacts.map((a) => {
+                          const imgUrl = String(a['storage_path']);
+                          const label = String(a['route_or_label'] || a['name'] || '验收快照');
+                          return html`
+                            <div
+                              style="border:1px solid var(--mx-border);border-radius:10px;overflow:hidden;cursor:pointer;background:var(--mx-surface-subtle);"
+                              @click=${() => (this.lightboxUrl = imgUrl)}
+                              title="点击查看大图"
+                            >
+                              <img
+                                src=${imgUrl}
+                                alt=${label}
+                                style="width:100%;height:150px;object-fit:cover;object-position:top;display:block;"
+                              />
+                              <div style="padding:8px 10px;font-size:12px;font-weight:500;">${label}</div>
+                            </div>
+                          `;
+                        })}
                       </div>
                     </div>
                   `
                 : null}
 
-              <div class="card">
-                <div class="card-header">
-                  <span style="font-weight:600;">关联部署记录</span>
-                  <div style="display:flex;gap:8px;align-items:center;">
-                    ${r.status === 'deployed' &&
-                    appState.projects.find((p) => p.id === this.projectId)?.slug
-                      ? html`
-                          <a
-                            class="btn btn-secondary btn-sm"
-                            href="/apps/${appState.projects.find((p) => p.id === this.projectId)?.slug}/"
-                            target="_blank"
-                            rel="noopener noreferrer"
-                          >
-                            ${mxIcon('external', 13)} 打开已发布应用
-                          </a>
-                        `
-                      : null}
-                    <button
-                      class="btn btn-primary btn-sm"
-                      @click=${() => appState.navigate(`/projects/${this.projectId}/deployments`)}
-                    >
-                      ${mxIcon('rocket', 13)} 前往部署控制台
-                    </button>
-                  </div>
+              <div class="card card-pad">
+                <div class="section-head">
+                  <h2>实时协作与补充指令</h2>
+                  <span class="badge ${isRunning ? 'st-ai' : 'st-ok'}">
+                    <span class="dot ${isRunning ? 'pulse' : ''}"></span>
+                    ${isRunning ? 'AI 正在制作中' : '等待你的下一步指令'}
+                  </span>
                 </div>
-                <div class="table-wrap">
-                  <table class="mx-table">
-                    <thead>
-                      <tr>
-                        <th>版本标签</th>
-                        <th>提交 SHA</th>
-                        <th>槽位</th>
-                        <th>状态</th>
-                        <th style="text-align:right;">发布时间</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      ${deps.length === 0
-                        ? html`<tr><td colspan="5" class="muted" style="text-align:center;padding:28px;">暂无关联部署记录</td></tr>`
-                        : deps.map(
-                            (dep) => html`
-                              <tr>
-                                <td class="mono" style="font-weight:600;">${dep.version_tag}</td>
-                                <td class="mono muted">${dep.commit_sha || 'HEAD'}</td>
-                                <td><span class="badge st-info">${dep.slot || 'blue'}</span></td>
-                                <td>
-                                  <span
-                                    class="badge ${dep.status === 'active' || dep.status === 'succeeded'
-                                      ? 'st-ok'
-                                      : dep.status === 'failed'
-                                        ? 'st-err'
-                                        : dep.status === 'deploying'
-                                          ? 'st-ai'
-                                          : 'st-muted'}"
-                                    >${dep.status}</span
-                                  >
-                                </td>
-                                <td class="muted" style="text-align:right;">${formatRelativeTime(dep.created_at)}</td>
-                              </tr>
+                <mx-agent-session-panel
+                  hideControlBar
+                  .session=${this.agentSession}
+                  .logs=${this.logs}
+                  .running=${this.agentRunning}
+                  .busy=${this.busyAction}
+                  @approve-plan=${this.onApprovePlan}
+                  @revise-plan=${this.onRevisePlan}
+                  @answer-question=${this.onAnswerQuestion}
+                  @steer-agent=${this.onSteerAgent}
+                  @stop-agent=${this.onStopAgent}
+                ></mx-agent-session-panel>
+                <form class="composer" style="margin-top:14px;border-radius:10px;border:1px solid var(--mx-border);" @submit=${this.sendFollowUp}>
+                  <label
+                    class="btn btn-outline btn-sm composer-action"
+                    style="cursor:pointer;"
+                    title="上传参考截图或文档"
+                  >
+                    ${this.uploadingAtt ? '上传中...' : '📎 附参考'}
+                    <input
+                      type="file"
+                      style="display:none;"
+                      ?disabled=${this.uploadingAtt}
+                      @change=${(e: Event) => this.handleQuickAttach(e, 'followup')}
+                    />
+                  </label>
+                  <input
+                    class="input composer-input"
+                    placeholder="随时用自然语言补充要求或调整方向..."
+                    .value=${this.followUpNote}
+                    @input=${(e: Event) => {
+                      this.followUpNote = (e.target as HTMLInputElement).value;
+                    }}
+                  />
+                  ${this.agentSession && (this.agentRunning || isRunning)
+                    ? html`
+                        <button
+                          type="button"
+                          class="btn btn-danger btn-sm composer-action"
+                          ?disabled=${this.busyAction}
+                          @click=${this.onStopAgent}
+                        >
+                          ${mxIcon('square', 12)} 暂停
+                        </button>
+                      `
+                    : null}
+                  <button
+                    class="btn btn-primary btn-sm composer-action"
+                    ?disabled=${this.busyAction || !this.followUpNote.trim()}
+                  >
+                    ${mxIcon('arrow-up', 13)} 发送
+                  </button>
+                </form>
+              </div>
+
+              ${this.deploySession
+                ? html`
+                    <mx-agent-session-panel
+                      .session=${this.deploySession}
+                      .logs=${this.logs}
+                      .running=${this.deployRunning}
+                      .busy=${this.busyAction}
+                      @approve-plan=${(e: CustomEvent<{ note?: string }>) =>
+                        void this.runSessionAction(this.deploySession, 'approve', e.detail?.note ?? '')}
+                      @revise-plan=${(e: CustomEvent<{ feedback: string }>) =>
+                        void this.runSessionAction(this.deploySession, 'revise', e.detail.feedback)}
+                      @answer-question=${(e: CustomEvent<{ answer: string }>) =>
+                        void this.runSessionAction(this.deploySession, 'answer', e.detail.answer)}
+                      @steer-agent=${(e: CustomEvent<{ instruction: string }>) =>
+                        void this.runSessionAction(this.deploySession, 'steer', e.detail.instruction)}
+                      @stop-agent=${() => void this.runSessionAction(this.deploySession, 'stop')}
+                    ></mx-agent-session-panel>
+                  `
+                : null}
+
+              <details class="tech-drawer">
+                <summary>
+                  <span>开发者技术详情（变更 ${fileChanges.length} 个文件）</span>
+                </summary>
+                <div class="tech-drawer-body">
+                  <div class="grid-4" style="gap:10px;">
+                    <div class="stat-box">
+                      <div class="muted" style="font-size:11.5px;">研发分支</div>
+                      <div class="mono truncate" style="font-size:12.5px;font-weight:600;margin-top:4px;">${r.branch_name || '—'}</div>
+                    </div>
+                    <div class="stat-box">
+                      <div class="muted" style="font-size:11.5px;">最新提交</div>
+                      <div class="mono" style="font-size:12.5px;font-weight:600;margin-top:4px;">
+                        ${r.latest_commit_sha ? r.latest_commit_sha.slice(0, 8) : '待提交'}
+                      </div>
+                    </div>
+                    <div class="stat-box">
+                      <div class="muted" style="font-size:11.5px;">代码变更行</div>
+                      <div class="tnum" style="font-size:13px;font-weight:600;margin-top:4px;">
+                        <span style="color:var(--mx-ok);">+${Math.max(latestRun?.additions ?? fileChanges.reduce((a, b) => a + b.additions, 0), this.liveStats.additions)}</span>
+                        <span style="color:var(--mx-err);margin-left:6px;">-${Math.max(latestRun?.deletions ?? fileChanges.reduce((a, b) => a + b.deletions, 0), this.liveStats.deletions)}</span>
+                      </div>
+                    </div>
+                    <div class="stat-box">
+                      <div class="muted" style="font-size:11.5px;">累计 Token</div>
+                      <div class="mono tnum" style="font-size:13px;font-weight:600;margin-top:4px;">${formatTokens(r.token_total)}</div>
+                    </div>
+                  </div>
+
+                  <div class="card">
+                    <div class="card-header">
+                      <span style="font-weight:600;">AI 执行原始日志</span>
+                      <span class="muted tnum" style="font-size:12px;">${this.logs.length} 条</span>
+                    </div>
+                    <div class="log" style="border-radius:0;min-height:160px;max-height:280px;">
+                      ${this.logs.length === 0
+                        ? html`<div class="log-line"><span class="log-dim">暂无日志</span></div>`
+                        : this.logs.map(
+                            (l) => html`
+                              <div class="log-line">
+                                <span class="log-ts">${formatLocalTime(l.ts)}</span>
+                                <span
+                                  class="${l.kind === 'error' || l.kind === 'err'
+                                    ? 'log-err'
+                                    : l.kind === 'tool' || l.kind === 'ai'
+                                      ? 'log-tool'
+                                      : l.kind === 'cmd'
+                                        ? 'log-cmd'
+                                        : l.kind === 'success' || l.kind === 'ok'
+                                          ? 'log-ok'
+                                          : ''}"
+                                  >${l.text}</span
+                                >
+                              </div>
                             `
                           )}
-                    </tbody>
-                  </table>
+                    </div>
+                  </div>
+
+                  <div class="card">
+                    <div class="card-header">
+                      <span style="font-weight:600;">代码变更 Diff（${fileChanges.length} 个文件）</span>
+                    </div>
+                    <div class="diff-split">
+                      <div class="diff-files">
+                        ${fileChanges.length === 0
+                          ? html`<div class="muted" style="padding:18px;font-size:12px;">暂无变更文件</div>`
+                          : fileChanges.map(
+                              (fc, idx) => html`
+                                <button
+                                  class="diff-file-btn ${this.selectedFileIdx === idx ? 'active' : ''}"
+                                  @click=${() => {
+                                    this.selectedFileIdx = idx;
+                                  }}
+                                >
+                                  <span class="mono truncate">${fc.path}</span>
+                                  <span class="tnum" style="font-size:11px;flex-shrink:0;">
+                                    <span style="color:var(--mx-ok);">+${fc.additions}</span>
+                                    <span style="color:var(--mx-err);margin-left:3px;">-${fc.deletions}</span>
+                                  </span>
+                                </button>
+                              `
+                            )}
+                      </div>
+                      ${this.renderDiff(fileChanges[this.selectedFileIdx])}
+                    </div>
+                  </div>
+
+                  ${deps.length > 0
+                    ? html`
+                        <div class="card">
+                          <div class="card-header">
+                            <span style="font-weight:600;">关联部署记录</span>
+                            <button
+                              class="btn btn-outline btn-sm"
+                              @click=${() => appState.navigate(`/projects/${this.projectId}/deployments`)}
+                            >
+                              前往上线发布页
+                            </button>
+                          </div>
+                          <div class="table-wrap">
+                            <table class="mx-table">
+                              <thead>
+                                <tr>
+                                  <th>版本标签</th>
+                                  <th>状态</th>
+                                  <th style="text-align:right;">发布时间</th>
+                                </tr>
+                              </thead>
+                              <tbody>
+                                ${deps.map(
+                                  (dep) => html`
+                                    <tr>
+                                      <td class="mono" style="font-weight:600;">${dep.version_tag}</td>
+                                      <td><span class="badge st-info">${dep.status}</span></td>
+                                      <td class="muted" style="text-align:right;">${formatRelativeTime(dep.created_at)}</td>
+                                    </tr>
+                                  `
+                                )}
+                              </tbody>
+                            </table>
+                          </div>
+                        </div>
+                      `
+                    : null}
                 </div>
-              </div>
+              </details>
             </div>
           `
         : null}
 
-      <mx-requirement-collab-panel
-        .requirement=${this.detail?.requirement ?? null}
-        .attachments=${this.detail?.attachments ?? []}
-        .annotations=${this.detail?.annotations ?? []}
-        @refresh-detail=${() => void this.load()}
-      ></mx-requirement-collab-panel>
+      ${this.lightboxUrl
+        ? html`
+            <div
+              style="position:fixed;inset:0;z-index:120;background:rgba(15,23,42,0.78);display:grid;place-items:center;padding:24px;cursor:zoom-out;"
+              @click=${() => (this.lightboxUrl = '')}
+            >
+              <img
+                src=${this.lightboxUrl}
+                alt="验收截图大图"
+                style="max-width:92vw;max-height:88vh;border-radius:12px;box-shadow:0 24px 60px rgba(0,0,0,0.45);background:var(--mx-surface);"
+              />
+            </div>
+          `
+        : null}
     `;
   }
 }

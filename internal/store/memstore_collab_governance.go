@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"net/http"
 	"slices"
 	"strings"
 	"time"
@@ -118,6 +119,25 @@ func (m *MemStore) SaveAcceptanceArtifact(_ context.Context, _ string, art domai
 	}
 	m.artifacts[art.ReportID] = append(m.artifacts[art.ReportID], art)
 	return art, nil
+}
+
+// GetAcceptanceArtifact 按组织归属与产物名称查询验收产物记录（仅遍历该组织的验收报告）。
+func (m *MemStore) GetAcceptanceArtifact(_ context.Context, orgID, name string) (domain.AcceptanceArtifact, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	for _, list := range m.reports {
+		for _, rep := range list {
+			if rep.OrganizationID != orgID {
+				continue
+			}
+			for _, art := range m.artifacts[rep.ID] {
+				if art.Name == name {
+					return art, nil
+				}
+			}
+		}
+	}
+	return domain.AcceptanceArtifact{}, apperr.NotFound("验收产物不存在")
 }
 
 func (m *MemStore) CreatePreviewAnnotation(_ context.Context, ann domain.PreviewAnnotation) (domain.PreviewAnnotation, error) {
@@ -287,6 +307,23 @@ func (m *MemStore) CreateNotificationChannel(_ context.Context, ch domain.Notifi
 	return ch, nil
 }
 
+func (m *MemStore) UpdateNotificationChannelDelivery(_ context.Context, orgID, channelID, status, errMsg string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	list := m.notifChannels[orgID]
+	for idx := range list {
+		if list[idx].ID == channelID {
+			now := time.Now()
+			list[idx].LastDeliveryStatus = status
+			list[idx].LastDeliveryAt = &now
+			list[idx].LastDeliveryError = errMsg
+			m.notifChannels[orgID] = list
+			return nil
+		}
+	}
+	return apperr.NotFound("通知渠道不存在")
+}
+
 func (m *MemStore) DeleteNotificationChannel(_ context.Context, orgID, channelID string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -424,6 +461,23 @@ func (m *MemStore) DeleteProjectDomain(_ context.Context, orgID, domainID string
 	return apperr.NotFound("域名绑定不存在")
 }
 
+func (m *MemStore) MarkProjectDomainVerified(_ context.Context, orgID, domainID string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for pid, list := range m.domains {
+		for idx := range list {
+			if list[idx].ID == domainID && list[idx].OrganizationID == orgID {
+				now := time.Now()
+				list[idx].Status = "active"
+				list[idx].VerifiedAt = &now
+				m.domains[pid] = list
+				return nil
+			}
+		}
+	}
+	return apperr.NotFound("域名绑定不存在")
+}
+
 func (m *MemStore) CreateOrgInvitation(_ context.Context, inv domain.OrgInvitation) (domain.OrgInvitation, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -473,6 +527,9 @@ func (m *MemStore) AcceptOrgInvitation(_ context.Context, inviteCode, userID str
 			if !ok {
 				return domain.OrgInvitation{}, apperr.NotFound("用户不存在")
 			}
+			if strings.TrimSpace(inv.Email) != "" && !strings.EqualFold(strings.TrimSpace(inv.Email), strings.TrimSpace(u.user.Email)) {
+				return domain.OrgInvitation{}, apperr.New(http.StatusForbidden, "INVITE_EMAIL_MISMATCH", "该邀请发送给其他邮箱，请使用受邀邮箱对应的账号登录后接受")
+			}
 			exists := false
 			for _, mem := range m.members[inv.OrganizationID] {
 				if mem.UserID == userID {
@@ -517,6 +574,19 @@ func (m *MemStore) UpdateOrgMemberRole(_ context.Context, orgID, userID, role st
 		if mem.UserID == userID {
 			list[idx].Role = role
 			m.members[orgID] = list
+			return nil
+		}
+	}
+	return apperr.NotFound("组织成员不存在")
+}
+
+func (m *MemStore) RemoveOrgMember(_ context.Context, orgID, userID string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	list := m.members[orgID]
+	for idx, mem := range list {
+		if mem.UserID == userID {
+			m.members[orgID] = slices.Delete(list, idx, idx+1)
 			return nil
 		}
 	}

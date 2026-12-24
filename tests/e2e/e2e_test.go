@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/cookiejar"
+	neturl "net/url"
 	"os"
 	"strings"
 	"testing"
@@ -38,6 +39,13 @@ func doJSON(t *testing.T, client *http.Client, method, url string, payload any, 
 	}
 	if payload != nil {
 		req.Header.Set("Content-Type", "application/json")
+	}
+	if u, perr := neturl.Parse(url); perr == nil && client.Jar != nil {
+		for _, c := range client.Jar.Cookies(u) {
+			if c.Name == "matrix_csrf" {
+				req.Header.Set("X-CSRF-Token", c.Value)
+			}
+		}
 	}
 	resp, err := client.Do(req)
 	if err != nil {
@@ -162,15 +170,11 @@ func TestFullPostgreSQLE2EFlow(t *testing.T) {
 		t.Fatalf("timed out waiting for reviewing status, got %+v", reqDetail["requirement"])
 	}
 
-	// 8. 勾选验收条目 -> 通过验收 -> 触发部署
+	// 8. 核对 AI 独立自检已产出验收条目 -> 通过验收 -> 触发部署
 	checkItems := reqDetail["check_items"].([]any)
 	if len(checkItems) < 2 {
 		t.Fatalf("expected 2 check items, got %d", len(checkItems))
 	}
-	firstItemID := checkItems[0].(map[string]any)["id"].(string)
-	doJSON(t, client, http.MethodPatch, base+"/api/v1/check-items/"+firstItemID, map[string]any{
-		"confirmed": true,
-	}, http.StatusOK)
 
 	doJSON(t, client, http.MethodPost, base+"/api/v1/requirements/"+reqID+"/transition", map[string]any{
 		"target_status": "accepted",
@@ -198,9 +202,12 @@ func TestFullPostgreSQLE2EFlow(t *testing.T) {
 	// 10. 组织设置、密钥库、BYOK 模型渠道、成员、账本、充值、AI 助手
 	doJSON(t, client, http.MethodGet, base+"/api/v1/org/settings", nil, http.StatusOK)
 	doJSON(t, client, http.MethodPatch, base+"/api/v1/org/settings", map[string]any{
-		"ai_engine":    "builtin",
-		"sandbox_mode": "local",
+		"ai_engine": "builtin",
 	}, http.StatusOK)
+	// 沙箱隔离级别属于平台部署配置，租户设置接口必须拒绝覆盖 sandbox_mode。
+	doJSON(t, client, http.MethodPatch, base+"/api/v1/org/settings", map[string]any{
+		"sandbox_mode": "local",
+	}, http.StatusUnprocessableEntity)
 
 	doJSON(t, client, http.MethodPost, base+"/api/v1/org/secrets", map[string]any{
 		"scope": "org",
@@ -222,7 +229,13 @@ func TestFullPostgreSQLE2EFlow(t *testing.T) {
 	doJSON(t, client, http.MethodDelete, base+"/api/v1/org/llm-providers/"+llmID, nil, http.StatusOK)
 
 	doJSON(t, client, http.MethodGet, base+"/api/v1/org/members", nil, http.StatusOK)
-	doJSON(t, client, http.MethodPost, base+"/api/v1/org/credits/topup", map[string]any{"credits": 500}, http.StatusCreated)
+	// Plan + Usage：套餐目录、用量汇总与套餐切换契约（旧 Credits 充值入口已下线）。
+	doJSON(t, client, http.MethodGet, base+"/api/v1/billing/plans", nil, http.StatusOK)
+	billRes := doJSON(t, client, http.MethodGet, base+"/api/v1/billing/summary", nil, http.StatusOK)
+	if summary, ok := billRes["data"].(map[string]any); !ok || summary["included_micros"] == nil {
+		t.Fatalf("billing summary unexpected payload: %+v", billRes)
+	}
+	doJSON(t, client, http.MethodPatch, base+"/api/v1/billing/subscription", map[string]any{"plan_code": "team"}, http.StatusOK)
 	doJSON(t, client, http.MethodGet, base+"/api/v1/org/ledger", nil, http.StatusOK)
 	doJSON(t, client, http.MethodPost, base+"/api/v1/ai/assist", map[string]any{"prompt": "列出验收要点", "project_id": projID}, http.StatusOK)
 

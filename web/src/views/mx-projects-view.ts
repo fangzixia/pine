@@ -122,14 +122,13 @@ export class MxProjectsView extends LitElement {
       <div class="page-header">
         <div>
           <h1 class="page-title">项目</h1>
-          <p class="page-subtitle">管理目标 Web 应用的基本信息、仓库与配置。</p>
         </div>
         <button class="btn btn-primary" @click=${() => appState.navigate('/projects/new')}>
           ${mxIcon('plus', 15)} 新建项目
         </button>
       </div>
 
-      <!-- 4 张汇总条 -->
+      <!-- 4 张产品视角汇总条 -->
       <div class="grid-4" style="margin-bottom:20px;">
         <div class="card summary-tile">
           <span class="tile tile-indigo">${mxIcon('projects', 16)}</span>
@@ -139,27 +138,29 @@ export class MxProjectsView extends LitElement {
           </div>
         </div>
         <div class="card summary-tile">
-          <span class="tile tile-emerald">${mxIcon('globe', 16)}</span>
+          <span class="tile tile-emerald">${mxIcon('sparkles', 16)}</span>
           <div>
-            <div style="font-size:12px;color:var(--mx-text-muted);">已接入</div>
-            <div style="font-size:18px;font-weight:600;" class="tnum">${this.projects.length}</div>
-          </div>
-        </div>
-        <div class="card summary-tile">
-          <span class="tile tile-violet">${mxIcon('sparkles', 16)}</span>
-          <div>
-            <div style="font-size:12px;color:var(--mx-text-muted);">内置 Agent</div>
+            <div style="font-size:12px;color:var(--mx-text-muted);">零配置全托管</div>
             <div style="font-size:18px;font-weight:600;" class="tnum">
-              ${this.projects.filter((p) => p.agent_mode !== 'cli').length}
+              ${this.projects.filter((p) => p.managed_mode).length}
             </div>
           </div>
         </div>
         <div class="card summary-tile">
-          <span class="tile tile-amber">${mxIcon('terminal', 16)}</span>
+          <span class="tile tile-violet">${mxIcon('globe', 16)}</span>
           <div>
-            <div style="font-size:12px;color:var(--mx-text-muted);">CLI 托管</div>
+            <div style="font-size:12px;color:var(--mx-text-muted);">已有仓库接入</div>
             <div style="font-size:18px;font-weight:600;" class="tnum">
-              ${this.projects.filter((p) => p.agent_mode === 'cli').length}
+              ${this.projects.filter((p) => !p.managed_mode).length}
+            </div>
+          </div>
+        </div>
+        <div class="card summary-tile">
+          <span class="tile tile-amber">${mxIcon('check', 16)}</span>
+          <div>
+            <div style="font-size:12px;color:var(--mx-text-muted);">累计 AI 协作</div>
+            <div style="font-size:18px;font-weight:600;" class="tnum">
+              ${formatTokens(this.projects.reduce((acc, p) => acc + (p.token_total ?? 0), 0))}
             </div>
           </div>
         </div>
@@ -266,7 +267,7 @@ export class MxProjectsView extends LitElement {
                     <div
                       class="card card-hover"
                       style="padding:20px;"
-                      @click=${() => appState.navigate(`/projects/${p.id}/overview`)}
+                      @click=${() => appState.navigate(`/projects/${p.id}/requirements`)}
                     >
                       <div style="display:flex;align-items:flex-start;gap:12px;">
                         <span
@@ -277,10 +278,12 @@ export class MxProjectsView extends LitElement {
                         </span>
                         <div style="min-width:0;flex:1;">
                           <div style="font-weight:600;font-size:15px;" class="truncate">${p.name}</div>
-                          <div class="mono muted" style="font-size:12px;">${p.slug}</div>
+                          <div class="muted" style="font-size:12px;margin-top:2px;">
+                            ${p.managed_mode ? '全托管应用' : primaryRepoDisplay(p).replace(/^https?:\/\//, '')}
+                          </div>
                         </div>
-                        <span class="badge ${p.agent_mode === 'cli' ? 'badge-developing' : 'badge-primary'}">
-                          ${p.agent_mode === 'cli' ? 'CLI Agent' : '内置 Agent'}
+                        <span class="badge ${p.managed_mode ? 'st-ok' : 'st-info'}">
+                          ${p.managed_mode ? '全托管' : '外部仓库'}
                         </span>
                       </div>
 
@@ -288,38 +291,11 @@ export class MxProjectsView extends LitElement {
                         ? html`<p class="line-clamp-2" style="margin:12px 0 0;font-size:13.5px;color:var(--mx-text-secondary);min-height:40px;">
                             ${p.description}
                           </p>`
-                        : null}
-
-                      <div style="margin-top:12px;display:flex;flex-wrap:wrap;gap:6px;">
-                        ${(p.tech_stack ?? []).map((t) => html`<span class="tag">${t}</span>`)}
-                      </div>
-
-                      <div class="repo-strip">
-                        <div style="min-width:0;flex:1;">
-                          <div class="mono truncate" style="font-size:12px;color:var(--mx-text-secondary);display:flex;align-items:center;gap:6px;">
-                            ${mxIcon('git', 13)} ${primaryRepoDisplay(p).replace(/^https?:\/\//, '')}
-                          </div>
-                          <div
-                            style="margin-top:4px;font-size:11px;color:var(--mx-text-faint);"
-                            title=${`输入 ${formatTokens(p.token_input)} / 输出 ${formatTokens(p.token_output)}`}
-                          >
-                            分支 ${p.default_branch} · Token ${formatTokens(p.token_total)}
-                          </div>
-                        </div>
-                        <div style="width:76px;flex-shrink:0;">
-                          <mx-mini-bars
-                            .values=${p.commit_spark?.length ? p.commit_spark : [2, 4, 3, 5, 2, 4, 6]}
-                            color=${idx % 3 === 1 ? '#10B981' : idx % 3 === 2 ? '#F59E0B' : '#6366F1'}
-                            height=${26}
-                          ></mx-mini-bars>
-                        </div>
-                      </div>
+                        : html`<div style="min-height:40px;margin-top:12px;"></div>`}
 
                       <div style="margin-top:14px;padding-top:12px;border-top:1px solid var(--mx-border-subtle);display:flex;align-items:center;justify-content:space-between;font-size:12px;">
-                        <span style="display:inline-flex;align-items:center;gap:6px;color:var(--mx-text-secondary);">
-                          <span class="dot" style="color:#10b981;"></span>${p.repo_provider || 'git'}
-                        </span>
                         <span style="color:var(--mx-text-faint);">更新于 ${formatRelativeTime(p.updated_at)}</span>
+                        <span style="color:var(--mx-primary);font-weight:500;">需求与验收 →</span>
                       </div>
                     </div>
                   `
@@ -329,9 +305,6 @@ export class MxProjectsView extends LitElement {
                 <div class="dashed-new" @click=${() => appState.navigate('/projects/new')}>
                   <span class="tile tile-indigo tile-lg">${mxIcon('plus', 20)}</span>
                   <div style="margin-top:14px;font-weight:600;font-size:15px;">新建项目</div>
-                  <div style="margin-top:4px;max-width:220px;font-size:12px;color:var(--mx-text-muted);line-height:1.5;">
-                    接入一个已有的 Git 仓库，或配置部署与存储资源启动 AI 研发
-                  </div>
                   <div style="margin-top:14px;display:flex;gap:8px;">
                     <span class="btn btn-outline btn-sm">${mxIcon('git', 13)} 接入仓库</span>
                     <span class="btn btn-outline btn-sm">${mxIcon('sparkles', 13)} AI 创建</span>

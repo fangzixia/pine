@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"strings"
 	"time"
 
@@ -27,6 +28,7 @@ func (p *PGStore) GetProjectEnvVarRaw(ctx context.Context, orgID, projectID, key
 		}
 		return "", "", err
 	}
+	plain = revealEnvVarSecret(p.cipher, plain)
 	return plain, secretID, nil
 }
 
@@ -140,6 +142,25 @@ func (p *PGStore) SaveAcceptanceArtifact(ctx context.Context, orgID string, art 
 	`, art.ID, orgID, art.ReportID, art.Kind, art.Name, art.RouteOrLabel, art.MimeType, art.SizeBytes, art.StoragePath, art.CreatedAt)
 	if err != nil {
 		return domain.AcceptanceArtifact{}, fmt.Errorf("保存验收产物失败: %w", err)
+	}
+	return art, nil
+}
+
+// GetAcceptanceArtifact 按组织归属与产物名称查询验收产物记录，避免跨租户读取他人产物。
+func (p *PGStore) GetAcceptanceArtifact(ctx context.Context, orgID, name string) (domain.AcceptanceArtifact, error) {
+	var art domain.AcceptanceArtifact
+	err := p.pool.QueryRow(ctx, `
+		SELECT id::text, report_id::text, kind, name, route_or_label, mime_type, size_bytes, storage_path, created_at
+		FROM acceptance_artifacts
+		WHERE organization_id = $1::uuid AND name = $2
+		ORDER BY created_at DESC
+		LIMIT 1
+	`, orgID, name).Scan(&art.ID, &art.ReportID, &art.Kind, &art.Name, &art.RouteOrLabel, &art.MimeType, &art.SizeBytes, &art.StoragePath, &art.CreatedAt)
+	if err != nil {
+		if err == pgx.ErrNoRows {
+			return domain.AcceptanceArtifact{}, apperr.NotFound("验收产物不存在")
+		}
+		return domain.AcceptanceArtifact{}, err
 	}
 	return art, nil
 }
@@ -319,7 +340,8 @@ func (p *PGStore) MarkNotificationRead(ctx context.Context, orgID, notifID strin
 
 func (p *PGStore) ListNotificationChannels(ctx context.Context, orgID string) ([]domain.NotificationChannel, error) {
 	rows, err := p.pool.Query(ctx, `
-		SELECT id::text, organization_id::text, channel_type, name, webhook_url, events, enabled, created_at
+		SELECT id::text, organization_id::text, channel_type, name, webhook_url, events, enabled,
+		       last_delivery_status, last_delivery_at, last_delivery_error, created_at
 		FROM notification_channels WHERE organization_id = $1::uuid ORDER BY created_at DESC
 	`, orgID)
 	if err != nil {
@@ -330,7 +352,8 @@ func (p *PGStore) ListNotificationChannels(ctx context.Context, orgID string) ([
 	for rows.Next() {
 		var ch domain.NotificationChannel
 		var evBytes []byte
-		if err := rows.Scan(&ch.ID, &ch.OrganizationID, &ch.ChannelType, &ch.Name, &ch.WebhookURL, &evBytes, &ch.Enabled, &ch.CreatedAt); err != nil {
+		if err := rows.Scan(&ch.ID, &ch.OrganizationID, &ch.ChannelType, &ch.Name, &ch.WebhookURL, &evBytes, &ch.Enabled,
+			&ch.LastDeliveryStatus, &ch.LastDeliveryAt, &ch.LastDeliveryError, &ch.CreatedAt); err != nil {
 			return nil, err
 		}
 		_ = json.Unmarshal(evBytes, &ch.Events)
@@ -355,6 +378,15 @@ func (p *PGStore) CreateNotificationChannel(ctx context.Context, ch domain.Notif
 		return domain.NotificationChannel{}, fmt.Errorf("创建通知渠道失败: %w", err)
 	}
 	return ch, nil
+}
+
+func (p *PGStore) UpdateNotificationChannelDelivery(ctx context.Context, orgID, channelID, status, errMsg string) error {
+	_, err := p.pool.Exec(ctx, `
+		UPDATE notification_channels
+		SET last_delivery_status = $3, last_delivery_at = NOW(), last_delivery_error = $4
+		WHERE id = $1::uuid AND organization_id = $2::uuid
+	`, channelID, orgID, status, errMsg)
+	return err
 }
 
 func (p *PGStore) DeleteNotificationChannel(ctx context.Context, orgID, channelID string) error {
@@ -443,7 +475,7 @@ func (p *PGStore) DeleteProjectMemory(ctx context.Context, orgID, memID string) 
 
 func (p *PGStore) ListProjectDomains(ctx context.Context, orgID, projectID string) ([]domain.ProjectDomain, error) {
 	rows, err := p.pool.Query(ctx, `
-		SELECT id::text, organization_id::text, project_id::text, COALESCE(environment_id::text, ''), hostname, tls_mode, status, target_upstream, created_at
+		SELECT id::text, organization_id::text, project_id::text, COALESCE(environment_id::text, ''), hostname, tls_mode, status, target_upstream, verification_token, verified_at, created_at
 		FROM project_domains WHERE organization_id = $1::uuid AND project_id = $2::uuid
 		ORDER BY created_at DESC
 	`, orgID, projectID)
@@ -454,7 +486,7 @@ func (p *PGStore) ListProjectDomains(ctx context.Context, orgID, projectID strin
 	out := make([]domain.ProjectDomain, 0)
 	for rows.Next() {
 		var d domain.ProjectDomain
-		if err := rows.Scan(&d.ID, &d.OrganizationID, &d.ProjectID, &d.EnvironmentID, &d.Hostname, &d.TLSMode, &d.Status, &d.TargetUpstream, &d.CreatedAt); err != nil {
+		if err := rows.Scan(&d.ID, &d.OrganizationID, &d.ProjectID, &d.EnvironmentID, &d.Hostname, &d.TLSMode, &d.Status, &d.TargetUpstream, &d.VerificationToken, &d.VerifiedAt, &d.CreatedAt); err != nil {
 			return nil, err
 		}
 		out = append(out, d)
@@ -477,9 +509,9 @@ func (p *PGStore) CreateProjectDomain(ctx context.Context, d domain.ProjectDomai
 		d.CreatedAt = time.Now()
 	}
 	_, err := p.pool.Exec(ctx, `
-		INSERT INTO project_domains (id, organization_id, project_id, environment_id, hostname, tls_mode, status, target_upstream, created_at)
-		VALUES ($1::uuid, $2::uuid, $3::uuid, NULLIF($4, '')::uuid, $5, $6, $7, $8, $9)
-	`, d.ID, d.OrganizationID, d.ProjectID, d.EnvironmentID, d.Hostname, d.TLSMode, d.Status, d.TargetUpstream, d.CreatedAt)
+		INSERT INTO project_domains (id, organization_id, project_id, environment_id, hostname, tls_mode, status, target_upstream, verification_token, verified_at, created_at)
+		VALUES ($1::uuid, $2::uuid, $3::uuid, NULLIF($4, '')::uuid, $5, $6, $7, $8, $9, $10, $11)
+	`, d.ID, d.OrganizationID, d.ProjectID, d.EnvironmentID, d.Hostname, d.TLSMode, d.Status, d.TargetUpstream, d.VerificationToken, d.VerifiedAt, d.CreatedAt)
 	if err != nil {
 		return domain.ProjectDomain{}, apperr.Conflict("DOMAIN_EXISTS", "该域名已被绑定或写入失败")
 	}
@@ -488,6 +520,20 @@ func (p *PGStore) CreateProjectDomain(ctx context.Context, d domain.ProjectDomai
 
 func (p *PGStore) DeleteProjectDomain(ctx context.Context, orgID, domainID string) error {
 	ct, err := p.pool.Exec(ctx, `DELETE FROM project_domains WHERE id = $1::uuid AND organization_id = $2::uuid`, domainID, orgID)
+	if err != nil {
+		return err
+	}
+	if ct.RowsAffected() == 0 {
+		return apperr.NotFound("域名绑定不存在")
+	}
+	return nil
+}
+
+func (p *PGStore) MarkProjectDomainVerified(ctx context.Context, orgID, domainID string) error {
+	ct, err := p.pool.Exec(ctx, `
+		UPDATE project_domains SET status = 'active', verified_at = NOW()
+		WHERE id = $1::uuid AND organization_id = $2::uuid
+	`, domainID, orgID)
 	if err != nil {
 		return err
 	}
@@ -558,10 +604,20 @@ func (p *PGStore) AcceptOrgInvitation(ctx context.Context, inviteCode, userID st
 	if inv.Status != "pending" || time.Now().After(inv.ExpiresAt) {
 		return domain.OrgInvitation{}, apperr.BadRequest("INVITE_INVALID", "邀请码已失效或已被使用")
 	}
+	var userEmail string
+	if err := p.pool.QueryRow(ctx, `SELECT email FROM users WHERE id = $1::uuid AND deleted_at IS NULL`, userID).Scan(&userEmail); err != nil {
+		if err == pgx.ErrNoRows {
+			return domain.OrgInvitation{}, apperr.NotFound("用户不存在")
+		}
+		return domain.OrgInvitation{}, err
+	}
+	if strings.TrimSpace(inv.Email) != "" && !strings.EqualFold(strings.TrimSpace(inv.Email), strings.TrimSpace(userEmail)) {
+		return domain.OrgInvitation{}, apperr.New(http.StatusForbidden, "INVITE_EMAIL_MISMATCH", "该邀请发送给其他邮箱，请使用受邀邮箱对应的账号登录后接受")
+	}
 	_, err = p.pool.Exec(ctx, `
 		INSERT INTO organization_members (organization_id, user_id, role)
 		VALUES ($1::uuid, $2::uuid, $3)
-		ON CONFLICT (organization_id, user_id) DO UPDATE SET role = EXCLUDED.role
+		ON CONFLICT (organization_id, user_id) DO NOTHING
 	`, inv.OrganizationID, userID, inv.Role)
 	if err != nil {
 		return domain.OrgInvitation{}, fmt.Errorf("加入组织失败: %w", err)
@@ -584,6 +640,17 @@ func (p *PGStore) RevokeOrgInvitation(ctx context.Context, orgID, inviteID strin
 
 func (p *PGStore) UpdateOrgMemberRole(ctx context.Context, orgID, userID, role string) error {
 	ct, err := p.pool.Exec(ctx, `UPDATE organization_members SET role = $3 WHERE organization_id = $1::uuid AND user_id = $2::uuid`, orgID, userID, role)
+	if err != nil {
+		return err
+	}
+	if ct.RowsAffected() == 0 {
+		return apperr.NotFound("组织成员不存在")
+	}
+	return nil
+}
+
+func (p *PGStore) RemoveOrgMember(ctx context.Context, orgID, userID string) error {
+	ct, err := p.pool.Exec(ctx, `DELETE FROM organization_members WHERE organization_id = $1::uuid AND user_id = $2::uuid`, orgID, userID)
 	if err != nil {
 		return err
 	}

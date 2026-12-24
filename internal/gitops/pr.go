@@ -125,7 +125,7 @@ func (c *Client) MergePullRequest(ctx context.Context, provider, repoURL string,
 				gh = ghEnt
 			}
 		}
-		_, _, err := gh.PullRequests.Merge(ctx, owner, repo, prNumber, "Merged by Matrix after acceptance", &github.PullRequestOptions{
+		_, _, err := gh.PullRequests.Merge(ctx, owner, repo, prNumber, "Merged after acceptance", &github.PullRequestOptions{
 			MergeMethod: "squash",
 		})
 		if err != nil {
@@ -177,22 +177,40 @@ func ExportDirectoryZip(srcDir string, w io.Writer) error {
 			}
 			return nil
 		}
+		// 跳过符号链接，避免把链接目标（可能是宿主机敏感文件）打进导出压缩包。
+		if d.Type()&os.ModeSymlink != 0 {
+			return nil
+		}
 		rel, err := filepath.Rel(srcDir, path)
 		if err != nil {
 			return err
 		}
 		rel = filepath.ToSlash(rel)
-		fw, err := zw.Create(rel)
-		if err != nil {
-			return err
-		}
 		f, err := os.Open(path)
 		if err != nil {
 			return err
 		}
-		defer f.Close()
-		_, err = io.Copy(fw, f)
-		return err
+		info, serr := f.Stat()
+		if serr != nil || info.IsDir() {
+			_ = f.Close()
+			return nil
+		}
+		hdr, herr := zip.FileInfoHeader(info)
+		if herr != nil {
+			_ = f.Close()
+			return herr
+		}
+		hdr.Name = rel
+		hdr.Method = zip.Deflate
+		fw, err := zw.CreateHeader(hdr)
+		if err != nil {
+			_ = f.Close()
+			return err
+		}
+		_, copyErr := io.Copy(fw, f)
+		// 逐个文件及时关闭，避免大目录打包时同时持有大量文件句柄。
+		_ = f.Close()
+		return copyErr
 	})
 }
 

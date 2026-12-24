@@ -12,6 +12,7 @@ import (
 
 	"matrix/internal/apperr"
 	"matrix/internal/auth"
+	"matrix/internal/authz"
 	"matrix/internal/domain"
 	"matrix/internal/gitops"
 	"matrix/internal/llm"
@@ -19,11 +20,11 @@ import (
 )
 
 func (s *Server) registerStyleRoutes() {
-	s.mux.HandleFunc("GET /api/v1/style-presets", s.requireAuth(s.handleListStylePresets))
-	s.mux.HandleFunc("GET /api/v1/projects/{id}/style", s.requireAuth(s.handleGetProjectStyle))
-	s.mux.HandleFunc("PUT /api/v1/projects/{id}/style", s.requireAuth(s.handleUpdateProjectStyle))
-	s.mux.HandleFunc("POST /api/v1/projects/{id}/style/refine", s.requireAuth(s.handleRefineProjectStyle))
-	s.mux.HandleFunc("POST /api/v1/projects/{id}/style/extract", s.requireAuth(s.handleExtractProjectStyle))
+	s.api("GET /api/v1/style-presets", authz.PermProjectRead, s.handleListStylePresets)
+	s.api("GET /api/v1/projects/{id}/style", authz.PermProjectRead, s.handleGetProjectStyle)
+	s.api("PUT /api/v1/projects/{id}/style", authz.PermProjectWrite, s.handleUpdateProjectStyle)
+	s.api("POST /api/v1/projects/{id}/style/refine", authz.PermProjectWrite, s.handleRefineProjectStyle)
+	s.api("POST /api/v1/projects/{id}/style/extract", authz.PermProjectWrite, s.handleExtractProjectStyle)
 }
 
 func (s *Server) handleListStylePresets(w http.ResponseWriter, _ *http.Request, _ *auth.OrgContext, reqID string) error {
@@ -33,8 +34,7 @@ func (s *Server) handleListStylePresets(w http.ResponseWriter, _ *http.Request, 
 
 func (s *Server) handleGetProjectStyle(w http.ResponseWriter, r *http.Request, org *auth.OrgContext, reqID string) error {
 	projID := r.PathValue("id")
-	det, err := s.repo.GetProjectDetail(r.Context(), org.OrganizationID, projID)
-	if err != nil {
+	if _, err := s.repo.GetProjectDetail(r.Context(), org.OrganizationID, projID); err != nil {
 		return err
 	}
 	st, err := s.repo.GetProjectStyle(r.Context(), org.OrganizationID, projID)
@@ -42,17 +42,12 @@ func (s *Server) handleGetProjectStyle(w http.ResponseWriter, r *http.Request, o
 		return err
 	}
 	if st == nil {
-		preset := style.GetPreset("enterprise_clean")
 		def := domain.ProjectStyle{
 			ProjectID:       projID,
 			OrganizationID:  org.OrganizationID,
-			PresetID:        preset.ID,
-			BrandColor:      preset.DefaultColor,
-			Density:         preset.DefaultDensity,
 			ReferenceImages: []domain.StyleReferenceImage{},
+			StyleSummary:    "尚未填写项目约束与参考资料，AI 将自动探索并遵循仓库现有结构与工程习惯。",
 		}
-		def.StyleSummary = style.DefaultStyleSummary(def)
-		def.CompiledSpecMD = style.DefaultCompiledSpec(det.Project.Name, def)
 		st = &def
 	}
 	writeJSON(w, http.StatusOK, st, reqID)
@@ -113,20 +108,19 @@ func (s *Server) handleUpdateProjectStyle(w http.ResponseWriter, r *http.Request
 		return nil
 	}
 
-	preset := style.GetPreset(body.PresetID)
-	next.PresetID = preset.ID
+	next.PresetID = strings.TrimSpace(body.PresetID)
 	next.BrandColor = strings.TrimSpace(body.BrandColor)
-	if next.BrandColor == "" {
-		next.BrandColor = preset.DefaultColor
-	}
-	next.Density = style.NormalizeDensity(body.Density)
+	next.Density = strings.TrimSpace(body.Density)
 	next.PreferenceNote = strings.TrimSpace(body.PreferenceNote)
 	if len(next.ReferenceImages) > 5 {
 		next.ReferenceImages = next.ReferenceImages[:5]
 	}
 
 	if body.SkipAICompile && strings.TrimSpace(body.CompiledSpecMD) != "" {
-		next.StyleSummary = style.DefaultStyleSummary(next)
+		next.StyleSummary = strings.TrimSpace(body.PreferenceNote)
+		if next.StyleSummary == "" {
+			next.StyleSummary = "已保存自定义项目约束与参考规范。"
+		}
 		next.CompiledSpecMD = strings.TrimSpace(body.CompiledSpecMD)
 	} else {
 		llmReq := s.resolveOrgLLMRequest(r.Context(), org.OrganizationID)
@@ -146,7 +140,7 @@ func (s *Server) handleUpdateProjectStyle(w http.ResponseWriter, r *http.Request
 		return err
 	}
 	s.recordAudit(r.Context(), org, "project.style.update", "project", projID,
-		fmt.Sprintf("更新项目「%s」的企业级产品风格（%s / %s）", det.Project.Name, preset.Name, next.BrandColor), nil)
+		fmt.Sprintf("更新项目「%s」的项目约束与参考配置", det.Project.Name), nil)
 	writeJSON(w, http.StatusOK, saved, reqID)
 	return nil
 }

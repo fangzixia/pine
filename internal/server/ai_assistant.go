@@ -10,6 +10,7 @@ import (
 
 	"matrix/internal/agent/harness"
 	"matrix/internal/auth"
+	"matrix/internal/authz"
 	"matrix/internal/domain"
 	"matrix/internal/llm"
 )
@@ -113,6 +114,19 @@ func (s *Server) runAIAssistant(
 
 func (s *Server) resolveOrgLLMRequest(ctx context.Context, orgID string) llm.ChatRequest {
 	req := llm.ChatRequest{ProviderType: "mock", Model: "matrix-assistant"}
+	// 优先使用平台内置 AI 引擎（用量按套餐计量）；平台引擎不可用时回退组织 BYOK 渠道。
+	if engines, err := s.repo.ListAIEngines(ctx); err == nil {
+		if engine, apiKey, ok := llm.SelectPlatformEngine(engines, "standard"); ok {
+			return llm.ChatRequest{
+				EngineCode:   engine.Code,
+				ProviderType: engine.ProviderType,
+				BaseURL:      engine.BaseURL,
+				Model:        engine.Model,
+				APIKey:       apiKey,
+				IsBYOK:       false,
+			}
+		}
+	}
 	providers, err := s.repo.ListLLMProviders(ctx, orgID)
 	if err != nil {
 		return req
@@ -138,7 +152,7 @@ func (s *Server) resolveOrgLLMRequest(ctx context.Context, orgID string) llm.Cha
 
 func (s *Server) buildAssistantSystemPrompt(ctx context.Context, orgID, projectID string) string {
 	var sb strings.Builder
-	sb.WriteString(`你是 Matrix 平台的智能产品助手，面向团队业务与产品成员，提供两类核心帮助：
+	sb.WriteString(`你是研发平台的智能产品助手，面向团队业务与产品成员，提供两类核心帮助：
 1. **平台问答与引导**：用通俗易懂的中文解释平台功能（如项目管理、需求全流程、验收预览、一键发布、多仓库绑定、Token 用量统计等），帮助用户快速上手。
 2. **实时数据查询与快捷操作入口**：你可以直接查询当前团队的真实项目、需求、部署记录、任务进度与 Token 用量，也可以按用户要求代为创建需求、启动开发、通过/退回验收、触发发布或回复 AI 的确认提问。
 
@@ -445,6 +459,13 @@ func (s *Server) buildAssistantTools(
 			if strings.TrimSpace(rid) == "" || strings.TrimSpace(target) == "" {
 				return harness.ToolResult{Output: "requirement_id 与 target_status 不能为空", IsError: true}
 			}
+			// 与 REST 接口保持同一权限边界：验收通过（合并主分支并打版本标签）需要 requirement:accept 权限。
+			if target == string(domain.StatusAccepted) && !s.authz.Can(org.Role, org.OrganizationID, authz.PermRequirementAccept) {
+				return harness.ToolResult{Output: "验收通过需要 requirement:accept 权限，请邀请管理员确认，或由你直接提交验收意见后由管理员操作", IsError: true}
+			}
+			if target == string(domain.StatusDeploying) && !s.authz.Can(org.Role, org.OrganizationID, authz.PermProjectDeploy) {
+				return harness.ToolResult{Output: "上线发布需要 project:deploy 权限，请邀请管理员操作", IsError: true}
+			}
 			notify("正在更新需求进度...")
 			updated, jobID, err := s.repo.TransitionRequirement(ctx, org.OrganizationID, strings.TrimSpace(rid), domain.RequirementStatus(target), strings.TrimSpace(note))
 			if err != nil {
@@ -486,6 +507,10 @@ func (s *Server) buildAssistantTools(
 			}
 			if pid == "" {
 				return harness.ToolResult{Output: "缺少项目信息，请先确认要发布哪个项目", IsError: true}
+			}
+			// 触发生产发布与 REST 接口保持同一权限边界，需要 project:deploy 权限。
+			if !s.authz.Can(org.Role, org.OrganizationID, authz.PermProjectDeploy) {
+				return harness.ToolResult{Output: "触发正式发布需要 project:deploy 权限，你可以告知管理员，或让我帮你查看当前发布状态", IsError: true}
 			}
 			ver, _ := args["version_tag"].(string)
 			ver = strings.TrimSpace(ver)

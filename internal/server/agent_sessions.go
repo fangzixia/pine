@@ -8,6 +8,7 @@ import (
 
 	"matrix/internal/apperr"
 	"matrix/internal/auth"
+	"matrix/internal/authz"
 	"matrix/internal/domain"
 )
 
@@ -129,6 +130,10 @@ func (s *Server) resumeAgentSession(
 	sess, err := s.repo.GetAgentSessionByID(r.Context(), org.OrganizationID, sessionID)
 	if err != nil {
 		return err
+	}
+	// 部署会话续跑会重新进入生产发布流程，必须与部署触发保持同一权限要求（project:deploy）。
+	if sess.ScopeType == "deployment" && !s.authz.Can(org.Role, org.OrganizationID, authz.PermProjectDeploy) {
+		return apperr.Forbidden("续跑部署会话需要 project:deploy 权限")
 	}
 	sess.Status = "running"
 	sess.PendingInteraction = nil

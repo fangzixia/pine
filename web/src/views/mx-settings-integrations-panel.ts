@@ -34,7 +34,6 @@ export class MxSettingsIntegrationsPanel extends LitElement {
 
   @state() private invitations: OrgInvitation[] = [];
   @state() private auditLogs: AuditLogItem[] = [];
-  @state() private userOrgs: Array<{ id: string; slug: string; name: string }> = [];
   @state() private inviteEmail = '';
   @state() private inviteRole: 'admin' | 'member' = 'member';
   @state() private acceptCode = '';
@@ -107,18 +106,18 @@ export class MxSettingsIntegrationsPanel extends LitElement {
   private async loadData(): Promise<void> {
     try {
       if (this.mode === 'notifications') {
-        this.channels = await api.listNotificationChannels();
+        this.channels = await api.listNotificationChannels().catch(() => []);
       } else if (this.mode === 'governance') {
-        const [invs, logs, orgs] = await Promise.all([
-          api.listOrgInvitations(),
-          api.listAuditLogs(),
-          api.listUserOrgs(),
+        const canInvite = appState.can('member:invite');
+        const canAudit = appState.can('audit:read');
+        const [invs, logs] = await Promise.all([
+          canInvite ? api.listOrgInvitations().catch(() => [] as OrgInvitation[]) : Promise.resolve([] as OrgInvitation[]),
+          canAudit ? api.listAuditLogs().catch(() => [] as AuditLogItem[]) : Promise.resolve([] as AuditLogItem[]),
         ]);
         this.invitations = invs;
         this.auditLogs = logs;
-        this.userOrgs = orgs;
       } else if (this.mode === 'mcp') {
-        this.mcpServers = await api.listMCPServers();
+        this.mcpServers = await api.listMCPServers().catch(() => []);
       }
     } catch {
       // 忽略权限差异导致的静默失败
@@ -135,6 +134,10 @@ export class MxSettingsIntegrationsPanel extends LitElement {
   }
 
   private async handleCreateChannel(): Promise<void> {
+    if (!appState.can('org:manage')) {
+      appState.showToast('当前角色无权管理通知渠道', 'warning');
+      return;
+    }
     if (!this.chName.trim() || !this.chWebhook.trim()) return;
     this.busy = true;
     try {
@@ -164,6 +167,15 @@ export class MxSettingsIntegrationsPanel extends LitElement {
   }
 
   private async handleInvite(): Promise<void> {
+    if (!appState.can('member:invite')) {
+      appState.showToast('当前角色无权邀请成员', 'warning');
+      return;
+    }
+    if (this.inviteRole === 'admin' && !appState.can('member:manage')) {
+      appState.showToast('只有所有者可以邀请管理员，管理员仅可邀请业务成员', 'warning');
+      this.inviteRole = 'member';
+      return;
+    }
     if (!this.inviteEmail.trim()) return;
     this.busy = true;
     try {
@@ -184,7 +196,7 @@ export class MxSettingsIntegrationsPanel extends LitElement {
     try {
       await api.acceptOrgInvitation(this.acceptCode.trim());
       this.acceptCode = '';
-      appState.showToast('已成功加入新组织，可在下方切换', 'success');
+      appState.showToast('已成功加入组织，可在账号中心切换当前组织', 'success');
       await this.loadData();
     } catch (e) {
       appState.showToast(e instanceof ApiClientError ? e.message : '接受邀请失败', 'danger');
@@ -193,17 +205,15 @@ export class MxSettingsIntegrationsPanel extends LitElement {
     }
   }
 
-  private async handleSwitchOrg(orgId: string): Promise<void> {
-    try {
-      await api.switchOrg(orgId);
-      appState.showToast('已切换当前组织，正在刷新数据', 'success');
-      window.location.reload();
-    } catch (e) {
-      appState.showToast(e instanceof ApiClientError ? e.message : '切换组织失败', 'danger');
-    }
-  }
-
   private async handleCreateMCP(): Promise<void> {
+    if (!appState.can('org:manage')) {
+      appState.showToast('当前角色无权管理 MCP 外部连接', 'warning');
+      return;
+    }
+    if (this.mcpTransport === 'stdio' && !appState.can('mcp:stdio')) {
+      appState.showToast('当前角色无权配置 stdio 本地命令模式 MCP', 'warning');
+      return;
+    }
     if (!this.mcpName.trim()) return;
     if (this.mcpTransport === 'stdio' && !this.mcpCommand.trim()) return;
     if (this.mcpTransport !== 'stdio' && !this.mcpURL.trim()) return;
@@ -236,6 +246,10 @@ export class MxSettingsIntegrationsPanel extends LitElement {
   }
 
   private async handleDiscoverMCP(id: string): Promise<void> {
+    if (!appState.can('org:manage')) {
+      appState.showToast('当前角色无权探测 MCP 外部连接', 'warning');
+      return;
+    }
     this.busy = true;
     try {
       const res = await api.discoverMCPServer(id);
@@ -250,47 +264,57 @@ export class MxSettingsIntegrationsPanel extends LitElement {
   }
 
   protected override render() {
+    const canOrgManage = appState.can('org:manage');
+    const canInvite = appState.can('member:invite');
+    const canMemberManage = appState.can('member:manage');
+    const canAudit = appState.can('audit:read');
+    const canMCPStdio = appState.can('mcp:stdio');
     if (this.mode === 'notifications') {
       return html`
         <div class="card section-card">
-          <h3 style="margin:0 0 4px;">外部异步通知渠道</h3>
-          <p class="sub" style="margin:0 0 14px;">
-            配置群机器人 Webhook 后，当 AI 需要确认方案、门禁验收就绪或发布异常时将自动推送提醒。
-          </p>
-          <div class="grid">
-            <select
-              class="select"
-              .value=${this.chType}
-              @change=${(e: Event) => {
-                this.chType = (e.target as HTMLSelectElement).value as NotificationChannel['channel_type'];
-              }}
-            >
-              <option value="feishu">飞书机器人</option>
-              <option value="dingtalk">钉钉机器人</option>
-              <option value="wecom">企业微信机器人</option>
-              <option value="slack">Slack Webhook</option>
-              <option value="webhook">自定义 Webhook</option>
-            </select>
-            <input
-              class="input"
-              placeholder="渠道名称，例如：产品研发群"
-              .value=${this.chName}
-              @input=${(e: Event) => {
-                this.chName = (e.target as HTMLInputElement).value;
-              }}
-            />
-            <input
-              class="input"
-              placeholder="Webhook URL"
-              .value=${this.chWebhook}
-              @input=${(e: Event) => {
-                this.chWebhook = (e.target as HTMLInputElement).value;
-              }}
-            />
-          </div>
-          <button class="btn btn-primary btn-sm" ?disabled=${this.busy} @click=${this.handleCreateChannel}>
-            添加通知渠道
-          </button>
+          <h3 style="margin:0 0 14px;">外部异步通知渠道</h3>
+          ${canOrgManage
+            ? html`
+                <div class="grid">
+                  <select
+                    class="select"
+                    .value=${this.chType}
+                    @change=${(e: Event) => {
+                      this.chType = (e.target as HTMLSelectElement).value as NotificationChannel['channel_type'];
+                    }}
+                  >
+                    <option value="feishu">飞书机器人</option>
+                    <option value="dingtalk">钉钉机器人</option>
+                    <option value="wecom">企业微信机器人</option>
+                    <option value="slack">Slack Webhook</option>
+                    <option value="webhook">自定义 Webhook</option>
+                  </select>
+                  <input
+                    class="input"
+                    placeholder="渠道名称，例如：产品研发群"
+                    .value=${this.chName}
+                    @input=${(e: Event) => {
+                      this.chName = (e.target as HTMLInputElement).value;
+                    }}
+                  />
+                  <input
+                    class="input"
+                    placeholder="Webhook URL"
+                    .value=${this.chWebhook}
+                    @input=${(e: Event) => {
+                      this.chWebhook = (e.target as HTMLInputElement).value;
+                    }}
+                  />
+                </div>
+                <button class="btn btn-primary btn-sm" ?disabled=${this.busy} @click=${this.handleCreateChannel}>
+                  添加通知渠道
+                </button>
+              `
+            : html`
+                <div class="sub" style="margin-bottom:12px;">
+                  当前角色缺少 <code>org:manage</code> 权限，仅可查看通知渠道。
+                </div>
+              `}
           <div style="margin-top:14px;">
             ${this.channels.length === 0
               ? html`<div class="empty-box">暂未配置外部通知渠道。</div>`
@@ -300,15 +324,35 @@ export class MxSettingsIntegrationsPanel extends LitElement {
                       <div>
                         <span class="badge st-info">${ch.channel_type}</span>
                         <strong style="margin-left:6px;">${ch.name}</strong>
+                        ${ch.last_delivery_status
+                          ? html`<span
+                              class="badge ${ch.last_delivery_status === 'succeeded' ? 'st-ok' : 'st-danger'}"
+                              style="margin-left:6px;"
+                              title=${ch.last_delivery_error || ''}
+                            >
+                              最近推送：${ch.last_delivery_status === 'succeeded' ? '成功' : '失败'}${ch.last_delivery_at
+                                ? ` · ${ch.last_delivery_at}`
+                                : ''}
+                            </span>`
+                          : html`<span class="badge st-muted" style="margin-left:6px;">尚未推送</span>`}
                         <div class="sub mono">${ch.webhook_url}</div>
+                        ${ch.last_delivery_status === 'failed' && ch.last_delivery_error
+                          ? html`<div class="sub" style="color: var(--mx-danger, #dc2626);">${ch.last_delivery_error}</div>`
+                          : null}
                       </div>
                       <div style="display:flex; gap:6px;">
-                        <button class="btn btn-outline btn-sm" @click=${() => this.handleTestChannel(ch.id)}>
+                        <button
+                          class="btn btn-outline btn-sm"
+                          ?disabled=${!canOrgManage || this.busy}
+                          @click=${() => this.handleTestChannel(ch.id)}
+                        >
                           测试推送
                         </button>
                         <button
                           class="btn btn-ghost btn-sm"
+                          ?disabled=${!canOrgManage || this.busy}
                           @click=${async () => {
+                            if (!appState.can('org:manage')) return;
                             const ok = await appState.confirm({
                               title: `删除通知渠道「${ch.name}」？`,
                               message: '删除后该 Webhook 将不再接收构建、验收与发布通知。',
@@ -334,33 +378,42 @@ export class MxSettingsIntegrationsPanel extends LitElement {
     if (this.mode === 'governance') {
       return html`
         <div class="card section-card">
-          <h3 style="margin:0 0 4px;">成员邀请与多组织切换</h3>
-          <p class="sub" style="margin:0 0 14px;">
-            业务成员可提需求与验收，管理员与所有者拥有生产发布与密钥管理权限。
-          </p>
-          <div class="grid">
-            <input
-              class="input"
-              placeholder="受邀成员邮箱"
-              .value=${this.inviteEmail}
-              @input=${(e: Event) => {
-                this.inviteEmail = (e.target as HTMLInputElement).value;
-              }}
-            />
-            <select
-              class="select"
-              .value=${this.inviteRole}
-              @change=${(e: Event) => {
-                this.inviteRole = (e.target as HTMLSelectElement).value as 'admin' | 'member';
-              }}
-            >
-              <option value="member">业务成员（提需求/看预览/验收）</option>
-              <option value="admin">管理员（含生产发布与渠道管理）</option>
-            </select>
-            <button class="btn btn-primary btn-sm" ?disabled=${this.busy} @click=${this.handleInvite}>
-              生成邀请码并复制
-            </button>
-          </div>
+          <h3 style="margin:0 0 14px;">成员邀请</h3>
+          ${canInvite
+            ? html`
+                <div class="grid">
+                  <input
+                    class="input"
+                    placeholder="受邀成员邮箱"
+                    .value=${this.inviteEmail}
+                    @input=${(e: Event) => {
+                      this.inviteEmail = (e.target as HTMLInputElement).value;
+                    }}
+                  />
+                  <select
+                    class="select"
+                    .value=${this.inviteRole}
+                    @change=${(e: Event) => {
+                      this.inviteRole = (e.target as HTMLSelectElement).value as 'admin' | 'member';
+                    }}
+                  >
+                    <option value="member">业务成员</option>
+                    ${canMemberManage
+                      ? html`<option value="admin">管理员</option>`
+                      : null}
+                  </select>
+                  <button class="btn btn-primary btn-sm" ?disabled=${this.busy} @click=${this.handleInvite}>
+                    生成邀请码并复制
+                  </button>
+                </div>
+              `
+            : html`
+                <div class="sub" style="margin-bottom:12px;">
+                  当前角色缺少 <code>member:invite</code> 权限，无法创建或查看组织邀请。${canMemberManage
+                    ? ''
+                    : '邀请管理员需所有者权限（member:manage）。'}
+                </div>
+              `}
           <div style="display:flex; gap:8px; margin-bottom:14px;">
             <input
               class="input"
@@ -374,8 +427,10 @@ export class MxSettingsIntegrationsPanel extends LitElement {
               接受邀请
             </button>
           </div>
-          ${this.invitations.length === 0
-            ? html`<mx-empty-state compact icon="layers" title="暂无待处理的成员邀请" description="上方输入邮箱即可生成邀请码并分享给团队成员。"></mx-empty-state>`
+          ${!canInvite
+            ? null
+            : this.invitations.length === 0
+            ? html`<mx-empty-state compact icon="layers" title="暂无待处理的成员邀请"></mx-empty-state>`
             : this.invitations.map(
                 (inv) => html`
                   <div class="item-row">
@@ -395,6 +450,16 @@ export class MxSettingsIntegrationsPanel extends LitElement {
                               @click=${() => this.copyText(inv.invite_code, '邀请码')}
                             >
                               复制邀请码
+                            </button>
+                            <button
+                              class="btn btn-outline btn-sm"
+                              @click=${() =>
+                                this.copyText(
+                                  `${window.location.origin}/?invite=${encodeURIComponent(inv.invite_code)}`,
+                                  '邀请链接'
+                                )}
+                            >
+                              复制邀请链接
                             </button>
                             <button
                               class="btn btn-ghost btn-sm"
@@ -418,28 +483,14 @@ export class MxSettingsIntegrationsPanel extends LitElement {
                   </div>
                 `
               )}
-          ${this.userOrgs.length > 1
-            ? html`
-                <div style="margin-top:14px;">
-                  <div class="sub" style="margin-bottom:6px;">切换所属组织：</div>
-                  <div style="display:flex; gap:8px; flex-wrap:wrap;">
-                    ${this.userOrgs.map(
-                      (o) => html`
-                        <button class="btn btn-outline btn-sm" @click=${() => this.handleSwitchOrg(o.id)}>
-                          ${o.name}
-                        </button>
-                      `
-                    )}
-                  </div>
-                </div>
-              `
-            : null}
         </div>
 
         <div class="card section-card">
           <h3 style="margin:0 0 12px;">操作审计日志</h3>
-          ${this.auditLogs.length === 0
-            ? html`<div class="empty-box">暂无敏感操作审计记录。发布、回滚、域名与成员变更会自动留痕。</div>`
+          ${!canAudit
+            ? html`<div class="empty-box">当前角色缺少 audit:read 权限，无法查看组织操作审计日志。</div>`
+            : this.auditLogs.length === 0
+            ? html`<div class="empty-box">暂无操作审计记录</div>`
             : this.auditLogs.slice(0, 20).map(
                 (log) => html`
                   <div class="item-row">
@@ -457,72 +508,77 @@ export class MxSettingsIntegrationsPanel extends LitElement {
 
     return html`
       <div class="card section-card">
-        <h3 style="margin:0 0 4px;">外部工具与数据源连接（MCP）</h3>
-        <p class="sub" style="margin:0 0 14px;">
-          接入 Figma、Notion、飞书或企业内部系统后，AI 在写代码与澄清需求时可直接读取外部设计与文档。
-        </p>
-        <div class="grid">
-          <input
-            class="input"
-            placeholder="连接名称，例如：Figma 设计稿"
-            .value=${this.mcpName}
-            @input=${(e: Event) => {
-              this.mcpName = (e.target as HTMLInputElement).value;
-            }}
-          />
-          <select
-            class="select"
-            .value=${this.mcpTransport}
-            @change=${(e: Event) => {
-              this.mcpTransport = (e.target as HTMLSelectElement).value as 'streamable_http' | 'sse' | 'stdio';
-            }}
-          >
-            <option value="streamable_http">远程连接 · 标准 HTTP（推荐）</option>
-            <option value="sse">远程连接 · 旧版 SSE</option>
-            <option value="stdio">本地命令 · Stdio（仅限所有者）</option>
-          </select>
-          ${this.mcpTransport === 'stdio'
-            ? html`
-                <input
-                  class="input mono"
-                  placeholder="可执行命令，例如：npx"
-                  .value=${this.mcpCommand}
-                  @input=${(e: Event) => {
-                    this.mcpCommand = (e.target as HTMLInputElement).value;
-                  }}
-                />
-                <input
-                  class="input mono"
-                  placeholder="命令参数（空格分隔）"
-                  .value=${this.mcpArgs}
-                  @input=${(e: Event) => {
-                    this.mcpArgs = (e.target as HTMLInputElement).value;
-                  }}
-                />
-              `
-            : html`
+        <h3 style="margin:0 0 14px;">外部工具与数据源连接（MCP）</h3>
+        ${canOrgManage
+          ? html`
+              <div class="grid">
                 <input
                   class="input"
-                  placeholder="服务地址（Endpoint URL）"
-                  .value=${this.mcpURL}
+                  placeholder="连接名称，例如：Figma 设计稿"
+                  .value=${this.mcpName}
                   @input=${(e: Event) => {
-                    this.mcpURL = (e.target as HTMLInputElement).value;
+                    this.mcpName = (e.target as HTMLInputElement).value;
                   }}
                 />
-                <input
-                  class="input"
-                  type="password"
-                  placeholder="认证令牌（可选，AES-256-GCM 加密存储）"
-                  .value=${this.mcpAuth}
-                  @input=${(e: Event) => {
-                    this.mcpAuth = (e.target as HTMLInputElement).value;
+                <select
+                  class="select"
+                  .value=${this.mcpTransport}
+                  @change=${(e: Event) => {
+                    this.mcpTransport = (e.target as HTMLSelectElement).value as 'streamable_http' | 'sse' | 'stdio';
                   }}
-                />
-              `}
-        </div>
-        <button class="btn btn-primary btn-sm" ?disabled=${this.busy} @click=${this.handleCreateMCP}>
-          添加外部连接
-        </button>
+                >
+                  <option value="streamable_http">远程连接 · 标准 HTTP</option>
+                  <option value="sse">远程连接 · 旧版 SSE</option>
+                  ${canMCPStdio ? html`<option value="stdio">本地命令 · Stdio</option>` : null}
+                </select>
+                ${this.mcpTransport === 'stdio' && canMCPStdio
+                  ? html`
+                      <input
+                        class="input mono"
+                        placeholder="可执行命令，例如：npx"
+                        .value=${this.mcpCommand}
+                        @input=${(e: Event) => {
+                          this.mcpCommand = (e.target as HTMLInputElement).value;
+                        }}
+                      />
+                      <input
+                        class="input mono"
+                        placeholder="命令参数"
+                        .value=${this.mcpArgs}
+                        @input=${(e: Event) => {
+                          this.mcpArgs = (e.target as HTMLInputElement).value;
+                        }}
+                      />
+                    `
+                  : html`
+                      <input
+                        class="input"
+                        placeholder="服务地址（Endpoint URL）"
+                        .value=${this.mcpURL}
+                        @input=${(e: Event) => {
+                          this.mcpURL = (e.target as HTMLInputElement).value;
+                        }}
+                      />
+                      <input
+                        class="input"
+                        type="password"
+                        placeholder="认证令牌（可选）"
+                        .value=${this.mcpAuth}
+                        @input=${(e: Event) => {
+                          this.mcpAuth = (e.target as HTMLInputElement).value;
+                        }}
+                      />
+                    `}
+              </div>
+              <button class="btn btn-primary btn-sm" ?disabled=${this.busy} @click=${this.handleCreateMCP}>
+                添加外部连接
+              </button>
+            `
+          : html`
+              <div class="sub" style="margin-bottom:12px;">
+                当前角色缺少 <code>org:manage</code> 权限，仅可查看已接入的 MCP 外部连接。
+              </div>
+            `}
         <div style="margin-top:14px;">
           ${this.mcpServers.length === 0
             ? html`<div class="empty-box">暂未接入外部 MCP 服务。</div>`
@@ -542,12 +598,18 @@ export class MxSettingsIntegrationsPanel extends LitElement {
                       </div>
                     </div>
                     <div style="display:flex; gap:6px;">
-                      <button class="btn btn-outline btn-sm" ?disabled=${this.busy} @click=${() => this.handleDiscoverMCP(srv.id)}>
+                      <button
+                        class="btn btn-outline btn-sm"
+                        ?disabled=${this.busy || !canOrgManage}
+                        @click=${() => this.handleDiscoverMCP(srv.id)}
+                      >
                         测试并同步能力
                       </button>
                       <button
                         class="btn btn-ghost btn-sm"
+                        ?disabled=${this.busy || !canOrgManage}
                         @click=${async () => {
+                          if (!appState.can('org:manage')) return;
                           const ok = await appState.confirm({
                             title: `删除外部连接「${srv.name}」？`,
                             message: '删除后 AI 将无法再调用该 MCP 外部工具或数据源。',

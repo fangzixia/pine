@@ -1,6 +1,14 @@
 import { LitElement, css, html } from 'lit';
 import { customElement, property, state } from 'lit/decorators.js';
-import { api, ApiClientError, deriveMountPath, type ProjectDetail, type ProjectRepository } from '../api/client';
+import {
+  api,
+  ApiClientError,
+  deriveMountPath,
+  PROJECT_TYPE_OPTIONS,
+  type ProjectDetail,
+  type ProjectRepository,
+  type ProjectType,
+} from '../api/client';
 import { appState } from '../state/app-state';
 import {
   mxBadgeStyles,
@@ -10,6 +18,8 @@ import {
   mxFormStyles,
 } from '../styles/primitives';
 import { mxIcon, type MxIconName } from '../components/mx-icons';
+import '../components/repo';
+import type { RepoAuthType, RepoProvider, RepoUrlItem } from '../components/repo';
 
 const INTERNAL_DEPLOY_KEYS = new Set([
   'DEPLOY_SSH_HOST',
@@ -30,11 +40,22 @@ export class MxResourcesView extends LitElement {
   @property({ type: String }) projectId = '';
   @state() private detail: ProjectDetail | null = null;
 
-  // ① 代码仓库表单状态
-  @state() private repoProvider = 'gitea';
+  // ① 项目基本信息表单状态
+  @state() private projectName = '';
+  @state() private projectDesc = '';
+  @state() private projectType: ProjectType = 'general';
+  @state() private savingBasic = false;
+
+  // ② 代码仓库表单状态
+  @state() private repoProvider: RepoProvider = 'gitea';
   @state() private repoItems: ProjectRepository[] = [];
-  @state() private defaultBranch = 'main';
-  @state() private repoAuthType: 'none' | 'token' | 'ssh' = 'none';
+  @state() private defaultBranch = '';
+  @state() private remoteBranches: string[] = [];
+  @state() private detectedDefaultBranch = '';
+  @state() private branchesLoaded = false;
+  @state() private fetchingBranches = false;
+  @state() private branchLoadError = '';
+  @state() private repoAuthType: RepoAuthType = 'none';
   @state() private repoCredential = '';
   @state() private savingRepo = false;
   @state() private testingRepo = false;
@@ -183,15 +204,33 @@ export class MxResourcesView extends LitElement {
       const d = await api.getProject(this.projectId);
       this.detail = d;
       const p = d.project;
-      this.repoProvider = !p.repo_provider || p.repo_provider === 'generic' ? 'gitea' : p.repo_provider;
+      this.projectName = p.name || '';
+      this.projectDesc = p.description || '';
+      this.projectType = p.project_type || 'general';
+      this.repoProvider =
+        p.repo_provider === 'github' ||
+        p.repo_provider === 'gitlab' ||
+        p.repo_provider === 'gitee' ||
+        p.repo_provider === 'gitea'
+          ? p.repo_provider
+          : 'gitea';
       this.repoItems =
         (p.repositories ?? []).length > 0
           ? p.repositories.map((r) => ({ ...r }))
           : [{ repo_url: '', mount_path: '', is_primary: true }];
-      this.defaultBranch = p.default_branch || 'main';
+      this.defaultBranch = p.default_branch || '';
+      this.remoteBranches = [];
+      this.detectedDefaultBranch = '';
+      this.branchesLoaded = false;
+      this.branchLoadError = '';
       this.repoAuthType =
         p.repo_auth_type === 'token' || p.repo_auth_type === 'ssh' ? p.repo_auth_type : 'none';
       this.repoCredential = '';
+
+      const primaryUrl = this.repoItems[0]?.repo_url?.trim() ?? '';
+      if (primaryUrl) {
+        void this.fetchRepoBranches(primaryUrl, true);
+      }
 
       const envMap = new Map((d.env_vars ?? []).map((ev) => [ev.key, ev]));
       this.sshHost = envMap.get('DEPLOY_SSH_HOST')?.value ?? '';
@@ -205,8 +244,80 @@ export class MxResourcesView extends LitElement {
     }
   }
 
-  private async testRepoConnection(targetUrl?: string): Promise<void> {
+  private async saveBasicConfig(e: Event): Promise<void> {
+    e.preventDefault();
+    const name = this.projectName.trim();
+    if (!name) {
+      appState.showToast('项目名称不能为空', 'warning');
+      return;
+    }
+    this.savingBasic = true;
+    try {
+      const updated = await api.updateProject(this.projectId, {
+        name,
+        description: this.projectDesc.trim(),
+        project_type: this.projectType,
+      });
+      appState.projects = appState.projects.map((p) => (p.id === updated.id ? updated : p));
+      appState.showToast('项目基本信息已保存', 'success');
+      await this.load();
+    } catch (err) {
+      appState.showToast(err instanceof ApiClientError ? err.message : '保存项目信息失败', 'danger');
+    } finally {
+      this.savingBasic = false;
+    }
+  }
+
+  private async fetchRepoBranches(targetUrl?: string, silent = false): Promise<void> {
     const url = (targetUrl ?? this.repoItems[0]?.repo_url ?? '').trim();
+    if (!url) {
+      if (!silent) appState.showToast('请先填写代码仓库地址', 'warning');
+      return;
+    }
+    this.fetchingBranches = true;
+    this.branchLoadError = '';
+    try {
+      const res = await api.testRepo(
+        url,
+        this.repoAuthType,
+        this.repoCredential.trim() || undefined,
+        this.projectId
+      );
+      if (res.connected) {
+        const branches = res.branches ?? [];
+        const detected = res.default_branch ?? '';
+        this.remoteBranches = branches;
+        this.detectedDefaultBranch = detected;
+        this.branchesLoaded = true;
+        if (branches.length > 0) {
+          if (!this.defaultBranch || !branches.includes(this.defaultBranch)) {
+            this.defaultBranch = detected && branches.includes(detected) ? detected : '';
+          }
+        } else if (!this.defaultBranch) {
+          this.defaultBranch = 'main';
+        }
+        if (!silent) {
+          appState.showToast(res.message ?? '已刷新仓库分支列表', 'success');
+        }
+      } else {
+        this.branchLoadError = res.message ?? '仓库连接失败';
+        if (!silent) {
+          appState.showToast(this.branchLoadError, 'warning');
+        }
+      }
+    } catch (err) {
+      this.branchLoadError = err instanceof ApiClientError ? err.message : '获取仓库分支失败';
+      if (!silent) {
+        appState.showToast(this.branchLoadError, 'danger');
+      }
+    } finally {
+      this.fetchingBranches = false;
+    }
+  }
+
+  private async testRepoConnection(targetUrl?: string): Promise<void> {
+    const primaryUrl = (this.repoItems[0]?.repo_url ?? '').trim();
+    const url = (targetUrl ?? primaryUrl).trim();
     if (!url) {
       appState.showToast('请先填写代码仓库地址', 'warning');
       return;
@@ -219,6 +330,21 @@ export class MxResourcesView extends LitElement {
         this.repoCredential.trim() || undefined,
         this.projectId
       );
+      if (res.connected && url === primaryUrl) {
+        const branches = res.branches ?? [];
+        const detected = res.default_branch ?? '';
+        this.remoteBranches = branches;
+        this.detectedDefaultBranch = detected;
+        this.branchesLoaded = true;
+        this.branchLoadError = '';
+        if (branches.length > 0) {
+          if (!this.defaultBranch || !branches.includes(this.defaultBranch)) {
+            this.defaultBranch = detected && branches.includes(detected) ? detected : '';
+          }
+        } else if (!this.defaultBranch) {
+          this.defaultBranch = 'main';
+        }
+      }
       appState.showToast(
         res.message ?? (res.connected ? '仓库连通性验证成功' : '仓库连接失败'),
         res.connected ? 'success' : 'warning'
@@ -243,6 +369,10 @@ export class MxResourcesView extends LitElement {
       appState.showToast('请至少保留一个有效 Git 仓库地址', 'warning');
       return;
     }
+    if (this.branchesLoaded && this.remoteBranches.length > 0 && !this.defaultBranch.trim()) {
+      appState.showToast('请从仓库实际分支中选择默认分支', 'warning');
+      return;
+    }
     this.savingRepo = true;
     try {
       const payload: Record<string, unknown> = {
@@ -251,7 +381,7 @@ export class MxResourcesView extends LitElement {
         default_branch: this.defaultBranch.trim() || 'main',
         repo_auth_type: this.repoAuthType,
       };
-      if (this.repoCredential.trim()) {
+      if (this.repoAuthType !== 'none' && this.repoCredential.trim()) {
         payload['repo_credential'] = this.repoCredential.trim();
       }
       await api.updateProject(this.projectId, payload);
@@ -456,213 +586,148 @@ export class MxResourcesView extends LitElement {
     return html`
       <div class="page-header">
         <div>
-          <h1 class="page-title">配置</h1>
-          <p class="page-subtitle">
-            集中维护项目的三大核心资源（代码仓库、部署目标、存储与环境变量）；预览由本地 Docker 自动提供，具体构建与部署由 AI 自行处理
-          </p>
+          <h1 class="page-title">高级设置</h1>
         </div>
       </div>
 
-      <!-- ① 代码仓库资源 -->
-      <form class="card card-pad" style="margin-bottom:20px;" @submit=${this.saveRepoConfig}>
+      <!-- ① 项目基本信息与项目类型 -->
+      <form class="card card-pad" style="margin-bottom:20px;" @submit=${this.saveBasicConfig}>
         <div class="section-head">
           <div class="section-title-wrap">
             <span class="section-num">1</span>
-            <h2>代码仓库</h2>
+            <h2>项目基本信息</h2>
           </div>
-          <div style="display:flex;gap:8px;align-items:center;">
-            <button
-              type="button"
-              class="btn btn-secondary btn-sm"
-              ?disabled=${this.testingRepo}
-              @click=${() => void this.testRepoConnection()}
-            >
-              ${mxIcon('git', 13)} ${this.testingRepo ? '检测中...' : '测试仓库连接'}
-            </button>
-            <button type="submit" class="btn btn-primary btn-sm" ?disabled=${this.savingRepo}>
-              ${this.savingRepo ? '保存中...' : '保存仓库配置'}
-            </button>
-          </div>
+          <button type="submit" class="btn btn-primary btn-sm" ?disabled=${this.savingBasic}>
+            ${this.savingBasic ? '保存中...' : '保存基本信息'}
+          </button>
         </div>
 
-        <div class="field">
-          <label class="field-label">代码托管平台</label>
-          <div class="grid-4" style="gap:10px;">
-            ${(
-              [
-                { id: 'github', label: 'GitHub' },
-                { id: 'gitlab', label: 'GitLab' },
-                { id: 'gitee', label: 'Gitee' },
-                { id: 'gitea', label: 'Gitea' },
-              ] as const
-            ).map(
-              (gp) => html`
-                <div
-                  class="select-card ${this.repoProvider === gp.id ? 'selected' : ''}"
-                  style="text-align:center;padding:12px;"
-                  @click=${() => {
-                    this.repoProvider = gp.id;
-                  }}
-                >
-                  ${this.repoProvider === gp.id
-                    ? html`<span class="check-mark">${mxIcon('check', 12)}</span>`
-                    : null}
-                  <div
-                    style="display:flex;justify-content:center;margin-bottom:6px;color:${gp.id === 'github'
-                      ? this.repoProvider === 'github'
-                        ? '#4f46e5'
-                        : '#18181b'
-                      : 'var(--mx-text-secondary)'};"
-                  >
-                    ${mxIcon(
-                      gp.id === 'github'
-                        ? 'brand-github'
-                        : gp.id === 'gitlab'
-                          ? 'brand-gitlab'
-                          : gp.id === 'gitee'
-                            ? 'brand-gitee'
-                            : 'server',
-                      20
-                    )}
-                  </div>
-                  <div style="font-size:13px;font-weight:500;">${gp.label}</div>
-                </div>
-              `
-            )}
-          </div>
-        </div>
-
-        <div class="field">
-          <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px;">
-            <label class="field-label" style="margin:0;">Git 仓库地址 *（支持多仓库，共享默认分支与认证凭据）</label>
-            <button
-              type="button"
-              class="btn btn-outline btn-sm"
-              @click=${() => {
-                this.repoItems = [...this.repoItems, { repo_url: '', mount_path: '', is_primary: false }];
-              }}
-            >
-              ${mxIcon('plus', 12)} 添加仓库
-            </button>
-          </div>
-          <div style="display:flex;flex-direction:column;gap:8px;">
-            ${this.repoItems.map(
-              (item, idx) => html`
-                <div style="display:grid;grid-template-columns:minmax(0,1fr) auto auto;gap:8px;align-items:center;">
-                  <input
-                    class="input mono"
-                    required
-                    placeholder="https://github.com/org/repo.git"
-                    .value=${item.repo_url}
-                    @input=${(e: Event) => {
-                      const val = (e.target as HTMLInputElement).value;
-                      const next = [...this.repoItems];
-                      next[idx] = {
-                        ...item,
-                        repo_url: val,
-                        mount_path: deriveMountPath(val),
-                      };
-                      this.repoItems = next;
-                    }}
-                  />
-                  <button
-                    type="button"
-                    class="btn btn-outline btn-sm"
-                    ?disabled=${this.testingRepo}
-                    @click=${() => void this.testRepoConnection(item.repo_url)}
-                  >
-                    探测
-                  </button>
-                  ${this.repoItems.length > 1
-                    ? html`
-                        <button
-                          type="button"
-                          class="btn btn-ghost btn-sm"
-                          @click=${() => {
-                            this.repoItems = this.repoItems.filter((_, i) => i !== idx);
-                          }}
-                        >
-                          移除
-                        </button>
-                      `
-                    : html`<span class="badge badge-primary">主仓库</span>`}
-                </div>
-              `
-            )}
-          </div>
-        </div>
-
-        <div class="grid-3">
+        <div class="grid-2" style="gap:14px;">
           <div class="field">
-            <label class="field-label">默认分支</label>
+            <label class="field-label">项目名称 *</label>
             <input
-              class="input mono"
-              placeholder="main"
-              .value=${this.defaultBranch}
+              class="input"
+              required
+              .value=${this.projectName}
               @input=${(e: Event) => {
-                this.defaultBranch = (e.target as HTMLInputElement).value;
+                this.projectName = (e.target as HTMLInputElement).value;
+              }}
+            />
+          </div>
+          <div class="field">
+            <label class="field-label">项目描述</label>
+            <input
+              class="input"
+              placeholder="简短描述项目用途（选填）"
+              .value=${this.projectDesc}
+              @input=${(e: Event) => {
+                this.projectDesc = (e.target as HTMLInputElement).value;
               }}
             />
           </div>
         </div>
 
-        <div class="field" style="margin-bottom:${this.repoAuthType === 'none' ? '0' : '12px'};">
-          <label class="field-label">访问认证</label>
-          <div class="grid-3" style="gap:10px;">
-            ${(
-              [
-                { id: 'none', title: '公开仓库', desc: '无需令牌，直接拉取' },
-                { id: 'token', title: 'Access Token', desc: '私有 HTTPS 仓库推荐' },
-                { id: 'ssh', title: 'SSH Key', desc: '适用于 git@ 地址' },
-              ] as const
-            ).map(
-              (a) => html`
-                <div
-                  class="select-card ${this.repoAuthType === a.id ? 'selected' : ''}"
-                  style="padding:12px;"
+        <div class="field" style="margin-bottom:0;">
+          <label class="field-label">项目类型</label>
+          <div class="seg" style="margin-top:6px;">
+            ${PROJECT_TYPE_OPTIONS.map(
+              (opt) => html`
+                <button
+                  type="button"
+                  class="${this.projectType === opt.value ? 'active' : ''}"
                   @click=${() => {
-                    this.repoAuthType = a.id;
+                    this.projectType = opt.value;
                   }}
                 >
-                  ${this.repoAuthType === a.id
-                    ? html`<span class="check-mark">${mxIcon('check', 12)}</span>`
-                    : null}
-                  <div style="font-weight:600;font-size:13px;">${a.title}</div>
-                  <div class="muted" style="font-size:11.5px;margin-top:2px;">${a.desc}</div>
-                </div>
+                  ${opt.label}
+                </button>
               `
             )}
           </div>
         </div>
-
-        ${this.repoAuthType !== 'none'
-          ? html`
-              <div class="field" style="margin-bottom:0;">
-                <label class="field-label">
-                  ${this.repoAuthType === 'token' ? '更新 Access Token' : '更新 SSH Key'}
-                  <span class="muted" style="font-weight:400;margin-left:6px;">（留空保持原有凭据不变）</span>
-                </label>
-                <input
-                  class="input mono"
-                  type="password"
-                  placeholder=${this.repoAuthType === 'token'
-                    ? '输入新的 Personal Access Token 以覆盖'
-                    : '输入新的 SSH 私钥以覆盖'}
-                  .value=${this.repoCredential}
-                  @input=${(e: Event) => {
-                    this.repoCredential = (e.target as HTMLInputElement).value;
-                  }}
-                />
-              </div>
-            `
-          : null}
       </form>
 
-      <!-- ② 部署目标资源 -->
+      <!-- ② 代码仓库资源 -->
+      <form style="margin-bottom:20px;" @submit=${this.saveRepoConfig}>
+        <mx-repo-card
+          heading="代码仓库"
+          .stepNumber=${2}
+          .provider=${this.repoProvider}
+          .items=${this.repoItems}
+          .authType=${this.repoAuthType}
+          .credential=${this.repoCredential}
+          ?hasExistingCredential=${Boolean(d.project.git_secret_id) &&
+            this.repoAuthType === d.project.repo_auth_type}
+          .defaultBranch=${this.defaultBranch}
+          .remoteBranches=${this.remoteBranches}
+          .detectedDefaultBranch=${this.detectedDefaultBranch}
+          ?branchesLoaded=${this.branchesLoaded}
+          ?fetchingBranches=${this.fetchingBranches}
+          ?probing=${this.testingRepo}
+          .branchError=${this.branchLoadError}
+          ?required=${true}
+          @provider-change=${(e: CustomEvent<{ value: RepoProvider }>) => {
+            this.repoProvider = e.detail.value;
+          }}
+          @items-change=${(e: CustomEvent<{ items: RepoUrlItem[]; primaryChanged: boolean }>) => {
+            this.repoItems = e.detail.items.map((item, idx) => ({
+              repo_url: item.repo_url,
+              mount_path: deriveMountPath(item.repo_url),
+              name: item.name,
+              is_primary: idx === 0,
+            }));
+            if (e.detail.primaryChanged) {
+              this.remoteBranches = [];
+              this.detectedDefaultBranch = '';
+              this.branchesLoaded = false;
+              this.branchLoadError = '';
+              this.defaultBranch = '';
+            }
+          }}
+          @probe-repo=${(e: CustomEvent<{ url: string }>) => {
+            void this.testRepoConnection(e.detail.url);
+          }}
+          @auth-type-change=${(e: CustomEvent<{ authType: RepoAuthType }>) => {
+            this.repoAuthType = e.detail.authType;
+            this.repoCredential = '';
+            this.branchLoadError = '';
+          }}
+          @credential-change=${(e: CustomEvent<{ credential: string }>) => {
+            this.repoCredential = e.detail.credential;
+            this.branchLoadError = '';
+          }}
+          @branch-change=${(e: CustomEvent<{ branch: string }>) => {
+            this.defaultBranch = e.detail.branch;
+          }}
+          @fetch-branches=${() => {
+            void this.fetchRepoBranches();
+          }}
+        >
+          <button
+            slot="header-actions"
+            type="button"
+            class="btn btn-secondary btn-sm"
+            ?disabled=${this.testingRepo}
+            @click=${() => void this.testRepoConnection()}
+          >
+            ${mxIcon('git', 13)} ${this.testingRepo ? '检测中...' : '测试仓库连接'}
+          </button>
+          <button
+            slot="header-actions"
+            type="submit"
+            class="btn btn-primary btn-sm"
+            ?disabled=${this.savingRepo}
+          >
+            ${this.savingRepo ? '保存中...' : '保存仓库配置'}
+          </button>
+        </mx-repo-card>
+      </form>
+
+      <!-- ③ 部署目标资源 -->
       <div class="card card-pad" style="margin-bottom:20px;">
         <div class="section-head">
           <div class="section-title-wrap">
-            <span class="section-num">2</span>
+            <span class="section-num">3</span>
             <h2>部署目标</h2>
           </div>
           <span class="badge st-info">
@@ -679,7 +744,6 @@ export class MxResourcesView extends LitElement {
                 icon: 'box' as MxIconName,
                 badge: '使用本平台资源',
                 title: 'Docker 本地容器',
-                desc: '由本平台本地 Docker 或静态托管直接运行，预览与发布一体化。',
               },
               {
                 id: 'docker_ssh' as const,
@@ -687,7 +751,6 @@ export class MxResourcesView extends LitElement {
                 icon: 'server' as MxIconName,
                 badge: '外部自有服务器',
                 title: '远程服务器 SSH',
-                desc: '通过 SSH 连接您的 Linux 主机，由 AI 按部署说明构建并启动容器。',
               },
             ] as const
           ).map(
@@ -709,8 +772,7 @@ export class MxResourcesView extends LitElement {
                     ? html`<span style="color:var(--mx-primary);">${mxIcon('check', 18)}</span>`
                     : null}
                 </div>
-                <div style="font-weight:600;font-size:13.5px;margin-bottom:4px;">${item.title}</div>
-                <div class="muted" style="font-size:12px;line-height:1.5;">${item.desc}</div>
+                <div style="font-weight:600;font-size:13.5px;">${item.title}</div>
               </div>
             `
           )}
@@ -764,7 +826,7 @@ export class MxResourcesView extends LitElement {
                 </div>
                 <div class="field" style="margin-bottom:0;">
                   <label class="field-label">
-                    SSH 认证凭据（私钥 PEM 或登录密码）
+                    SSH 认证凭据
                     ${this.sshKeyConfigured
                       ? html`<span class="badge st-ok" style="margin-left:6px;">已加密保存</span>`
                       : html`<span class="badge st-warn" style="margin-left:6px;">未配置</span>`}
@@ -772,9 +834,7 @@ export class MxResourcesView extends LitElement {
                   <textarea
                     class="textarea mono"
                     style="min-height:86px;"
-                    placeholder=${this.sshKeyConfigured
-                      ? '已保存 SSH 凭据；留空将保持原有凭据不变，填写新私钥或密码则覆盖'
-                      : '粘贴 -----BEGIN OPENSSH PRIVATE KEY----- 私钥或输入 SSH 登录密码'}
+                    placeholder="SSH 私钥或登录密码"
                     .value=${this.sshKey}
                     @input=${(e: Event) => {
                       this.sshKey = (e.target as HTMLTextAreaElement).value;
@@ -782,19 +842,15 @@ export class MxResourcesView extends LitElement {
                   ></textarea>
                 </div>
               `
-            : html`
-                <div style="font-size:13px;color:var(--mx-text-muted);margin-bottom:4px;">
-                  当前使用本平台 Docker 本地部署；需求预览直接在本地隔离容器中运行，无需额外配置运行环境。
-                </div>
-              `}
+            : null}
 
           <div class="notes-box">
             <div class="field" style="margin-bottom:12px;">
-              <label class="field-label">部署说明（选填，AI 自动参考）</label>
+              <label class="field-label">部署说明（选填）</label>
               <textarea
                 class="textarea"
                 style="min-height:84px;"
-                placeholder="用自然语言补充你的发布偏好即可（如访问域名、特殊注意事项等），端口分配与发布流程将由 AI 自主处理..."
+                placeholder="发布偏好或注意事项..."
                 .value=${this.deployNotes}
                 @input=${(e: Event) => {
                   this.deployNotes = (e.target as HTMLTextAreaElement).value;
@@ -837,14 +893,13 @@ export class MxResourcesView extends LitElement {
         </form>
       </div>
 
-      <!-- ③ 存储与环境变量资源 -->
+      <!-- ④ 存储与环境变量资源 -->
       <div class="card card-pad" style="margin-bottom:20px;">
         <div class="section-head">
           <div class="section-title-wrap">
-            <span class="section-num">3</span>
+            <span class="section-num">4</span>
             <h2>存储资源与中间件</h2>
           </div>
-          <span class="muted" style="font-size:12px;">支持使用本平台资源或接入外部实例，AI 自动注入对应连接串</span>
         </div>
         <div class="res-grid">
           ${(d.resources ?? []).map((r) => {
@@ -955,7 +1010,7 @@ export class MxResourcesView extends LitElement {
                 ? html`
                     <tr>
                       <td colspan="4" class="muted" style="text-align:center;padding:24px;">
-                        暂无自定义环境变量（SSH 与部署说明已在上方「部署目标」集中管理）
+                        暂无自定义环境变量
                       </td>
                     </tr>
                   `
@@ -1098,7 +1153,7 @@ export class MxResourcesView extends LitElement {
               <form class="modal" @submit=${this.importBulkEnv}>
                 <h2 style="margin:0 0 12px;font-size:16px;">批量导入 .env</h2>
                 <div class="field">
-                  <label class="field-label">粘贴 KEY=VALUE 格式（每行一条）</label>
+                  <label class="field-label">KEY=VALUE（每行一条）</label>
                   <textarea
                     class="textarea mono"
                     style="min-height:140px;"

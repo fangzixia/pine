@@ -37,8 +37,7 @@ export class MxDevComponentsView extends LitElement {
     return html`
       <div class="page-header">
         <div>
-          <h1 class="page-title">Matrix 企业级 UI 与交互规范画廊</h1>
-          <p class="page-subtitle">对齐根目录 design-system.md：Studio Light / Dark 令牌、按钮层级、状态徽章、空态与二次确认弹窗</p>
+          <h1 class="page-title">企业级 UI 与交互规范画廊</h1>
         </div>
         <button class="btn btn-outline btn-sm" @click=${() => appState.toggleTheme()}>
           切换亮/暗色主题

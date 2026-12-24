@@ -1,4 +1,4 @@
-// Package server 提供 Matrix 控制面全部 REST API、SSE 实时日志流、健康检查端点与嵌入式 SPA 路由。
+// Package server 提供控制面全部 REST API、SSE 实时日志流、健康检查端点与嵌入式 SPA 路由。
 package server
 
 import (
@@ -6,19 +6,25 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"html"
 	"io/fs"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/gin-gonic/gin"
 	"matrix/internal/apperr"
 	"matrix/internal/auth"
+	"matrix/internal/authz"
 	"matrix/internal/billing"
 	"matrix/internal/config"
 	"matrix/internal/crypto"
@@ -27,11 +33,11 @@ import (
 	"matrix/internal/domain"
 	"matrix/internal/gitops"
 	"matrix/internal/llm"
+	"matrix/internal/mail"
 	"matrix/internal/notify"
 	"matrix/internal/onboarding"
 	"matrix/internal/preview"
 	"matrix/internal/store"
-	"matrix/internal/style"
 	"matrix/internal/worker"
 )
 
@@ -48,7 +54,14 @@ type Server struct {
 	worker   *worker.Worker
 	notifier *notify.Service
 	spaFS    fs.FS
-	mux      *http.ServeMux
+	engine   *gin.Engine
+	authz    *authz.Service
+	mailer   mail.Sender
+
+	// 路由权限登记表：供路由覆盖测试确保每条受保护路由都显式声明权限。
+	protectedRoutes map[string]string
+	authOnlyRoutes  map[string]bool
+	adminRoutes     map[string]bool
 }
 
 // New 创建并注册完整 HTTP 路由表。
@@ -62,19 +75,36 @@ func New(
 	spaFS fs.FS,
 ) *Server {
 	s := &Server{
-		cfg:      cfg,
-		logger:   logger,
-		repo:     repo,
-		authSvc:  authSvc,
-		billSvc:  billSvc,
-		preview:  px,
-		gateway:  llm.NewGateway(),
-		notifier: notify.NewService(repo, logger),
-		spaFS:    spaFS,
-		mux:      http.NewServeMux(),
+		cfg:             cfg,
+		logger:          logger,
+		repo:            repo,
+		authSvc:         authSvc,
+		billSvc:         billSvc,
+		preview:         px,
+		gateway:         llm.NewGateway(),
+		notifier:        notify.NewService(repo, logger),
+		spaFS:           spaFS,
+		mailer:          mail.New(cfg, logger),
+		protectedRoutes: make(map[string]string),
+		authOnlyRoutes:  make(map[string]bool),
+		adminRoutes:     make(map[string]bool),
 	}
+	az, err := authz.NewService(context.Background(), repo)
+	if err != nil {
+		logger.Error("初始化权限服务失败", "error", err)
+		panic("初始化权限服务失败: " + err.Error())
+	}
+	s.authz = az
+	s.engine = newGinEngine(s)
 	s.registerRoutes()
 	return s
+}
+
+// SetMailer 替换事务邮件发送器（供测试注入捕获实现）。
+func (s *Server) SetMailer(m mail.Sender) {
+	if m != nil {
+		s.mailer = m
+	}
 }
 
 // AttachRuntime 注入后台异步流水线 Worker、LLM 网关与密钥加密器。
@@ -95,95 +125,93 @@ func (s *Server) Handler() http.Handler {
 				return
 			}
 		}
-		s.mux.ServeHTTP(w, r)
+		s.engine.ServeHTTP(w, r)
 	})
 }
 
 func (s *Server) registerRoutes() {
-	// 健康检查
-	s.mux.HandleFunc("GET /api/health", s.handleHealth)
-
-	// 认证与组织（无需前置登录态的入口）
-	s.mux.HandleFunc("POST /api/v1/auth/register", s.wrap(s.handleRegister))
-	s.mux.HandleFunc("POST /api/v1/auth/login", s.wrap(s.handleLogin))
-	s.mux.HandleFunc("POST /api/v1/auth/logout", s.wrap(s.handleLogout))
-	s.mux.HandleFunc("GET /api/v1/auth/me", s.requireAuth(s.handleMe))
+	// 健康检查与认证入口
+	s.raw("GET /api/health", s.handleHealth)
+	s.public("POST /api/v1/auth/register", s.handleRegister)
+	s.public("POST /api/v1/auth/login", s.handleLogin)
+	s.public("POST /api/v1/auth/logout", s.handleLogout)
+	s.public("POST /api/v1/auth/password/forgot", s.handleForgotPassword)
+	s.public("POST /api/v1/auth/password/reset", s.handleResetPassword)
+	s.authOnly("GET /api/v1/auth/me", s.handleMe)
+	s.authOnly("POST /api/v1/auth/password/change", s.handleChangePassword)
+	s.authOnly("PATCH /api/v1/auth/profile", s.handleUpdateProfile)
 
 	// 工作台
-	s.mux.HandleFunc("GET /api/v1/dashboard", s.requireAuth(s.handleDashboard))
+	s.api("GET /api/v1/dashboard", authz.PermProjectRead, s.handleDashboard)
 
 	// 项目与资源
-	s.mux.HandleFunc("GET /api/v1/projects", s.requireAuth(s.handleListProjects))
-	s.mux.HandleFunc("POST /api/v1/projects", s.requireAuth(s.handleCreateProject))
-	s.mux.HandleFunc("POST /api/v1/projects/test-repo", s.requireAuth(s.handleTestRepo))
-	s.mux.HandleFunc("POST /api/v1/projects/test-ssh", s.requireAuth(s.handleTestSSH))
-	s.mux.HandleFunc("GET /api/v1/projects/{id}", s.requireAuth(s.handleGetProject))
-	s.mux.HandleFunc("PATCH /api/v1/projects/{id}", s.requireAuth(s.handleUpdateProject))
-	s.mux.HandleFunc("POST /api/v1/projects/{id}/repositories", s.requireAuth(s.handleAddProjectRepository))
-	s.mux.HandleFunc("PUT /api/v1/projects/{id}/repositories", s.requireAuth(s.handleReplaceProjectRepositories))
-	s.mux.HandleFunc("DELETE /api/v1/projects/{id}/repositories/{repoId}", s.requireAuth(s.handleDeleteProjectRepository))
-	s.mux.HandleFunc("POST /api/v1/projects/{id}/resources", s.requireAuth(s.handleCreateResource))
-	s.mux.HandleFunc("POST /api/v1/projects/{id}/env-vars", s.requireAuth(s.handleCreateEnvVar))
-	s.mux.HandleFunc("PUT /api/v1/projects/{id}/deploy-target", s.requireAuth(s.handleUpdateDeployTarget))
+	s.api("GET /api/v1/projects", authz.PermProjectRead, s.handleListProjects)
+	s.api("POST /api/v1/projects", authz.PermProjectWrite, s.handleCreateProject)
+	s.api("POST /api/v1/projects/test-repo", authz.PermProjectWrite, s.handleTestRepo)
+	s.api("POST /api/v1/projects/test-ssh", authz.PermProjectWrite, s.handleTestSSH)
+	s.api("GET /api/v1/projects/{id}", authz.PermProjectRead, s.handleGetProject)
+	s.api("PATCH /api/v1/projects/{id}", authz.PermProjectWrite, s.handleUpdateProject)
+	s.api("POST /api/v1/projects/{id}/repositories", authz.PermProjectManage, s.handleAddProjectRepository)
+	s.api("PUT /api/v1/projects/{id}/repositories", authz.PermProjectManage, s.handleReplaceProjectRepositories)
+	s.api("DELETE /api/v1/projects/{id}/repositories/{repoId}", authz.PermProjectManage, s.handleDeleteProjectRepository)
+	s.api("POST /api/v1/projects/{id}/resources", authz.PermProjectManage, s.handleCreateResource)
+	s.api("POST /api/v1/projects/{id}/env-vars", authz.PermProjectManage, s.handleCreateEnvVar)
+	s.api("PUT /api/v1/projects/{id}/deploy-target", authz.PermProjectManage, s.handleUpdateDeployTarget)
 
 	// 需求与验收
-	s.mux.HandleFunc("GET /api/v1/projects/{id}/requirements", s.requireAuth(s.handleListRequirements))
-	s.mux.HandleFunc("POST /api/v1/projects/{id}/requirements", s.requireAuth(s.handleCreateRequirement))
-	s.mux.HandleFunc("GET /api/v1/requirements/{id}", s.requireAuth(s.handleGetRequirement))
-	s.mux.HandleFunc("POST /api/v1/requirements/{id}/transition", s.requireAuth(s.handleTransitionRequirement))
-	s.mux.HandleFunc("PATCH /api/v1/check-items/{id}", s.requireAuth(s.handleToggleCheckItem))
+	s.api("GET /api/v1/projects/{id}/requirements", authz.PermProjectRead, s.handleListRequirements)
+	s.api("POST /api/v1/projects/{id}/requirements", authz.PermProjectWrite, s.handleCreateRequirement)
+	s.api("GET /api/v1/requirements/{id}", authz.PermProjectRead, s.handleGetRequirement)
+	// 验收通过与上线状态在处理器内按 requirement:accept / project:deploy 做细分校验。
+	s.api("POST /api/v1/requirements/{id}/transition", authz.PermProjectWrite, s.handleTransitionRequirement)
 
-	// 任务中心与 SSE 日志流
-	s.mux.HandleFunc("GET /api/v1/jobs", s.requireAuth(s.handleListJobs))
-	s.mux.HandleFunc("GET /api/v1/jobs/{id}", s.requireAuth(s.handleGetJob))
-	s.mux.HandleFunc("POST /api/v1/jobs/{id}/cancel", s.requireAuth(s.handleCancelJob))
-	s.mux.HandleFunc("GET /api/v1/jobs/{id}/events", s.requireAuth(s.handleJobSSE))
+	// 任务中心
+	s.api("GET /api/v1/jobs", authz.PermProjectRead, s.handleListJobs)
+	s.api("GET /api/v1/jobs/{id}", authz.PermProjectRead, s.handleGetJob)
+	s.api("POST /api/v1/jobs/{id}/cancel", authz.PermProjectWrite, s.handleCancelJob)
+	s.api("GET /api/v1/jobs/{id}/events", authz.PermProjectRead, s.handleJobSSE)
 
-	// 通用 AI Agent Session 控制面（Coding / Deploy / 未来任意任务共用）
-	s.mux.HandleFunc("GET /api/v1/agent-sessions/by-scope", s.requireAuth(s.handleGetAgentSessionByScope))
-	s.mux.HandleFunc("GET /api/v1/agent-sessions/{id}", s.requireAuth(s.handleGetAgentSession))
-	s.mux.HandleFunc("POST /api/v1/agent-sessions/{id}/approve-plan", s.requireAuth(s.handleApproveAgentPlan))
-	s.mux.HandleFunc("POST /api/v1/agent-sessions/{id}/revise-plan", s.requireAuth(s.handleReviseAgentPlan))
-	s.mux.HandleFunc("POST /api/v1/agent-sessions/{id}/answer", s.requireAuth(s.handleAnswerAgentQuestion))
-	s.mux.HandleFunc("POST /api/v1/agent-sessions/{id}/steer", s.requireAuth(s.handleSteerAgentSession))
-	s.mux.HandleFunc("POST /api/v1/agent-sessions/{id}/stop", s.requireAuth(s.handleStopAgentSession))
+	// AI 代理会话
+	s.api("GET /api/v1/agent-sessions/by-scope", authz.PermProjectRead, s.handleGetAgentSessionByScope)
+	s.api("GET /api/v1/agent-sessions/{id}", authz.PermProjectRead, s.handleGetAgentSession)
+	s.api("POST /api/v1/agent-sessions/{id}/approve-plan", authz.PermProjectWrite, s.handleApproveAgentPlan)
+	s.api("POST /api/v1/agent-sessions/{id}/revise-plan", authz.PermProjectWrite, s.handleReviseAgentPlan)
+	s.api("POST /api/v1/agent-sessions/{id}/answer", authz.PermProjectWrite, s.handleAnswerAgentQuestion)
+	s.api("POST /api/v1/agent-sessions/{id}/steer", authz.PermProjectWrite, s.handleSteerAgentSession)
+	s.api("POST /api/v1/agent-sessions/{id}/stop", authz.PermProjectWrite, s.handleStopAgentSession)
 
-	// 部署中心（生产发布需要 admin 及以上角色）
-	s.mux.HandleFunc("GET /api/v1/projects/{id}/deployments", s.requireAuth(s.handleListDeployments))
-	s.mux.HandleFunc("POST /api/v1/projects/{id}/deployments", s.requireRole("admin", s.handleTriggerDeployment))
+	// 部署中心
+	s.api("GET /api/v1/projects/{id}/deployments", authz.PermProjectRead, s.handleListDeployments)
+	s.api("POST /api/v1/projects/{id}/deployments", authz.PermProjectDeploy, s.handleTriggerDeployment)
 
-	// 组织设置、BYOK、密钥库与 Credits 账本
-	s.mux.HandleFunc("GET /api/v1/org/settings", s.requireAuth(s.handleGetOrgSettings))
-	s.mux.HandleFunc("PATCH /api/v1/org/settings", s.requireRole("admin", s.handleUpdateOrgSettings))
-	s.mux.HandleFunc("GET /api/v1/org/llm-providers", s.requireAuth(s.handleListLLMProviders))
-	s.mux.HandleFunc("POST /api/v1/org/llm-providers", s.requireRole("admin", s.handleCreateLLMProvider))
-	s.mux.HandleFunc("POST /api/v1/org/llm-providers/test", s.requireAuth(s.handleTestLLMProvider))
-	s.mux.HandleFunc("DELETE /api/v1/org/llm-providers/{id}", s.requireRole("admin", s.handleDeleteLLMProvider))
-	s.mux.HandleFunc("GET /api/v1/org/secrets", s.requireAuth(s.handleListSecrets))
-	s.mux.HandleFunc("POST /api/v1/org/secrets", s.requireRole("admin", s.handleCreateSecret))
-	s.mux.HandleFunc("GET /api/v1/org/members", s.requireAuth(s.handleListMembers))
-	s.mux.HandleFunc("GET /api/v1/org/ledger", s.requireAuth(s.handleGetLedger))
-	s.mux.HandleFunc("POST /api/v1/org/credits/topup", s.requireAuth(s.handleTopUp))
+	// 组织设置、LLM 提供商与密钥
+	s.api("GET /api/v1/org/settings", authz.PermMemberRead, s.handleGetOrgSettings)
+	s.api("PATCH /api/v1/org/settings", authz.PermOrgManage, s.handleUpdateOrgSettings)
+	s.api("GET /api/v1/org/llm-providers", authz.PermMemberRead, s.handleListLLMProviders)
+	s.api("POST /api/v1/org/llm-providers", authz.PermOrgManage, s.handleCreateLLMProvider)
+	s.api("POST /api/v1/org/llm-providers/test", authz.PermOrgManage, s.handleTestLLMProvider)
+	s.api("DELETE /api/v1/org/llm-providers/{id}", authz.PermOrgManage, s.handleDeleteLLMProvider)
+	s.api("GET /api/v1/org/secrets", authz.PermSecretManage, s.handleListSecrets)
+	s.api("POST /api/v1/org/secrets", authz.PermSecretManage, s.handleCreateSecret)
+	s.api("GET /api/v1/org/members", authz.PermMemberRead, s.handleListMembers)
+	s.api("GET /api/v1/org/ledger", authz.PermBillingRead, s.handleGetLedger)
+	s.api("GET /api/v1/billing/plans", authz.PermBillingRead, s.handleListBillingPlans)
+	s.api("GET /api/v1/billing/summary", authz.PermBillingRead, s.handleGetBillingSummary)
+	s.api("PATCH /api/v1/billing/subscription", authz.PermBillingManage, s.handleChangeSubscription)
+	s.api("POST /api/v1/ai/assist", authz.PermProjectWrite, s.handleAIAssist)
+	s.api("POST /api/v1/ai/assist/stream", authz.PermProjectWrite, s.handleAIAssistStream)
 
-	// 需求协作、项目运维治理、Git PR 交付、MCP 外部工具与产品风格路由
+	// 模块路由
 	s.registerRequirementCollabRoutes()
 	s.registerProjectGovernanceAndPRRoutes()
 	s.registerStyleRoutes()
+	s.registerAdminRoutes()
 
-	// AI 研发助手实时对话端点（流式 SSE + 兼容非流式）
-	s.mux.HandleFunc("POST /api/v1/ai/assist", s.requireAuth(s.handleAIAssist))
-	s.mux.HandleFunc("POST /api/v1/ai/assist/stream", s.requireAuth(s.handleAIAssistStream))
-
-	// 实时隔离预览（优先代理沙箱真实应用或静态 HTML 目录，未注册时回退未就绪提示）
-	s.mux.HandleFunc("GET /preview/{id}", s.handlePreviewRoute)
-	s.mux.HandleFunc("GET /preview/{id}/{rest...}", s.handlePreviewRoute)
-
-	// 本平台托管已发布静态应用访问入口（持久化卷 /tmp/matrix-sandboxes/live/{slug}）
-	s.mux.HandleFunc("GET /apps/{slug}", s.handleHostedAppRoute)
-	s.mux.HandleFunc("GET /apps/{slug}/{rest...}", s.handleHostedAppRoute)
-
-	// 嵌入式 Lit 3 SPA 静态资源与前端 History 路由回退
-	s.mux.HandleFunc("GET /", s.handleSPA)
+	// 预览与公开访问
+	s.api("GET /preview/{id}", authz.PermProjectRead, s.handlePreviewRouteAuth)
+	s.api("GET /preview/{id}/{rest...}", authz.PermProjectRead, s.handlePreviewRouteAuth)
+	s.raw("GET /apps/{slug}", s.handleHostedAppRoute)
+	s.raw("GET /apps/{slug}/{rest...}", s.handleHostedAppRoute)
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
@@ -213,36 +241,53 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request, reqID st
 	if err != nil {
 		return err
 	}
-	setSessionCookie(w, rawToken)
+	setSessionCookie(w, r, rawToken)
 	writeJSON(w, http.StatusCreated, orgCtx, reqID)
 	return nil
 }
 
 func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request, reqID string) error {
 	var body struct {
-		Email    string `json:"email"`
-		Password string `json:"password"`
+		Email          string `json:"email"`
+		Password       string `json:"password"`
+		OrganizationID string `json:"organization_id"`
 	}
 	if err := decodeJSON(r, &body); err != nil {
 		return err
 	}
-	orgCtx, rawToken, err := s.authSvc.Login(r.Context(), body.Email, body.Password, r.UserAgent(), r.RemoteAddr)
+	orgCtx, rawToken, options, err := s.authSvc.Login(r.Context(), body.Email, body.Password, body.OrganizationID, r.UserAgent(), clientIP(r))
 	if err != nil {
 		return err
 	}
-	setSessionCookie(w, rawToken)
+	if len(options) > 0 {
+		// 账号属于多个组织：先验证密码，再由登录页选择本次进入的组织（不创建会话）。
+		writeJSON(w, http.StatusOK, map[string]any{
+			"requires_org_selection": true,
+			"organizations":          options,
+		}, reqID)
+		return nil
+	}
+	setSessionCookie(w, r, rawToken)
 	writeJSON(w, http.StatusOK, orgCtx, reqID)
 	return nil
 }
 
 func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request, reqID string) error {
-	http.SetCookie(w, &http.Cookie{Name: auth.SessionCookieName, Value: "", Path: "/", MaxAge: -1, HttpOnly: true})
+	// 先吊销服务端会话记录，再清理浏览器 Cookie，确保旧令牌立即失效而非仅前端隐藏。
+	if err := s.authSvc.Logout(r.Context(), r); err != nil {
+		s.logger.WarnContext(r.Context(), "吊销会话失败", "error", err)
+	}
+	clearSessionCookie(w, r)
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true}, reqID)
 	return nil
 }
 
 func (s *Server) handleMe(w http.ResponseWriter, r *http.Request, org *auth.OrgContext, reqID string) error {
-	writeJSON(w, http.StatusOK, org, reqID)
+	// 返回当前角色的生效权限列表与策略版本，前端只据此控制界面显隐；后端仍以接口鉴权为准。
+	out := *org
+	out.Permissions = s.authz.Permissions(org.Role)
+	out.AuthzVersion = s.authz.Version()
+	writeJSON(w, http.StatusOK, &out, reqID)
 	return nil
 }
 
@@ -271,7 +316,7 @@ func probeGitRemote(ctx context.Context, repoURL, token string) ([]byte, error) 
 		if header != "" {
 			args = append(args, "-c", "http.extraHeader="+header)
 		}
-		args = append(args, "ls-remote", "--heads", repoURL)
+		args = append(args, "ls-remote", "--symref", repoURL, "HEAD", "refs/heads/*")
 		cmd := exec.CommandContext(ctx, "git", args...)
 		cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
 		return cmd.CombinedOutput()
@@ -286,6 +331,65 @@ func probeGitRemote(ctx context.Context, repoURL, token string) ([]byte, error) 
 	}
 	basic := base64.StdEncoding.EncodeToString([]byte("oauth2:" + token))
 	return runProbe("Authorization: Basic " + basic)
+}
+
+// parseGitRemoteRefs 解析 `git ls-remote --symref <repo> HEAD refs/heads/*` 输出，
+// 提取仓库真实分支列表与默认分支。若无法从远端 HEAD 确定默认分支则返回空串，交由用户从分支列表中选取。
+func parseGitRemoteRefs(out string) (defaultBranch string, branches []string) {
+	var symrefBranch string
+	var headSHA string
+	branchSHA := make(map[string]string)
+
+	for rawLine := range strings.SplitSeq(out, "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" {
+			continue
+		}
+		left, right, ok := strings.Cut(line, "\t")
+		if !ok {
+			continue
+		}
+		left = strings.TrimSpace(left)
+		right = strings.TrimSpace(right)
+		switch {
+		case right == "HEAD":
+			if branch, isSymref := strings.CutPrefix(left, "ref: refs/heads/"); isSymref {
+				symrefBranch = strings.TrimSpace(branch)
+			} else if !strings.HasPrefix(left, "ref:") && left != "" {
+				headSHA = left
+			}
+		case strings.HasPrefix(right, "refs/heads/"):
+			branch := strings.TrimSpace(strings.TrimPrefix(right, "refs/heads/"))
+			if branch == "" {
+				continue
+			}
+			if _, exists := branchSHA[branch]; !exists {
+				branches = append(branches, branch)
+			}
+			branchSHA[branch] = left
+		}
+	}
+
+	slices.Sort(branches)
+	if branches == nil {
+		branches = []string{}
+	}
+
+	if symrefBranch != "" && slices.Contains(branches, symrefBranch) {
+		return symrefBranch, branches
+	}
+	if headSHA != "" && len(branches) > 0 {
+		var matched []string
+		for _, b := range branches {
+			if branchSHA[b] == headSHA {
+				matched = append(matched, b)
+			}
+		}
+		if len(matched) == 1 {
+			return matched[0], branches
+		}
+	}
+	return "", branches
 }
 
 func (s *Server) handleTestRepo(w http.ResponseWriter, r *http.Request, org *auth.OrgContext, reqID string) error {
@@ -333,34 +437,31 @@ func (s *Server) handleTestRepo(w http.ResponseWriter, r *http.Request, org *aut
 	}
 	if err != nil {
 		writeJSON(w, http.StatusOK, map[string]any{
-			"connected":    false,
-			"message":      "无法连接仓库: " + strings.TrimSpace(string(out)),
-			"branch_count": 0,
+			"connected":      false,
+			"default_branch": "",
+			"branches":       []string{},
+			"message":        "无法连接仓库: " + strings.TrimSpace(string(out)),
+			"branch_count":   0,
 		}, reqID)
 		return nil
 	}
 
-	lines := 0
-	defaultBranch := "main"
-	for line := range strings.SplitSeq(strings.TrimSpace(string(out)), "\n") {
-		if strings.TrimSpace(line) == "" {
-			continue
-		}
-		lines++
-		if strings.HasSuffix(line, "refs/heads/master") && lines == 1 {
-			defaultBranch = "master"
-		}
-	}
-	msg := fmt.Sprintf("仓库连通成功，检测到 %d 个远程分支", lines)
-	if lines == 0 {
+	defaultBranch, branches := parseGitRemoteRefs(string(out))
+	msg := fmt.Sprintf("仓库连通成功，检测到 %d 个远程分支", len(branches))
+	if len(branches) == 0 {
 		msg = "仓库连通成功（当前为空仓库，待 AI 初始化）"
+	} else if defaultBranch != "" {
+		msg = fmt.Sprintf("仓库连通成功，检测到 %d 个远程分支（默认分支：%s）", len(branches), defaultBranch)
+	} else {
+		msg = fmt.Sprintf("仓库连通成功，检测到 %d 个远程分支（未识别默认分支，请从列表选取）", len(branches))
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"connected":      true,
 		"default_branch": defaultBranch,
+		"branches":       branches,
 		"message":        msg,
 		"tech_stack":     []string{},
-		"branch_count":   lines,
+		"branch_count":   len(branches),
 	}, reqID)
 	return nil
 }
@@ -376,11 +477,35 @@ func deriveProjectNameFromRepo(repoURL string) string {
 	return "web-app"
 }
 
+// slugPattern 约束项目标识仅包含小写字母、数字与中划线，并限制长度，防止路径穿越与非法目录名。
+var slugPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{1,40}$`)
+
+func isValidProjectSlug(slug string) bool {
+	if !slugPattern.MatchString(slug) {
+		return false
+	}
+	// 预留名称不可作为项目标识，避免与托管路由、静态资源冲突。
+	switch slug {
+	case "api", "apps", "preview", "assets", "static", "live":
+		return false
+	}
+	return true
+}
+
+func generateProjectSlug() string {
+	raw := strings.ToLower(strings.ReplaceAll(db.NewUUIDv7(), "-", ""))
+	if len(raw) > 10 {
+		raw = raw[:10]
+	}
+	return "app-" + raw
+}
+
 func (s *Server) handleCreateProject(w http.ResponseWriter, r *http.Request, org *auth.OrgContext, reqID string) error {
 	var body struct {
 		Name            string `json:"name"`
 		Slug            string `json:"slug"`
 		Description     string `json:"description"`
+		ProjectType     string `json:"project_type"`
 		AvatarColor     string `json:"avatar_color"`
 		ManagedMode     bool   `json:"managed_mode"`
 		TemplateID      string `json:"template_id"`
@@ -400,9 +525,6 @@ func (s *Server) handleCreateProject(w http.ResponseWriter, r *http.Request, org
 		InstallCmd     string   `json:"install_cmd"`
 		BuildCmd       string   `json:"build_cmd"`
 		TestCmd        string   `json:"test_cmd"`
-		StartCmd       string   `json:"start_cmd"`
-		AppPort        int      `json:"app_port"`
-		HealthPath     string   `json:"health_path"`
 		DeployProvider string   `json:"deploy_provider"`
 		DeployConfig   struct {
 			Host       string `json:"host"`
@@ -455,6 +577,7 @@ func (s *Server) handleCreateProject(w http.ResponseWriter, r *http.Request, org
 			})
 		}
 	}
+	slugChecked := false
 	if len(repos) == 0 && body.ManagedMode {
 		name := strings.TrimSpace(body.Name)
 		if name == "" {
@@ -462,32 +585,64 @@ func (s *Server) handleCreateProject(w http.ResponseWriter, r *http.Request, org
 		}
 		slug := strings.TrimSpace(body.Slug)
 		if slug == "" {
-			slug = "app-" + strconv.FormatInt(time.Now().Unix()%100000, 10)
-			body.Slug = slug
+			// 使用随机后缀而非时间戳取模，避免并发/同秒创建冲突与可预测的目录名。
+			slug = generateProjectSlug()
 		}
-		if localRepo, initErr := onboarding.InitManagedRepository(r.Context(), "", slug, name, body.Description, body.TemplateID); initErr == nil {
-			repos = append(repos, domain.ProjectRepository{
-				Name:      slug,
-				RepoURL:   localRepo,
-				MountPath: slug,
-				IsPrimary: true,
-			})
-			body.RepoProvider = "managed"
-			body.RepoAuthType = "none"
+		if !isValidProjectSlug(slug) {
+			return apperr.Validation("项目标识（slug）格式不合法：仅允许小写字母、数字与中划线，长度 2-41，且以字母或数字开头", map[string]string{"slug": "格式不合法"})
 		}
+		// 项目 slug 全平台唯一：/apps/{slug} 公开入口与托管发布目录需唯一定位租户项目。
+		exists, serr := s.repo.ProjectSlugExists(r.Context(), slug)
+		if serr != nil {
+			return serr
+		}
+		if exists {
+			return apperr.Validation("项目标识（slug）已被其他项目占用，请更换", map[string]string{"slug": "已存在"})
+		}
+		slugChecked = true
+		body.Slug = slug
+		localRepo, initErr := onboarding.InitManagedRepository(r.Context(), org.OrganizationID, "", slug, name, body.Description, body.TemplateID)
+		if initErr != nil {
+			return fmt.Errorf("初始化全托管仓库失败: %w", initErr)
+		}
+		repos = append(repos, domain.ProjectRepository{
+			Name:      slug,
+			RepoURL:   localRepo,
+			MountPath: slug,
+			IsPrimary: true,
+		})
+		body.RepoProvider = "managed"
+		body.RepoAuthType = "none"
 	}
 	if len(repos) == 0 {
 		return apperr.Validation("至少需要配置一个 Git 仓库地址，或开启零配置全托管创建", map[string]string{"repositories": "至少填写 1 个仓库"})
+	}
+	if !slugChecked {
+		slug := strings.TrimSpace(body.Slug)
+		if slug == "" {
+			slug = generateProjectSlug()
+		}
+		if !isValidProjectSlug(slug) {
+			return apperr.Validation("项目标识（slug）格式不合法：仅允许小写字母、数字与中划线，长度 2-41，且以字母或数字开头", map[string]string{"slug": "格式不合法"})
+		}
+		exists, serr := s.repo.ProjectSlugExists(r.Context(), slug)
+		if serr != nil {
+			return serr
+		}
+		if exists {
+			return apperr.Validation("项目标识（slug）已被其他项目占用，请更换", map[string]string{"slug": "已存在"})
+		}
+		body.Slug = slug
 	}
 	name := strings.TrimSpace(body.Name)
 	if name == "" {
 		name = deriveProjectNameFromRepo(repos[0].RepoURL)
 	}
-	if body.AppPort <= 0 {
-		body.AppPort = 8080
-	}
-	if body.HealthPath == "" {
-		body.HealthPath = "/api/health"
+	projectType := strings.TrimSpace(body.ProjectType)
+	switch projectType {
+	case "web", "backend", "desktop", "cli", "general":
+	default:
+		projectType = "general"
 	}
 	if body.AvatarColor == "" {
 		body.AvatarColor = "indigo"
@@ -511,6 +666,7 @@ func (s *Server) handleCreateProject(w http.ResponseWriter, r *http.Request, org
 		Slug:            body.Slug,
 		Name:            name,
 		Description:     body.Description,
+		ProjectType:     projectType,
 		AvatarColor:     body.AvatarColor,
 		RepoProvider:    repoProvider,
 		Repositories:    repos,
@@ -519,9 +675,6 @@ func (s *Server) handleCreateProject(w http.ResponseWriter, r *http.Request, org
 		InstallCmd:      body.InstallCmd,
 		BuildCmd:        body.BuildCmd,
 		TestCmd:         body.TestCmd,
-		StartCmd:        body.StartCmd,
-		AppPort:         body.AppPort,
-		HealthPath:      body.HealthPath,
 		ManagedMode:     body.ManagedMode,
 		TemplateID:      strings.TrimSpace(body.TemplateID),
 		DetectedSummary: strings.TrimSpace(body.DetectedSummary),
@@ -533,41 +686,51 @@ func (s *Server) handleCreateProject(w http.ResponseWriter, r *http.Request, org
 		return err
 	}
 
-	// 可选：加密保存仓库凭证
+	// 可选：加密保存仓库凭证（失败必须显式返回，不得静默丢失凭证）
 	if cred := strings.TrimSpace(body.RepoCredential); cred != "" {
-		_, _ = s.authSvc.StoreSecret(r.Context(), org, created.ID, "project", "git_credential", "GIT_CRED_"+created.Slug, cred, nil)
+		if _, serr := s.authSvc.StoreSecret(r.Context(), org, created.ID, "project", "git_credential", "GIT_CRED_"+created.Slug, cred, nil); serr != nil {
+			return fmt.Errorf("保存仓库凭证失败: %w", serr)
+		}
 	}
 
 	// 可选：设置部署目标（本平台 Docker 或远程 SSH）
 	dp := strings.TrimSpace(body.DeployProvider)
 	if dp == "docker_local" || dp == "docker_ssh" {
-		_ = s.repo.UpdateDeployTarget(r.Context(), org.OrganizationID, created.ID, dp)
+		if derr := s.repo.UpdateDeployTarget(r.Context(), org.OrganizationID, created.ID, dp); derr != nil {
+			return fmt.Errorf("保存部署目标失败: %w", derr)
+		}
 	}
 	if dp == "docker_ssh" && strings.TrimSpace(body.DeployConfig.Host) != "" {
-		_, _ = s.repo.CreateEnvVar(r.Context(), domain.ProjectEnvVar{
+		if _, eerr := s.repo.CreateEnvVar(r.Context(), domain.ProjectEnvVar{
 			OrganizationID: org.OrganizationID,
 			ProjectID:      created.ID,
 			Key:            "DEPLOY_SSH_HOST",
 			Value:          strings.TrimSpace(body.DeployConfig.Host),
 			IsSecret:       false,
-		})
+		}); eerr != nil {
+			return fmt.Errorf("保存部署主机配置失败: %w", eerr)
+		}
 		if strings.TrimSpace(body.DeployConfig.User) != "" {
-			_, _ = s.repo.CreateEnvVar(r.Context(), domain.ProjectEnvVar{
+			if _, eerr := s.repo.CreateEnvVar(r.Context(), domain.ProjectEnvVar{
 				OrganizationID: org.OrganizationID,
 				ProjectID:      created.ID,
 				Key:            "DEPLOY_SSH_USER",
 				Value:          strings.TrimSpace(body.DeployConfig.User),
 				IsSecret:       false,
-			})
+			}); eerr != nil {
+				return fmt.Errorf("保存部署用户配置失败: %w", eerr)
+			}
 		}
 		if strings.TrimSpace(body.DeployConfig.Credential) != "" {
-			_, _ = s.repo.CreateEnvVar(r.Context(), domain.ProjectEnvVar{
+			if _, eerr := s.repo.CreateEnvVar(r.Context(), domain.ProjectEnvVar{
 				OrganizationID: org.OrganizationID,
 				ProjectID:      created.ID,
 				Key:            "DEPLOY_SSH_KEY",
 				Value:          strings.TrimSpace(body.DeployConfig.Credential),
 				IsSecret:       true,
-			})
+			}); eerr != nil {
+				return fmt.Errorf("保存部署 SSH 密钥失败: %w", eerr)
+			}
 		}
 	}
 
@@ -582,7 +745,7 @@ func (s *Server) handleCreateProject(w http.ResponseWriter, r *http.Request, org
 		} else {
 			mode = "sandbox_sidecar"
 		}
-		_, _ = s.repo.CreateResource(r.Context(), domain.ProjectResource{
+		if _, rerr := s.repo.CreateResource(r.Context(), domain.ProjectResource{
 			OrganizationID: org.OrganizationID,
 			ProjectID:      created.ID,
 			ResourceType:   res.ResourceType,
@@ -591,19 +754,23 @@ func (s *Server) handleCreateProject(w http.ResponseWriter, r *http.Request, org
 			ProvisionMode:  mode,
 			EnvInjectKey:   strings.TrimSpace(res.EnvInjectKey),
 			Health:         "healthy",
-		})
+		}); rerr != nil {
+			return fmt.Errorf("保存项目资源失败: %w", rerr)
+		}
 		if mode == "external_byo" && strings.TrimSpace(res.ExternalURL) != "" && strings.TrimSpace(res.EnvInjectKey) != "" {
-			_, _ = s.repo.CreateEnvVar(r.Context(), domain.ProjectEnvVar{
+			if _, eerr := s.repo.CreateEnvVar(r.Context(), domain.ProjectEnvVar{
 				OrganizationID: org.OrganizationID,
 				ProjectID:      created.ID,
 				Key:            strings.TrimSpace(res.EnvInjectKey),
 				Value:          strings.TrimSpace(res.ExternalURL),
 				IsSecret:       true,
-			})
+			}); eerr != nil {
+				return fmt.Errorf("保存外部资源连接串失败: %w", eerr)
+			}
 		}
 	}
 
-	// 自动初始化项目级企业产品风格（支持复制已有项目、选用预置样板或默认清爽企业中后台）。
+	// 若用户指定了复用的项目约束或填写了自然语言项目约束，则保存为项目级约束与参考；否则留空由 AI 按项目实际形态自主决定。
 	if srcID := strings.TrimSpace(body.StyleSourceProjectID); srcID != "" {
 		if srcStyle, serr := s.repo.GetProjectStyle(r.Context(), org.OrganizationID, srcID); serr == nil && srcStyle != nil {
 			cp := *srcStyle
@@ -612,30 +779,20 @@ func (s *Server) handleCreateProject(w http.ResponseWriter, r *http.Request, org
 			cp.SourceProjectID = srcID
 			_, _ = s.repo.UpsertProjectStyle(r.Context(), cp)
 		}
-	} else {
-		preset := style.GetPreset(body.StylePresetID)
-		brandColor := strings.TrimSpace(body.StyleBrandColor)
-		if brandColor == "" {
-			brandColor = preset.DefaultColor
-		}
-		density := body.StyleDensity
-		if strings.TrimSpace(density) == "" {
-			density = preset.DefaultDensity
-		}
+	} else if note := strings.TrimSpace(body.StylePreferenceNote); note != "" {
 		st := domain.ProjectStyle{
 			ProjectID:       created.ID,
 			OrganizationID:  org.OrganizationID,
-			PresetID:        preset.ID,
-			BrandColor:      brandColor,
-			Density:         style.NormalizeDensity(density),
-			PreferenceNote:  strings.TrimSpace(body.StylePreferenceNote),
+			PreferenceNote:  note,
 			ReferenceImages: []domain.StyleReferenceImage{},
+			StyleSummary:    note,
 		}
-		st.StyleSummary = style.DefaultStyleSummary(st)
-		st.CompiledSpecMD = style.DefaultCompiledSpec(created.Name, st)
 		_, _ = s.repo.UpsertProjectStyle(r.Context(), st)
 	}
 
+	s.recordAudit(r.Context(), org, "project.create", "project", created.ID,
+		fmt.Sprintf("创建项目「%s」（slug：%s，模板：%s）", created.Name, created.Slug, created.TemplateID),
+		map[string]any{"slug": created.Slug, "template_id": created.TemplateID, "managed_mode": created.ManagedMode})
 	writeJSON(w, http.StatusCreated, created, reqID)
 	return nil
 }
@@ -653,6 +810,18 @@ func (s *Server) handleUpdateProject(w http.ResponseWriter, r *http.Request, org
 	var patch map[string]any
 	if err := decodeJSON(r, &patch); err != nil {
 		return err
+	}
+	if pt, ok := patch["project_type"].(string); ok {
+		pt = strings.TrimSpace(pt)
+		switch pt {
+		case "web", "backend", "desktop", "cli", "general":
+			patch["project_type"] = pt
+		default:
+			return apperr.Validation("无效的项目类型，仅支持 web / backend / desktop / cli / general", map[string]string{"project_type": "无效的项目类型"})
+		}
+	}
+	if db, ok := patch["default_branch"].(string); ok {
+		patch["default_branch"] = strings.TrimSpace(db)
 	}
 	if authType, ok := patch["repo_auth_type"].(string); ok {
 		switch strings.TrimSpace(authType) {
@@ -772,6 +941,9 @@ func (s *Server) handleCreateEnvVar(w http.ResponseWriter, r *http.Request, org 
 	if err != nil {
 		return err
 	}
+	// 审计仅记录变量名与是否加密，不记录任何明文值。
+	s.recordAudit(r.Context(), org, "env_var.create", "project_env_var", ev.ID,
+		fmt.Sprintf("新增项目环境变量 %s", ev.Key), map[string]any{"key": ev.Key, "is_secret": ev.IsSecret, "project_id": ev.ProjectID})
 	writeJSON(w, http.StatusCreated, ev, reqID)
 	return nil
 }
@@ -789,6 +961,7 @@ func (s *Server) handleUpdateDeployTarget(w http.ResponseWriter, r *http.Request
 	if err := s.repo.UpdateDeployTarget(r.Context(), org.OrganizationID, r.PathValue("id"), body.Provider); err != nil {
 		return err
 	}
+	s.recordAudit(r.Context(), org, "deploy_target.update", "project", r.PathValue("id"), "更新部署目标为 "+body.Provider, map[string]any{"provider": body.Provider})
 	writeJSON(w, http.StatusOK, map[string]string{"provider": body.Provider}, reqID)
 	return nil
 }
@@ -888,6 +1061,7 @@ func (s *Server) handleCreateRequirement(w http.ResponseWriter, r *http.Request,
 	req, jobID, err := s.repo.CreateRequirement(r.Context(), domain.Requirement{
 		OrganizationID: org.OrganizationID,
 		ProjectID:      r.PathValue("id"),
+		CreatedBy:      org.UserID,
 		Title:          body.Title,
 		Description:    body.Description,
 		Priority:       body.Priority,
@@ -936,6 +1110,32 @@ func (s *Server) handleTransitionRequirement(w http.ResponseWriter, r *http.Requ
 	if err := decodeJSON(r, &body); err != nil {
 		return err
 	}
+	// 验收通过会合并主分支并打版本标签，上线发布（deploying）会触发生产部署，分别按权限点校验。
+	if body.TargetStatus == domain.StatusAccepted && !s.authz.Can(org.Role, org.OrganizationID, authz.PermRequirementAccept) {
+		return apperr.Forbidden("验收通过需要 requirement:accept 权限")
+	}
+	if body.TargetStatus == domain.StatusDeploying && !s.authz.Can(org.Role, org.OrganizationID, authz.PermProjectDeploy) {
+		return apperr.Forbidden("上线发布需要 project:deploy 权限")
+	}
+	// 职责分离：多人组织中，验收人不能是需求提交人本人；单人工作区允许自验（并在审计元数据中标注）。
+	selfAccepted := false
+	if body.TargetStatus == domain.StatusAccepted {
+		if cur, derr := s.repo.GetRequirementDetail(r.Context(), org.OrganizationID, r.PathValue("id")); derr == nil {
+			if cur.Requirement.CreatedBy != "" && cur.Requirement.CreatedBy == org.UserID {
+				members, merr := s.repo.ListOrgMembers(r.Context(), org.OrganizationID)
+				if merr == nil && len(members) > 1 {
+					return apperr.Forbidden("需求提交人不能验收自己提交的需求，请由其他管理员执行验收")
+				}
+				selfAccepted = true
+			}
+		}
+	}
+	if body.TargetStatus == domain.StatusAccepted || body.TargetStatus == domain.StatusDeploying {
+		// 高风险需求（支付、认证权限、敏感数据、外部集成、批量数据操作等）上线前必须先完成管理员技术复核。
+		if highRisk, reviewed, _ := s.highRiskReviewState(r.Context(), org.OrganizationID, r.PathValue("id")); highRisk && !reviewed {
+			return apperr.Forbidden("该需求命中高风险特征，上线前需管理员先完成技术复核（调用 POST /api/v1/requirements/{id}/tech-review 记录复核结论）")
+		}
+	}
 	updated, jobID, err := s.repo.TransitionRequirement(r.Context(), org.OrganizationID, r.PathValue("id"), body.TargetStatus, body.Note)
 	if err != nil {
 		return err
@@ -945,7 +1145,10 @@ func (s *Server) handleTransitionRequirement(w http.ResponseWriter, r *http.Requ
 	if body.TargetStatus == domain.StatusAccepted {
 		releaseTag := fmt.Sprintf("v1.0.%d-r%d", updated.SeqNumber, max(1, updated.CurrentRound))
 		mergedSHA := updated.LatestCommitSHA
-		if projDet, perr := s.repo.GetProjectDetail(r.Context(), org.OrganizationID, updated.ProjectID); perr == nil && len(projDet.Project.Repositories) > 0 {
+		var mergeFailures []string
+		if projDet, perr := s.repo.GetProjectDetail(r.Context(), org.OrganizationID, updated.ProjectID); perr != nil {
+			mergeFailures = append(mergeFailures, "读取项目仓库配置失败: "+perr.Error())
+		} else if len(projDet.Project.Repositories) > 0 {
 			gitToken := s.resolveProjectGitToken(r.Context(), org.OrganizationID, updated.ProjectID)
 			defBranch := strings.TrimSpace(projDet.Project.DefaultBranch)
 			if defBranch == "" {
@@ -954,23 +1157,36 @@ func (s *Server) handleTransitionRequirement(w http.ResponseWriter, r *http.Requ
 			gc := gitops.NewClient()
 			mergeCtx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 			for _, repoItem := range projDet.Project.Repositories {
-				if sha, merr := gc.MergeAndTag(mergeCtx, repoItem.RepoURL, defBranch, updated.BranchName, releaseTag, gitToken); merr == nil && sha != "" {
-					if repoItem.IsPrimary || mergedSHA == "" {
-						mergedSHA = sha
-					}
+				sha, merr := gc.MergeAndTag(mergeCtx, repoItem.RepoURL, defBranch, updated.BranchName, releaseTag, gitToken)
+				if merr != nil {
+					mergeFailures = append(mergeFailures, fmt.Sprintf("%s: %v", repoItem.Name, merr))
+					continue
+				}
+				if sha != "" && (repoItem.IsPrimary || mergedSHA == "") {
+					mergedSHA = sha
 				}
 			}
 			cancel()
+		}
+		if len(mergeFailures) > 0 {
+			// 合并或打标失败时不得吞错：回退需求至待验收，避免出现“已验收但主分支未合并、无版本标签”的假成功。
+			_ = s.repo.UpdateRequirementRuntime(r.Context(), org.OrganizationID, updated.ID, domain.StatusReviewing, "", "")
+			s.recordAudit(r.Context(), org, "requirement.accept_release_failed", "requirement", updated.ID,
+				fmt.Sprintf("需求 #%d 验收后合并主分支或打版本标签 %s 失败，已退回待验收", updated.SeqNumber, releaseTag),
+				map[string]any{"release_tag": releaseTag, "errors": mergeFailures})
+			return apperr.New(http.StatusBadGateway, "RELEASE_MERGE_FAILED", "验收后合并主分支或打版本标签失败，需求已退回待验收："+strings.Join(mergeFailures, "; "))
 		}
 		if refreshed, uerr := s.repo.UpdateRequirementMeta(r.Context(), org.OrganizationID, updated.ID, map[string]any{
 			"release_tag":       releaseTag,
 			"merged_commit_sha": mergedSHA,
 		}); uerr == nil {
 			updated = refreshed
+		} else {
+			return fmt.Errorf("保存发布标签信息失败: %w", uerr)
 		}
 		s.recordAudit(r.Context(), org, "requirement.accept_release", "requirement", updated.ID,
 			fmt.Sprintf("需求 #%d 验收通过，已合并主分支并打版本标签 %s", updated.SeqNumber, releaseTag),
-			map[string]any{"release_tag": releaseTag, "merged_commit_sha": mergedSHA})
+			map[string]any{"release_tag": releaseTag, "merged_commit_sha": mergedSHA, "self_accepted": selfAccepted})
 	}
 
 	// 当需求从 accepted 跃迁至 deploying 时，自动创建真实部署记录并入队纯发布 deploy 流水线任务。
@@ -1051,21 +1267,6 @@ func (s *Server) handleTransitionRequirement(w http.ResponseWriter, r *http.Requ
 		s.worker.Enqueue(r.Context(), jobID)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"requirement": updated, "job_id": jobID}, reqID)
-	return nil
-}
-
-func (s *Server) handleToggleCheckItem(w http.ResponseWriter, r *http.Request, org *auth.OrgContext, reqID string) error {
-	var body struct {
-		Confirmed bool `json:"confirmed"`
-	}
-	if err := decodeJSON(r, &body); err != nil {
-		return err
-	}
-	item, err := s.repo.UpdateCheckItem(r.Context(), org.OrganizationID, r.PathValue("id"), body.Confirmed)
-	if err != nil {
-		return err
-	}
-	writeJSON(w, http.StatusOK, item, reqID)
 	return nil
 }
 
@@ -1239,12 +1440,68 @@ func (s *Server) handleTriggerDeployment(w http.ResponseWriter, r *http.Request,
 	return nil
 }
 
+// allowedOrgSettingKeys 定义租户管理员可自行修改的组织设置白名单。
+// 沙箱隔离级别（sandbox_mode）等平台级安全配置只能由部署环境变量 MATRIX_SANDBOX_DRIVER 决定，
+// 不允许通过组织设置接口覆盖，避免租户将任务降级到宿主机本地沙箱执行。
+var allowedOrgSettingKeys = map[string]struct{}{
+	"ai_engine":           {},
+	"auto_fix_tests":      {},
+	"require_plan_review": {},
+	"auto_preview":        {},
+	"task_timeout_min":    {},
+	"max_concurrency":     {},
+}
+
+// filterOrgSettings 仅保留白名单内的设置项（GET 返回时剔除历史遗留的 sandbox_mode 等平台级字段）。
+func filterOrgSettings(in map[string]any) map[string]any {
+	out := make(map[string]any, len(allowedOrgSettingKeys))
+	for k, v := range in {
+		if _, ok := allowedOrgSettingKeys[k]; ok {
+			out[k] = v
+		}
+	}
+	return out
+}
+
+// validateOrgSettings 拒绝白名单之外的设置项并校验值类型与范围。
+func validateOrgSettings(in map[string]any) (map[string]any, error) {
+	out := make(map[string]any, len(in))
+	for k, v := range in {
+		if _, ok := allowedOrgSettingKeys[k]; !ok {
+			return nil, apperr.Validation("包含不支持的组织设置项："+k, map[string]string{"settings": "不允许设置字段 " + k})
+		}
+		switch k {
+		case "ai_engine":
+			sv, ok := v.(string)
+			if !ok || (sv != "builtin" && sv != "cli" && sv != "hybrid") {
+				return nil, apperr.Validation("ai_engine 取值不合法", map[string]string{"ai_engine": "仅支持 builtin / cli / hybrid"})
+			}
+		case "auto_fix_tests", "require_plan_review", "auto_preview":
+			if _, ok := v.(bool); !ok {
+				return nil, apperr.Validation(k+" 必须为布尔值", map[string]string{k: "类型不合法"})
+			}
+		case "task_timeout_min":
+			n, ok := v.(float64)
+			if !ok || n < 5 || n > 120 {
+				return nil, apperr.Validation("task_timeout_min 取值范围为 5-120", map[string]string{k: "超出范围"})
+			}
+		case "max_concurrency":
+			n, ok := v.(float64)
+			if !ok || n < 1 || n > 16 || n != float64(int(n)) {
+				return nil, apperr.Validation("max_concurrency 取值范围为 1-16 的整数", map[string]string{k: "超出范围"})
+			}
+		}
+		out[k] = v
+	}
+	return out, nil
+}
+
 func (s *Server) handleGetOrgSettings(w http.ResponseWriter, r *http.Request, org *auth.OrgContext, reqID string) error {
 	settings, err := s.repo.GetOrgSettings(r.Context(), org.OrganizationID)
 	if err != nil {
 		return err
 	}
-	writeJSON(w, http.StatusOK, settings, reqID)
+	writeJSON(w, http.StatusOK, filterOrgSettings(settings), reqID)
 	return nil
 }
 
@@ -1253,10 +1510,14 @@ func (s *Server) handleUpdateOrgSettings(w http.ResponseWriter, r *http.Request,
 	if err := decodeJSON(r, &settings); err != nil {
 		return err
 	}
-	if err := s.repo.UpdateOrgSettings(r.Context(), org.OrganizationID, settings); err != nil {
+	clean, err := validateOrgSettings(settings)
+	if err != nil {
 		return err
 	}
-	writeJSON(w, http.StatusOK, settings, reqID)
+	if err := s.repo.UpdateOrgSettings(r.Context(), org.OrganizationID, clean); err != nil {
+		return err
+	}
+	writeJSON(w, http.StatusOK, clean, reqID)
 	return nil
 }
 
@@ -1308,6 +1569,8 @@ func (s *Server) handleCreateLLMProvider(w http.ResponseWriter, r *http.Request,
 	if err != nil {
 		return err
 	}
+	s.recordAudit(r.Context(), org, "llm_provider.create", "llm_provider", created.ID,
+		"新增自有模型渠道 "+created.DisplayName, map[string]any{"provider_type": created.ProviderType, "default_model": created.DefaultModel})
 	writeJSON(w, http.StatusCreated, created, reqID)
 	return nil
 }
@@ -1316,6 +1579,7 @@ func (s *Server) handleDeleteLLMProvider(w http.ResponseWriter, r *http.Request,
 	if err := s.repo.DeleteLLMProvider(r.Context(), org.OrganizationID, r.PathValue("id")); err != nil {
 		return err
 	}
+	s.recordAudit(r.Context(), org, "llm_provider.delete", "llm_provider", r.PathValue("id"), "删除自有模型渠道", nil)
 	writeJSON(w, http.StatusOK, map[string]bool{"deleted": true}, reqID)
 	return nil
 }
@@ -1522,6 +1786,9 @@ func (s *Server) handleCreateSecret(w http.ResponseWriter, r *http.Request, org 
 	if err != nil {
 		return err
 	}
+	// 审计仅记录密钥元信息（名称/作用域/类型），绝不记录密文或明文。
+	s.recordAudit(r.Context(), org, "secret.create", "secret", meta.ID,
+		fmt.Sprintf("新增%s级密钥 %s", body.Scope, meta.Name), map[string]any{"scope": body.Scope, "kind": body.Kind, "project_id": body.ProjectID})
 	writeJSON(w, http.StatusCreated, meta, reqID)
 	return nil
 }
@@ -1535,36 +1802,30 @@ func (s *Server) handleListMembers(w http.ResponseWriter, r *http.Request, org *
 	return nil
 }
 
+// handleGetLedger 保留历史 Credits 账本只读查询以兼容存量审计；新计费请使用 /api/v1/billing/summary。
 func (s *Server) handleGetLedger(w http.ResponseWriter, r *http.Request, org *auth.OrgContext, reqID string) error {
 	bal, items, err := s.billSvc.ListLedger(r.Context(), org.OrganizationID, 50)
 	if err != nil {
 		return err
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"balance_micros": bal, "entries": items}, reqID)
+	writeJSON(w, http.StatusOK, map[string]any{"balance_micros": bal, "entries": items, "legacy": true}, reqID)
 	return nil
 }
 
-func (s *Server) handleTopUp(w http.ResponseWriter, r *http.Request, org *auth.OrgContext, reqID string) error {
-	var body struct {
-		Credits int64 `json:"credits"`
-	}
-	if err := decodeJSON(r, &body); err != nil {
-		return err
-	}
-	if body.Credits <= 0 {
-		body.Credits = 5000
-	}
-	entry, err := s.billSvc.TopUpCredits(r.Context(), org.OrganizationID, org.UserID, body.Credits, "topup:"+db.NewUUIDv7())
-	if err != nil {
-		return err
-	}
-	writeJSON(w, http.StatusCreated, entry, reqID)
-	return nil
-}
-
-func (s *Server) handlePreviewRoute(w http.ResponseWriter, r *http.Request) {
+// handlePreviewRouteAuth 校验登录态与需求组织归属后提供实时预览，防止拿到需求 UUID 即可免登录访问租户验收环境。
+func (s *Server) handlePreviewRouteAuth(w http.ResponseWriter, r *http.Request, org *auth.OrgContext, _ string) error {
 	id := r.PathValue("id")
-	rest := r.PathValue("rest")
+	if _, err := s.repo.GetRequirementDetail(r.Context(), org.OrganizationID, id); err != nil {
+		// 不属于当前组织的需求统一返回“预览未就绪”占位页，不泄露资源是否存在。
+		s.handlePreviewNotReady(w, id)
+		return nil
+	}
+	s.servePreviewRoute(w, r, id, r.PathValue("rest"))
+	return nil
+}
+
+// servePreviewRoute 是预览路由的核心实现；调用方必须已完成身份与组织归属校验（登录会话或有效分享令牌）。
+func (s *Server) servePreviewRoute(w http.ResponseWriter, r *http.Request, id, rest string) {
 	// 无尾斜杠访问根路径时重定向加斜杠，确保 HTML 内相对路径 JS/CSS 正确解析。
 	if rest == "" && !strings.HasSuffix(r.URL.Path, "/") {
 		http.Redirect(w, r, r.URL.Path+"/", http.StatusFound)
@@ -1595,7 +1856,7 @@ func (s *Server) hydrateStaticPreview(ctx context.Context, r *http.Request, reqI
 	if err != nil {
 		return false
 	}
-	previewDir := filepath.Join("/tmp/matrix-sandboxes", "preview-"+reqID)
+	previewDir := filepath.Join(os.TempDir(), "matrix-sandboxes", "preview-"+reqID)
 	findStatic := func(base string) string {
 		for _, sub := range []string{"dist", "build", "public", "."} {
 			cand := filepath.Join(base, sub)
@@ -1657,12 +1918,27 @@ func (s *Server) handleHostedAppRoute(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, r.URL.Path+"/", http.StatusFound)
 		return
 	}
-	key := "app:" + slug
+	// 防止通过 ../ 等构造访问托管目录之外的任意文件。
+	if !isValidProjectSlug(slug) {
+		http.NotFound(w, r)
+		return
+	}
+	// 公开托管入口按全平台唯一 slug 反查项目所属租户，再按 live/<orgID>/<slug> 提供文件，杜绝跨租户串站。
+	proj, perr := s.repo.GetProjectBySlug(r.Context(), slug)
+	if perr != nil {
+		s.handlePreviewNotReady(w, "app/"+slug)
+		return
+	}
+	liveDir, ok := preview.HostedLiveDir(proj.OrganizationID, slug)
+	if !ok {
+		s.handlePreviewNotReady(w, "app/"+slug)
+		return
+	}
+	key := preview.HostedAppKey(proj.OrganizationID, slug)
 	if s.preview != nil && s.preview.ServeByKey(w, r, key, "/"+rest) {
 		return
 	}
 	// 容器重启后自动从持久化卷恢复已发布的静态应用目录。
-	liveDir := filepath.Join("/tmp/matrix-sandboxes", "live", slug)
 	if info, err := os.Stat(filepath.Join(liveDir, "index.html")); err == nil && !info.IsDir() {
 		if s.preview != nil {
 			s.preview.RegisterStaticDir(key, liveDir)
@@ -1674,14 +1950,25 @@ func (s *Server) handleHostedAppRoute(w http.ResponseWriter, r *http.Request) {
 	s.handlePreviewNotReady(w, "app/"+slug)
 }
 
-func (s *Server) handlePreviewNotReady(w http.ResponseWriter, reqID string) {
+// setHTMLSecurityHeaders 为平台自渲染的 HTML 页面附加基础安全响应头（CSP 禁止外部脚本与内嵌对象）。
+func setHTMLSecurityHeaders(w http.ResponseWriter) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Referrer-Policy", "no-referrer")
+	w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'self'")
+}
+
+func (s *Server) handlePreviewNotReady(w http.ResponseWriter, reqID string) {
+	setHTMLSecurityHeaders(w)
 	w.WriteHeader(http.StatusNotFound)
-	_, _ = fmt.Fprintf(w, `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>预览未就绪</title>
+	// reqID 来自 URL 路径参数，必须转义后再写入 HTML，避免反射型 XSS。
+	_, _ = fmt.Fprintf(w, `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="theme-color" content="#183426"><title>预览未就绪</title>
+<link rel="icon" href="/favicon.ico"><link rel="icon" type="image/png" sizes="32x32" href="/favicon-32x32.png">
 <style>body{font-family:Inter,system-ui,sans-serif;margin:0;background:#f7f7fa;color:#18181b;display:grid;place-items:center;min-height:100vh}
 .card{background:#fff;border:1px solid #ececf0;border-radius:14px;padding:28px 32px;max-width:440px;text-align:center;box-shadow:0 4px 16px rgba(16,24,40,.06)}
+.brand{width:44px;height:44px;border-radius:12px;display:block;margin:0 auto 14px}
 h1{font-size:16px;margin:0 0 8px}p{font-size:13px;color:#71717a;margin:0;line-height:1.6}code{font-family:monospace;font-size:11px;color:#4f46e5}</style></head>
-<body><div class="card"><h1>实时预览尚未就绪</h1><p>当前需求 <code>%s</code> 暂无运行中的预览服务或已推送的静态页面（<code>index.html</code>），请等待 AI 编码完成并推送分支后刷新。</p></div></body></html>`, reqID)
+<body><div class="card"><img class="brand" src="/matrix-icon.png" alt=""><h1>实时预览尚未就绪</h1><p>当前需求 <code>%s</code> 暂无运行中的预览服务或已推送的静态页面（<code>index.html</code>），请等待 AI 编码完成并推送分支后刷新。</p></div></body></html>`, html.EscapeString(reqID))
 }
 
 func (s *Server) handleSPA(w http.ResponseWriter, r *http.Request) {
@@ -1701,46 +1988,32 @@ func (s *Server) handleSPA(w http.ResponseWriter, r *http.Request) {
 	if _, err := fs.Stat(sub, path); err != nil {
 		path = "index.html"
 	}
+	// Go 标准库未内置 .webmanifest 的 MIME 类型，显式声明以便浏览器正确识别 PWA 清单。
+	if strings.HasSuffix(path, ".webmanifest") {
+		w.Header().Set("Content-Type", "application/manifest+json")
+	}
 	http.ServeFileFS(w, r, sub, path)
 }
 
 type authedHandler func(w http.ResponseWriter, r *http.Request, org *auth.OrgContext, reqID string) error
 type appHandler func(w http.ResponseWriter, r *http.Request, reqID string) error
 
-func (s *Server) wrap(fn appHandler) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		reqID := db.NewUUIDv7()
-		if err := fn(w, r, reqID); err != nil {
-			s.writeError(w, r, err, reqID)
-		}
+func isMutatingMethod(method string) bool {
+	switch method {
+	case http.MethodGet, http.MethodHead, http.MethodOptions:
+		return false
+	default:
+		return true
 	}
 }
 
-func (s *Server) requireAuth(fn authedHandler) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		reqID := db.NewUUIDv7()
-		org, err := s.authSvc.ResolveRequest(r.Context(), r)
-		if err != nil {
-			// 本地无 Cookie 开发预览时自动回退至默认演示组织（生产环境需显式登录）。
-			if s.cfg.DatabaseURL == "" && r.Header.Get("X-Require-Auth") != "1" {
-				org = &auth.OrgContext{
-					UserID:         "01940000-0000-7000-8000-000000000001",
-					Email:          "yaoji@acme.dev",
-					DisplayName:    "yaoji",
-					OrganizationID: "01940000-0000-7000-8000-000000000010",
-					OrgName:        "Acme Cloud Labs",
-					Role:           "owner",
-				}
-			} else {
-				s.writeError(w, r, err, reqID)
-				return
-			}
-		}
-		ctx := auth.WithOrgContext(r.Context(), org)
-		if err := fn(w, r.WithContext(ctx), org, reqID); err != nil {
-			s.writeError(w, r, err, reqID)
-		}
+// clientIP 提取客户端主机地址（去除端口），用于登录失败限流分桶。
+func clientIP(r *http.Request) string {
+	host := strings.TrimSpace(r.RemoteAddr)
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
 	}
+	return host
 }
 
 func (s *Server) writeError(w http.ResponseWriter, r *http.Request, err error, reqID string) {
@@ -1785,14 +2058,66 @@ func decodeJSON(r *http.Request, dst any) error {
 	return nil
 }
 
-func setSessionCookie(w http.ResponseWriter, rawToken string) {
+// isHTTPSRequest 判断请求是否经 HTTPS（或反向代理 HTTPS 终结）到达，用于决定 Cookie 的 Secure 属性。
+func isHTTPSRequest(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	return r.TLS != nil || strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")), "https")
+}
+
+func setSessionCookie(w http.ResponseWriter, r *http.Request, rawToken string) {
 	http.SetCookie(w, &http.Cookie{
 		Name:     auth.SessionCookieName,
 		Value:    rawToken,
 		Path:     "/",
 		HttpOnly: true,
+		Secure:   isHTTPSRequest(r),
 		SameSite: http.SameSiteLaxMode,
 		MaxAge:   7 * 24 * 3600,
+	})
+	// CSRF 双提交 Cookie：由前端读取后写入 X-CSRF-Token 请求头，非 HttpOnly。
+	http.SetCookie(w, &http.Cookie{
+		Name:     auth.CSRFCookieName,
+		Value:    auth.CSRFForSession(rawToken),
+		Path:     "/",
+		HttpOnly: false,
+		Secure:   isHTTPSRequest(r),
+		SameSite: http.SameSiteLaxMode,
+		MaxAge:   7 * 24 * 3600,
+	})
+}
+
+func setCSRFCookie(w http.ResponseWriter, r *http.Request, rawToken string) {
+	http.SetCookie(w, &http.Cookie{
+		Name:     auth.CSRFCookieName,
+		Value:    auth.CSRFForSession(rawToken),
+		Path:     "/",
+		HttpOnly: false,
+		Secure:   isHTTPSRequest(r),
+		SameSite: http.SameSiteLaxMode,
+		MaxAge:   7 * 24 * 3600,
+	})
+}
+
+func clearSessionCookie(w http.ResponseWriter, r *http.Request) {
+	http.SetCookie(w, &http.Cookie{
+		Name:     auth.SessionCookieName,
+		Value:    "",
+		Path:     "/",
+		HttpOnly: true,
+		Secure:   isHTTPSRequest(r),
+		SameSite: http.SameSiteLaxMode,
+		MaxAge:   -1,
+	})
+	http.SetCookie(w, &http.Cookie{
+		Name:     auth.CSRFCookieName,
+		Value:    "",
+		Path:     "/",
+		HttpOnly: false,
+		Secure:   isHTTPSRequest(r),
+		SameSite: http.SameSiteLaxMode,
+		MaxAge:   -1,
 	})
 }
 

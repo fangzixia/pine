@@ -1,6 +1,6 @@
 import { LitElement, css, html } from 'lit';
 import { customElement, property, state } from 'lit/decorators.js';
-import { api, formatTokens, primaryRepoDisplay, type ProjectDetail, type Requirement } from '../api/client';
+import { api, primaryRepoDisplay, projectTypeLabel, type ProjectDetail, type Requirement } from '../api/client';
 import { appState, formatRelativeTime, requirementStatusMeta } from '../state/app-state';
 import {
   mxBadgeStyles,
@@ -10,11 +10,13 @@ import {
 } from '../styles/primitives';
 import { mxIcon, type MxIconName } from '../components/mx-icons';
 import { projectAvatarClass } from '../components/mx-app-shell';
-import '../components/mx-charts';
+import '../components/mx-empty-state';
 import './mx-project-ops-panel';
 
 /**
- * 项目概览工作台视图（严格 1:1 对齐 design/overview.html 布局、比例、配色与交互细节）。
+ * 面向非技术用户的项目产品总览视图：
+ * 聚焦「需求与验收进度」「待体验交付物」「产品风格与偏好」「最近动态」，
+ * 将代码仓库、分支、容器环境、数据库与线上运维诊断收敛在可折叠的「研发与运维信息」区域中。
  */
 @customElement('mx-overview-view')
 export class MxOverviewView extends LitElement {
@@ -33,7 +35,7 @@ export class MxOverviewView extends LitElement {
         align-items: flex-start;
         justify-content: space-between;
         gap: 16px;
-        margin-bottom: 28px;
+        margin-bottom: 24px;
         flex-wrap: wrap;
       }
       .proj-hero-left {
@@ -43,320 +45,115 @@ export class MxOverviewView extends LitElement {
         min-width: 0;
       }
       .proj-av-lg {
-        width: 56px;
-        height: 56px;
-        border-radius: 16px;
+        width: 54px;
+        height: 54px;
+        border-radius: 15px;
         font-size: 20px;
         flex-shrink: 0;
       }
-      .hero-meta-bar {
-        display: flex;
-        align-items: center;
-        gap: 10px;
-        margin-top: 8px;
-        font-size: 12px;
-        color: var(--mx-text-muted);
-        flex-wrap: wrap;
-      }
-      .hero-sep {
-        color: var(--mx-border-strong);
-      }
-      .hero-link {
-        color: var(--mx-primary);
-        text-decoration: none;
-        cursor: pointer;
-      }
-      .hero-link:hover {
-        text-decoration: underline;
-      }
-      .ai-pill {
-        display: inline-flex;
-        align-items: center;
-        gap: 6px;
-        padding: 2px 9px;
-        border-radius: 9999px;
-        border: 1px solid var(--mx-ai-border);
-        background: var(--mx-ai-soft);
-        color: var(--mx-ai);
-        font-size: 12px;
-        font-weight: 500;
-      }
-      /* 4-column KPI Sparkline cards (1:1 overview.html) */
-      .kpi-card {
-        overflow: hidden;
-      }
-      .kpi-top {
-        display: flex;
-        align-items: flex-start;
-        justify-content: space-between;
-        padding: 16px 16px 0;
-      }
-      .kpi-label {
-        font-size: 12px;
-        font-weight: 500;
-        color: var(--mx-text-muted);
-      }
-      .kpi-num-row {
-        display: flex;
-        align-items: baseline;
-        gap: 8px;
-        margin-top: 6px;
-      }
-      .kpi-num {
-        font-size: 24px;
-        font-weight: 600;
-        letter-spacing: -0.02em;
-        color: var(--mx-text);
-        line-height: 1.15;
-      }
-      .kpi-spark {
-        margin-top: 8px;
-      }
-      /* 3-column body: left 2 cols, right 1 col */
-      .main-3col {
-        margin-top: 20px;
-        display: grid;
-        grid-template-columns: minmax(0, 2fr) minmax(300px, 1fr);
-        gap: 20px;
-        align-items: start;
-      }
-      .stack-20 {
-        display: flex;
-        flex-direction: column;
-        gap: 20px;
-        min-width: 0;
-      }
-      /* 5-column charts row: 2fr donut + 3fr grouped bars */
-      .charts-5col {
-        display: grid;
-        grid-template-columns: minmax(248px, 2fr) minmax(0, 3fr);
-        gap: 20px;
-        align-items: stretch;
-      }
-      .charts-5col .section-head {
-        flex-wrap: nowrap;
-        padding: 13px 16px;
-      }
-      .charts-5col .section-head h2 {
-        white-space: nowrap;
-        font-size: 14.5px;
-      }
-      .donut-body {
+      .stat-card {
+        padding: 16px 18px;
         display: flex;
         align-items: center;
         gap: 14px;
-        padding: 18px 16px;
+        cursor: pointer;
       }
-      .donut-legend {
-        flex: 1;
-        min-width: 82px;
-        list-style: none;
-        margin: 0;
-        padding: 0;
-        display: flex;
-        flex-direction: column;
-        gap: 7px;
-        font-size: 12px;
-      }
-      .donut-legend li {
-        display: flex;
-        align-items: center;
-        gap: 7px;
-        white-space: nowrap;
-      }
-      .leg-sq {
-        width: 8px;
-        height: 8px;
-        border-radius: 2px;
-        flex-shrink: 0;
-      }
-      .leg-val {
-        margin-left: auto;
+      .stat-val {
+        font-size: 24px;
         font-weight: 600;
+        line-height: 1.15;
         color: var(--mx-text);
       }
-      .bars-legend {
-        display: flex;
-        align-items: center;
-        gap: 12px;
-        font-size: 12px;
-        color: var(--mx-text-secondary);
-        white-space: nowrap;
+      .stat-label {
+        font-size: 12.5px;
+        color: var(--mx-text-muted);
+        margin-top: 2px;
       }
-      .bars-legend-item {
-        display: inline-flex;
-        align-items: center;
-        gap: 6px;
+      .main-grid {
+        margin-top: 20px;
+        display: grid;
+        grid-template-columns: minmax(0, 1.8fr) minmax(300px, 1fr);
+        gap: 20px;
+        align-items: start;
       }
-      /* 进行中需求 divided list */
-      .req-list {
+      @media (max-width: 980px) {
+        .main-grid {
+          grid-template-columns: 1fr;
+        }
+      }
+      .row-list {
         list-style: none;
         margin: 0;
         padding: 0;
       }
-      .req-row {
+      .row-list > li {
         display: flex;
         align-items: center;
         gap: 12px;
-        padding: 12px 20px;
+        padding: 13px 18px;
         border-bottom: 1px solid var(--mx-border-subtle);
         cursor: pointer;
-        transition: background 140ms ease;
+        transition: background-color 140ms ease;
       }
-      .req-row:last-child {
+      .row-list > li:last-child {
         border-bottom: none;
       }
-      .req-row:hover {
+      .row-list > li:hover {
         background: var(--mx-surface-subtle);
       }
-      .req-seq {
-        font-size: 12px;
-        color: var(--mx-text-faint);
-        flex-shrink: 0;
-      }
-      .req-title {
-        font-size: 13.5px;
-        font-weight: 500;
-        color: var(--mx-text);
-        white-space: nowrap;
-      }
-      .req-live {
-        flex: 1;
-        min-width: 0;
-        font-size: 12px;
-        overflow: hidden;
-        text-overflow: ellipsis;
-        white-space: nowrap;
-      }
-      .req-branch {
-        font-size: 12px;
-        color: var(--mx-text-faint);
-        flex-shrink: 0;
-      }
-      .prog-track {
-        display: inline-block;
-        width: 80px;
-        height: 6px;
-        border-radius: 9999px;
-        background: var(--mx-surface-muted);
-        overflow: hidden;
-        vertical-align: middle;
-      }
-      .prog-fill {
-        display: block;
-        height: 100%;
-        width: 61%;
-        border-radius: 9999px;
-        background: #3b82f6;
-      }
-      /* 最近活动 timeline with vertical line */
       .act-list {
-        position: relative;
         list-style: none;
         margin: 0;
-        padding: 16px 20px;
+        padding: 12px 18px 16px;
+        display: flex;
+        flex-direction: column;
+        gap: 12px;
+      }
+      .act-item {
+        display: flex;
+        align-items: flex-start;
+        gap: 10px;
+        font-size: 13px;
+      }
+      .tech-fold {
+        margin-top: 22px;
+        border: 1px solid var(--mx-border);
+        border-radius: var(--mx-radius-lg);
+        background: var(--mx-surface);
+        overflow: hidden;
+      }
+      .tech-fold > summary {
+        padding: 14px 18px;
+        cursor: pointer;
+        font-size: 13.5px;
+        font-weight: 600;
+        color: var(--mx-text-secondary);
+        user-select: none;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+      }
+      .tech-fold > summary:hover {
+        background: var(--mx-surface-subtle);
+      }
+      .tech-fold-body {
+        padding: 16px 18px 18px;
+        border-top: 1px solid var(--mx-border-subtle);
         display: flex;
         flex-direction: column;
         gap: 16px;
-        font-size: 13.5px;
       }
-      .act-list::before {
-        content: '';
-        position: absolute;
-        left: 33px;
-        top: 24px;
-        bottom: 24px;
-        width: 1px;
-        background: var(--mx-border-subtle);
-      }
-      .act-item {
-        position: relative;
-        display: flex;
-        gap: 12px;
-        align-items: flex-start;
-      }
-      /* Right column cards */
-      .side-card {
-        padding: 20px;
-      }
-      .side-card-head {
-        display: flex;
-        align-items: center;
-        justify-content: space-between;
-      }
-      .side-card-head h2 {
-        margin: 0;
-        font-size: 15px;
-        font-weight: 600;
-        color: var(--mx-text);
-      }
-      .side-link {
-        font-size: 12px;
-        font-weight: 500;
-        color: var(--mx-primary);
-        background: none;
-        border: none;
-        cursor: pointer;
-        padding: 0;
-      }
-      .side-link:hover {
-        text-decoration: underline;
-      }
-      .meta-dl {
-        margin: 16px 0 0;
-        display: flex;
-        flex-direction: column;
-        gap: 12px;
-        font-size: 13.5px;
-      }
-      .meta-dl-row {
+      .kv-row {
         display: flex;
         justify-content: space-between;
         align-items: center;
         gap: 12px;
+        padding: 8px 0;
+        border-bottom: 1px solid var(--mx-border-subtle);
+        font-size: 12.5px;
       }
-      .meta-dl dt {
-        color: var(--mx-text-muted);
-      }
-      .meta-dl dd {
-        margin: 0;
-        color: var(--mx-text);
-      }
-      .res-list {
-        list-style: none;
-        margin: 16px 0 0;
-        padding: 0;
-        display: flex;
-        flex-direction: column;
-        gap: 12px;
-      }
-      .res-item {
-        display: flex;
-        align-items: center;
-        gap: 12px;
-        font-size: 13.5px;
-      }
-      .env-stack {
-        margin-top: 16px;
-        display: flex;
-        flex-direction: column;
-        gap: 12px;
-      }
-      .env-box {
-        border-radius: 10px;
-        border: 1px solid var(--mx-border);
-        background: var(--mx-surface);
-        padding: 12px;
-      }
-      .env-box.prod {
-        border-color: #d1fae5;
-        background: linear-gradient(90deg, rgba(236, 253, 245, 0.85), var(--mx-surface));
-      }
-      @media (max-width: 1120px) {
-        .main-3col,
-        .charts-5col {
-          grid-template-columns: 1fr;
-        }
+      .kv-row:last-child {
+        border-bottom: none;
       }
     `,
   ];
@@ -372,87 +169,60 @@ export class MxOverviewView extends LitElement {
     try {
       this.detail = await api.getProject(this.projectId);
     } catch {
-      appState.showToast('加载项目详情失败', 'danger');
+      appState.showToast('加载项目总览失败', 'danger');
     } finally {
       this.loading = false;
     }
   }
 
-  private reqTile(status: Requirement['status']): { tile: string; icon: MxIconName } {
-    if (status === 'developing') return { tile: 'tile-violet', icon: 'sparkles' };
-    if (status === 'testing') return { tile: 'tile-sky', icon: 'flask' };
-    if (status === 'reviewing') return { tile: 'tile-amber', icon: 'eye' };
-    if (status === 'deployed' || status === 'accepted') return { tile: 'tile-emerald', icon: 'rocket' };
-    if (status === 'failed') return { tile: 'tile-rose', icon: 'error' };
-    return { tile: 'tile-zinc', icon: 'file-text' };
+  private badgeTone(status: Requirement['status']): string {
+    const tone = requirementStatusMeta(status).tone;
+    switch (tone) {
+      case 'ai':
+        return 'st-ai';
+      case 'success':
+        return 'st-ok';
+      case 'warning':
+        return 'st-warn';
+      case 'danger':
+        return 'st-err';
+      default:
+        return 'st-info';
+    }
   }
 
-  private actTile(type: string): { tile: string; icon: MxIconName } {
-    if (type.includes('deploy')) return { tile: 'tile-emerald', icon: 'rocket' };
-    if (type.includes('review') || type.includes('accept')) return { tile: 'tile-amber', icon: 'eye' };
-    if (type.includes('reject') || type.includes('fail')) return { tile: 'tile-rose', icon: 'undo' };
-    if (type.includes('resource') || type.includes('env')) return { tile: 'tile-zinc', icon: 'database' };
-    return { tile: 'tile-violet', icon: 'sparkles' };
-  }
-
-  private resourceTileIcon(type: string): { icon: MxIconName; color: string } {
-    if (type === 'database') return { icon: 'database', color: '#4169E1' };
-    if (type === 'cache') return { icon: 'zap', color: '#FF4438' };
-    return { icon: 'hard-drive', color: '#0284C7' };
+  private actIcon(kind: string): { icon: MxIconName; tile: string } {
+    if (kind.includes('deploy')) return { icon: 'rocket', tile: 'tile-emerald' };
+    if (kind.includes('accept') || kind.includes('review')) return { icon: 'check', tile: 'tile-amber' };
+    return { icon: 'sparkles', tile: 'tile-violet' };
   }
 
   override render() {
+    if (this.loading && !this.detail) {
+      return html`<div class="card card-pad muted">正在加载项目总览...</div>`;
+    }
     const d = this.detail;
-    if (this.loading && !d) {
-      return html`<div class="card card-pad muted">正在加载项目概览...</div>`;
-    }
-    if (!d) {
-      return html`<div class="card card-pad muted">未找到该项目</div>`;
-    }
+    if (!d) return html`<div class="card card-pad muted">项目不存在</div>`;
 
     const p = d.project;
-    const envs = d.environments ?? [];
     const reqs = d.requirements ?? [];
     const deps = d.deployments ?? [];
+    const envs = d.environments ?? [];
     const res = d.resources ?? [];
     const acts = d.activities ?? [];
-    const envVars = d.env_vars ?? [];
-    const activeTarget = d.deploy_targets?.find((t) => t.is_active) ?? d.deploy_targets?.[0];
-
-    const draftCount = reqs.filter((r) => r.status === 'draft' || r.status === 'planning' || r.status === 'plan_review').length;
-    const devCount = reqs.filter((r) => r.status === 'developing').length;
-    const testCount = reqs.filter((r) => r.status === 'testing' || r.status === 'failed').length;
-    const revCount = reqs.filter((r) => r.status === 'reviewing').length;
-    const accCount = reqs.filter((r) => r.status === 'accepted' || r.status === 'deploying').length;
-    const depCount = reqs.filter((r) => r.status === 'deployed').length;
-    const deployedPct = reqs.length > 0 ? Math.round(((depCount + accCount) / reqs.length) * 100) : 0;
-
-    const donutSegments = [
-      { value: draftCount, color: '#A1A1AA' },
-      { value: devCount, color: '#8B5CF6' },
-      { value: testCount, color: '#3B82F6' },
-      { value: revCount, color: '#F59E0B' },
-      { value: accCount, color: '#14B8A6' },
-      { value: depCount, color: '#10B981' },
-    ];
-    const hasDonut = donutSegments.some((s) => s.value > 0);
-    const finalDonut = hasDonut ? donutSegments : [{ value: 1, color: '#E4E4E7' }];
-
     const prodEnv = envs.find((e) => e.kind === 'production') ?? envs[0];
-    const secretCount = envVars.filter((e) => e.is_secret).length;
-    const inProgressReqs = reqs.filter((r) => r.status !== 'deployed' && r.status !== 'cancelled').slice(0, 5);
-    const displayReqs = inProgressReqs.length > 0 ? inProgressReqs : reqs.slice(0, 5);
-
-    const avgRounds =
-      reqs.length > 0
-        ? (reqs.reduce((sum, r) => sum + Math.max(1, r.current_round), 0) / reqs.length).toFixed(1)
-        : '—';
     const hasDeployed = deps.some((x) => x.status === 'active' || x.status === 'succeeded');
-    const verifiedReqs = reqs.filter((r) => ['reviewing', 'accepted', 'deploying', 'deployed'].includes(r.status));
-    const failedReqs = reqs.filter((r) => r.status === 'failed');
-    const testedTotal = verifiedReqs.length + failedReqs.length;
-    const passRateText = testedTotal > 0 ? `${Math.round((verifiedReqs.length / testedTotal) * 100)}%` : '—';
-    const recentReqsForBars = reqs.slice(0, 8);
+    const liveUrl = prodEnv?.url || (hasDeployed && p.slug ? `/apps/${p.slug}/` : '');
+
+    const alignCount = reqs.filter((r) => ['draft', 'planning', 'plan_review'].includes(r.status)).length;
+    const activeCount = reqs.filter((r) => ['developing', 'testing'].includes(r.status)).length;
+    const reviewCount = reqs.filter((r) => r.status === 'reviewing').length;
+    const doneCount = reqs.filter((r) => ['accepted', 'deployed'].includes(r.status)).length;
+
+    const focusReqs = [
+      ...reqs.filter((r) => r.status === 'reviewing'),
+      ...reqs.filter((r) => ['developing', 'testing', 'plan_review', 'planning', 'draft'].includes(r.status)),
+    ].slice(0, 8);
 
     return html`
       <div class="proj-hero">
@@ -464,274 +234,137 @@ export class MxOverviewView extends LitElement {
             <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
               <h1 class="page-title">${p.name}</h1>
               ${hasDeployed
-                ? html`<span class="badge badge-deployed"><span class="dot"></span>生产运行中</span>`
-                : html`<span class="badge badge-draft"><span class="dot"></span>未部署</span>`}
-              ${devCount > 0
-                ? html`<span class="ai-pill"><span class="dot pulse"></span>AI 开发中 ${devCount}</span>`
+                ? html`<span class="badge st-ok"><span class="dot"></span>已上线运行</span>`
+                : html`<span class="badge st-neutral"><span class="dot"></span>持续制作中</span>`}
+              ${reviewCount > 0
+                ? html`<span class="badge st-warn">${reviewCount} 项待验收</span>`
                 : null}
             </div>
             ${p.description ? html`<p class="page-subtitle">${p.description}</p>` : null}
-            <div class="hero-meta-bar">
-              <span class="mono" style="display:inline-flex;align-items:center;gap:5px;">
-                ${mxIcon('git', 12)} ${primaryRepoDisplay(p)}
-              </span>
-              <span class="hero-sep">|</span>
-              <span class="mono" style="display:inline-flex;align-items:center;gap:4px;">
-                ${mxIcon('git', 12)} ${p.default_branch || 'main'}
-              </span>
-              <span class="hero-sep">|</span>
-              <span
-                class="mono tnum"
-                style="display:inline-flex;align-items:center;gap:4px;"
-                title=${`输入 ${formatTokens(p.token_input)} / 输出 ${formatTokens(p.token_output)}`}
-              >
-                ${mxIcon('sparkles', 12)} Token ${formatTokens(p.token_total)}
-              </span>
-              ${prodEnv?.url
-                ? html`
-                    <span class="hero-sep">|</span>
-                    <span style="display:inline-flex;align-items:center;gap:4px;">
-                      ${mxIcon('globe', 12)}
-                      <a class="mono hero-link" href=${prodEnv.url} target="_blank" rel="noreferrer">
-                        ${prodEnv.url.replace(/^https?:\/\//, '')}
-                      </a>
-                    </span>
-                  `
-                : null}
-            </div>
           </div>
         </div>
+
         <div style="display:flex;gap:8px;flex-wrap:wrap;">
-          ${prodEnv?.url
+          ${liveUrl
             ? html`
-                <a class="btn btn-outline" href=${prodEnv.url} target="_blank" rel="noreferrer">
-                  ${mxIcon('external', 14)} 打开线上
+                <a class="btn btn-outline" href=${liveUrl} target="_blank" rel="noopener noreferrer">
+                  ${mxIcon('external', 14)} 打开已上线应用
                 </a>
               `
             : null}
           <button
-            class="btn btn-outline"
-            @click=${() => appState.navigate(`/projects/${p.id}/resources`)}
-          >
-            ${mxIcon('sliders', 14)} 配置
-          </button>
-          <button
             class="btn btn-primary"
             @click=${() => appState.navigate(`/projects/${p.id}/requirements`)}
           >
-            ${mxIcon('plus', 14)} 新建需求
+            ${mxIcon('plus', 14)} 进入需求与验收
           </button>
         </div>
       </div>
 
       <div class="grid-4">
-        <div class="card card-hover kpi-card" @click=${() => appState.navigate(`/projects/${p.id}/requirements`)}>
-          <div class="kpi-top">
-            <div>
-              <div class="kpi-label">需求总数</div>
-              <div class="kpi-num-row">
-                <span class="kpi-num tnum">${reqs.length}</span>
-                ${reqs.length > 0
-                  ? html`<span class="delta delta-up">${mxIcon('trending-up', 11)} ${reqs.length}</span>`
-                  : html`<span class="delta delta-flat">暂无</span>`}
-              </div>
-            </div>
-            <span class="tile tile-violet">${mxIcon('list', 16)}</span>
-          </div>
-          <div class="kpi-spark">
-            <mx-sparkline
-              .values=${reqs.length > 0 ? [1, 1, 2, 2, 3, 3, Math.max(3, reqs.length + 2)] : [0, 0, 0, 0, 0, 0]}
-              color="#8B5CF6"
-              .height=${36}
-            ></mx-sparkline>
+        <div class="card card-hover stat-card" @click=${() => appState.navigate(`/projects/${p.id}/requirements`)}>
+          <span class="tile tile-amber">${mxIcon('eye', 16)}</span>
+          <div>
+            <div class="stat-val tnum">${reviewCount}</div>
+            <div class="stat-label">待我体验验收</div>
           </div>
         </div>
-
-        <div class="card card-hover kpi-card" @click=${() => appState.navigate(`/projects/${p.id}/deployments`)}>
-          <div class="kpi-top">
-            <div>
-              <div class="kpi-label">累计部署</div>
-              <div class="kpi-num-row">
-                <span class="kpi-num tnum">${deps.length}</span>
-                ${deps.length > 0
-                  ? html`<span class="delta delta-up">${mxIcon('trending-up', 11)} 稳定</span>`
-                  : html`<span class="delta delta-flat">未发布</span>`}
-              </div>
-            </div>
-            <span class="tile tile-emerald">${mxIcon('rocket', 16)}</span>
-          </div>
-          <div class="kpi-spark">
-            <mx-sparkline
-              .values=${deps.length > 0 ? [1, 1, 2, 2, 3, Math.max(3, deps.length + 2)] : [0, 0, 0, 0, 0, 0]}
-              color="#10B981"
-              .height=${36}
-            ></mx-sparkline>
+        <div class="card card-hover stat-card" @click=${() => appState.navigate(`/projects/${p.id}/requirements`)}>
+          <span class="tile tile-violet">${mxIcon('sparkles', 16)}</span>
+          <div>
+            <div class="stat-val tnum">${activeCount}</div>
+            <div class="stat-label">AI 制作与自测中</div>
           </div>
         </div>
-
-        <div class="card card-hover kpi-card">
-          <div class="kpi-top">
-            <div>
-              <div class="kpi-label">平均 AI 轮次</div>
-              <div class="kpi-num-row">
-                <span class="kpi-num tnum">${avgRounds}</span>
-                ${reqs.length > 0
-                  ? html`<span class="delta delta-up">${mxIcon('trending-down', 11)} 高效</span>`
-                  : html`<span class="delta delta-flat">暂无</span>`}
-              </div>
-            </div>
-            <span class="tile tile-indigo">${mxIcon('sparkles', 16)}</span>
-          </div>
-          <div class="kpi-spark">
-            <mx-sparkline
-              .values=${reqs.length > 0 ? [2.2, 2.0, 1.8, 1.6, Number(avgRounds)] : [0, 0, 0, 0, 0, 0]}
-              color="#6366F1"
-              .height=${36}
-            ></mx-sparkline>
+        <div class="card card-hover stat-card" @click=${() => appState.navigate(`/projects/${p.id}/requirements`)}>
+          <span class="tile tile-indigo">${mxIcon('list', 16)}</span>
+          <div>
+            <div class="stat-val tnum">${alignCount}</div>
+            <div class="stat-label">需求对齐中</div>
           </div>
         </div>
-
-        <div class="card card-hover kpi-card">
-          <div class="kpi-top">
-            <div>
-              <div class="kpi-label">测试通过率</div>
-              <div class="kpi-num-row">
-                <span class="kpi-num tnum">${passRateText}</span>
-                <span class="delta delta-flat">${testedTotal > 0 ? '实测' : '暂无'}</span>
-              </div>
-            </div>
-            <span class="tile tile-sky">${mxIcon('flask', 16)}</span>
-          </div>
-          <div class="kpi-spark">
-            <mx-sparkline
-              .values=${testedTotal > 0 ? [90, 92, 95, Math.round((verifiedReqs.length / testedTotal) * 100)] : [0, 0, 0, 0, 0, 0]}
-              color="#0EA5E9"
-              .height=${36}
-            ></mx-sparkline>
+        <div class="card card-hover stat-card" @click=${() => appState.navigate(`/projects/${p.id}/deployments`)}>
+          <span class="tile tile-emerald">${mxIcon('check', 16)}</span>
+          <div>
+            <div class="stat-val tnum">${doneCount}</div>
+            <div class="stat-label">已验收与上线</div>
           </div>
         </div>
       </div>
 
-      <div class="main-3col">
-        <div class="stack-20">
-          <div class="charts-5col">
-            <section class="card">
-              <div class="section-head">
-                <h2>需求状态</h2>
-                <span class="muted" style="font-size:12px;">共 ${reqs.length} 个</span>
-              </div>
-              <div class="donut-body">
-                <mx-donut-chart .segments=${finalDonut} .size=${112} .stroke=${13}>
-                  <div class="tnum" style="font-size:18px;font-weight:600;line-height:1.1;">${deployedPct}%</div>
-                  <div class="muted" style="font-size:11px;margin-top:2px;">已交付</div>
-                </mx-donut-chart>
-                <ul class="donut-legend">
-                  <li><span class="leg-sq" style="background:#A1A1AA;"></span><span class="secondary">草稿</span><b class="leg-val tnum">${draftCount}</b></li>
-                  <li><span class="leg-sq" style="background:#8B5CF6;"></span><span class="secondary">开发中</span><b class="leg-val tnum">${devCount}</b></li>
-                  <li><span class="leg-sq" style="background:#3B82F6;"></span><span class="secondary">测试中</span><b class="leg-val tnum">${testCount}</b></li>
-                  <li><span class="leg-sq" style="background:#F59E0B;"></span><span class="secondary">待验收</span><b class="leg-val tnum">${revCount}</b></li>
-                  <li><span class="leg-sq" style="background:#14B8A6;"></span><span class="secondary">已验收</span><b class="leg-val tnum">${accCount}</b></li>
-                  <li><span class="leg-sq" style="background:#10B981;"></span><span class="secondary">已部署</span><b class="leg-val tnum">${depCount}</b></li>
-                </ul>
-              </div>
-            </section>
-
-            <section class="card">
-              <div class="section-head">
-                <h2>AI 开发耗时与轮次</h2>
-                <div class="bars-legend">
-                  <span class="bars-legend-item"><span class="leg-sq" style="background:#6366F1;"></span>耗时（分钟）</span>
-                  <span class="bars-legend-item"><span class="leg-sq" style="background:#C4B5FD;"></span>轮次</span>
-                </div>
-              </div>
-              <div style="padding:12px 16px 14px;">
-                ${recentReqsForBars.length === 0
-                  ? html`
-                      <div style="height:150px;display:grid;place-items:center;text-align:center;color:var(--mx-text-muted);font-size:12.5px;">
-                        暂无 AI 开发记录，创建需求后自动统计
-                      </div>
-                    `
-                  : html`
-                      <mx-grouped-bars
-                        .labels=${recentReqsForBars.map((r) => `#${r.seq_number}`)}
-                        .series=${[
-                          { color: '#6366F1', values: recentReqsForBars.map((r) => Math.max(1, r.current_round) * 4) },
-                          { color: '#C4B5FD', values: recentReqsForBars.map((r) => Math.max(1, r.current_round)) },
-                        ]}
-                        .height=${150}
-                      ></mx-grouped-bars>
-                    `}
-              </div>
-            </section>
+      <div class="main-grid">
+        <section class="card">
+          <div class="section-head">
+            <h2>当前重点需求与验收</h2>
+            <button
+              class="btn btn-ghost btn-sm"
+              @click=${() => appState.navigate(`/projects/${p.id}/requirements`)}
+            >
+              全部需求 (${reqs.length}) ${mxIcon('arrow-right', 13)}
+            </button>
           </div>
-
-          <section class="card">
-            <div class="section-head">
-              <h2>进行中需求</h2>
-              <button
-                class="side-link"
-                style="display:inline-flex;align-items:center;gap:4px;font-size:13px;"
-                @click=${() => appState.navigate(`/projects/${p.id}/requirements`)}
-              >
-                进入需求看板 ${mxIcon('arrow-right', 14)}
-              </button>
-            </div>
-            <ul class="req-list">
-              ${displayReqs.length === 0
-                ? html`<li class="muted" style="padding:28px 20px;text-align:center;font-size:13px;">暂无进行中需求，点击右上角「新建需求」启动 AI 交付</li>`
-                : displayReqs.map((r) => {
+          ${focusReqs.length === 0
+            ? html`
+                <mx-empty-state
+                  icon="sparkles"
+                  title="暂无进行中需求"
+                  actionLabel="新建需求"
+                  @action=${() => appState.navigate(`/projects/${p.id}/requirements`)}
+                ></mx-empty-state>
+              `
+            : html`
+                <ul class="row-list">
+                  ${focusReqs.map((r) => {
                     const meta = requirementStatusMeta(r.status);
-                    const rt = this.reqTile(r.status);
                     return html`
-                      <li
-                        class="req-row"
-                        @click=${() => appState.navigate(`/projects/${p.id}/requirements/${r.id}`)}
-                      >
-                        <span class="tile tile-sm ${rt.tile}">${mxIcon(rt.icon, 14)}</span>
-                        <span class="mono req-seq">#${r.seq_number}</span>
-                        <span class="req-title">${r.title}</span>
-                        <span class="req-live">
-                          ${r.status === 'developing'
-                            ? html`<span class="mono" style="color:var(--mx-ai);">AI 正在编写与验证代码<span class="caret"></span></span>`
-                            : r.status === 'testing'
-                              ? html`<span style="display:inline-flex;align-items:center;gap:8px;"><span class="prog-track"><span class="prog-fill"></span></span><span class="mono muted">门禁运行中</span></span>`
-                              : r.status === 'reviewing' || r.status === 'accepted'
-                                ? html`<span style="color:#059669;">自动化测试门禁通过 · 预览就绪</span>`
-                                : html`<span class="muted">${formatRelativeTime(r.updated_at)}</span>`}
-                        </span>
-                        <span class="mono req-branch">${r.branch_name}</span>
-                        <span class="badge badge-${r.status === 'developing' ? 'developing' : r.status === 'testing' ? 'testing' : r.status === 'reviewing' ? 'reviewing' : r.status === 'accepted' ? 'accepted' : r.status === 'deployed' ? 'deployed' : r.status === 'failed' ? 'failed' : 'draft'}">
-                          <span class="dot ${r.status === 'developing' || r.status === 'testing' ? 'pulse' : ''}"></span>
-                          ${meta.label}
+                      <li @click=${() => appState.navigate(`/projects/${p.id}/requirements/${r.id}`)}>
+                        <div style="min-width:0;flex:1;">
+                          <div style="font-weight:600;font-size:13.5px;" class="truncate">${r.title}</div>
+                          <div class="muted truncate" style="font-size:12px;margin-top:2px;">
+                            ${r.business_summary || r.description || `更新于 ${formatRelativeTime(r.updated_at)}`}
+                          </div>
+                        </div>
+                        <span class="badge ${this.badgeTone(r.status)}">
+                          <span class="dot ${meta.tone === 'ai' ? 'pulse' : ''}"></span>${meta.label}
                         </span>
                       </li>
                     `;
                   })}
-            </ul>
+                </ul>
+              `}
+        </section>
+
+        <div class="stack-md">
+          <section class="card card-pad">
+            <div class="section-head">
+              <h2>产品风格与约束</h2>
+              <button
+                class="btn btn-ghost btn-sm"
+                @click=${() => appState.navigate(`/projects/${p.id}/resources`)}
+              >
+                调整
+              </button>
+            </div>
+            <div style="font-size:13px;line-height:1.65;color:var(--mx-text-secondary);">
+              ${d.style?.style_summary || '未设置自定义风格'}
+            </div>
           </section>
 
           <section class="card">
             <div class="section-head">
-              <h2>最近活动</h2>
-              <button
-                class="side-link"
-                style="font-size:13px;"
-                @click=${() => appState.navigate('/jobs')}
-              >
-                全部
-              </button>
+              <h2>最近项目动态</h2>
             </div>
             <ol class="act-list">
               ${acts.length === 0
-                ? html`<li class="muted" style="font-size:13px;padding:8px 0;">暂无项目活动记录</li>`
-                : acts.slice(0, 5).map((a) => {
-                    const at = this.actTile(a.activity_type);
+                ? html`<li class="muted" style="font-size:12.5px;">暂无动态记录</li>`
+                : acts.slice(0, 6).map((a) => {
+                    const at = this.actIcon(a.activity_type);
                     return html`
                       <li class="act-item">
-                        <span class="tile tile-sm ${at.tile}">${mxIcon(at.icon, 14)}</span>
-                        <div style="flex:1;padding-top:2px;">
-                          <div style="color:var(--mx-text);">${a.summary}</div>
-                          <div class="muted" style="font-size:12px;margin-top:2px;">
+                        <span class="tile tile-sm ${at.tile}">${mxIcon(at.icon, 13)}</span>
+                        <div style="flex:1;min-width:0;">
+                          <div style="color:var(--mx-text);line-height:1.45;">${a.summary}</div>
+                          <div class="muted" style="font-size:11.5px;margin-top:2px;">
                             ${formatRelativeTime(a.created_at)}
                           </div>
                         </div>
@@ -741,100 +374,46 @@ export class MxOverviewView extends LitElement {
             </ol>
           </section>
         </div>
-
-        <div class="stack-20">
-          <section class="card side-card">
-            <div class="side-card-head">
-              <h2>基本信息</h2>
-              <button class="side-link" @click=${() => appState.navigate(`/projects/${p.id}/resources`)}>
-                配置
-              </button>
-            </div>
-            <dl class="meta-dl">
-              <div class="meta-dl-row">
-                <dt>标识</dt>
-                <dd class="mono" style="font-size:12px;">${p.slug}</dd>
-              </div>
-              <div class="meta-dl-row">
-                <dt>技术栈</dt>
-                <dd style="display:flex;gap:4px;flex-wrap:wrap;justify-content:flex-end;">
-                  ${(p.tech_stack ?? []).length > 0
-                    ? p.tech_stack.map((s) => html`<span class="tag">${s}</span>`)
-                    : html`<span class="muted" style="font-size:12px;">待 AI 识别</span>`}
-                </dd>
-              </div>
-              <div class="meta-dl-row">
-                <dt>运行时</dt>
-                <dd class="mono" style="font-size:12px;">
-                  ${p.runtime_image ? p.runtime_image : html`<span class="muted" style="font-family:var(--mx-font-sans);">待 AI 自动推导</span>`}
-                </dd>
-              </div>
-              <div class="meta-dl-row">
-                <dt>AI 引擎</dt>
-                <dd style="display:inline-flex;align-items:center;gap:6px;font-weight:500;">
-                  <span style="color:#7c3aed;display:inline-flex;">${mxIcon('cpu', 14)}</span>
-                  ${p.agent_mode === 'cli' ? '外部 CLI 托管' : '内置 Agent 引擎'}
-                </dd>
-              </div>
-              <div class="meta-dl-row">
-                <dt>创建时间</dt>
-                <dd class="tnum">${p.created_at ? p.created_at.slice(0, 10) : '—'}</dd>
-              </div>
-            </dl>
-          </section>
-
-          <section class="card side-card">
-            <div class="side-card-head">
-              <h2>资源</h2>
-              <button class="side-link" @click=${() => appState.navigate(`/projects/${p.id}/resources`)}>
-                管理
-              </button>
-            </div>
-            <ul class="res-list">
-              <li class="res-item">
-                <span class="brand-tile" style="width:36px;height:36px;color:#2496ED;">
-                  ${mxIcon('box', 18)}
-                </span>
-                <div style="flex:1;min-width:0;">
-                  <div style="font-weight:500;">
-                    ${activeTarget?.provider === 'docker_ssh' ? '远程 SSH Docker' : 'Docker 本地部署'}
-                  </div>
-                  <div class="muted" style="font-size:12px;">端口 ${p.app_port || 8080} · ${envs.length} 个环境</div>
-                </div>
-                <span class="dot" style="color:#10b981;"></span>
-              </li>
-
-              ${res.map((r) => {
-                const ri = this.resourceTileIcon(r.resource_type);
-                return html`
-                  <li class="res-item">
-                    <span class="brand-tile" style="width:36px;height:36px;color:${ri.color};">
-                      ${mxIcon(ri.icon, 18)}
-                    </span>
-                    <div style="flex:1;min-width:0;">
-                      <div style="font-weight:500;" class="truncate">${r.name}</div>
-                      <div class="muted" style="font-size:12px;">${r.engine} · ${r.env_inject_key || '已注入'}</div>
-                    </div>
-                    <span class="dot" style="color:#10b981;"></span>
-                  </li>
-                `;
-              })}
-
-              <li class="res-item">
-                <span class="brand-tile" style="width:36px;height:36px;color:#52525b;">
-                  ${mxIcon('key', 16)}
-                </span>
-                <div style="flex:1;min-width:0;">
-                  <div style="font-weight:500;">环境变量</div>
-                  <div class="muted" style="font-size:12px;">${envVars.length} 个，其中 ${secretCount} 个敏感</div>
-                </div>
-              </li>
-            </ul>
-          </section>
-        </div>
       </div>
 
-      <mx-project-ops-panel .projectId=${this.projectId}></mx-project-ops-panel>
+      <details class="tech-fold">
+        <summary>
+          <span>研发与运维信息</span>
+        </summary>
+        <div class="tech-fold-body">
+          <div class="grid-2">
+            <div>
+              <div class="kv-row">
+                <span class="muted">代码来源</span>
+                <span class="mono">${p.managed_mode ? '平台全托管仓库' : primaryRepoDisplay(p)}</span>
+              </div>
+              <div class="kv-row">
+                <span class="muted">默认分支</span>
+                <span class="mono">${p.default_branch || 'main'}</span>
+              </div>
+              <div class="kv-row">
+                <span class="muted">项目类型</span>
+                <span>${projectTypeLabel(p.project_type)}</span>
+              </div>
+            </div>
+            <div>
+              <div class="kv-row">
+                <span class="muted">托管环境</span>
+                <span>${envs.length} 个环境 · ${res.length} 项存储资源</span>
+              </div>
+              <div class="kv-row">
+                <span class="muted">累计发布次数</span>
+                <span class="tnum">${deps.length} 次</span>
+              </div>
+              <div class="kv-row">
+                <span class="muted">创建时间</span>
+                <span class="tnum">${p.created_at ? p.created_at.slice(0, 10) : '—'}</span>
+              </div>
+            </div>
+          </div>
+          <mx-project-ops-panel .projectId=${this.projectId}></mx-project-ops-panel>
+        </div>
+      </details>
     `;
   }
 }

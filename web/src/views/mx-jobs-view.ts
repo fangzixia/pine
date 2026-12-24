@@ -369,7 +369,6 @@ export class MxJobsView extends LitElement {
       <div class="page-header">
         <div>
           <h1 class="page-title">任务队列</h1>
-          <p class="page-subtitle">实时查看所有 AI 开发、自动化测试与部署任务的执行进度与日志流</p>
         </div>
         <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
           <span class="worker-pill">

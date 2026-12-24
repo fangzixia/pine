@@ -57,6 +57,15 @@ func doJSONReq(t *testing.T, srv *Server, method, path, cookie, body string) *ht
 	req.Header.Set("Content-Type", "application/json")
 	if cookie != "" {
 		req.Header.Set("Cookie", cookie)
+		if method != http.MethodGet && method != http.MethodHead {
+			for part := range strings.SplitSeq(cookie, ";") {
+				kv := strings.SplitN(strings.TrimSpace(part), "=", 2)
+				if len(kv) == 2 && kv[0] == auth.SessionCookieName && kv[1] != "" {
+					req.Header.Set(auth.CSRFHeaderName, auth.CSRFForSession(kv[1]))
+					break
+				}
+			}
+		}
 	}
 	rec := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(rec, req)
@@ -232,5 +241,83 @@ func TestCollabGovernanceAndPREndToEnd(t *testing.T) {
 	}
 	if gotAuth != "Bearer super-secret-token" {
 		t.Fatalf("expected decrypted Authorization header to be sent, got %q", gotAuth)
+	}
+}
+
+func TestRequirementAlignmentAndRetestFlow(t *testing.T) {
+	srv, cookie := newCollabGovernanceTestServer(t)
+
+	// 1. 创建零配置全托管项目
+	rec := doJSONReq(t, srv, http.MethodPost, "/api/v1/projects", cookie, `{"name":"客户预约小程序","managed_mode":true,"template_id":"crm"}`)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create project failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var projEnv struct {
+		Data struct {
+			ID string `json:"id"`
+		} `json:"data"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &projEnv)
+	projID := projEnv.Data.ID
+
+	// 2. 首次需求对齐澄清：简短描述应返回产品维度选择题（而非直接跳过或询问技术参数）
+	rec = doJSONReq(t, srv, http.MethodPost, "/api/v1/projects/"+projID+"/requirements/clarify-draft", cookie, `{"title":"客户在线预约","description":"做一个预约页面"}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("clarify-draft round 1 failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var round1 struct {
+		Data struct {
+			Ready     bool `json:"ready"`
+			Questions []struct {
+				ID      string   `json:"id"`
+				Options []string `json:"options"`
+			} `json:"questions"`
+			SuggestedCriteria []string `json:"suggested_criteria"`
+		} `json:"data"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &round1)
+	if round1.Data.Ready || len(round1.Data.Questions) == 0 {
+		t.Fatalf("expected product-dimension clarifying questions for brief input, got %+v", round1.Data)
+	}
+	if len(round1.Data.SuggestedCriteria) == 0 {
+		t.Fatalf("expected suggested business acceptance criteria")
+	}
+
+	// 3. 携带用户产品选择进行第二轮细化：应收敛为 ready=true 并融入确认细节
+	rec = doJSONReq(t, srv, http.MethodPost, "/api/v1/projects/"+projID+"/requirements/clarify-draft", cookie, `{"title":"客户在线预约","description":"做一个预约页面","previous_answers":{"q_audience":"外部客户或访客直接使用"}}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("clarify-draft round 2 failed: %d %s", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "外部客户或访客直接使用") {
+		t.Fatalf("expected refined description to incorporate user answers, got %s", rec.Body.String())
+	}
+
+	// 4. 创建需求并验证一键重新运行自测接口
+	rec = doJSONReq(t, srv, http.MethodPost, "/api/v1/projects/"+projID+"/requirements", cookie, `{"title":"客户在线预约","description":"外部客户可在线选择时间段提交预约","priority":"P1","start_now":false}`)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create requirement failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var reqEnv struct {
+		Data struct {
+			Requirement struct {
+				ID string `json:"id"`
+			} `json:"requirement"`
+		} `json:"data"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &reqEnv)
+	reqID := reqEnv.Data.Requirement.ID
+
+	// 确认 PRD 与 AI 生成的验收标准，并验证一键重新运行自测接口
+	rec = doJSONReq(t, srv, http.MethodPost, "/api/v1/requirements/"+reqID+"/confirm-prd", cookie, `{"clarified_prd":"访客可在线选择日期与时段提交预约","criteria":["访客可以选择日期与时段并提交预约","提交成功后页面给出清晰的预约编号"],"start_develop":false}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("confirm prd failed: %d %s", rec.Code, rec.Body.String())
+	}
+
+	rec = doJSONReq(t, srv, http.MethodPost, "/api/v1/requirements/"+reqID+"/retest", cookie, `{}`)
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("retest requirement failed: %d %s", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), `"status":"testing"`) {
+		t.Fatalf("expected status=testing in retest response, got %s", rec.Body.String())
 	}
 }

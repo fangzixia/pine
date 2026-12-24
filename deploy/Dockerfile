@@ -9,6 +9,9 @@ RUN npm run build
 # Stage 2: 编译 Go 1.27 单体服务端（内嵌 web/dist）
 FROM golang:1.27-alpine AS go-builder
 WORKDIR /app
+# 允许通过构建参数指定 Go 模块代理（默认官方源；国内网络可传 https://goproxy.cn,direct）。
+ARG GOPROXY=https://proxy.golang.org,direct
+ENV GOPROXY=${GOPROXY}
 COPY go.mod go.sum* ./
 RUN go mod download
 COPY . .
@@ -17,7 +20,7 @@ RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/matrix 
 
 # Stage 3: 最小运行时镜像
 FROM alpine:3.21
-RUN apk add --no-cache ca-certificates git tzdata openssh-client sshpass
+RUN apk add --no-cache ca-certificates git tzdata openssh-client docker-cli
 WORKDIR /app
 COPY --from=go-builder /out/matrix /usr/local/bin/matrix
 EXPOSE 8080

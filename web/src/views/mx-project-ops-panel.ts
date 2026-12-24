@@ -325,7 +325,7 @@ export class MxProjectOpsPanel extends LitElement {
                     class="${this.tab === 'style' ? 'active' : ''}"
                     @click=${() => (this.tab = 'style')}
                   >
-                    ${mxIcon('sparkles', 13)} 产品风格与统一规范
+                    ${mxIcon('sparkles', 13)} 项目约束与参考
                   </button>
                   <button
                     type="button"
@@ -384,7 +384,6 @@ export class MxProjectOpsPanel extends LitElement {
                     { label: '定位根因与修复方案', status: 'active' },
                     { label: '生成诊断报告', status: 'pending' },
                   ]}
-                  detail="正在分析错误堆栈并生成可落地的修复建议..."
                 ></mx-ai-process-bar>
               </div>
             `
@@ -421,7 +420,7 @@ export class MxProjectOpsPanel extends LitElement {
               <textarea
                 class="input"
                 rows="2"
-                placeholder="填写规范内容，AI 在后续每次需求澄清与编码时会自动遵守，防止风格与规则漂移"
+                placeholder="规范内容"
                 .value=${this.memContent}
                 @input=${(e: Event) => {
                   this.memContent = (e.target as HTMLTextAreaElement).value;
@@ -433,7 +432,7 @@ export class MxProjectOpsPanel extends LitElement {
                 </button>
               </div>
               ${this.memories.length === 0
-                ? html`<div class="empty-box">暂无沉淀的项目记忆。添加品牌配色或核心业务规则后，AI 每次开发都会自动遵循。</div>`
+                ? html`<div class="empty-box">暂无项目记忆</div>`
                 : html`
                     <div class="list">
                       ${this.memories.map(
@@ -472,7 +471,7 @@ export class MxProjectOpsPanel extends LitElement {
                 </button>
               </div>
               ${this.shareLinks.length === 0
-                ? html`<div class="empty-box">暂无外部预览链接。生成后可直接发给客户或领导体验，无需登录 Matrix。</div>`
+                ? html`<div class="empty-box">暂无外部预览链接</div>`
                 : html`
                     <div class="list">
                       ${this.shareLinks.map((l) => {
@@ -520,7 +519,7 @@ export class MxProjectOpsPanel extends LitElement {
               ${this.caddySnippet
                 ? html`
                     <div style="display:flex; justify-content:space-between; align-items:center; margin-top:8px;">
-                      <span class="muted" style="font-size:12px;">自动生成的反代与 HTTPS 配置（已配置 Caddy Admin API 时自动热生效）：</span>
+                      <span class="muted" style="font-size:12px;">反代与 HTTPS 配置：</span>
                       <button class="btn btn-outline btn-sm" @click=${() => this.copyText(this.caddySnippet, '反代配置')}>
                         复制配置
                       </button>
@@ -530,7 +529,7 @@ export class MxProjectOpsPanel extends LitElement {
                 : null}
               <div style="margin-top:12px;">
                 ${this.domains.length === 0
-                  ? html`<div class="empty-box">暂未绑定自定义域名。绑定后支持自动签发 HTTPS 证书并转发至当前应用容器。</div>`
+                  ? html`<div class="empty-box">暂未绑定自定义域名</div>`
                   : html`
                       <div class="list">
                         ${this.domains.map(
@@ -569,7 +568,7 @@ export class MxProjectOpsPanel extends LitElement {
               <textarea
                 class="input mono"
                 rows="4"
-                placeholder="点击上方拉取线上实时日志，或直接粘贴业务报错信息..."
+                placeholder="粘贴业务报错信息..."
                 .value=${this.runtimeLogs}
                 @input=${(e: Event) => {
                   this.runtimeLogs = (e.target as HTMLTextAreaElement).value;

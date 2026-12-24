@@ -1,122 +1,174 @@
 :root {
-  --mx-bg: #f7f7fa;
-  --mx-sidebar-bg: #fbfbfd;
+  /* 品牌基色（以登录页深海蓝、暖金、松针绿为基准） */
+  --mx-brand-deep: #0d2237;
+  --mx-brand: #1f5a8a;
+  --mx-brand-hover: #184a73;
+  --mx-brand-gold: #d3bf9a;
+  --mx-brand-sage: #73a078;
+
+  /* 表面与工作区通栏素底（明亮模式） */
+  --mx-bg: #f4f6f9;
+  --mx-sidebar-bg: #f8fafc;
+  --mx-topbar-bg: rgba(255, 255, 255, 0.92);
+  --mx-sticky-bar-bg: rgba(255, 255, 255, 0.94);
+
   --mx-surface: #ffffff;
-  --mx-surface-subtle: #fafafa;
-  --mx-surface-muted: #f4f4f5;
-  --mx-border: #ececf0;
-  --mx-border-strong: #d4d4d8;
-  --mx-border-subtle: #f1f1f4;
-  --mx-line: #ececf0;
-  --mx-line-soft: #f1f1f4;
-  --mx-line-strong: #d4d4d8;
-  --mx-bg-subtle: #fafafa;
-  --mx-text-subtle: #a1a1aa;
-  --mx-ok: #059669;
-  --mx-warn: #d97706;
-  --mx-err: #e11d48;
+  --mx-surface-subtle: #f2f6fa;
+  --mx-surface-muted: #eaf0f6;
+  --mx-table-head-bg: #f5f8fb;
+  --mx-border: #d9e0e8;
+  --mx-border-strong: #c2ccd7;
+  --mx-border-subtle: #eaf0f5;
+  --mx-line: #d9e0e8;
+  --mx-line-soft: #eaf0f5;
+  --mx-line-strong: #c2ccd7;
+  --mx-bg-subtle: #f2f6fa;
+  --mx-text-subtle: #9aa3af;
 
-  --mx-text: #18181b;
-  --mx-text-secondary: #52525b;
-  --mx-text-muted: #71717a;
-  --mx-text-faint: #a1a1aa;
+  /* 文字层级 */
+  --mx-text: #161a22;
+  --mx-text-secondary: #4e5969;
+  --mx-text-muted: #6b7480;
+  --mx-text-faint: #9aa3af;
 
-  --mx-primary: #4f46e5;
-  --mx-primary-soft: #eef2ff;
-  --mx-primary-border: #c7d2fe;
+  /* 主品牌交互色与暖金/AI 语义色 */
+  --mx-primary: #1f5a8a;
+  --mx-primary-solid: #1f5a8a;
+  --mx-primary-solid-hover: #184a73;
+  --mx-primary-soft: #eaf2f9;
+  --mx-primary-border: #b9d1e4;
+  --mx-focus-ring: rgba(31, 90, 138, 0.16);
   --mx-accent: var(--mx-primary);
   --mx-accent-soft: var(--mx-primary-soft);
   --mx-accent-border: var(--mx-primary-border);
 
-  --mx-ai: #7c3aed;
-  --mx-ai-soft: #f5f3ff;
-  --mx-ai-border: #ddd6fe;
+  --mx-gold: #8f6d32;
+  --mx-gold-soft: #f7f2e7;
+  --mx-gold-border: #dfd0b2;
 
-  --mx-success: #059669;
-  --mx-success-soft: #ecfdf5;
-  --mx-success-border: #a7f3d0;
+  --mx-ai: #1a6b60;
+  --mx-ai-soft: #e9f5f2;
+  --mx-ai-border: #b4dcd4;
 
-  --mx-info: #2563eb;
-  --mx-info-soft: #eff6ff;
-  --mx-info-border: #bfdbfe;
+  /* 语义状态 */
+  --mx-success: #1f7a55;
+  --mx-success-soft: #ebf7f1;
+  --mx-success-border: #b5dfc9;
 
-  --mx-warning: #d97706;
-  --mx-warning-soft: #fffbeb;
-  --mx-warning-border: #fde68a;
+  --mx-info: #1d6fa5;
+  --mx-info-soft: #ecf5fc;
+  --mx-info-border: #bad7ee;
 
-  --mx-danger: #e11d48;
+  --mx-warning: #b45309;
+  --mx-warning-soft: #fef6e7;
+  --mx-warning-border: #f3d49b;
+
+  --mx-danger: #b91c1c;
   --mx-danger-soft: #fef2f2;
   --mx-danger-border: #fecaca;
 
-  --mx-terminal-bg: #0c0c10;
-  --mx-terminal-border: #1d1d24;
-  --mx-terminal-text: #d4d4d8;
+  --mx-ok: var(--mx-success);
+  --mx-warn: var(--mx-warning);
+  --mx-err: var(--mx-danger);
 
+  /* 终端日志表面（深海蓝黑基底） */
+  --mx-terminal-bg: #081523;
+  --mx-terminal-border: #172d44;
+  --mx-terminal-text: #dce6f0;
+
+  /* 字体、阴影与圆角 */
   --mx-font-sans: 'Inter', -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Microsoft YaHei', sans-serif;
   --mx-font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
 
-  --mx-shadow-card: 0 1px 2px rgba(16, 24, 40, 0.04), 0 1px 3px rgba(16, 24, 40, 0.06);
-  --mx-shadow-hover: 0 8px 24px -8px rgba(79, 70, 229, 0.18), 0 2px 4px rgba(16, 24, 40, 0.04);
-  --mx-shadow-xs: 0 1px 2px rgba(16, 24, 40, 0.05);
-  --mx-shadow-md: 0 4px 12px rgba(16, 24, 40, 0.08);
-  --mx-shadow-lg: 0 12px 32px rgba(16, 24, 40, 0.12);
+  --mx-shadow-card: 0 1px 2px rgba(10, 28, 48, 0.04);
+  --mx-shadow-hover: 0 4px 12px -4px rgba(10, 28, 48, 0.12), 0 1px 3px rgba(10, 28, 48, 0.06);
+  --mx-shadow-xs: 0 1px 2px rgba(10, 28, 48, 0.04);
+  --mx-shadow-md: 0 4px 12px rgba(10, 28, 48, 0.08);
+  --mx-shadow-lg: 0 14px 34px rgba(10, 28, 48, 0.14);
 
   --mx-radius-md: 8px;
-  --mx-radius-lg: 12px;
-  --mx-radius-xl: 14px;
+  --mx-radius-lg: 10px;
+  --mx-radius-xl: 12px;
 
   --mx-sidebar-w: 240px;
 }
 
 [data-theme='dark'] {
-  --mx-bg: #0b0b0f;
-  --mx-sidebar-bg: #111118;
-  --mx-surface: #15151e;
-  --mx-surface-subtle: #1a1a25;
-  --mx-surface-muted: #20202e;
-  --mx-border: #272736;
-  --mx-border-strong: #3a3a4e;
-  --mx-border-subtle: #20202d;
-  --mx-line: #272736;
-  --mx-line-soft: #20202d;
-  --mx-line-strong: #3a3a4e;
-  --mx-bg-subtle: #1a1a25;
-  --mx-text-subtle: #636373;
-  --mx-ok: #10b981;
-  --mx-warn: #f59e0b;
-  --mx-err: #f43f5e;
+  /* 表面与工作区通栏素底（暗色模式：沉稳深海蓝素底） */
+  --mx-bg: #081523;
+  --mx-sidebar-bg: #0a1929;
+  --mx-topbar-bg: rgba(10, 25, 41, 0.9);
+  --mx-sticky-bar-bg: rgba(15, 32, 51, 0.94);
 
-  --mx-text: #f4f4f5;
-  --mx-text-secondary: #a1a1aa;
-  --mx-text-muted: #8b8b99;
-  --mx-text-faint: #636373;
+  --mx-surface: #0f2033;
+  --mx-surface-subtle: #14283e;
+  --mx-surface-muted: #1a324c;
+  --mx-table-head-bg: rgba(20, 40, 62, 0.85);
+  --mx-border: #203954;
+  --mx-border-strong: #2f4f72;
+  --mx-border-subtle: #182e46;
+  --mx-line: #203954;
+  --mx-line-soft: #182e46;
+  --mx-line-strong: #2f4f72;
+  --mx-bg-subtle: #14283e;
+  --mx-text-subtle: #5c758f;
 
-  --mx-primary: #6366f1;
-  --mx-primary-soft: rgba(99, 102, 241, 0.16);
-  --mx-primary-border: rgba(99, 102, 241, 0.36);
+  --mx-shadow-card: 0 1px 2px rgba(2, 10, 22, 0.32);
+  --mx-shadow-hover: 0 6px 16px -6px rgba(2, 10, 22, 0.52), 0 0 0 1px rgba(82, 164, 224, 0.22);
+  --mx-shadow-xs: 0 1px 2px rgba(2, 10, 22, 0.45);
+  --mx-shadow-md: 0 6px 16px rgba(2, 10, 22, 0.5);
+  --mx-shadow-lg: 0 18px 44px rgba(2, 10, 22, 0.65);
+
+  /* 文字层级 */
+  --mx-text: #eaf1f8;
+  --mx-text-secondary: #b7c8da;
+  --mx-text-muted: #869db5;
+  --mx-text-faint: #5c758f;
+
+  /* 主品牌交互色与暖金/AI 语义色 */
+  --mx-primary: #52a4e0;
+  --mx-primary-solid: #266ea6;
+  --mx-primary-solid-hover: #1e5b8b;
+  --mx-primary-soft: rgba(82, 164, 224, 0.15);
+  --mx-primary-border: rgba(82, 164, 224, 0.34);
+  --mx-focus-ring: rgba(82, 164, 224, 0.24);
   --mx-accent: var(--mx-primary);
   --mx-accent-soft: var(--mx-primary-soft);
   --mx-accent-border: var(--mx-primary-border);
 
-  --mx-ai: #8b5cf6;
-  --mx-ai-soft: rgba(139, 92, 246, 0.16);
-  --mx-ai-border: rgba(139, 92, 246, 0.36);
+  --mx-gold: #d3bf9a;
+  --mx-gold-soft: rgba(211, 191, 154, 0.14);
+  --mx-gold-border: rgba(211, 191, 154, 0.36);
 
-  --mx-success: #10b981;
-  --mx-success-soft: rgba(16, 185, 129, 0.15);
-  --mx-success-border: rgba(16, 185, 129, 0.32);
+  --mx-ai: #58b8a6;
+  --mx-ai-soft: rgba(88, 184, 166, 0.15);
+  --mx-ai-border: rgba(88, 184, 166, 0.34);
 
-  --mx-info: #60a5fa;
-  --mx-info-soft: rgba(96, 165, 250, 0.15);
-  --mx-info-border: rgba(96, 165, 250, 0.32);
+  /* 语义状态 */
+  --mx-success: #52c48c;
+  --mx-success-soft: rgba(82, 196, 140, 0.14);
+  --mx-success-border: rgba(82, 196, 140, 0.32);
 
-  --mx-warning: #f59e0b;
-  --mx-warning-soft: rgba(245, 158, 11, 0.15);
-  --mx-warning-border: rgba(245, 158, 11, 0.32);
+  --mx-info: #5eb2e6;
+  --mx-info-soft: rgba(94, 178, 230, 0.14);
+  --mx-info-border: rgba(94, 178, 230, 0.32);
 
-  --mx-danger: #f43f5e;
-  --mx-danger-soft: rgba(244, 63, 94, 0.15);
-  --mx-danger-border: rgba(244, 63, 94, 0.32);
+  --mx-warning: #e5a93c;
+  --mx-warning-soft: rgba(229, 169, 60, 0.15);
+  --mx-warning-border: rgba(229, 169, 60, 0.34);
+
+  --mx-danger: #f06a6a;
+  --mx-danger-soft: rgba(240, 106, 106, 0.15);
+  --mx-danger-border: rgba(240, 106, 106, 0.34);
+
+  --mx-ok: var(--mx-success);
+  --mx-warn: var(--mx-warning);
+  --mx-err: var(--mx-danger);
+
+  /* 终端日志表面 */
+  --mx-terminal-bg: #06101b;
+  --mx-terminal-border: #172d44;
+  --mx-terminal-text: #dce6f0;
 }
 
 @property --flow-angle {

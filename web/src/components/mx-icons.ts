@@ -72,22 +72,16 @@ export type MxIconName =
  */
 export function mxIcon(name: MxIconName, size = 16): TemplateResult {
   if (name === 'logo') {
+    // 使用与站点 favicon 同一套品牌图标资源（/web/public/matrix-icon.png）。
     return html`
-      <svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" style="flex-shrink:0;">
-        <rect x="2" y="2" width="20" height="20" rx="6" fill="url(#mxLogoGrad)" />
-        <path
-          d="M12 6.5 17 9.4v5.2L12 17.5 7 14.6V9.4L12 6.5Z"
-          stroke="#ffffff"
-          stroke-width="2"
-          stroke-linejoin="round"
-        />
-        <defs>
-          <linearGradient id="mxLogoGrad" x1="2" y1="2" x2="22" y2="22" gradientUnits="userSpaceOnUse">
-            <stop stop-color="#6366F1" />
-            <stop offset="1" stop-color="#7C3AED" />
-          </linearGradient>
-        </defs>
-      </svg>
+      <img
+        src="/matrix-icon.png"
+        width="${size}"
+        height="${size}"
+        alt=""
+        draggable="false"
+        style="flex-shrink:0;display:block;width:${size}px;height:${size}px;border-radius:${Math.round(size * 0.22)}px;"
+      />
     `;
   }
 

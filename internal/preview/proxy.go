@@ -6,6 +6,9 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"os"
+	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -13,6 +16,27 @@ import (
 
 	"matrix/internal/crypto"
 )
+
+var (
+	tenantDirPattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$`)
+	appSlugPattern   = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{1,40}$`)
+)
+
+// HostedAppKey 返回平台托管静态应用的路由键（带组织 ID，避免不同租户同名 slug 共用同一缓存键）。
+func HostedAppKey(orgID, slug string) string {
+	return "app:" + orgID + ":" + slug
+}
+
+// HostedLiveDir 返回按租户隔离的托管静态应用发布目录：<TempDir>/matrix-sandboxes/live/<orgID>/<slug>。
+// orgID 与 slug 都必须通过安全目录段校验，杜绝路径穿越。
+func HostedLiveDir(orgID, slug string) (string, bool) {
+	orgID = strings.TrimSpace(orgID)
+	slug = strings.TrimSpace(slug)
+	if !tenantDirPattern.MatchString(orgID) || !appSlugPattern.MatchString(slug) {
+		return "", false
+	}
+	return filepath.Join(os.TempDir(), "matrix-sandboxes", "live", orgID, slug), true
+}
 
 // visualInspectorScript 注入到 ?mx_inspect=1 预览页面中的轻量 DOM 点选标注脚本（悬停高亮 + 点击 postMessage 回传）。
 const visualInspectorScript = `<script data-matrix-inspector="1">
