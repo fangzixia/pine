@@ -1458,7 +1458,7 @@ func (w *Worker) runTest(ctx context.Context, job domain.Job) {
 				}
 			}
 			previewURL = "/preview/" + job.RequirementID + "/"
-		} else if sr := findStaticPreviewDir(workDir); sr != "" {
+		} else if sr := findWorkspaceStaticPreviewDir(workDir, projDet.Project.Repositories); sr != "" {
 			staticRoot = sr
 			if rerr := w.deps.Preview.RegisterStaticDir(ctx, job.OrganizationID, job.RequirementID, staticRoot); rerr != nil {
 				logFn("err", "✗ 持久化静态预览路由失败: "+rerr.Error())
@@ -2610,6 +2610,24 @@ func findStaticPreviewDir(workDir string) string {
 	for _, sub := range []string{"dist", "build", "public", "."} {
 		dir := filepath.Join(workDir, sub)
 		if info, err := os.Stat(filepath.Join(dir, "index.html")); err == nil && !info.IsDir() {
+			return dir
+		}
+	}
+	return ""
+}
+
+// findWorkspaceStaticPreviewDir 在沙箱根及各仓库 mount_path 子目录中查找静态入口，
+// 避免多仓库工作区（如 /workspace/<mount_path>/index.html）遗漏可预览页面。
+func findWorkspaceStaticPreviewDir(workDir string, repos []domain.ProjectRepository) string {
+	if dir := findStaticPreviewDir(workDir); dir != "" {
+		return dir
+	}
+	for _, repo := range repos {
+		mp := domain.NormalizeMountPath(repo.MountPath)
+		if mp == "" {
+			mp = domain.DeriveRepoMountPath(repo.RepoURL, repo.Name)
+		}
+		if dir := findStaticPreviewDir(filepath.Join(workDir, filepath.FromSlash(mp))); dir != "" {
 			return dir
 		}
 	}

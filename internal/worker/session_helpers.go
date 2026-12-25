@@ -433,14 +433,20 @@ func commitAndPushLocalManagedRepoFromDocker(
 	logFn func(kind, text string),
 ) string {
 	const pushBundleRel = ".mx-push.bundle"
+	// AI 编码代理可能已在沙箱内自行提交（工作区干净但 HEAD 领先于平台托管分支），
+	// 因此不能仅以 git diff --cached 是否为空决定是否回推：无论是否有待提交变更，
+	// 都以沙箱当前 HEAD 打包同步，由控制面比对分支 HEAD 后决定是否落库。
 	cmd := fmt.Sprintf(`set -e
 cd %s
 git add -A
-if git diff --cached --quiet; then
+if ! git diff --cached --quiet; then
+  git commit -m %s >/dev/null
+fi
+sha=$(git rev-parse --short HEAD 2>/dev/null || echo "")
+if [ -z "$sha" ]; then
+  echo "SHA="
   exit 0
 fi
-git commit -m %s >/dev/null
-sha=$(git rev-parse --short HEAD 2>/dev/null || echo "")
 rm -f /workspace/%s
 git bundle create /workspace/%s HEAD >/dev/null
 echo "SHA=$sha"`,
@@ -477,12 +483,27 @@ echo "SHA=$sha"`,
 		logFn("err", fmt.Sprintf("写入托管仓库回推包失败: %v", werr))
 		return sha
 	}
+	headsOut, herr := exec.CommandContext(ctx, "git", "bundle", "list-heads", bundleHostPath).Output()
+	if herr != nil {
+		logFn("err", fmt.Sprintf("托管仓库 [%s/] 回推包无法解析: %v", mp, herr))
+		return sha
+	}
+	fields := strings.Fields(string(headsOut))
+	if len(fields) == 0 {
+		logFn("err", fmt.Sprintf("托管仓库 [%s/] 回推包缺少 HEAD 引用", mp))
+		return sha
+	}
+	bundleHead := fields[0]
+	currentOut, cerr := exec.CommandContext(ctx, "git", "-C", repoPath, "rev-parse", "--verify", "refs/heads/"+branchName).Output()
+	if cerr == nil && strings.TrimSpace(string(currentOut)) == bundleHead {
+		return sha
+	}
 	refSpec := fmt.Sprintf("+HEAD:refs/heads/%s", branchName)
 	if out, ferr := exec.CommandContext(ctx, "git", "-C", repoPath, "fetch", bundleHostPath, refSpec).CombinedOutput(); ferr != nil {
 		logFn("err", fmt.Sprintf("托管仓库 [%s/] 已提交 %s，但同步到平台托管分支 %s 失败: %s", mp, sha, branchName, strings.TrimSpace(string(out))))
 		return sha
 	}
-	logFn("ok", fmt.Sprintf("✓ 已提交 %s 并安全同步至平台托管仓库 [%s/] 分支 %s", sha, mp, branchName))
+	logFn("ok", fmt.Sprintf("✓ 沙箱仓库 [%s/] 提交 %s 已安全同步至平台托管分支 %s", mp, sha, branchName))
 	return sha
 }
 
