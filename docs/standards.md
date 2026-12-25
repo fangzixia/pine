@@ -68,7 +68,7 @@
 ## 6. 注释、验证与提交规范
 
 - **中文注释**：Go 包与导出符号编写标准 GoDoc 中文注释（以标识符开头）；TS 组件/属性/事件/API 编写简洁中文 JSDoc；复杂状态机、并发与安全逻辑补充「为什么」行内中文注释。
-- **测试文件不保留**：本仓库不保留任何单元测试文件（`internal/` 下的 `*_test.go`、`tests/` 目录、`web/src/` 下的 `*.test.ts` / `*.spec.ts` 等），也不在仓库内配置单元测试框架与脚本。确需编写临时测试辅助验证时，测试完成后必须立即删除，不得提交或遗留在仓库中；验证通过 `gofmt`、`go vet`、`go fix -diff`、`go build` 及前端 `lint` / `typecheck` / `build` 与真实运行验收完成。
+- **测试文件不保留**：本仓库不保留任何单元测试文件（`internal/` 下的 `*_test.go`、`tests/` 目录、`web/src/` 下的 `*.test.ts` / `*.spec.ts` 等），也不在仓库内配置单元测试框架与脚本。确需编写临时测试辅助验证时，测试完成后必须立即删除，不得提交或遗留在仓库中；仅当涉及代码变更时，验证通过 `gofmt`、`go vet`、`go fix -diff`、`go build` 及前端 `lint` / `typecheck` / `build` 与真实运行验收完成，不涉及代码变更的操作无需构建与真实运行验收。
 - **提交**：遵循 Conventional Commits（`feat|fix|refactor|docs|test|chore(scope): 描述`）。
 
 ## 7. AI 智能体与提示词设计规范
