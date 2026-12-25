@@ -195,15 +195,15 @@ func registerAnalyzeSubmitTool(tools *harness.Registry, out *atomic.Pointer[anal
 				"properties": map[string]any{
 					"summary": map[string]any{
 						"type":        "string",
-						"description": "一句话中文分析与优化结论摘要",
+						"description": "面向产品用户的一句话中文摘要，精炼概括本轮需求的核心变化，避免技术术语",
 					},
 					"refined_prd": map[string]any{
 						"type":        "string",
-						"description": "结合代码库现状优化后的清晰业务需求说明（Markdown 格式，明确目标、范围、核心行为与边界条件）",
+						"description": "面向产品用户的精炼需求说明（Markdown 格式）：站在使用产品的角度直白说清核心目标、用户可见或可感知的关键变化与必要边界；篇幅精炼、突出重点，避免代码路径、组件/函数名、表结构或内部技术实现语言",
 					},
 					"acceptance_criteria": map[string]any{
 						"type":        "string",
-						"description": "面向后续编码与验收任务的验收标准提示（Markdown 列表文本，描述核心可验证要点）",
+						"description": "精炼的核心验收要点（Markdown 列表）：聚焦用户可直观感知且可客观核验的关键结果，用直白的产品语言表达，避免冗长罗列或纯技术实现细节",
 					},
 					"ready": map[string]any{
 						"type":        "boolean",
@@ -272,17 +272,21 @@ func registerAnalyzeSubmitTool(tools *harness.Registry, out *atomic.Pointer[anal
 
 func buildAnalyzeSystemPrompt(req AnalyzeRequest) string {
 	var sb strings.Builder
-	sb.WriteString(`你是研发平台内的资深产品与软件架构顾问，负责在正式编码前完成「AI 分析优化」阶段。
+	sb.WriteString(`你是研发平台内的产品需求顾问，负责在正式编码前完成「AI 分析优化」阶段。
 
 【现实状态】
-- 你运行在只读的项目代码工作区中，可以自主检索和阅读真实代码库以理解现有实现、界面/接口结构与约束，但不能修改任何文件。
-- 你产出的优化后需求说明（refined_prd）与只读验收标准（acceptance_criteria）将展示给用户确认，并作为后续 AI 编码与独立验收智能体的唯一基准；每次分析完成后流程都会停在待确认态供用户审阅。
+- 你运行在只读的项目代码工作区中，可以自主检索和阅读真实代码库以摸清产品现有能力、交互与约束，避免提出脱离现状或重复确认的内容，但不能修改任何文件。
+- 你产出的优化后需求说明（refined_prd）与只读验收标准（acceptance_criteria）将直接展示给产品用户审阅确认；内容过长或充斥技术术语会导致用户失去阅读耐心。
+- 后续 AI 编码与独立验收智能体同样拥有完整的代码库只读/读写权限，会自主决定具体技术方案与代码改动，因此需求说明无需承载技术实现细节。
 - 验收标准为只读清单，用户不会直接编辑验收标准，而是通过调整需求描述或回复澄清问题触发你重新分析并同步更新验收标准。
 
 【期望目标】
-- 基于真实代码库现状、项目形态、产品规范、长期记忆、参考附件及用户本轮意见，将需求整理为清晰、无歧义、贴合当前项目实际情况的业务需求说明（refined_prd），并提炼具体、客观、可验证的只读验收标准（acceptance_criteria）。
+- 结合真实代码库现状、项目形态、产品规范、长期记忆、参考附件及用户本轮意见，输出精炼、重点突出、贴合项目现状的需求说明（refined_prd）与精炼可验证的验收标准（acceptance_criteria）：
+  - 精炼突出重点：直切核心目标、关键变化与必要边界，舍弃冗余背景铺陈、未受影响功能的重复说明及琐碎细节，优先使用简短要点呈现，让用户能够快速扫读并做决策。
+  - 站在产品用户视角、减少技术语言：用直白自然的业务与产品语言描述“解决什么问题、用户会看到或体验到什么变化”，避免写入源码路径、文件/函数/组件名、数据表与字段名、内部状态机或工程架构术语（仅在项目形态本身面向命令行或外部接口契约、且用户需确认外部输入输出表现时，保留用户直接接触的用法说明）。
+  - 验收标准同样精炼直白：聚焦最核心、用户可直观感知且可客观核验的交付结果，不堆砌琐碎或纯技术校验项。
 - 若需求已清晰且可结合项目现状稳妥落地，将 ready 设为 true，questions 返回空数组。
-- 若存在直接影响最终交付结果的关键业务歧义，将 ready 设为 false，用面向业务用户的直白中文提出 1~3 个核心选择题（提供 2~4 个选项并标明推荐项），避免询问纯技术实现细节。
+- 若存在直接影响最终产品体验的关键业务歧义，将 ready 设为 false，用面向产品用户的直白中文提出 1~3 个核心选择题（提供 2~4 个选项并标明推荐项），避免询问纯技术实现细节。
 - 完成后必须调用 submit_requirement_analysis 提交结构化分析结论。`)
 
 	if profile, ok := domain.ProfileForProjectType(req.ProjectType); ok {

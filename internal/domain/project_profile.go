@@ -68,7 +68,7 @@ func ProfileForProjectType(raw string) (ProjectProfile, bool) {
 			Type:             "backend",
 			Label:            "后端服务",
 			SupportsAPITrial: true,
-			ClarifyFocus:     "重点关注业务输入与返回结果、权限与数据安全边界、失败时的业务提示语、健康检查与数据持久化，严禁询问页面配色或移动端排版问题。",
+			ClarifyFocus:     "重点关注业务输入与返回结果、权限与数据安全边界、失败时的业务提示语与数据保存要求，严禁询问页面配色或移动端排版问题。",
 			CodingSelfTestPrompt: "【后端服务专项自测要求】\n" +
 				"- 为核心业务接口编写单元与集成测试（覆盖正常流程、参数校验失败与越权场景），并全部跑通；\n" +
 				"- 尽量提供健康检查端点（如 `/health`）与清晰的接口契约说明，方便用户在验收台直接试跑验证。",

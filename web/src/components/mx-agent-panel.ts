@@ -6,10 +6,11 @@ import {
   mxBaseStyles,
   mxButtonStyles,
   mxCardStyles,
-  mxFormStyles,
 } from '../styles/primitives';
 import { mxIcon } from './mx-icons';
 import './mx-markdown';
+import './mx-ai-composer';
+import type { AIComposerSubmitDetail } from './mx-ai-composer';
 
 /**
  * 实施方案审批卡片组件：展示模型提交的 plan_markdown，通过自定义事件向上派发审批与调整动作。
@@ -31,7 +32,6 @@ export class MxPlanReviewCard extends LitElement {
     mxCardStyles,
     mxButtonStyles,
     mxBadgeStyles,
-    mxFormStyles,
     css`
       :host {
         display: block;
@@ -74,11 +74,6 @@ export class MxPlanReviewCard extends LitElement {
         gap: 10px;
         flex-wrap: wrap;
       }
-      .revise-box {
-        display: flex;
-        flex-direction: column;
-        gap: 8px;
-      }
     `,
   ];
 
@@ -86,8 +81,8 @@ export class MxPlanReviewCard extends LitElement {
     this.dispatchEvent(new CustomEvent('approve-plan', { detail: { note: '' }, bubbles: true, composed: true }));
   }
 
-  private onSubmitRevise(): void {
-    const text = this.feedback.trim();
+  private onSubmitRevise(detail?: AIComposerSubmitDetail): void {
+    const text = (detail?.text ?? this.feedback).trim();
     if (!text) return;
     this.dispatchEvent(new CustomEvent('revise-plan', { detail: { feedback: text }, bubbles: true, composed: true }));
     this.feedback = '';
@@ -120,26 +115,20 @@ export class MxPlanReviewCard extends LitElement {
         </div>
         ${this.showRevise
           ? html`
-              <div class="revise-box">
-                <textarea
-                  class="textarea"
-                  rows="3"
-                  placeholder="输入调整意见..."
-                  .value=${this.feedback}
-                  @input=${(e: Event) => {
-                    this.feedback = (e.target as HTMLTextAreaElement).value;
-                  }}
-                ></textarea>
-                <div>
-                  <button
-                    class="btn btn-primary btn-sm"
-                    ?disabled=${this.busy || !this.feedback.trim()}
-                    @click=${this.onSubmitRevise}
-                  >
-                    发送调整意见并重做方案
-                  </button>
-                </div>
-              </div>
+              <mx-ai-composer
+                size="compact"
+                .allowAttachments=${false}
+                .value=${this.feedback}
+                .busy=${this.busy}
+                placeholder="输入方案调整意见，按 Enter 发送并重做方案..."
+                submitLabel="发送并重做方案"
+                @value-change=${(e: CustomEvent<{ value: string }>) => {
+                  this.feedback = e.detail.value;
+                }}
+                @composer-submit=${(e: CustomEvent<AIComposerSubmitDetail>) => {
+                  this.onSubmitRevise(e.detail);
+                }}
+              ></mx-ai-composer>
             `
           : null}
       </div>
@@ -166,7 +155,6 @@ export class MxAgentQuestionCard extends LitElement {
     mxCardStyles,
     mxButtonStyles,
     mxBadgeStyles,
-    mxFormStyles,
     css`
       :host {
         display: block;
@@ -227,19 +215,6 @@ export class MxAgentQuestionCard extends LitElement {
         word-break: break-word;
         flex-shrink: 0;
       }
-      .q-row {
-        display: flex;
-        gap: 8px;
-        min-width: 0;
-      }
-      .q-row .input {
-        flex: 1 1 0;
-        width: 0;
-        min-width: 0;
-      }
-      .q-row .btn {
-        flex: 0 0 auto;
-      }
     `,
   ];
 
@@ -281,29 +256,20 @@ export class MxAgentQuestionCard extends LitElement {
               </div>
             `
           : null}
-        <div class="q-row">
-          <input
-            class="input"
-            placeholder="输入回复..."
-            .value=${this.answer}
-            @input=${(e: Event) => {
-              this.answer = (e.target as HTMLInputElement).value;
-            }}
-            @keydown=${(e: KeyboardEvent) => {
-              if (e.key === 'Enter' && !e.shiftKey) {
-                e.preventDefault();
-                this.submitAnswer(this.answer);
-              }
-            }}
-          />
-          <button
-            class="btn btn-primary btn-sm"
-            ?disabled=${this.busy || !this.answer.trim()}
-            @click=${() => this.submitAnswer(this.answer)}
-          >
-            回复并继续
-          </button>
-        </div>
+        <mx-ai-composer
+          size="compact"
+          .allowAttachments=${false}
+          .value=${this.answer}
+          .busy=${this.busy}
+          placeholder="或直接输入自定义回复，按 Enter 继续执行..."
+          submitLabel="回复并继续"
+          @value-change=${(e: CustomEvent<{ value: string }>) => {
+            this.answer = e.detail.value;
+          }}
+          @composer-submit=${(e: CustomEvent<AIComposerSubmitDetail>) => {
+            this.submitAnswer(e.detail.text);
+          }}
+        ></mx-ai-composer>
       </div>
     `;
   }
@@ -568,34 +534,16 @@ export class MxAgentControlBar extends LitElement {
 
   static override styles = [
     mxBaseStyles,
-    mxButtonStyles,
-    mxFormStyles,
     css`
       :host {
         display: block;
         min-width: 0;
       }
-      .ctrl-bar {
-        display: flex;
-        flex-direction: column;
-        gap: 10px;
-        padding: 14px;
-        background: var(--mx-surface);
-        border: 1px solid var(--mx-border);
-        border-radius: var(--mx-radius-lg);
-        box-shadow: var(--mx-shadow-card);
-      }
-      .ctrl-actions {
-        display: flex;
-        align-items: center;
-        justify-content: flex-end;
-        gap: 8px;
-      }
     `,
   ];
 
-  private onSteer(): void {
-    const val = this.instruction.trim();
+  private onSteer(detail?: AIComposerSubmitDetail): void {
+    const val = (detail?.text ?? this.instruction).trim();
     if (!val) return;
     this.dispatchEvent(new CustomEvent('steer-agent', { detail: { instruction: val }, bubbles: true, composed: true }));
     this.instruction = '';
@@ -607,38 +555,24 @@ export class MxAgentControlBar extends LitElement {
 
   override render() {
     return html`
-      <div class="ctrl-bar">
-        <input
-          class="input"
-          placeholder=${this.running ? '输入纠偏指令...' : '输入补充指令...'}
-          .value=${this.instruction}
-          @input=${(e: Event) => {
-            this.instruction = (e.target as HTMLInputElement).value;
-          }}
-          @keydown=${(e: KeyboardEvent) => {
-            if (e.key === 'Enter' && !e.shiftKey) {
-              e.preventDefault();
-              this.onSteer();
-            }
-          }}
-        />
-        <div class="ctrl-actions">
-          ${this.running
-            ? html`
-                <button class="btn btn-danger btn-sm" ?disabled=${this.busy} @click=${this.onStop}>
-                  停止
-                </button>
-              `
-            : null}
-          <button
-            class="btn btn-primary btn-sm"
-            ?disabled=${this.busy || !this.instruction.trim()}
-            @click=${this.onSteer}
-          >
-            ${this.running ? '注入纠偏' : '继续对话'}
-          </button>
-        </div>
-      </div>
+      <mx-ai-composer
+        size="compact"
+        .allowAttachments=${false}
+        .value=${this.instruction}
+        .running=${this.running}
+        .busy=${this.busy}
+        placeholder=${this.running ? '输入纠偏指令，按 Enter 实时注入...' : '输入补充指令继续对话...'}
+        submitLabel="继续对话"
+        steerLabel="注入纠偏"
+        stopLabel="停止"
+        @value-change=${(e: CustomEvent<{ value: string }>) => {
+          this.instruction = e.detail.value;
+        }}
+        @composer-submit=${(e: CustomEvent<AIComposerSubmitDetail>) => {
+          this.onSteer(e.detail);
+        }}
+        @composer-stop=${this.onStop}
+      ></mx-ai-composer>
     `;
   }
 }

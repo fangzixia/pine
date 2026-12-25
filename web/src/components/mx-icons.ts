@@ -56,6 +56,7 @@ export type MxIconName =
   | 'zap'
   | 'hard-drive'
   | 'panel-left'
+  | 'paperclip'
   | 'log-out'
   | 'brand-github'
   | 'brand-gitlab'
@@ -252,6 +253,7 @@ export function mxIcon(name: MxIconName, size = 16): TemplateResult {
     zap: svg`<polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2" />`,
     'hard-drive': svg`<line x1="22" y1="12" x2="2" y2="12" /><path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z" /><line x1="6" y1="16" x2="6.01" y2="16" /><line x1="10" y1="16" x2="10.01" y2="16" />`,
     'panel-left': svg`<rect x="3" y="4" width="18" height="16" rx="2" /><line x1="9" y1="4" x2="9" y2="20" />`,
+    paperclip: svg`<path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48" />`,
     'log-out': svg`<path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4" /><polyline points="16 17 21 12 16 7" /><line x1="21" y1="12" x2="9" y2="12" />`,
   };
 

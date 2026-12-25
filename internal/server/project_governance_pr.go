@@ -44,9 +44,6 @@ func (s *Server) registerProjectGovernanceAndPRRoutes() {
 	// 团队成员、多组织切换、角色管理与审计日志
 	s.authOnly("GET /api/v1/auth/orgs", s.handleListUserOrgs)
 	s.authOnly("POST /api/v1/auth/switch-org", s.handleSwitchOrg)
-	// 高风险需求技术复核（管理员执行；未复核前禁止验收通过与上线发布）
-	s.api("POST /api/v1/requirements/{id}/tech-review", authz.PermRequirementReview, s.handleTechReviewRequirement)
-	s.api("GET /api/v1/requirements/{id}/tech-review", authz.PermProjectRead, s.handleGetTechReviewStatus)
 	s.api("PATCH /api/v1/org/members/{userId}/role", authz.PermMemberManage, s.handleUpdateMemberRole)
 	s.api("DELETE /api/v1/org/members/{userId}", authz.PermMemberManage, s.handleRemoveOrgMember)
 	// 组织管理员（owner/admin）在本组织内创建与管理普通成员账号（不能创建或管理管理员账号）。
@@ -602,74 +599,6 @@ func (s *Server) handleListAuditLogs(w http.ResponseWriter, r *http.Request, org
 		return err
 	}
 	writeJSON(w, http.StatusOK, items, reqID)
-	return nil
-}
-
-// highRiskReviewState 根据审计记录判断需求是否命中高风险以及是否已完成管理员技术复核。
-func (s *Server) highRiskReviewState(ctx context.Context, orgID, reqID string) (highRisk bool, reviewed bool, reasons string) {
-	entries, err := s.repo.ListAuditLogs(ctx, orgID, 200)
-	if err != nil {
-		return false, false, ""
-	}
-	for _, e := range entries {
-		if e.ResourceType != "requirement" || e.ResourceID != reqID {
-			continue
-		}
-		switch e.Action {
-		case "requirement.high_risk_detected":
-			highRisk = true
-			reasons = e.Summary
-		case "requirement.tech_review":
-			reviewed = true
-		}
-	}
-	return highRisk, reviewed, reasons
-}
-
-// handleTechReviewRequirement 由管理员对高风险需求执行上线前技术复核并留痕（支付、认证权限、敏感信息、数据操作等关键路径）。
-func (s *Server) handleTechReviewRequirement(w http.ResponseWriter, r *http.Request, org *auth.OrgContext, reqID string) error {
-	reqId := r.PathValue("id")
-	if _, err := s.repo.GetRequirementDetail(r.Context(), org.OrganizationID, reqId); err != nil {
-		return err
-	}
-	var body struct {
-		Conclusion string `json:"conclusion"`
-		Checklist  string `json:"checklist"`
-	}
-	_ = decodeJSON(r, &body)
-	conclusion := strings.TrimSpace(body.Conclusion)
-	if conclusion == "" {
-		conclusion = "已完成高风险关键路径（支付/认证权限/敏感数据/外部集成/批量数据操作）技术复核，未见阻断性问题"
-	}
-	highRisk, _, reasons := s.highRiskReviewState(r.Context(), org.OrganizationID, reqId)
-	s.recordAudit(r.Context(), org, "requirement.tech_review", "requirement", reqId,
-		fmt.Sprintf("管理员完成高风险需求技术复核：%s", conclusion),
-		map[string]any{"high_risk": highRisk, "risk_reasons": reasons, "checklist": strings.TrimSpace(body.Checklist)})
-	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":          true,
-		"reviewed":    true,
-		"reviewed_by": org.Email,
-		"reviewed_at": time.Now().UTC().Format(time.RFC3339),
-		"high_risk":   highRisk,
-		"conclusion":  conclusion,
-	}, reqID)
-	return nil
-}
-
-// handleGetTechReviewStatus 返回高风险需求技术复核状态，供验收页展示“需技术复核 / 已复核”。
-func (s *Server) handleGetTechReviewStatus(w http.ResponseWriter, r *http.Request, org *auth.OrgContext, reqID string) error {
-	reqId := r.PathValue("id")
-	if _, err := s.repo.GetRequirementDetail(r.Context(), org.OrganizationID, reqId); err != nil {
-		return err
-	}
-	highRisk, reviewed, summary := s.highRiskReviewState(r.Context(), org.OrganizationID, reqId)
-	writeJSON(w, http.StatusOK, map[string]any{
-		"requirement_id": reqId,
-		"high_risk":      highRisk,
-		"reviewed":       reviewed,
-		"summary":        summary,
-		"required":       highRisk && !reviewed,
-	}, reqID)
 	return nil
 }
 

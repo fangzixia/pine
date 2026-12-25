@@ -121,6 +121,11 @@ func InitManagedRepository(ctx context.Context, orgID, baseDir, slug, name, desc
 			return "", err
 		}
 	}
+	// 允许验收通过时从临时合并工作区直接推送合并后的默认分支（如 main），并原子同步更新托管仓库工作树，
+	// 避免 Git 拒绝向当前检出分支 push 且保证源码导出始终为已验收的最新主分支内容。
+	if err := runGit("config", "receive.denyCurrentBranch", "updateInstead"); err != nil {
+		return "", err
+	}
 	return repoDir, nil
 }
 

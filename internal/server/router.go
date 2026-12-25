@@ -1070,9 +1070,15 @@ func (s *Server) handleCreateRequirement(w http.ResponseWriter, r *http.Request,
 	if err := decodeJSON(r, &body); err != nil {
 		return err
 	}
-	if strings.TrimSpace(body.Title) == "" {
-		return apperr.Validation("需求标题不能为空", map[string]string{"title": "必填"})
+	firstAttName := ""
+	if len(body.Attachments) > 0 {
+		firstAttName = strings.TrimSpace(body.Attachments[0].Name)
 	}
+	resolvedTitle := deriveRequirementTitle(body.Title, body.Description, firstAttName)
+	if resolvedTitle == "" {
+		return apperr.Validation("请输入需求描述或标题", map[string]string{"description": "必填"})
+	}
+	body.Title = resolvedTitle
 	projDet, perr := s.repo.GetProjectDetail(r.Context(), org.OrganizationID, r.PathValue("id"))
 	if perr != nil {
 		return perr
@@ -1109,6 +1115,30 @@ func (s *Server) handleCreateRequirement(w http.ResponseWriter, r *http.Request,
 	}
 	writeJSON(w, http.StatusCreated, map[string]any{"requirement": req, "job_id": jobID}, reqID)
 	return nil
+}
+
+// deriveRequirementTitle 根据用户输入提炼需求标题：显式填写时直接保留；留空时从需求正文首句或首个附件名自动提炼。
+func deriveRequirementTitle(title, description, firstAttachmentName string) string {
+	if trimmed := strings.TrimSpace(title); trimmed != "" {
+		return trimmed
+	}
+	for rawLine := range strings.SplitSeq(description, "\n") {
+		line := strings.TrimSpace(rawLine)
+		line = strings.TrimLeft(line, "#-*•>0123456789.、) ")
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		runes := []rune(line)
+		if len(runes) > 36 {
+			return string(runes[:36]) + "…"
+		}
+		return line
+	}
+	if firstAttachmentName != "" {
+		return "基于附件「" + firstAttachmentName + "」的需求"
+	}
+	return ""
 }
 
 func (s *Server) handleGetRequirement(w http.ResponseWriter, r *http.Request, org *auth.OrgContext, reqID string) error {
@@ -1161,12 +1191,6 @@ func (s *Server) handleTransitionRequirement(w http.ResponseWriter, r *http.Requ
 				return apperr.Forbidden("需求提交人不能验收自己提交的需求，请由其他管理员执行验收")
 			}
 			selfAccepted = true
-		}
-	}
-	if body.TargetStatus == domain.StatusAccepted || body.TargetStatus == domain.StatusDeploying {
-		// 高风险需求（支付、认证权限、敏感数据、外部集成、批量数据操作等）上线前必须先完成管理员技术复核。
-		if highRisk, reviewed, _ := s.highRiskReviewState(r.Context(), org.OrganizationID, r.PathValue("id")); highRisk && !reviewed {
-			return apperr.Forbidden("该需求命中高风险特征，上线前需管理员先完成技术复核（调用 POST /api/v1/requirements/{id}/tech-review 记录复核结论）")
 		}
 	}
 	updated, jobID, err := s.repo.TransitionRequirement(r.Context(), org.OrganizationID, r.PathValue("id"), body.TargetStatus, body.Note)

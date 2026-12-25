@@ -35,6 +35,8 @@ import '../components/mx-self-test-card';
 import type { SelfTestCheckView } from '../components/mx-self-test-card';
 import '../components/mx-nonweb-acceptance';
 import '../components/mx-empty-state';
+import '../components/mx-ai-composer';
+import type { AIComposerAttachment, AIComposerSubmitDetail } from '../components/mx-ai-composer';
 import type {
   AcceptanceTrialEventDetail,
   APIEndpointItem,
@@ -64,7 +66,9 @@ export class MxRequirementDetailView extends LitElement {
   @state() private acceptanceDrawer: AcceptanceDrawer = 'none';
   @state() private selectedFileIdx = 0;
   @state() private followUpNote = '';
+  @state() private followUpAttachments: AIComposerAttachment[] = [];
   @state() private reviewNote = '';
+  @state() private reviewAttachments: AIComposerAttachment[] = [];
   @state() private lightboxUrl = '';
   @state() private busyAction = false;
   @state() private uploadingAtt = false;
@@ -76,6 +80,7 @@ export class MxRequirementDetailView extends LitElement {
   @state() private annComment = '';
   @state() private analysisAnswers: Record<string, string> = {};
   @state() private analysisAdjustNote = '';
+  @state() private analysisAttachments: AIComposerAttachment[] = [];
   @state() private trialBusy = false;
   @state() private trialResult: AcceptanceTrialResult | null = null;
   @state() private liveStats = { turns: 0, toolCalls: 0, additions: 0, deletions: 0 };
@@ -270,24 +275,6 @@ export class MxRequirementDetailView extends LitElement {
         background: var(--mx-bg-subtle);
         border: 1px solid var(--mx-line);
       }
-      .composer {
-        display: flex;
-        align-items: center;
-        gap: 8px;
-        min-width: 0;
-        padding: 12px 14px;
-        border-top: 1px solid var(--mx-line);
-        background: var(--mx-bg-subtle);
-        border-radius: 0 0 calc(var(--mx-radius-lg) - 1px) calc(var(--mx-radius-lg) - 1px);
-      }
-      .composer .composer-input {
-        flex: 1 1 0;
-        width: 0;
-        min-width: 0;
-      }
-      .composer .composer-action {
-        flex: 0 0 auto;
-      }
       .tabs {
         flex-wrap: wrap;
       }
@@ -322,6 +309,22 @@ export class MxRequirementDetailView extends LitElement {
       }
       .analysis-stage-card.warn {
         border-color: var(--mx-warning);
+      }
+      .analysis-stage-footer {
+        display: flex;
+        align-items: center;
+        justify-content: flex-end;
+        gap: 8px;
+        padding-top: 12px;
+        border-top: 1px solid var(--mx-border-subtle);
+      }
+      .stop-sq {
+        width: 8px;
+        height: 8px;
+        border-radius: 2px;
+        background: currentColor;
+        display: inline-block;
+        flex-shrink: 0;
       }
       .failure-banner {
         border: 1px solid var(--mx-danger-border);
@@ -436,13 +439,6 @@ export class MxRequirementDetailView extends LitElement {
         .tab {
           height: 38px;
         }
-        .composer {
-          flex-wrap: wrap;
-        }
-        .composer .composer-input {
-          flex: 1 1 100%;
-          width: 100%;
-        }
       }
     `,
   ];
@@ -487,9 +483,12 @@ export class MxRequirementDetailView extends LitElement {
       this.annSelector = '';
       this.annComment = '';
       this.reviewNote = '';
+      this.reviewAttachments = [];
       this.followUpNote = '';
+      this.followUpAttachments = [];
       this.analysisAnswers = {};
       this.analysisAdjustNote = '';
+      this.analysisAttachments = [];
       this.trialResult = null;
       this.lightboxUrl = '';
       void this.load(true);
@@ -663,7 +662,34 @@ export class MxRequirementDetailView extends LitElement {
     };
   }
 
-  private async handleQuickAttach(e: Event, target: 'followup' | 'review' | 'analysis'): Promise<void> {
+  /** 上传对话框内暂存的附件至当前需求，返回已上传的文件名列表。 */
+  private async uploadStagedAttachments(items: AIComposerAttachment[]): Promise<string[]> {
+    if (!this.requirementId || items.length === 0) return [];
+    const uploaded: string[] = [];
+    for (const att of items) {
+      await api.createRequirementAttachment(this.requirementId, {
+        name: att.name,
+        mime_type: att.mime_type,
+        kind: att.kind,
+        size_bytes: att.size_bytes,
+        content_base64: att.content_base64,
+        extracted_text: att.extracted_text,
+      });
+      uploaded.push(att.name);
+    }
+    return uploaded;
+  }
+
+  /** 将已上传的附件名称干净地拼入提交给 AI 的指令正文（不污染用户输入框文本）。 */
+  private composeNoteWithAttachments(text: string, uploadedNames: string[], fallbackPrefix: string): string {
+    const clean = text.trim();
+    if (uploadedNames.length === 0) return clean;
+    const refs = uploadedNames.map((n) => `「${n}」`).join('、');
+    return clean ? `${clean}\n（附参考文件：${refs}）` : `${fallbackPrefix}参考附件：${refs}`;
+  }
+
+  /** 需求说明页签「参考图片与文档」卡片直接上传附件（不往任何输入框写入文本）。 */
+  private async handleDirectUploadAttachment(e: Event): Promise<void> {
     const input = e.target as HTMLInputElement;
     const file = input.files?.[0];
     if (!file || !this.requirementId) return;
@@ -694,16 +720,6 @@ export class MxRequirementDetailView extends LitElement {
         content_base64: base64,
         extracted_text: extracted.slice(0, 3000),
       });
-      const refHint = `[已附参考文件：${file.name}]`;
-      if (target === 'followup') {
-        this.followUpNote = this.followUpNote ? `${this.followUpNote} ${refHint}` : `请结合附件 ${refHint} 调整：`;
-      } else if (target === 'analysis') {
-        this.analysisAdjustNote = this.analysisAdjustNote
-          ? `${this.analysisAdjustNote}\n${refHint}`
-          : `请结合附件 ${refHint} 调整需求：`;
-      } else {
-        this.reviewNote = this.reviewNote ? `${this.reviewNote}\n${refHint}` : `请结合附件 ${refHint} 修改：`;
-      }
       appState.showToast(`已上传附件「${file.name}」，AI 将自动读取参考`, 'success');
       await this.load(false);
     } catch (err) {
@@ -815,6 +831,30 @@ export class MxRequirementDetailView extends LitElement {
     }
   }
 
+  /**
+   * 统一中止当前运行中的分析或编码任务（兼顾沙箱初始化期与 Agent 会话运行期）。
+   * 对话框外独立停止按钮需要二次确认，对话框内停止按钮点击即停无需确认。
+   */
+  private async onStopRunningTask(requireConfirm: boolean): Promise<void> {
+    const status = this.detail?.requirement.status;
+    if (status === 'planning' || status === 'developing') {
+      await this.transition('cancelled', '', '停止', !requireConfirm);
+      return;
+    }
+    if (!this.agentSession) return;
+    if (requireConfirm) {
+      const ok = await appState.confirm({
+        title: '确认停止当前任务？',
+        message: '停止后本轮运行将中止，你可以稍后重新开启。',
+        confirmText: '确认停止',
+        cancelText: '取消',
+        tone: 'danger',
+      });
+      if (!ok) return;
+    }
+    await this.onStopAgent();
+  }
+
   private async onStopAgent(): Promise<void> {
     if (!this.agentSession) return;
     this.busyAction = true;
@@ -919,16 +959,28 @@ export class MxRequirementDetailView extends LitElement {
     };
     const targetStatus = statusMap[act.action];
     if (!targetStatus) return;
-    if (act.action === 'reject' && !this.reviewNote.trim()) {
-      this.tab = 'acceptance';
-      this.acceptanceDrawer = 'feedback';
-      appState.showToast('请在下方反馈面板中填写修改意见后再提交', 'warning');
+    if (act.action === 'reject') {
+      if (!this.reviewNote.trim() && this.reviewAttachments.length === 0) {
+        this.tab = 'acceptance';
+        this.acceptanceDrawer = 'feedback';
+        appState.showToast('请在下方反馈面板中填写修改意见后再提交', 'warning');
+        return;
+      }
+      await this.submitReviewFeedback({
+        text: this.reviewNote,
+        attachments: this.reviewAttachments,
+      });
       return;
     }
     await this.transition(targetStatus, this.reviewNote.trim(), act.label);
   }
 
-  private async transition(target: RequirementStatus, note: string, label: string): Promise<void> {
+  private async transition(
+    target: RequirementStatus,
+    note: string,
+    label: string,
+    skipConfirm = false
+  ): Promise<void> {
     const current = this.detail?.requirement.status;
     if (target === 'accepted') {
       const ok = await appState.confirm({
@@ -961,7 +1013,7 @@ export class MxRequirementDetailView extends LitElement {
         tone: current === 'reviewing' ? 'danger' : 'primary',
       });
       if (!ok) return;
-    } else if (target === 'cancelled') {
+    } else if (target === 'cancelled' && !skipConfirm) {
       const ok = await appState.confirm({
         title: '确认停止当前任务？',
         message: '停止后本轮运行将中止，你可以稍后重新开启。',
@@ -975,8 +1027,11 @@ export class MxRequirementDetailView extends LitElement {
     try {
       const res = await api.transitionRequirement(this.requirementId, target, note);
       this.reviewNote = '';
+      this.reviewAttachments = [];
       this.followUpNote = '';
+      this.followUpAttachments = [];
       this.analysisAdjustNote = '';
+      this.analysisAttachments = [];
       appState.showToast(`操作「${label}」成功`, 'success');
       await this.load(false);
       if (target === 'planning') {
@@ -1138,8 +1193,30 @@ export class MxRequirementDetailView extends LitElement {
     }
   }
 
+  /** 提交人工验收修改意见（含暂存截图/文件附件统一上传）。 */
+  private async submitReviewFeedback(detail: AIComposerSubmitDetail): Promise<void> {
+    const clean = detail.text.trim();
+    if (!clean && detail.attachments.length === 0) {
+      appState.showToast('请先填写希望 AI 调整的地方', 'warning');
+      return;
+    }
+    this.busyAction = true;
+    let uploadedNames: string[] = [];
+    try {
+      uploadedNames = await this.uploadStagedAttachments(detail.attachments);
+    } catch (err) {
+      appState.showToast(err instanceof ApiClientError ? err.message : '上传附件失败', 'danger');
+      this.busyAction = false;
+      return;
+    }
+    this.busyAction = false;
+    const note = this.composeNoteWithAttachments(clean, uploadedNames, '请结合以下修改');
+    this.acceptanceDrawer = 'none';
+    await this.transition('planning', note, '按意见重新分析优化');
+  }
+
   /** 提交用户在 plan_review 中对业务澄清问题的选择与补充说明，回到 planning 重跑分析 */
-  private async submitAnalysisClarification(): Promise<void> {
+  private async submitAnalysisClarification(detail?: AIComposerSubmitDetail): Promise<void> {
     const questions = this.agentSession?.pending_interaction?.questions ?? [];
     const lines: string[] = [];
     for (const q of questions) {
@@ -1148,25 +1225,53 @@ export class MxRequirementDetailView extends LitElement {
         lines.push(`- ${q.question}：${ans}`);
       }
     }
-    const extra = this.analysisAdjustNote.trim();
-    if (extra) {
-      lines.push(`- 补充说明：${extra}`);
-    }
-    if (lines.length === 0) {
+    const extra = (detail?.text ?? this.analysisAdjustNote).trim();
+    const staged = detail?.attachments ?? this.analysisAttachments;
+    if (lines.length === 0 && !extra && staged.length === 0) {
       appState.showToast('请先选择选项或填写补充说明', 'warning');
       return;
+    }
+    let uploadedNames: string[] = [];
+    if (staged.length > 0) {
+      this.busyAction = true;
+      try {
+        uploadedNames = await this.uploadStagedAttachments(staged);
+      } catch (err) {
+        appState.showToast(err instanceof ApiClientError ? err.message : '上传附件失败', 'danger');
+        this.busyAction = false;
+        return;
+      }
+      this.busyAction = false;
+    }
+    const extraNote = this.composeNoteWithAttachments(extra, uploadedNames, '补充');
+    if (extraNote) {
+      lines.push(`- 补充说明：${extraNote}`);
     }
     const note = `用户已确认以下业务细节，请结合最新答复更新需求说明与只读验收标准：\n${lines.join('\n')}`;
     await this.transition('planning', note, '提交回复并重新分析');
   }
 
   /** 在 plan_review 状态下提交需求调整意见，回到 planning 重新分析并刷新验收标准提示 */
-  private async submitAnalysisAdjustment(): Promise<void> {
-    const note = this.analysisAdjustNote.trim();
-    if (!note) {
+  private async submitAnalysisAdjustment(detail?: AIComposerSubmitDetail): Promise<void> {
+    const clean = (detail?.text ?? this.analysisAdjustNote).trim();
+    const staged = detail?.attachments ?? this.analysisAttachments;
+    if (!clean && staged.length === 0) {
       appState.showToast('请先填写需要调整的需求内容', 'warning');
       return;
     }
+    let uploadedNames: string[] = [];
+    if (staged.length > 0) {
+      this.busyAction = true;
+      try {
+        uploadedNames = await this.uploadStagedAttachments(staged);
+      } catch (err) {
+        appState.showToast(err instanceof ApiClientError ? err.message : '上传附件失败', 'danger');
+        this.busyAction = false;
+        return;
+      }
+      this.busyAction = false;
+    }
+    const note = this.composeNoteWithAttachments(clean, uploadedNames, '请结合以下附件调整需求，');
     await this.transition('planning', note, '调整需求并重新分析');
   }
 
@@ -1239,6 +1344,17 @@ export class MxRequirementDetailView extends LitElement {
             <span class="muted tnum" style="font-size:12px;">${this.logs.length} 条动态</span>
           </div>
           ${this.renderLiveLogStream('正在准备隔离工作区并同步代码仓库...', '140px', '280px')}
+          <div class="analysis-stage-footer">
+            <button
+              type="button"
+              class="btn btn-danger btn-sm"
+              ?disabled=${this.busyAction}
+              @click=${() => void this.onStopRunningTask(true)}
+            >
+              <span class="stop-sq" aria-hidden="true"></span>
+              <span>停止</span>
+            </button>
+          </div>
         </div>
       `;
     }
@@ -1288,39 +1404,28 @@ export class MxRequirementDetailView extends LitElement {
               `
             )}
           </div>
-          <div class="field" style="margin-bottom:0;">
-            <div class="row-between" style="margin-bottom:6px;">
-              <label class="field-label" style="margin:0;">补充需求说明（可选）</label>
-              <label class="btn btn-ghost btn-sm" style="cursor:pointer;">
-                ${this.uploadingAtt ? '上传中...' : '📎 附参考文件'}
-                <input
-                  type="file"
-                  style="display:none;"
-                  ?disabled=${this.uploadingAtt}
-                  @change=${(e: Event) => this.handleQuickAttach(e, 'analysis')}
-                />
-              </label>
-            </div>
-            <textarea
-              class="textarea"
-              style="min-height:68px;"
-              placeholder="如有额外要求或自定义说明，可在此补充..."
-              .value=${this.analysisAdjustNote}
-              @input=${(e: Event) => {
-                this.analysisAdjustNote = (e.target as HTMLTextAreaElement).value;
-              }}
-            ></textarea>
-          </div>
-          <div style="display:flex;justify-content:flex-end;gap:8px;">
-            <button
-              type="button"
-              class="btn btn-primary"
-              ?disabled=${this.busyAction}
-              @click=${this.submitAnalysisClarification}
-            >
-              ${mxIcon('sparkles', 14)} 提交回复并重新分析
-            </button>
-          </div>
+          <mx-ai-composer
+            size="compact"
+            .value=${this.analysisAdjustNote}
+            .attachments=${this.analysisAttachments}
+            .busy=${this.busyAction}
+            .allowEmptySubmit=${Object.values(this.analysisAnswers).some((v) => Boolean(v.trim()))}
+            placeholder="补充额外要求或自定义说明（可选，支持拖入文件或粘贴截图）..."
+            attachLabel="附参考"
+            submitLabel="提交回复并重分析"
+            @value-change=${(e: CustomEvent<{ value: string }>) => {
+              this.analysisAdjustNote = e.detail.value;
+            }}
+            @attachments-change=${(e: CustomEvent<{ attachments: AIComposerAttachment[] }>) => {
+              this.analysisAttachments = e.detail.attachments;
+            }}
+            @composer-warning=${(e: CustomEvent<{ message: string }>) => {
+              appState.showToast(e.detail.message, 'warning');
+            }}
+            @composer-submit=${(e: CustomEvent<AIComposerSubmitDetail>) => {
+              void this.submitAnalysisClarification(e.detail);
+            }}
+          ></mx-ai-composer>
         </div>
       `;
     }
@@ -1342,41 +1447,27 @@ export class MxRequirementDetailView extends LitElement {
           </button>
         </div>
         ${summaryText ? html`<div class="analysis-summary-bar">${summaryText}</div>` : null}
-        <div style="padding-top:10px;border-top:1px solid var(--mx-border);">
-          <div class="field" style="margin-bottom:10px;">
-            <div class="row-between" style="margin-bottom:6px;">
-              <label class="field-label" style="margin:0;">如需调整需求或验收标准，请填写调整意见后重新分析</label>
-              <label class="btn btn-ghost btn-sm" style="cursor:pointer;">
-                ${this.uploadingAtt ? '上传中...' : '📎 附参考文件'}
-                <input
-                  type="file"
-                  style="display:none;"
-                  ?disabled=${this.uploadingAtt}
-                  @change=${(e: Event) => this.handleQuickAttach(e, 'analysis')}
-                />
-              </label>
-            </div>
-            <textarea
-              class="textarea"
-              style="min-height:68px;"
-              placeholder="输入对需求范围、交互或边界条件的调整意见..."
-              .value=${this.analysisAdjustNote}
-              @input=${(e: Event) => {
-                this.analysisAdjustNote = (e.target as HTMLTextAreaElement).value;
-              }}
-            ></textarea>
-          </div>
-          <div style="display:flex;justify-content:flex-end;gap:8px;">
-            <button
-              type="button"
-              class="btn btn-outline btn-sm"
-              ?disabled=${this.busyAction || !this.analysisAdjustNote.trim()}
-              @click=${this.submitAnalysisAdjustment}
-            >
-              ${mxIcon('sparkles', 13)} 调整并重新分析
-            </button>
-          </div>
-        </div>
+        <mx-ai-composer
+          size="compact"
+          .value=${this.analysisAdjustNote}
+          .attachments=${this.analysisAttachments}
+          .busy=${this.busyAction}
+          placeholder="如需调整需求范围、边界条件或验收标准，直接输入意见重新分析..."
+          attachLabel="附参考"
+          submitLabel="调整并重分析"
+          @value-change=${(e: CustomEvent<{ value: string }>) => {
+            this.analysisAdjustNote = e.detail.value;
+          }}
+          @attachments-change=${(e: CustomEvent<{ attachments: AIComposerAttachment[] }>) => {
+            this.analysisAttachments = e.detail.attachments;
+          }}
+          @composer-warning=${(e: CustomEvent<{ message: string }>) => {
+            appState.showToast(e.detail.message, 'warning');
+          }}
+          @composer-submit=${(e: CustomEvent<AIComposerSubmitDetail>) => {
+            void this.submitAnalysisAdjustment(e.detail);
+          }}
+        ></mx-ai-composer>
       </div>
     `;
   }
@@ -1445,18 +1536,37 @@ export class MxRequirementDetailView extends LitElement {
     return { status, summary, checks, durationMs: latestTest?.duration_ms ?? 0 };
   }
 
-  private async sendFollowUp(e: Event): Promise<void> {
-    e.preventDefault();
-    const note = this.followUpNote.trim();
-    if (!note) return;
+  private async sendFollowUp(detail: AIComposerSubmitDetail): Promise<void> {
+    const clean = detail.text.trim();
+    if (!clean && detail.attachments.length === 0) return;
     const status = this.detail?.requirement.status;
+    if (status === 'testing' || status === 'deploying') {
+      appState.showToast('当前正在执行自动检查或发布流程，请等待完成后再发起新一轮修改', 'warning');
+      return;
+    }
+    if ((status === 'developing' || status === 'planning') && !this.agentSession) {
+      appState.showToast('AI 正在当前阶段运行中，请等待本轮结束或先停止后再追加指令', 'warning');
+      return;
+    }
+
+    this.busyAction = true;
+    let uploadedNames: string[] = [];
+    try {
+      uploadedNames = await this.uploadStagedAttachments(detail.attachments);
+    } catch (err) {
+      appState.showToast(err instanceof ApiClientError ? err.message : '上传附件失败', 'danger');
+      this.busyAction = false;
+      return;
+    }
+    const note = this.composeNoteWithAttachments(clean, uploadedNames, '请结合以下附件调整，');
+
     // 运行中状态直接注入纠偏，绝不重复触发 developing -> developing 状态跃迁。
     if (status === 'developing' || status === 'planning') {
       if (this.agentSession) {
-        this.busyAction = true;
         try {
           const res = await api.steerAgentSession(this.agentSession.id, note);
           this.followUpNote = '';
+          this.followUpAttachments = [];
           appState.showToast(res.injected ? '补充指令已实时注入运行中的 AI' : '已唤醒 AI 会话处理指令', 'success');
           await this.load(false);
         } catch (err) {
@@ -1466,13 +1576,8 @@ export class MxRequirementDetailView extends LitElement {
         }
         return;
       }
-      appState.showToast('AI 正在当前阶段运行中，请等待本轮结束或先停止后再追加指令', 'warning');
-      return;
     }
-    if (status === 'testing' || status === 'deploying') {
-      appState.showToast('当前正在执行自动检查或发布流程，请等待完成后再发起新一轮修改', 'warning');
-      return;
-    }
+    this.busyAction = false;
     await this.transition('planning', note, '按补充意见重新分析');
   }
 
@@ -1617,7 +1722,11 @@ export class MxRequirementDetailView extends LitElement {
     const projectType = this.resolveProjectType();
     // 上线发布仅适用于 Web 与后端服务；CLI / 桌面端通过下载构建产物交付，不提供部署动作。
     const canHostedDeploy = projectType === 'web' || projectType === 'backend';
-    const actions = (d.actions ?? []).filter((act) => !(act.action === 'deploy' && !canHostedDeploy));
+    // AI 分析优化与 AI 编码运行中时，「停止」收口到对应进度框下方，避免在页面顶部重复展示。
+    const hideHeaderStop = r.status === 'planning' || r.status === 'developing';
+    const actions = (d.actions ?? []).filter(
+      (act) => !(act.action === 'deploy' && !canHostedDeploy) && !(hideHeaderStop && act.action === 'stop')
+    );
     // 验收通道由项目类型严格决定：仅 Web 项目展示页面预览，其余形态走各自的非 Web 验收台。
     const isWebProject = projectType === 'web';
     const cliSamples = this.extractCLISamples();
@@ -1855,7 +1964,7 @@ export class MxRequirementDetailView extends LitElement {
 
                         ${this.annLabel
                           ? html`
-                              <div class="field" style="padding:12px;border-radius:10px;border:1px solid var(--mx-border);background:var(--mx-surface-subtle);margin-bottom:14px;">
+                              <div style="margin-bottom:14px;">
                                 <div class="row-between" style="margin-bottom:8px;">
                                   <span class="badge st-ai">已选中元素：${this.annLabel}</span>
                                   <button
@@ -1869,25 +1978,18 @@ export class MxRequirementDetailView extends LitElement {
                                     取消选中
                                   </button>
                                 </div>
-                                <textarea
-                                  class="textarea"
-                                  style="min-height:68px;"
-                                  placeholder="描述希望这里改成什么效果..."
+                                <mx-ai-composer
+                                  size="compact"
+                                  .allowAttachments=${false}
                                   .value=${this.annComment}
-                                  @input=${(e: Event) => {
-                                    this.annComment = (e.target as HTMLTextAreaElement).value;
+                                  .busy=${this.busyAction}
+                                  placeholder="描述希望这里改成什么效果..."
+                                  submitLabel="保存标注"
+                                  @value-change=${(e: CustomEvent<{ value: string }>) => {
+                                    this.annComment = e.detail.value;
                                   }}
-                                ></textarea>
-                                <div style="display:flex;justify-content:flex-end;margin-top:8px;">
-                                  <button
-                                    type="button"
-                                    class="btn btn-primary btn-sm"
-                                    ?disabled=${this.busyAction || !this.annComment.trim()}
-                                    @click=${this.handleSaveAnnotation}
-                                  >
-                                    保存这条标注
-                                  </button>
-                                </div>
+                                  @composer-submit=${() => void this.handleSaveAnnotation()}
+                                ></mx-ai-composer>
                               </div>
                             `
                           : null}
@@ -1917,46 +2019,27 @@ export class MxRequirementDetailView extends LitElement {
 
                         ${canSubmitFeedback
                           ? html`
-                              <div class="field" style="margin-bottom:10px;">
-                                <div class="row-between" style="margin-bottom:6px;">
-                                  <label class="field-label" style="margin:0;">修改意见</label>
-                                  <label class="btn btn-ghost btn-sm" style="cursor:pointer;">
-                                    ${this.uploadingAtt ? '上传中...' : '📎 附截图参考'}
-                                    <input
-                                      type="file"
-                                      style="display:none;"
-                                      ?disabled=${this.uploadingAtt}
-                                      @change=${(e: Event) => this.handleQuickAttach(e, 'review')}
-                                    />
-                                  </label>
-                                </div>
-                                <textarea
-                                  class="textarea"
-                                  style="min-height:76px;"
-                                  placeholder="填写具体体验问题或修改要求..."
-                                  .value=${this.reviewNote}
-                                  @input=${(e: Event) => {
-                                    this.reviewNote = (e.target as HTMLTextAreaElement).value;
-                                  }}
-                                ></textarea>
-                              </div>
-                              <div style="display:flex;justify-content:flex-end;gap:8px;">
-                                <button
-                                  type="button"
-                                  class="btn btn-primary btn-sm"
-                                  ?disabled=${this.busyAction || !this.reviewNote.trim()}
-                                  @click=${() => {
-                                    if (!this.reviewNote.trim()) {
-                                      appState.showToast('请先填写希望 AI 调整的地方', 'warning');
-                                      return;
-                                    }
-                                    this.acceptanceDrawer = 'none';
-                                    void this.transition('planning', this.reviewNote.trim(), '按意见重新分析优化');
-                                  }}
-                                >
-                                  ${r.status === 'reviewing' ? '提交修改意见' : '继续优化一轮'}
-                                </button>
-                              </div>
+                              <mx-ai-composer
+                                size="compact"
+                                .value=${this.reviewNote}
+                                .attachments=${this.reviewAttachments}
+                                .busy=${this.busyAction}
+                                placeholder="填写具体体验问题或修改要求，可直接拖入或 Ctrl+V 粘贴对比截图..."
+                                attachLabel="附截图"
+                                submitLabel=${r.status === 'reviewing' ? '提交修改意见' : '继续优化一轮'}
+                                @value-change=${(e: CustomEvent<{ value: string }>) => {
+                                  this.reviewNote = e.detail.value;
+                                }}
+                                @attachments-change=${(e: CustomEvent<{ attachments: AIComposerAttachment[] }>) => {
+                                  this.reviewAttachments = e.detail.attachments;
+                                }}
+                                @composer-warning=${(e: CustomEvent<{ message: string }>) => {
+                                  appState.showToast(e.detail.message, 'warning');
+                                }}
+                                @composer-submit=${(e: CustomEvent<AIComposerSubmitDetail>) => {
+                                  void this.submitReviewFeedback(e.detail);
+                                }}
+                              ></mx-ai-composer>
                             `
                           : null}
                       </div>
@@ -1994,10 +2077,10 @@ export class MxRequirementDetailView extends LitElement {
                             type="button"
                             class="btn btn-outline btn-sm"
                             @click=${() => {
-                              this.tab = 'progress';
+                              this.tab = r.status === 'planning' ? 'align' : 'progress';
                             }}
                           >
-                            查看构建与测试
+                            ${r.status === 'planning' ? '查看分析进度' : '查看构建与测试'}
                           </button>
                         `
                       : html`
@@ -2060,7 +2143,7 @@ export class MxRequirementDetailView extends LitElement {
                 @revise-plan=${this.onRevisePlan}
                 @answer-question=${this.onAnswerQuestion}
                 @steer-agent=${this.onSteerAgent}
-                @stop-agent=${this.onStopAgent}
+                @stop-agent=${() => void this.onStopRunningTask(false)}
               ></mx-agent-session-panel>
 
               <div class="grid-2">
@@ -2107,12 +2190,12 @@ export class MxRequirementDetailView extends LitElement {
                     <div class="section-head">
                       <h2>参考图片与文档</h2>
                       <label class="btn btn-outline btn-sm" style="cursor:pointer;">
-                        ${this.uploadingAtt ? '上传中...' : '📎 上传参考'}
+                        ${this.uploadingAtt ? '上传中...' : '上传参考'}
                         <input
                           type="file"
                           style="display:none;"
                           ?disabled=${this.uploadingAtt}
-                          @change=${(e: Event) => this.handleQuickAttach(e, 'analysis')}
+                          @change=${(e: Event) => this.handleDirectUploadAttachment(e)}
                         />
                       </label>
                     </div>
@@ -2173,51 +2256,39 @@ export class MxRequirementDetailView extends LitElement {
                     @revise-plan=${this.onRevisePlan}
                     @answer-question=${this.onAnswerQuestion}
                     @steer-agent=${this.onSteerAgent}
-                    @stop-agent=${this.onStopAgent}
+                    @stop-agent=${() => void this.onStopRunningTask(false)}
                   ></mx-agent-session-panel>
                 </div>
 
-                <form class="composer" style="margin-top:14px;border-radius:10px;border:1px solid var(--mx-border);" @submit=${this.sendFollowUp}>
-                  <label
-                    class="btn btn-outline btn-sm composer-action"
-                    style="cursor:pointer;"
-                    title="上传参考截图或文档"
-                  >
-                    ${this.uploadingAtt ? '上传中...' : '📎 附参考'}
-                    <input
-                      type="file"
-                      style="display:none;"
-                      ?disabled=${this.uploadingAtt}
-                      @change=${(e: Event) => this.handleQuickAttach(e, 'followup')}
-                    />
-                  </label>
-                  <input
-                    class="input composer-input"
-                    placeholder="随时用自然语言补充要求或调整方向..."
+                <div style="margin-top:14px;">
+                  <mx-ai-composer
+                    size="compact"
                     .value=${this.followUpNote}
-                    @input=${(e: Event) => {
-                      this.followUpNote = (e.target as HTMLInputElement).value;
+                    .attachments=${this.followUpAttachments}
+                    .running=${Boolean(isRunning || (this.agentSession && this.agentRunning))}
+                    .busy=${this.busyAction}
+                    placeholder=${isRunning
+                      ? '随时补充要求、粘贴报错截图或输入纠偏指令...'
+                      : '输入补充要求或修改方向，可直接拖入文件或 Ctrl+V 粘贴截图...'}
+                    attachLabel="附参考"
+                    submitLabel="发送"
+                    steerLabel="注入纠偏"
+                    stopLabel="停止"
+                    @value-change=${(e: CustomEvent<{ value: string }>) => {
+                      this.followUpNote = e.detail.value;
                     }}
-                  />
-                  ${this.agentSession && (this.agentRunning || isRunning)
-                    ? html`
-                        <button
-                          type="button"
-                          class="btn btn-danger btn-sm composer-action"
-                          ?disabled=${this.busyAction}
-                          @click=${this.onStopAgent}
-                        >
-                          ${mxIcon('square', 12)} 暂停
-                        </button>
-                      `
-                    : null}
-                  <button
-                    class="btn btn-primary btn-sm composer-action"
-                    ?disabled=${this.busyAction || !this.followUpNote.trim()}
-                  >
-                    ${mxIcon('arrow-up', 13)} 发送
-                  </button>
-                </form>
+                    @attachments-change=${(e: CustomEvent<{ attachments: AIComposerAttachment[] }>) => {
+                      this.followUpAttachments = e.detail.attachments;
+                    }}
+                    @composer-warning=${(e: CustomEvent<{ message: string }>) => {
+                      appState.showToast(e.detail.message, 'warning');
+                    }}
+                    @composer-submit=${(e: CustomEvent<AIComposerSubmitDetail>) => {
+                      void this.sendFollowUp(e.detail);
+                    }}
+                    @composer-stop=${() => void this.onStopRunningTask(false)}
+                  ></mx-ai-composer>
+                </div>
               </div>
 
               ${this.deploySession

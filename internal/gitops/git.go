@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 )
 
@@ -170,6 +171,9 @@ func (c *Client) MergeAndTag(ctx context.Context, repoURL, defaultBranch, featur
 		if _, err := c.runGit(ctx, tmpDir, "", "merge", "--no-ff", "FETCH_HEAD", "-m", fmt.Sprintf("merge: 验收通过合并 %s (%s)", fb, tagName)); err != nil {
 			return "", fmt.Errorf("合并需求分支 %s 至 %s 存在冲突或失败: %w", fb, defaultBranch, err)
 		}
+		if err := c.ensureLocalReceiveUpdateInstead(ctx, repoURL); err != nil {
+			return "", fmt.Errorf("配置本地托管仓库接收策略失败: %w", err)
+		}
 		if _, err := c.runGit(ctx, tmpDir, token, "push", "origin", defaultBranch); err != nil {
 			return "", fmt.Errorf("推送合并后的主分支 %s 失败: %w", defaultBranch, err)
 		}
@@ -200,6 +204,21 @@ func rewriteLocalhostForContainer(u string) string {
 	u = strings.Replace(u, "://localhost", "://host.docker.internal", 1)
 	u = strings.Replace(u, "://127.0.0.1", "://host.docker.internal", 1)
 	return u
+}
+
+// ensureLocalReceiveUpdateInstead 若目标地址为本机非裸托管仓库，则启用 receive.denyCurrentBranch=updateInstead，
+// 使验收合并推送默认分支（如 main）时能够成功并同步更新托管仓库工作树（同时兼容存量托管仓库）。
+func (c *Client) ensureLocalReceiveUpdateInstead(ctx context.Context, repoURL string) error {
+	target := strings.TrimSpace(repoURL)
+	if target == "" || strings.Contains(target, "://") || strings.HasPrefix(target, "git@") {
+		return nil
+	}
+	st, err := os.Stat(filepath.Join(target, ".git"))
+	if err != nil || !st.IsDir() {
+		return nil
+	}
+	_, err = c.runGit(ctx, target, "", "config", "receive.denyCurrentBranch", "updateInstead")
+	return err
 }
 
 func (c *Client) runGit(ctx context.Context, dir, token string, args ...string) (string, error) {

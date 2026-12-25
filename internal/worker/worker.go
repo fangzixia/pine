@@ -793,7 +793,7 @@ func (w *Worker) runDevelop(ctx context.Context, job domain.Job) {
 		}
 	}
 	if strings.TrimSpace(reqDet.Requirement.ClarifiedPRD) != "" {
-		guidelines = strings.TrimSpace(guidelines + "\n\n【已确认的结构化 PRD】\n" + strings.TrimSpace(reqDet.Requirement.ClarifiedPRD))
+		guidelines = strings.TrimSpace(guidelines + "\n\n【已确认的需求说明】\n" + strings.TrimSpace(reqDet.Requirement.ClarifiedPRD))
 	}
 	if len(reqDet.Attachments) > 0 {
 		var attSB strings.Builder
@@ -1591,10 +1591,7 @@ func (w *Worker) runTest(ctx context.Context, job domain.Job) {
 		}
 	}
 
-	// 高风险需求识别：命中支付、认证权限、个人敏感信息、数据删除/迁移/批量操作、外部集成等特征时，
-	// 自动标记为高风险并要求在上线前完成管理员技术复核。
 	verifyAutoFixRound := payloadAutoFixRound(job.Payload)
-	riskLevel, riskReasons := domain.AssessRequirementRisk(reqDet.Requirement.Title, reqDet.Requirement.Description, reqDet.Requirement.AcceptanceCriteria)
 
 	// 自动化门禁通过，或项目未配置构建/测试命令（标记为未验证，交由人工验收环境兜底）时，进入人工验收阶段。
 	if report.Passed || report.Unverified {
@@ -1609,7 +1606,6 @@ func (w *Worker) runTest(ctx context.Context, job domain.Job) {
 				"checks":              report.Checks,
 				"preview_service_url": previewServiceURL,
 				"project_type":        profile.Type,
-				"risk_level":          riskLevel,
 			}
 			if cliVerification != nil && len(cliVerification.Samples) > 0 {
 				gateResults["cli_verification"] = cliVerification.Samples
@@ -1619,18 +1615,6 @@ func (w *Worker) runTest(ctx context.Context, job domain.Job) {
 			}
 			if desktopVerification != nil {
 				gateResults["desktop_verification"] = desktopVerification
-			}
-			if riskLevel == "high" {
-				gateResults["risk_reasons"] = riskReasons
-				_, _ = w.deps.Repo.AppendAuditLog(ctx, domain.AuditLog{
-					OrganizationID: job.OrganizationID,
-					ActorEmail:     "system",
-					Action:         "requirement.high_risk_detected",
-					ResourceType:   "requirement",
-					ResourceID:     job.RequirementID,
-					Summary:        "高风险需求命中特征：" + strings.Join(riskReasons, "、") + "，上线前需管理员完成技术复核",
-					Metadata:       map[string]any{"risk_level": "high", "reasons": riskReasons},
-				})
 			}
 			// 独立验收测试智能体（Verify Agent）：与编码智能体完全隔离，仅授予只读代码浏览、
 			// 沙箱只读测试命令与真实截图审查权限，客观核验验收标准与严重视觉缺陷。
@@ -1774,9 +1758,6 @@ func (w *Worker) runTest(ctx context.Context, job domain.Job) {
 		_ = w.deps.Repo.UpdateJobState(ctx, job.ID, "succeeded", 100, "")
 		if w.deps.Notifier != nil {
 			reviewBody := fmt.Sprintf("项目「%s」的需求「%s」已完成开发与验收标准核验，点击进入验收确认。", projDet.Project.Name, reqDet.Requirement.Title)
-			if riskLevel == "high" {
-				reviewBody += " 该需求命中高风险特征（" + strings.Join(riskReasons, "、") + "），上线前需管理员完成技术复核。"
-			}
 			w.deps.Notifier.Send(ctx, job.OrganizationID, domain.NotifyEventReviewReady,
 				fmt.Sprintf("需求 #%d 已就绪，请验收", reqDet.Requirement.SeqNumber),
 				reviewBody,

@@ -67,7 +67,7 @@ go run ./cmd/matrix
 - **组织层（`organization_members.role`）**：`owner` ⊃ `admin` ⊃ `member` 三级继承。权限决策由 `internal/authz`（Casbin `SyncedEnforcer` + 内存模型 `r = sub, dom, obj, act`）完成，权限目录由代码声明并同步入库，管理端修改即时热更新且重启持久化。组织所有者与管理员默认可通过 `member:account`（“成员开户与激活”）为未注册邮箱开户并加入本组织、同时分配组织角色（可选 `admin`/`member`，默认 `member`：所有者可选管理员或成员，管理员仅可为成员开户，不创建个人工作区）、对待激活成员重发激活（新令牌使旧令牌失效）、邀请已有账号加入本组织、调整成员角色与移除成员关系；不能修改账号凭证、资料或删除账号。
 - **默认直接授权**：
   - `member`：`member:read`、`project:read`、`project:write`
-  - `admin`：`member:account`、`requirement:accept`、`requirement:review`、`project:manage`、`project:deploy`、`org:manage`、`secret:manage`、`audit:read`、`tokens:read`
+  - `admin`：`member:account`、`requirement:accept`、`project:manage`、`project:deploy`、`org:manage`、`secret:manage`、`audit:read`、`tokens:read`
   - `owner`：`member:manage`、`mcp:stdio`（其中 `member:manage` 为 Owner 锁定核心权限，不可取消；`mcp:stdio` 默认仅授予所有者但可按需调整）
 - **高风险与保护规则**：`requirement:accept`、`project:deploy`、`secret:manage`、`mcp:stdio`、`member:manage`、`member:account` 标记为高风险，变更需二次确认（`confirm=true`）。组织始终至少保留一名 `owner`，平台始终至少保留一名 `system_admin`；管理员只能授予/管理 `member`，仅所有者可任免 `admin`/`owner`；`admin` 默认不具备 `member:manage`。
 - **版本与回滚**：每次权限矩阵保存都会递增 `authz_meta.version`（乐观锁，冲突返回 `409 AUTHZ_VERSION_CONFLICT`），写入 `authz_policy_revisions` 快照与 `platform_audit_logs`，支持按修订版本回滚并生成新版本。首次初始化写入默认授权，后续启动不再覆盖管理端修改。

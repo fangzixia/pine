@@ -15,6 +15,8 @@ import {
 } from '../styles/primitives';
 import { mxIcon } from '../components/mx-icons';
 import '../components/mx-empty-state';
+import '../components/mx-ai-composer';
+import type { AIComposerAttachment, AIComposerSubmitDetail } from '../components/mx-ai-composer';
 
 interface KanbanColumn {
   key: string;
@@ -79,15 +81,7 @@ export class MxRequirementsView extends LitElement {
   @state() private description = '';
   @state() private startNow = true;
   @state() private creating = false;
-  @state() private draftAttachments: Array<{
-    name: string;
-    mime_type: string;
-    kind: string;
-    size_bytes: number;
-    content_base64: string;
-    extracted_text: string;
-    preview_url?: string;
-  }> = [];
+  @state() private draftAttachments: AIComposerAttachment[] = [];
 
   static override styles = [
     mxBaseStyles,
@@ -249,7 +243,7 @@ export class MxRequirementsView extends LitElement {
         padding: 16px;
       }
       .modal {
-        width: 620px;
+        width: 660px;
         max-width: 100%;
         max-height: 88vh;
         overflow: auto;
@@ -257,7 +251,53 @@ export class MxRequirementsView extends LitElement {
         border: 1px solid var(--mx-line);
         border-radius: var(--mx-radius-xl);
         box-shadow: var(--mx-shadow-lg);
-        padding: 24px;
+        padding: 20px 22px 22px;
+      }
+      .composer-title-row {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        padding: 12px 14px 8px;
+      }
+      .composer-title-input {
+        width: 100%;
+        border: none;
+        outline: none;
+        background: transparent;
+        color: var(--mx-text);
+        font-size: 15px;
+        font-weight: 600;
+        font-family: var(--mx-font-sans);
+      }
+      .composer-title-input::placeholder {
+        color: var(--mx-text-faint);
+        font-weight: 500;
+      }
+      .mode-pill-group {
+        display: inline-flex;
+        align-items: center;
+        padding: 2px;
+        border-radius: var(--mx-radius-md);
+        background: var(--mx-surface-subtle);
+        border: 1px solid var(--mx-border);
+      }
+      .mode-pill {
+        height: 24px;
+        padding: 0 9px;
+        border: none;
+        border-radius: 6px;
+        background: transparent;
+        color: var(--mx-text-muted);
+        font-size: 12px;
+        font-weight: 500;
+        font-family: var(--mx-font-sans);
+        cursor: pointer;
+        transition: background 140ms ease, color 140ms ease;
+      }
+      .mode-pill.active {
+        background: var(--mx-surface);
+        color: var(--mx-text);
+        box-shadow: var(--mx-shadow-seg-active);
       }
     `,
   ];
@@ -308,65 +348,21 @@ export class MxRequirementsView extends LitElement {
     }
   }
 
-  private async handleAttachDraftFiles(e: Event): Promise<void> {
-    const input = e.target as HTMLInputElement;
-    const files = input.files;
-    if (!files || files.length === 0) return;
-    const remaining = Math.max(0, 5 - this.draftAttachments.length);
-    if (remaining === 0) {
-      appState.showToast('单条需求最多附带 5 个参考附件', 'warning');
-      input.value = '';
+  private async submitCreateReq(detail?: AIComposerSubmitDetail): Promise<void> {
+    const desc = (detail?.text ?? this.description).trim();
+    const attachments = detail?.attachments ?? this.draftAttachments;
+    const title = this.reqTitle.trim();
+    if (!title && !desc && attachments.length === 0) {
+      appState.showToast('请输入需求描述或标题', 'warning');
       return;
     }
-    const next = [...this.draftAttachments];
-    for (let i = 0; i < Math.min(files.length, remaining); i++) {
-      const file = files[i];
-      if (!file) continue;
-      if (file.size > 4 * 1024 * 1024) {
-        appState.showToast(`「${file.name}」超过 4MB，请压缩后上传`, 'warning');
-        continue;
-      }
-      const dataUrl = await new Promise<string>((resolve) => {
-        const reader = new FileReader();
-        reader.onload = () => resolve(typeof reader.result === 'string' ? reader.result : '');
-        reader.onerror = () => resolve('');
-        reader.readAsDataURL(file);
-      });
-      const base64 = dataUrl.includes(',') ? (dataUrl.split(',')[1] ?? '') : '';
-      const isImg = file.type.startsWith('image/');
-      let extracted = '';
-      if (!isImg && file.size < 200 * 1024) {
-        extracted = await file.text().catch(() => '');
-      }
-      next.push({
-        name: file.name,
-        mime_type: file.type || 'application/octet-stream',
-        kind: isImg ? 'image' : 'doc',
-        size_bytes: file.size,
-        content_base64: base64,
-        extracted_text: extracted.slice(0, 3000),
-        preview_url: isImg ? dataUrl : undefined,
-      });
-    }
-    this.draftAttachments = next;
-    input.value = '';
-  }
-
-  private async createReq(e: Event): Promise<void> {
-    e.preventDefault();
-    if (!this.reqTitle.trim()) return;
-    await this.submitCreateReq();
-  }
-
-  private async submitCreateReq(): Promise<void> {
-    if (!this.reqTitle.trim()) return;
     this.creating = true;
     try {
       const res = await api.createRequirement(this.projectId, {
-        title: this.reqTitle.trim(),
-        description: this.description.trim(),
+        title,
+        description: desc,
         start_now: this.startNow,
-        attachments: this.draftAttachments.map((a) => ({
+        attachments: attachments.map((a) => ({
           name: a.name,
           mime_type: a.mime_type,
           kind: a.kind,
@@ -638,107 +634,89 @@ export class MxRequirementsView extends LitElement {
             <div
               class="modal-backdrop"
               @click=${(e: Event) => {
-                if (e.target === e.currentTarget) this.resetModal();
+                if (e.target === e.currentTarget && !this.creating) this.resetModal();
               }}
             >
-              <form class="modal" @submit=${this.createReq}>
-                <div class="row-between" style="margin-bottom:16px;">
-                  <h2 style="margin:0;font-size:16px;font-weight:600;display:flex;align-items:center;gap:8px;">
-                    ${mxIcon('sparkles', 16)} 创建新研发需求
+              <div class="modal" role="dialog" aria-modal="true" aria-label="新建研发需求">
+                <div class="row-between" style="margin-bottom:14px;">
+                  <h2 style="margin:0;font-size:15.5px;font-weight:600;display:flex;align-items:center;gap:8px;">
+                    ${mxIcon('sparkles', 16)} 新建研发需求
                   </h2>
-                </div>
-
-                <div class="field">
-                  <label class="field-label">需求标题 *</label>
-                  <input
-                    class="input"
-                    required
-                    placeholder="输入需求标题"
-                    .value=${this.reqTitle}
-                    @input=${(e: Event) => {
-                      this.reqTitle = (e.target as HTMLInputElement).value;
-                    }}
-                  />
-                </div>
-                <div class="field">
-                  <label class="field-label">需求详细说明</label>
-                  <textarea
-                    class="textarea"
-                    placeholder="描述期望效果、范围与交互..."
-                    .value=${this.description}
-                    @input=${(e: Event) => {
-                      this.description = (e.target as HTMLTextAreaElement).value;
-                    }}
-                  ></textarea>
-                </div>
-                <div class="field">
-                  <div class="row-between" style="margin-bottom:6px;">
-                    <label class="field-label" style="margin:0;">参考附件（可选）</label>
-                    <label class="btn btn-outline btn-sm" style="cursor:pointer;">
-                      📎 添加附件（${this.draftAttachments.length}/5）
-                      <input
-                        type="file"
-                        multiple
-                        style="display:none;"
-                        @change=${this.handleAttachDraftFiles}
-                      />
-                    </label>
-                  </div>
-                  ${this.draftAttachments.length > 0
-                    ? html`
-                        <div class="row-gap" style="margin-top:6px;">
-                          ${this.draftAttachments.map(
-                            (att, idx) => html`
-                              <div
-                                style="display:inline-flex;align-items:center;gap:6px;padding:4px 8px;border-radius:8px;border:1px solid var(--mx-border);background:var(--mx-surface-subtle);font-size:12px;"
-                              >
-                                ${att.preview_url
-                                  ? html`<img src=${att.preview_url} alt=${att.name} style="width:20px;height:20px;object-fit:cover;border-radius:4px;" />`
-                                  : html`<span>📄</span>`}
-                                <span class="truncate" style="max-width:140px;">${att.name}</span>
-                                <button
-                                  type="button"
-                                  class="btn btn-ghost btn-sm"
-                                  style="height:20px;padding:0 4px;"
-                                  @click=${() => {
-                                    this.draftAttachments = this.draftAttachments.filter((_, i) => i !== idx);
-                                  }}
-                                >
-                                  ×
-                                </button>
-                              </div>
-                            `
-                          )}
-                        </div>
-                      `
-                    : null}
-                </div>
-                <div class="field">
-                  <label style="display:flex;align-items:center;gap:8px;cursor:pointer;font-size:13px;">
-                    <input
-                      type="checkbox"
-                      .checked=${this.startNow}
-                      @change=${(e: Event) => {
-                        this.startNow = (e.target as HTMLInputElement).checked;
-                      }}
-                    />
-                    <span>创建后立即开始 AI 分析优化</span>
-                  </label>
-                </div>
-                <div class="form-actions">
                   <button
                     type="button"
-                    class="btn btn-outline"
+                    class="btn btn-ghost btn-sm"
+                    aria-label="关闭弹窗"
                     ?disabled=${this.creating}
-                    @click=${this.resetModal}
+                    @click=${() => this.resetModal()}
                   >
-                    取消
-                  </button>
-                  <button class="btn btn-primary" ?disabled=${this.creating}>
-                    ${this.creating ? '提交中...' : this.startNow ? '创建并开始分析' : '保存草稿'}
+                    ×
                   </button>
                 </div>
-              </form>
+
+                <mx-ai-composer
+                  size="hero"
+                  .value=${this.description}
+                  .attachments=${this.draftAttachments}
+                  .busy=${this.creating}
+                  .allowEmptySubmit=${Boolean(this.reqTitle.trim())}
+                  placeholder="描述期望效果、业务范围或排查目标，可直接拖入文件或 Ctrl+V 粘贴截图..."
+                  attachLabel="附件"
+                  hint="Enter 提交 · Shift+Enter 换行"
+                  submitLabel=${this.creating ? '提交中...' : this.startNow ? '创建并分析' : '保存草稿'}
+                  @value-change=${(e: CustomEvent<{ value: string }>) => {
+                    this.description = e.detail.value;
+                  }}
+                  @attachments-change=${(e: CustomEvent<{ attachments: AIComposerAttachment[] }>) => {
+                    this.draftAttachments = e.detail.attachments;
+                  }}
+                  @composer-warning=${(e: CustomEvent<{ message: string }>) => {
+                    appState.showToast(e.detail.message, 'warning');
+                  }}
+                  @composer-submit=${(e: CustomEvent<AIComposerSubmitDetail>) => {
+                    void this.submitCreateReq(e.detail);
+                  }}
+                >
+                  <div slot="top" class="composer-title-row">
+                    <input
+                      class="composer-title-input"
+                      placeholder="需求标题（可选，留空自动从首句提炼）"
+                      .value=${this.reqTitle}
+                      ?disabled=${this.creating}
+                      @input=${(e: Event) => {
+                        this.reqTitle = (e.target as HTMLInputElement).value;
+                      }}
+                      @keydown=${(e: KeyboardEvent) => {
+                        if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229) {
+                          e.preventDefault();
+                          void this.submitCreateReq();
+                        }
+                      }}
+                    />
+                  </div>
+                  <div slot="toolbar-left" class="mode-pill-group" role="group" aria-label="创建后处理方式">
+                    <button
+                      type="button"
+                      class="mode-pill ${this.startNow ? 'active' : ''}"
+                      ?disabled=${this.creating}
+                      @click=${() => {
+                        this.startNow = true;
+                      }}
+                    >
+                      立即 AI 分析
+                    </button>
+                    <button
+                      type="button"
+                      class="mode-pill ${!this.startNow ? 'active' : ''}"
+                      ?disabled=${this.creating}
+                      @click=${() => {
+                        this.startNow = false;
+                      }}
+                    >
+                      仅存草稿
+                    </button>
+                  </div>
+                </mx-ai-composer>
+              </div>
             </div>
           `
         : null}
