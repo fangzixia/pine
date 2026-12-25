@@ -1664,9 +1664,6 @@ export class MxRequirementDetailView extends LitElement {
               <span class="dot ${meta.tone === 'ai' ? 'pulse' : ''}"></span>${meta.label}
             </span>
           </div>
-          ${r.business_summary || r.description
-            ? html`<p class="page-subtitle">${r.business_summary || r.description}</p>`
-            : null}
         </div>
 
         <div style="display:flex;gap:8px;flex-wrap:wrap;">

@@ -1724,9 +1724,6 @@ func (w *Worker) runTest(ctx context.Context, job domain.Job) {
 					}
 				}
 			}
-			_, _ = w.deps.Repo.UpdateRequirementMeta(ctx, job.OrganizationID, job.RequirementID, map[string]any{
-				"business_summary": fmt.Sprintf("第 %d 轮开发与独立自检已完成。变更摘要：%s", max(1, reqDet.Requirement.CurrentRound), summary),
-			})
 
 			// 构建阶段自检自修闭环：当独立验收智能体发现验收标准未通过或存在高严重度视觉缺陷时，
 			// 自动退回编码智能体修复；两条自动修复分支统一受 maxAutoFixRounds 限制并逐轮递增轮次，达到上限后标记失败交人工处理。

@@ -150,9 +150,12 @@ func (s *Server) handleRetestRequirement(w http.ResponseWriter, r *http.Request,
 	if sbxID == "" && len(det.Reports) > 0 {
 		sbxID = det.Reports[0].SandboxID
 	}
-	summary := det.Requirement.BusinessSummary
-	if summary == "" && len(det.Runs) > 0 {
+	var summary string
+	if len(det.Runs) > 0 {
 		summary = det.Runs[0].Summary
+	}
+	if summary == "" && len(det.Reports) > 0 {
+		summary = det.Reports[0].AIChangeSummary
 	}
 
 	_ = s.repo.UpdateRequirementRuntime(r.Context(), org.OrganizationID, reqIDPath, domain.StatusTesting, det.Requirement.LatestCommitSHA, sbxID)
