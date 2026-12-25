@@ -25,6 +25,7 @@ import {
   mxLogStyles,
 } from '../styles/primitives';
 import { mxIcon } from '../components/mx-icons';
+import { VirtualLogWindow } from '../components/mx-virtual-log';
 import '../components/mx-status-stepper';
 import '../components/mx-device-preview';
 import '../components/mx-charts';
@@ -78,8 +79,16 @@ export class MxRequirementDetailView extends LitElement {
   @state() private trialBusy = false;
   @state() private trialResult: AcceptanceTrialResult | null = null;
   @state() private liveStats = { turns: 0, toolCalls: 0, additions: 0, deletions: 0 };
+  @state() private logScrollTop = 0;
+  @state() private logViewportHeight = 320;
+  @state() private logAutoFollow = true;
 
   private stopSSE: (() => void) | null = null;
+  private readonly logVirtual = new VirtualLogWindow(22, 14, 6);
+  private readonly seenLogIds = new Set<number>();
+  private readonly pendingLogs: JobLog[] = [];
+  private logFlushRaf = 0;
+  private logResizeObserver?: ResizeObserver;
 
   private readonly onInspectorMessage = (e: MessageEvent): void => {
     if (e.origin !== window.location.origin) return;
@@ -446,6 +455,13 @@ export class MxRequirementDetailView extends LitElement {
     super.connectedCallback();
     window.addEventListener('message', this.onInspectorMessage);
     appState.addEventListener('change', this.onAppStateChange);
+    if (typeof ResizeObserver !== 'undefined') {
+      this.logResizeObserver = new ResizeObserver(() => {
+        const box = this.renderRoot.querySelector<HTMLElement>('[data-auto-scroll-log]');
+        const h = box?.clientHeight ?? 0;
+        if (h > 0 && h !== this.logViewportHeight) this.logViewportHeight = h;
+      });
+    }
   }
 
   override disconnectedCallback(): void {
@@ -454,6 +470,11 @@ export class MxRequirementDetailView extends LitElement {
     appState.removeEventListener('change', this.onAppStateChange);
     this.stopSSE?.();
     this.stopSSE = null;
+    if (this.logFlushRaf) cancelAnimationFrame(this.logFlushRaf);
+    this.logFlushRaf = 0;
+    this.pendingLogs.length = 0;
+    this.logResizeObserver?.disconnect();
+    this.logResizeObserver = undefined;
   }
 
   override updated(changed: Map<string, unknown>): void {
@@ -473,12 +494,40 @@ export class MxRequirementDetailView extends LitElement {
       this.lightboxUrl = '';
       void this.load(true);
     }
-    if (changed.has('logs') && this.logs.length > 0) {
-      const box = this.renderRoot.querySelector<HTMLElement>('[data-auto-scroll-log]');
-      if (box) {
-        box.scrollTop = box.scrollHeight;
+    const box = this.renderRoot.querySelector<HTMLElement>('[data-auto-scroll-log]');
+    if (box) {
+      this.logResizeObserver?.observe(box);
+      const h = box.clientHeight;
+      if (h > 0 && h !== this.logViewportHeight) this.logViewportHeight = h;
+      let remeasured = false;
+      for (const row of box.querySelectorAll<HTMLElement>('[data-log-id]')) {
+        const id = Number(row.dataset.logId);
+        if (Number.isFinite(id) && this.logVirtual.measure(id, row.offsetHeight)) {
+          remeasured = true;
+        }
+      }
+      if (remeasured) this.requestUpdate();
+      // 行高实测收敛会改变总高度，只要处于跟随态就在每次更新后贴底，确保始终显示最新输出。
+      if (this.logAutoFollow && this.logs.length > 0) {
+        const target = box.scrollHeight - box.clientHeight;
+        if (target > 0 && Math.abs(box.scrollTop - target) > 1) box.scrollTop = target;
       }
     }
+  }
+
+  private onLogScroll(e: Event): void {
+    const box = e.currentTarget as HTMLElement;
+    this.logScrollTop = box.scrollTop;
+    if (box.clientHeight > 0 && box.clientHeight !== this.logViewportHeight) {
+      this.logViewportHeight = box.clientHeight;
+    }
+    this.logAutoFollow = box.scrollHeight - box.scrollTop - box.clientHeight < 28;
+  }
+
+  private scrollLogToBottom(): void {
+    this.logAutoFollow = true;
+    const box = this.renderRoot.querySelector<HTMLElement>('[data-auto-scroll-log]');
+    if (box) box.scrollTop = box.scrollHeight;
   }
 
   private async load(autoPickTab = false): Promise<void> {
@@ -523,6 +572,9 @@ export class MxRequirementDetailView extends LitElement {
         if (seenTools > this.liveStats.toolCalls) {
           this.liveStats = { ...this.liveStats, toolCalls: seenTools };
         }
+        this.seenLogIds.clear();
+        for (const l of visibleLogs) this.seenLogIds.add(l.id);
+        this.pendingLogs.length = 0;
         this.logs = visibleLogs;
         void this.refreshDeploySession(d, this.logs);
         if (jr.job.status === 'running' || jr.job.status === 'queued') {
@@ -538,10 +590,20 @@ export class MxRequirementDetailView extends LitElement {
                 this.applyLiveStats(log.meta);
                 return;
               }
-              if (!this.logs.some((x) => x.id === log.id)) {
-                this.logs = [...this.logs, log];
+              if (!this.seenLogIds.has(log.id)) {
+                this.seenLogIds.add(log.id);
+                this.pendingLogs.push(log);
                 if (['read', 'search', 'edit', 'create', 'cmd'].includes(log.kind)) {
                   this.liveStats = { ...this.liveStats, toolCalls: this.liveStats.toolCalls + 1 };
+                }
+                // 同一帧内的多条 SSE 日志合并为一次状态更新，避免逐条全量拷贝与主线程重渲染。
+                if (!this.logFlushRaf) {
+                  this.logFlushRaf = requestAnimationFrame(() => {
+                    this.logFlushRaf = 0;
+                    if (this.pendingLogs.length === 0) return;
+                    const batch = this.pendingLogs.splice(0, this.pendingLogs.length);
+                    this.logs = [...this.logs, ...batch];
+                  });
                 }
               }
               if (log.kind === 'plan' || log.kind === 'question' || log.kind === 'todo') {
@@ -1111,28 +1173,55 @@ export class MxRequirementDetailView extends LitElement {
   /** 统一渲染只读分析与编码构建的实时执行日志流，保持跨阶段交互与视觉一致。 */
   private renderLiveLogStream(emptyText: string, minHeight = '140px', maxHeight = '320px') {
     return html`
-      <div class="log" data-auto-scroll-log style="min-height:${minHeight};max-height:${maxHeight};">
+      <div style="position:relative;">
+      <div
+        class="log"
+        data-auto-scroll-log
+        @scroll=${this.onLogScroll}
+        style="padding:0;min-height:${minHeight};max-height:${maxHeight};"
+      >
         ${this.logs.length === 0
-          ? html`<div class="log-line"><span class="log-dim">${emptyText}</span></div>`
-          : this.logs.map(
-              (l) => html`
-                <div class="log-line">
-                  <span class="log-ts">${formatLocalTime(l.ts)}</span>
-                  <span
-                    class="${l.kind === 'error' || l.kind === 'err'
-                      ? 'log-err'
-                      : l.kind === 'tool' || l.kind === 'read' || l.kind === 'search' || l.kind === 'edit' || l.kind === 'create' || l.kind === 'ai'
-                        ? 'log-tool'
-                        : l.kind === 'cmd'
-                          ? 'log-cmd'
-                          : l.kind === 'success' || l.kind === 'ok'
-                            ? 'log-ok'
-                            : ''}"
-                    >${l.text}</span
+          ? html`<div class="log-line" style="padding:14px 16px;"><span class="log-dim">${emptyText}</span></div>`
+          : (() => {
+              const range = this.logVirtual.compute(this.logs, this.logScrollTop, this.logViewportHeight);
+              const rows = [];
+              for (let idx = range.start; idx < range.end; idx++) {
+                const l = this.logs[idx];
+                if (!l) continue;
+                rows.push(html`
+                  <div
+                    class="log-line"
+                    data-log-id=${l.id}
+                    style="position:absolute;left:0;right:0;top:${range.topOf(idx)}px;padding:0 16px;"
                   >
-                </div>
-              `
-            )}
+                    <span class="log-ts">${formatLocalTime(l.ts)}</span>
+                    <span
+                      class="${l.kind === 'error' || l.kind === 'err'
+                        ? 'log-err'
+                        : l.kind === 'tool' || l.kind === 'read' || l.kind === 'search' || l.kind === 'edit' || l.kind === 'create' || l.kind === 'ai'
+                          ? 'log-tool'
+                          : l.kind === 'cmd'
+                            ? 'log-cmd'
+                            : l.kind === 'success' || l.kind === 'ok'
+                              ? 'log-ok'
+                              : ''}"
+                      >${l.text}</span
+                    >
+                  </div>
+                `);
+              }
+              return html`<div style="position:relative;width:100%;height:${range.totalHeight}px;">${rows}</div>`;
+            })()}
+      </div>
+      ${!this.logAutoFollow
+        ? html`<button
+            class="btn btn-primary btn-sm"
+            style="position:absolute;right:12px;bottom:12px;"
+            @click=${this.scrollLogToBottom}
+          >
+            回到底部 ↓
+          </button>`
+        : null}
       </div>
     `;
   }

@@ -110,8 +110,7 @@ func (d *Driver) Create(ctx context.Context, spec sandbox.CreateSpec) (*sandbox.
 		return nil, fmt.Errorf("创建 Docker 隔离网络失败: %w", err)
 	}
 
-	envMap := make(map[string]string, len(spec.EnvVars)+len(defaultSandboxEnv()))
-	maps.Copy(envMap, defaultSandboxEnv())
+	envMap := defaultSandboxEnv()
 	maps.Copy(envMap, spec.EnvVars)
 
 	startSidecar := func(scName, img string, env []string, cmd []string) error {
