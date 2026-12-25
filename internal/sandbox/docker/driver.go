@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"os"
 	"path"
 	"strings"
 	"sync"
@@ -34,6 +35,34 @@ func NewDriver() *Driver { return &Driver{} }
 
 // Name 返回驱动标识。
 func (d *Driver) Name() string { return "docker" }
+
+// defaultSandboxEnv 返回沙箱依赖安装加速的默认环境变量，项目自定义 EnvVars 可逐项覆盖。
+// 配合按租户隔离的持久缓存卷，让 AI 自主安装依赖时避免每次冷启动重复下载二进制产物。
+func defaultSandboxEnv() map[string]string {
+	env := map[string]string{
+		// Node.js 生态与浏览器二进制：npm/pnpm 走 npmrc，Yarn v1/Berry 各自读取独立变量。
+		"npm_config_registry":         "https://registry.npmmirror.com",
+		"YARN_REGISTRY":               "https://registry.npmmirror.com",
+		"YARN_NPM_REGISTRY_SERVER":    "https://registry.npmmirror.com",
+		"PLAYWRIGHT_DOWNLOAD_HOST":    "https://cdn.npmmirror.com/binaries/playwright",
+		"PLAYWRIGHT_BROWSERS_PATH":    "/opt/ms-playwright",
+		"PUPPETEER_DOWNLOAD_BASE_URL": "https://cdn.npmmirror.com/binaries/chrome-for-testing",
+		"PUPPETEER_CACHE_DIR":         "/opt/puppeteer",
+		// Go / Python 生态与模型下载：与按租户隔离的 gomod/pip 缓存卷配套。
+		"GOPROXY":          "https://goproxy.cn,direct",
+		"PIP_INDEX_URL":    "https://pypi.tuna.tsinghua.edu.cn/simple",
+		"UV_DEFAULT_INDEX": "https://pypi.tuna.tsinghua.edu.cn/simple",
+		"HF_ENDPOINT":      "https://hf-mirror.com",
+		"DEBIAN_FRONTEND":  "noninteractive",
+	}
+	// 仅透传不含凭据的代理配置，避免把代理账号密码泄露进沙箱环境。
+	for _, key := range []string{"HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy"} {
+		if val := strings.TrimSpace(os.Getenv(key)); val != "" && !strings.Contains(val, "@") {
+			env[key] = val
+		}
+	}
+	return env
+}
 
 func (d *Driver) getClient() (*client.Client, error) {
 	d.mu.Lock()
@@ -81,7 +110,8 @@ func (d *Driver) Create(ctx context.Context, spec sandbox.CreateSpec) (*sandbox.
 		return nil, fmt.Errorf("创建 Docker 隔离网络失败: %w", err)
 	}
 
-	envMap := make(map[string]string, len(spec.EnvVars))
+	envMap := make(map[string]string, len(spec.EnvVars)+len(defaultSandboxEnv()))
+	maps.Copy(envMap, defaultSandboxEnv())
 	maps.Copy(envMap, spec.EnvVars)
 
 	startSidecar := func(scName, img string, env []string, cmd []string) error {
@@ -182,6 +212,9 @@ func (d *Driver) Create(ctx context.Context, spec sandbox.CreateSpec) (*sandbox.
 				{Type: mount.TypeVolume, Source: "mx-cache-npm-" + cacheSuffix, Target: "/root/.npm"},
 				{Type: mount.TypeVolume, Source: "mx-cache-gomod-" + cacheSuffix, Target: "/go/pkg/mod"},
 				{Type: mount.TypeVolume, Source: "mx-cache-pip-" + cacheSuffix, Target: "/root/.cache/pip"},
+				{Type: mount.TypeVolume, Source: "mx-cache-playwright-" + cacheSuffix, Target: "/opt/ms-playwright"},
+				{Type: mount.TypeVolume, Source: "mx-cache-puppeteer-" + cacheSuffix, Target: "/opt/puppeteer"},
+				{Type: mount.TypeVolume, Source: "mx-cache-apt-" + cacheSuffix, Target: "/var/cache/apt/archives"},
 			},
 			Resources: container.Resources{
 				Memory:    3 * 1024 * 1024 * 1024, // 单沙箱 3GB 内存上限，保障 Maven/Vite/Go 编译流畅

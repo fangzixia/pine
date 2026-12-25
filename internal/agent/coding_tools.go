@@ -22,7 +22,7 @@ const (
 	defaultFindMaxResults = 200
 	defaultGrepMaxResults = 80
 	maxGrepFileSizeBytes  = 512 * 1024
-	defaultCmdTimeoutSec  = 120
+	defaultCmdTimeoutSec  = 300
 	maxCmdTimeoutSec      = 600
 	cmdOutputHeadLines    = 30
 	cmdOutputTailLines    = 120
@@ -458,7 +458,7 @@ func buildCodingToolRegistry(sbx sandbox.Provider, sandboxID string, state *codi
 				"properties": map[string]any{
 					"command":     map[string]any{"type": "string", "description": "要执行的 Shell 命令"},
 					"work_dir":    map[string]any{"type": "string", "description": "可选相对工作目录"},
-					"timeout_sec": map[string]any{"type": "integer", "description": "可选超时秒数（默认 120，上限 600）"},
+					"timeout_sec": map[string]any{"type": "integer", "description": "可选超时秒数（默认 300，上限 600）"},
 				},
 			},
 		},
@@ -476,21 +476,48 @@ func buildCodingToolRegistry(sbx sandbox.Provider, sandboxID string, state *codi
 				timeoutSec = maxCmdTimeoutSec
 			}
 
-			emit(harness.Event{Kind: "cmd", Text: "$ " + command})
+			// 首次安装依赖（如浏览器二进制下载）可能在结束前长时间无输出，
+			// 定时心跳让前端与模型区分「正在安装」和「命令卡死」。
+			var emitMu sync.Mutex
+			emitSafe := func(ev harness.Event) {
+				emitMu.Lock()
+				defer emitMu.Unlock()
+				emit(ev)
+			}
+			emitSafe(harness.Event{Kind: "cmd", Text: "$ " + command})
+			heartbeatStop := make(chan struct{})
+			var heartbeat sync.WaitGroup
+			heartbeat.Go(func() {
+				ticker := time.NewTicker(30 * time.Second)
+				defer ticker.Stop()
+				for elapsed := 30; ; elapsed += 30 {
+					select {
+					case <-heartbeatStop:
+						return
+					case <-ticker.C:
+						emitSafe(harness.Event{
+							Kind: "info",
+							Text: fmt.Sprintf("命令仍在执行中（已耗时 %ds，超时上限 %ds）", elapsed, timeoutSec),
+						})
+					}
+				}
+			})
 			res, err := sbx.Exec(ctx, sandboxID, sandbox.ExecCmd{
 				Command: command,
 				WorkDir: workDir,
 				Timeout: time.Duration(timeoutSec) * time.Second,
 			}, nil)
+			close(heartbeatStop)
+			heartbeat.Wait()
 			if err != nil {
-				emit(harness.Event{Kind: "err", Text: "命令执行失败: " + err.Error()})
+				emitSafe(harness.Event{Kind: "err", Text: "命令执行失败: " + err.Error()})
 				return harness.ToolResult{Output: "error: " + err.Error(), IsError: true}
 			}
 
 			rawOut := strings.TrimSpace(strings.TrimSpace(res.Stdout) + "\n" + strings.TrimSpace(res.Stderr))
 			clipped := harness.TruncateLinesHeadTail(rawOut, cmdOutputHeadLines, cmdOutputTailLines)
 			if res.ExitCode == 0 {
-				emit(harness.Event{
+				emitSafe(harness.Event{
 					Kind: "ok",
 					Text: fmt.Sprintf("命令退出码 0（耗时 %s）", res.Duration.Round(time.Millisecond)),
 				})
@@ -498,9 +525,9 @@ func buildCodingToolRegistry(sbx sandbox.Provider, sandboxID string, state *codi
 					Output: fmt.Sprintf("exit_code=0\n%s", clipped),
 				}
 			}
-			emit(harness.Event{
+			emitSafe(harness.Event{
 				Kind: "err",
-				Text: fmt.Sprintf("命令退出码 %d: %s", res.ExitCode, harness.TruncateHeadTail(rawOut, 500)),
+				Text: fmt.Sprintf("命令退出码 %d（耗时 %s）: %s", res.ExitCode, res.Duration.Round(time.Second), harness.TruncateHeadTail(rawOut, 500)),
 			})
 			return harness.ToolResult{
 				Output:  fmt.Sprintf("exit_code=%d\n%s", res.ExitCode, clipped),
