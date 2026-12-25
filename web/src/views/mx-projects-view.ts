@@ -165,18 +165,18 @@ export class MxProjectsView extends LitElement {
         <div class="card summary-tile">
           <span class="tile tile-emerald">${mxIcon('sparkles', 16)}</span>
           <div>
-            <div style="font-size:12px;color:var(--mx-text-muted);">零配置全托管</div>
+            <div style="font-size:12px;color:var(--mx-text-muted);">平台托管源码</div>
             <div style="font-size:18px;font-weight:600;" class="tnum">
-              ${this.projects.filter((p) => p.managed_mode).length}
+              ${this.projects.filter((p) => p.managed_mode || p.repo_provider === 'managed').length}
             </div>
           </div>
         </div>
         <div class="card summary-tile">
           <span class="tile tile-violet">${mxIcon('globe', 16)}</span>
           <div>
-            <div style="font-size:12px;color:var(--mx-text-muted);">已有仓库接入</div>
+            <div style="font-size:12px;color:var(--mx-text-muted);">外部仓库接入</div>
             <div style="font-size:18px;font-weight:600;" class="tnum">
-              ${this.projects.filter((p) => !p.managed_mode).length}
+              ${this.projects.filter((p) => !p.managed_mode && p.repo_provider !== 'managed').length}
             </div>
           </div>
         </div>
@@ -321,11 +321,11 @@ export class MxProjectsView extends LitElement {
                         <div style="min-width:0;flex:1;">
                           <div style="font-weight:600;font-size:15px;" class="truncate">${p.name}</div>
                           <div class="muted" style="font-size:12px;margin-top:2px;">
-                            ${p.managed_mode ? '全托管应用' : primaryRepoDisplay(p).replace(/^https?:\/\//, '')}
+                            ${p.managed_mode || p.repo_provider === 'managed' ? '平台托管仓库' : primaryRepoDisplay(p).replace(/^https?:\/\//, '')}
                           </div>
                         </div>
-                        <span class="badge ${p.managed_mode ? 'st-ok' : 'st-info'}">
-                          ${p.managed_mode ? '全托管' : '外部仓库'}
+                        <span class="badge ${p.managed_mode || p.repo_provider === 'managed' ? 'st-ok' : 'st-info'}">
+                          ${p.managed_mode || p.repo_provider === 'managed' ? '平台托管仓库' : '外部仓库'}
                         </span>
                       </div>
 

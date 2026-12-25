@@ -112,9 +112,6 @@ func (r *Registry) CloneExcluding(exclude ...string) *Registry {
 	return out
 }
 
-// BudgetGuard 在每轮推理前检查组织 Credits 余额等财务底线，返回非 nil 错误时优雅暂停循环。
-type BudgetGuard func(ctx context.Context, totalInput, totalOutput int64) error
-
 // SteerProvider 返回用户运行中注入的待处理纠偏指令列表（读取后清空）。
 type SteerProvider func() []string
 
@@ -129,7 +126,6 @@ type RunRequest struct {
 	Messages            []llm.Message // 初始用户消息或历史检查点恢复消息
 	Tools               *Registry
 	Timeout             time.Duration // 单次运行绝对物理超时，<=0 时默认 30 分钟
-	BudgetGuard         BudgetGuard
 	SteerProvider       SteerProvider
 	OnEvent             func(Event)
 	OnTurnComplete      func(turn int, msgs []llm.Message, totalIn, totalOut, lastIn int64)
@@ -145,7 +141,7 @@ type RunResult struct {
 	TokenInput       int64
 	TokenOutput      int64
 	LastInputTokens  int64
-	StopReason       string // completed | tool_stop | suspended | canceled | timeout | budget_exceeded
+	StopReason       string // completed | tool_stop | suspended | canceled | timeout
 	SuspendKind      string
 	SuspendData      map[string]any
 }
@@ -216,16 +212,6 @@ func (r *Runner) Run(ctx context.Context, req RunRequest) (*RunResult, error) {
 				emit(Event{Kind: "info", Text: "任务已收到停止信号，正在保存当前进度并退出"})
 			}
 			return result, err
-		}
-
-		// 财务底线检查（组织 Credits 余额等）。
-		if req.BudgetGuard != nil {
-			if err := req.BudgetGuard(runCtx, result.TokenInput, result.TokenOutput); err != nil {
-				result.Messages = messages
-				result.StopReason = "budget_exceeded"
-				emit(Event{Kind: "err", Text: "触发额度底线保护，任务已暂停: " + err.Error()})
-				return result, err
-			}
 		}
 
 		// 注入运行中用户实时纠偏指令。

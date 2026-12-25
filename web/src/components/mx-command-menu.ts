@@ -99,7 +99,10 @@ export class MxCommandMenu extends LitElement {
       { id: 'proj', label: '前往 项目列表', hint: '/projects', run: () => appState.navigate('/projects') },
       { id: 'new', label: '新建接入项目', hint: '/projects/new', run: () => appState.navigate('/projects/new') },
       { id: 'jobs', label: '前往 AI 任务队列中心', hint: '/jobs', run: () => appState.navigate('/jobs') },
-      { id: 'settings', label: '前往 平台设置与套餐用量', hint: '/settings', run: () => appState.navigate('/settings') },
+      { id: 'stats', label: '前往 用量统计', hint: '/stats', run: () => appState.navigate('/stats') },
+      { id: 'account', label: '前往 账号管理', hint: '/account', run: () => appState.navigate('/account') },
+      { id: 'members', label: '前往 组织成员管理', hint: '/account/members', run: () => appState.navigate('/account/members') },
+      { id: 'settings', label: '前往 平台设置', hint: '/settings', run: () => appState.navigate('/settings') },
       { id: 'showcase', label: '打开 UI 组件规范预览', hint: '/dev/components', run: () => appState.navigate('/dev/components') },
       {
         id: 'theme',

@@ -33,11 +33,9 @@ type Organization struct {
 	Status          string `json:"status,omitempty"`
 	SuspendedReason string `json:"suspended_reason,omitempty"`
 	// IsPersonal 标识个人工作区（注册或平台开通账号时自动创建的单人空间），不计入“管理员账号”范围。
-	IsPersonal bool `json:"is_personal,omitempty"`
-	// CreditsBalanceMicros 为历史 Credits 余额，已由 Plan + Usage（org_subscriptions / usage_charges）取代，仅保留只读兼容。
-	CreditsBalanceMicros int64          `json:"credits_balance_micros"`
-	Settings             map[string]any `json:"settings"`
-	CreatedAt            time.Time      `json:"created_at"`
+	IsPersonal bool           `json:"is_personal,omitempty"`
+	Settings   map[string]any `json:"settings"`
+	CreatedAt  time.Time      `json:"created_at"`
 }
 
 // User 表示平台用户实体。
@@ -62,7 +60,7 @@ type SecretMeta struct {
 	CreatedAt      time.Time  `json:"created_at"`
 }
 
-// OrgLLMProvider 表示组织级 BYOK 模型渠道配置。
+// OrgLLMProvider 表示组织级自有模型渠道配置。
 type OrgLLMProvider struct {
 	ID             string    `json:"id"`
 	OrganizationID string    `json:"organization_id"`
@@ -87,32 +85,10 @@ type AIUsageEvent struct {
 	Provider       string    `json:"provider"`
 	Model          string    `json:"model"`
 	EngineCode     string    `json:"engine_code,omitempty"`
-	IsBYOK         bool      `json:"is_byok,omitempty"`
 	TokenInput     int64     `json:"token_input"`
 	TokenOutput    int64     `json:"token_output"`
 	DurationMS     int64     `json:"duration_ms"`
 	CreatedAt      time.Time `json:"created_at"`
-}
-
-// UsageLedgerEntry 表示不可变幂等用量与 Credits 账本记录。
-type UsageLedgerEntry struct {
-	ID                 string         `json:"id"`
-	OrganizationID     string         `json:"organization_id"`
-	ProjectID          string         `json:"project_id,omitempty"`
-	RequirementID      string         `json:"requirement_id,omitempty"`
-	RunID              string         `json:"run_id,omitempty"`
-	SandboxID          string         `json:"sandbox_id,omitempty"`
-	EntryType          string         `json:"entry_type"`
-	AmountMicros       int64          `json:"amount_micros"`
-	BalanceAfterMicros int64          `json:"balance_after_micros"`
-	IsBYOK             bool           `json:"is_byok"`
-	Provider           string         `json:"provider,omitempty"`
-	Model              string         `json:"model,omitempty"`
-	Quantity           int64          `json:"quantity"`
-	Unit               string         `json:"unit"`
-	IdempotencyKey     string         `json:"idempotency_key"`
-	Metadata           map[string]any `json:"metadata,omitempty"`
-	CreatedAt          time.Time      `json:"created_at"`
 }
 
 // ProjectRepository 表示受管项目下绑定的单个 Git 仓库及其沙箱挂载子目录。
@@ -161,14 +137,14 @@ func NormalizeMountPath(raw string) string {
 	return cleaned
 }
 
-// Project 表示受管软件项目实体（支持 Web、后端服务、桌面端、CLI 与通用工程）。
+// Project 表示受管软件项目实体（支持 Web、后端服务、桌面端与 CLI 四类形态）。
 type Project struct {
 	ID               string              `json:"id"`
 	OrganizationID   string              `json:"organization_id"`
 	Slug             string              `json:"slug"`
 	Name             string              `json:"name"`
 	Description      string              `json:"description"`
-	ProjectType      string              `json:"project_type"` // web | backend | desktop | cli | general
+	ProjectType      string              `json:"project_type"` // web | backend | desktop | cli
 	AvatarColor      string              `json:"avatar_color"`
 	TechStack        []string            `json:"tech_stack"`
 	RepoProvider     string              `json:"repo_provider"`
@@ -188,7 +164,6 @@ type Project struct {
 	ManagedMode      bool                `json:"managed_mode"`
 	TemplateID       string              `json:"template_id,omitempty"`
 	DetectedSummary  string              `json:"detected_summary,omitempty"`
-	PlanFirstDefault bool                `json:"plan_first_default"`
 	AgentMode        string              `json:"agent_mode"`
 	AgentCLIDriver   string              `json:"agent_cli_driver,omitempty"`
 	LLMProviderID    string              `json:"llm_provider_id,omitempty"`
@@ -292,37 +267,36 @@ type ProjectActivity struct {
 
 // Requirement 表示项目研发需求单。
 type Requirement struct {
-	ID                string            `json:"id"`
-	OrganizationID    string            `json:"organization_id"`
-	ProjectID         string            `json:"project_id"`
-	CreatedBy         string            `json:"created_by,omitempty"`
-	SeqNumber         int               `json:"seq_number"`
-	Title             string            `json:"title"`
-	Description       string            `json:"description"`
-	Priority          string            `json:"priority"`
-	Status            RequirementStatus `json:"status"`
-	BranchName        string            `json:"branch_name"`
-	BaseCommitSHA     string            `json:"base_commit_sha"`
-	PRNumber          int               `json:"pr_number,omitempty"`
-	PRURL             string            `json:"pr_url,omitempty"`
-	PlanMarkdown      string            `json:"plan_markdown"`
-	ClarifiedPRD      string            `json:"clarified_prd,omitempty"`
-	BusinessSummary   string            `json:"business_summary,omitempty"`
-	PlanFirst         bool              `json:"plan_first"`
-	ActiveSessionID   string            `json:"active_session_id,omitempty"`
-	CurrentRound      int               `json:"current_round"`
-	AgentModeOverride string            `json:"agent_mode_override,omitempty"`
-	ActiveSandboxID   string            `json:"active_sandbox_id,omitempty"`
-	LatestCommitSHA   string            `json:"latest_commit_sha"`
-	ReleaseTag        string            `json:"release_tag,omitempty"`
-	MergedCommitSHA   string            `json:"merged_commit_sha,omitempty"`
-	TokenInput        int64             `json:"token_input"`
-	TokenOutput       int64             `json:"token_output"`
-	TokenTotal        int64             `json:"token_total"`
-	AcceptedAt        *time.Time        `json:"accepted_at,omitempty"`
-	DeployedAt        *time.Time        `json:"deployed_at,omitempty"`
-	CreatedAt         time.Time         `json:"created_at"`
-	UpdatedAt         time.Time         `json:"updated_at"`
+	ID                 string            `json:"id"`
+	OrganizationID     string            `json:"organization_id"`
+	ProjectID          string            `json:"project_id"`
+	CreatedBy          string            `json:"created_by,omitempty"`
+	SeqNumber          int               `json:"seq_number"`
+	Title              string            `json:"title"`
+	Description        string            `json:"description"`
+	Status             RequirementStatus `json:"status"`
+	BranchName         string            `json:"branch_name"`
+	BaseCommitSHA      string            `json:"base_commit_sha"`
+	PRNumber           int               `json:"pr_number,omitempty"`
+	PRURL              string            `json:"pr_url,omitempty"`
+	PlanMarkdown       string            `json:"plan_markdown"`
+	ClarifiedPRD       string            `json:"clarified_prd,omitempty"`
+	AcceptanceCriteria string            `json:"acceptance_criteria,omitempty"`
+	BusinessSummary    string            `json:"business_summary,omitempty"`
+	ActiveSessionID    string            `json:"active_session_id,omitempty"`
+	CurrentRound       int               `json:"current_round"`
+	AgentModeOverride  string            `json:"agent_mode_override,omitempty"`
+	ActiveSandboxID    string            `json:"active_sandbox_id,omitempty"`
+	LatestCommitSHA    string            `json:"latest_commit_sha"`
+	ReleaseTag         string            `json:"release_tag,omitempty"`
+	MergedCommitSHA    string            `json:"merged_commit_sha,omitempty"`
+	TokenInput         int64             `json:"token_input"`
+	TokenOutput        int64             `json:"token_output"`
+	TokenTotal         int64             `json:"token_total"`
+	AcceptedAt         *time.Time        `json:"accepted_at,omitempty"`
+	DeployedAt         *time.Time        `json:"deployed_at,omitempty"`
+	CreatedAt          time.Time         `json:"created_at"`
+	UpdatedAt          time.Time         `json:"updated_at"`
 }
 
 // RequirementRun 表示需求的一次 AI 开发或测试迭代轮次。
@@ -345,7 +319,6 @@ type RequirementRun struct {
 	Deletions      int        `json:"deletions"`
 	TokenInput     int64      `json:"token_input"`
 	TokenOutput    int64      `json:"token_output"`
-	CostMicros     int64      `json:"cost_micros"`
 	Summary        string     `json:"summary"`
 	ErrorMessage   string     `json:"error_message,omitempty"`
 	StartedAt      *time.Time `json:"started_at,omitempty"`
@@ -397,24 +370,6 @@ type AcceptanceReport struct {
 	ReviewNote      string         `json:"review_note"`
 	ReviewedAt      *time.Time     `json:"reviewed_at,omitempty"`
 	CreatedAt       time.Time      `json:"created_at"`
-}
-
-// AcceptanceCheckItem 表示可独立核验与勾选的验收标准条目。
-// AIStatus 记录独立验收智能体的建议结论，Verdict 记录真人对该条标准的签核结论，两者互不覆盖。
-type AcceptanceCheckItem struct {
-	ID            string     `json:"id"`
-	RequirementID string     `json:"requirement_id"`
-	ReportID      string     `json:"report_id,omitempty"`
-	SortOrder     int        `json:"sort_order"`
-	Title         string     `json:"title"`
-	AIStatus      string     `json:"ai_status"`
-	Evidence      string     `json:"evidence,omitempty"`
-	Verdict       string     `json:"verdict"` // pending | passed | failed
-	SignNote      string     `json:"sign_note,omitempty"`
-	SignedBy      string     `json:"signed_by,omitempty"`
-	Confirmed     bool       `json:"confirmed"`
-	FixedInRound  *int       `json:"fixed_in_round,omitempty"`
-	CheckedAt     *time.Time `json:"checked_at,omitempty"`
 }
 
 // AcceptanceArtifact 表示 Playwright 视觉截图或日志产物。
@@ -494,13 +449,22 @@ type AgentTodo struct {
 	Note   string `json:"note,omitempty"`
 }
 
-// AgentInteraction 表示模型挂起会话等待人工响应的交互载荷（方案审批或澄清提问）。
+// AnalysisQuestion 表示 AI 分析优化阶段提出的单条业务澄清选择题。
+type AnalysisQuestion struct {
+	ID          string   `json:"id"`
+	Question    string   `json:"question"`
+	Options     []string `json:"options"`
+	Recommended string   `json:"recommended,omitempty"`
+}
+
+// AgentInteraction 表示模型挂起会话等待人工响应的交互载荷（分析澄清、方案确认或运行中提问）。
 type AgentInteraction struct {
-	Kind      string   `json:"kind,omitempty"`       // approval | question
-	Question  string   `json:"question,omitempty"`   // ask_user 提出的问题
-	Options   []string `json:"options,omitempty"`    // 可选建议选项
-	PlanTitle string   `json:"plan_title,omitempty"` // request_plan_review 方案标题
-	Context   string   `json:"context,omitempty"`    // 补充背景说明
+	Kind      string             `json:"kind,omitempty"`       // analysis_clarify | analysis_ready | approval | question
+	Question  string             `json:"question,omitempty"`   // ask_user 提出的问题
+	Options   []string           `json:"options,omitempty"`    // 可选建议选项
+	Questions []AnalysisQuestion `json:"questions,omitempty"`  // analysis_clarify 提出的结构化澄清问题列表
+	PlanTitle string             `json:"plan_title,omitempty"` // 方案标题
+	Context   string             `json:"context,omitempty"`    // 补充背景或分析结论摘要
 }
 
 // AgentSession 表示通用的 AI Agent 会话与持久化检查点（Coding、Deploy 及未来任务共用）。

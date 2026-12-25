@@ -25,7 +25,6 @@ import (
 	"matrix/internal/apperr"
 	"matrix/internal/auth"
 	"matrix/internal/authz"
-	"matrix/internal/billing"
 	"matrix/internal/config"
 	"matrix/internal/crypto"
 	"matrix/internal/db"
@@ -39,6 +38,7 @@ import (
 	"matrix/internal/preview"
 	"matrix/internal/storage"
 	"matrix/internal/store"
+	"matrix/internal/tokens"
 	"matrix/internal/worker"
 )
 
@@ -48,7 +48,7 @@ type Server struct {
 	logger   *slog.Logger
 	repo     store.Repository
 	authSvc  *auth.Service
-	billSvc  *billing.Service
+	tokenSvc *tokens.Service
 	preview  *preview.Proxy
 	gateway  *llm.Gateway
 	cipher   *crypto.Cipher
@@ -71,7 +71,7 @@ func New(
 	logger *slog.Logger,
 	repo store.Repository,
 	authSvc *auth.Service,
-	billSvc *billing.Service,
+	tokenSvc *tokens.Service,
 	px *preview.Proxy,
 	spaFS fs.FS,
 ) *Server {
@@ -84,7 +84,7 @@ func New(
 		logger:          logger,
 		repo:            repo,
 		authSvc:         authSvc,
-		billSvc:         billSvc,
+		tokenSvc:        tokenSvc,
 		preview:         px,
 		gateway:         llm.NewGateway(),
 		notifier:        notify.NewService(repo, logger),
@@ -199,12 +199,7 @@ func (s *Server) registerRoutes() {
 	s.api("GET /api/v1/org/secrets", authz.PermSecretManage, s.handleListSecrets)
 	s.api("POST /api/v1/org/secrets", authz.PermSecretManage, s.handleCreateSecret)
 	s.api("GET /api/v1/org/members", authz.PermMemberRead, s.handleListMembers)
-	s.api("GET /api/v1/org/ledger", authz.PermBillingRead, s.handleGetLedger)
-	s.api("GET /api/v1/billing/plans", authz.PermBillingRead, s.handleListBillingPlans)
-	s.api("GET /api/v1/billing/summary", authz.PermBillingRead, s.handleGetBillingSummary)
-	s.api("PATCH /api/v1/billing/subscription", authz.PermBillingManage, s.handleChangeSubscription)
-	s.api("POST /api/v1/ai/assist", authz.PermProjectWrite, s.handleAIAssist)
-	s.api("POST /api/v1/ai/assist/stream", authz.PermProjectWrite, s.handleAIAssistStream)
+	s.api("GET /api/v1/tokens/summary", authz.PermTokenStatsRead, s.handleGetTokenSummary)
 
 	// 模块路由
 	s.registerRequirementCollabRoutes()
@@ -220,16 +215,12 @@ func (s *Server) registerRoutes() {
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
-	dbMode := "memory"
-	if s.cfg.DatabaseURL != "" {
-		dbMode = "postgres"
-	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"status":     "ok",
 		"version":    s.cfg.Version,
 		"slot":       s.cfg.Slot,
 		"go_version": runtime.Version(),
-		"db":         dbMode,
+		"db":         "postgres",
 	}, "")
 }
 
@@ -297,7 +288,6 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request, org *auth.OrgC
 }
 
 func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request, org *auth.OrgContext, reqID string) error {
-	_ = s.repo.AdvanceMockJobs(r.Context(), time.Now())
 	sum, err := s.repo.GetDashboard(r.Context(), org.OrganizationID)
 	if err != nil {
 		return err
@@ -513,7 +503,6 @@ func (s *Server) handleCreateProject(w http.ResponseWriter, r *http.Request, org
 		ProjectType     string `json:"project_type"`
 		AvatarColor     string `json:"avatar_color"`
 		ManagedMode     bool   `json:"managed_mode"`
-		TemplateID      string `json:"template_id"`
 		DetectedSummary string `json:"detected_summary"`
 		RepoProvider    string `json:"repo_provider"`
 		RepoURL         string `json:"repo_url"`
@@ -582,26 +571,31 @@ func (s *Server) handleCreateProject(w http.ResponseWriter, r *http.Request, org
 			})
 		}
 	}
-	projectType := strings.TrimSpace(body.ProjectType)
-	if projectType == "" && strings.TrimSpace(body.TemplateID) != "" {
-		// 未显式指定项目类型时按所选模板的形态推断，避免合法模板被误归为通用项目。
-		for _, tpl := range onboarding.BuiltinTemplates() {
-			if tpl.ID == strings.TrimSpace(body.TemplateID) && tpl.ProjectType != "" {
-				projectType = tpl.ProjectType
-				break
-			}
+	rawType := strings.TrimSpace(body.ProjectType)
+	if rawType == "" {
+		return apperr.Validation("请明确选择项目类型（web / backend / desktop / cli）", map[string]string{"project_type": "必填"})
+	}
+	projectType := domain.NormalizeProjectType(rawType)
+	if projectType == "" {
+		return apperr.Validation("无效的项目类型，仅支持 web / backend / desktop / cli", map[string]string{"project_type": "无效的项目类型"})
+	}
+	// 部署配置仅对 web 与 backend 生效：在写入项目前拦截 CLI/桌面端的部署目标，避免产生无效部署配置。
+	dp := strings.TrimSpace(body.DeployProvider)
+	if dp != "" {
+		profile, _ := domain.ProfileForProjectType(projectType)
+		if !profile.SupportsHostedDeployment() {
+			return apperr.Validation("CLI 与桌面端项目不部署到服务器，请直接在验收台下载构建产物", map[string]string{"deploy_provider": "无需部署"})
 		}
 	}
-	switch projectType {
-	case "web", "backend", "desktop", "cli", "general":
-	default:
-		projectType = "general"
-	}
 	slugChecked := false
-	if len(repos) == 0 && body.ManagedMode {
+	isManagedRepo := body.ManagedMode || strings.TrimSpace(body.RepoProvider) == "managed"
+	if isManagedRepo && len(repos) > 0 {
+		return apperr.Validation("平台托管源码与外部 Git 仓库不能同时指定", map[string]string{"repositories": "请二选一"})
+	}
+	if len(repos) == 0 && isManagedRepo {
 		name := strings.TrimSpace(body.Name)
 		if name == "" {
-			name = "新建全托管应用"
+			return apperr.Validation("选择平台托管源码时请填写项目名称", map[string]string{"name": "必填"})
 		}
 		slug := strings.TrimSpace(body.Slug)
 		if slug == "" {
@@ -621,15 +615,9 @@ func (s *Server) handleCreateProject(w http.ResponseWriter, r *http.Request, org
 		}
 		slugChecked = true
 		body.Slug = slug
-		// 校验模板与项目形态一致，避免 Web 模板被套用到 CLI/后端/桌面项目上。
-		for _, tpl := range onboarding.BuiltinTemplates() {
-			if tpl.ID == body.TemplateID && tpl.ProjectType != "" && tpl.ProjectType != projectType {
-				return apperr.Validation("所选模板与项目类型不匹配，请重新选择", map[string]string{"template_id": "模板与项目类型不匹配"})
-			}
-		}
-		localRepo, initErr := onboarding.InitManagedRepository(r.Context(), org.OrganizationID, "", slug, name, body.Description, projectType, body.TemplateID)
+		localRepo, initErr := onboarding.InitManagedRepository(r.Context(), org.OrganizationID, "", slug, name, body.Description, projectType)
 		if initErr != nil {
-			return fmt.Errorf("初始化全托管仓库失败: %w", initErr)
+			return fmt.Errorf("初始化平台托管仓库失败: %w", initErr)
 		}
 		repos = append(repos, domain.ProjectRepository{
 			Name:      slug,
@@ -637,11 +625,12 @@ func (s *Server) handleCreateProject(w http.ResponseWriter, r *http.Request, org
 			MountPath: slug,
 			IsPrimary: true,
 		})
+		body.ManagedMode = true
 		body.RepoProvider = "managed"
 		body.RepoAuthType = "none"
 	}
 	if len(repos) == 0 {
-		return apperr.Validation("至少需要配置一个 Git 仓库地址，或开启零配置全托管创建", map[string]string{"repositories": "至少填写 1 个仓库"})
+		return apperr.Validation("至少需要配置一个 Git 仓库地址，或选择平台托管源码", map[string]string{"repositories": "至少填写 1 个仓库"})
 	}
 	if !slugChecked {
 		slug := strings.TrimSpace(body.Slug)
@@ -675,6 +664,11 @@ func (s *Server) handleCreateProject(w http.ResponseWriter, r *http.Request, org
 	if repoProvider == "" {
 		repoProvider = "github"
 	}
+	switch repoProvider {
+	case "managed", "github", "gitlab", "gitee", "gitea", "generic":
+	default:
+		return apperr.Validation("不支持的源码托管平台", map[string]string{"repo_provider": "无效值"})
+	}
 	repoAuthType := strings.TrimSpace(body.RepoAuthType)
 	switch repoAuthType {
 	case "token", "ssh", "none":
@@ -696,7 +690,6 @@ func (s *Server) handleCreateProject(w http.ResponseWriter, r *http.Request, org
 		BuildCmd:        body.BuildCmd,
 		TestCmd:         body.TestCmd,
 		ManagedMode:     body.ManagedMode,
-		TemplateID:      strings.TrimSpace(body.TemplateID),
 		DetectedSummary: strings.TrimSpace(body.DetectedSummary),
 		DefaultBranch:   defaultBranch,
 		BranchPrefix:    "matrix/req-",
@@ -713,8 +706,7 @@ func (s *Server) handleCreateProject(w http.ResponseWriter, r *http.Request, org
 		}
 	}
 
-	// 可选：设置部署目标（本平台 Docker 或远程 SSH）
-	dp := strings.TrimSpace(body.DeployProvider)
+	// 可选：设置部署目标（仅 web 与 backend 部署到外部服务器或平台本地托管）
 	if dp == "docker_local" || dp == "docker_ssh" {
 		if derr := s.repo.UpdateDeployTarget(r.Context(), org.OrganizationID, created.ID, dp); derr != nil {
 			return fmt.Errorf("保存部署目标失败: %w", derr)
@@ -729,6 +721,17 @@ func (s *Server) handleCreateProject(w http.ResponseWriter, r *http.Request, org
 			IsSecret:       false,
 		}); eerr != nil {
 			return fmt.Errorf("保存部署主机配置失败: %w", eerr)
+		}
+		if body.DeployConfig.Port > 0 {
+			if _, eerr := s.repo.CreateEnvVar(r.Context(), domain.ProjectEnvVar{
+				OrganizationID: org.OrganizationID,
+				ProjectID:      created.ID,
+				Key:            "DEPLOY_SSH_PORT",
+				Value:          fmt.Sprintf("%d", body.DeployConfig.Port),
+				IsSecret:       false,
+			}); eerr != nil {
+				return fmt.Errorf("保存部署端口配置失败: %w", eerr)
+			}
 		}
 		if strings.TrimSpace(body.DeployConfig.User) != "" {
 			if _, eerr := s.repo.CreateEnvVar(r.Context(), domain.ProjectEnvVar{
@@ -811,8 +814,8 @@ func (s *Server) handleCreateProject(w http.ResponseWriter, r *http.Request, org
 	}
 
 	s.recordAudit(r.Context(), org, "project.create", "project", created.ID,
-		fmt.Sprintf("创建项目「%s」（slug：%s，模板：%s）", created.Name, created.Slug, created.TemplateID),
-		map[string]any{"slug": created.Slug, "template_id": created.TemplateID, "managed_mode": created.ManagedMode})
+		fmt.Sprintf("创建项目「%s」（slug：%s，源码托管：%s）", created.Name, created.Slug, created.RepoProvider),
+		map[string]any{"slug": created.Slug, "repo_provider": created.RepoProvider, "managed_mode": created.ManagedMode})
 	writeJSON(w, http.StatusCreated, created, reqID)
 	return nil
 }
@@ -832,13 +835,11 @@ func (s *Server) handleUpdateProject(w http.ResponseWriter, r *http.Request, org
 		return err
 	}
 	if pt, ok := patch["project_type"].(string); ok {
-		pt = strings.TrimSpace(pt)
-		switch pt {
-		case "web", "backend", "desktop", "cli", "general":
-			patch["project_type"] = pt
-		default:
-			return apperr.Validation("无效的项目类型，仅支持 web / backend / desktop / cli / general", map[string]string{"project_type": "无效的项目类型"})
+		normalized := domain.NormalizeProjectType(pt)
+		if normalized == "" {
+			return apperr.Validation("无效的项目类型，仅支持 web / backend / desktop / cli", map[string]string{"project_type": "无效的项目类型"})
 		}
+		patch["project_type"] = normalized
 	}
 	if db, ok := patch["default_branch"].(string); ok {
 		patch["default_branch"] = strings.TrimSpace(db)
@@ -1044,7 +1045,6 @@ func (s *Server) handleTestSSH(w http.ResponseWriter, r *http.Request, org *auth
 }
 
 func (s *Server) handleListRequirements(w http.ResponseWriter, r *http.Request, org *auth.OrgContext, reqID string) error {
-	_ = s.repo.AdvanceMockJobs(r.Context(), time.Now())
 	items, err := s.repo.ListRequirements(r.Context(), org.OrganizationID, r.PathValue("id"))
 	if err != nil {
 		return err
@@ -1055,11 +1055,9 @@ func (s *Server) handleListRequirements(w http.ResponseWriter, r *http.Request, 
 
 func (s *Server) handleCreateRequirement(w http.ResponseWriter, r *http.Request, org *auth.OrgContext, reqID string) error {
 	var body struct {
-		Title       string   `json:"title"`
-		Description string   `json:"description"`
-		Priority    string   `json:"priority"`
-		Criteria    []string `json:"criteria"`
-		StartNow    bool     `json:"start_now"`
+		Title       string `json:"title"`
+		Description string `json:"description"`
+		StartNow    bool   `json:"start_now"`
 		Attachments []struct {
 			Name          string `json:"name"`
 			MimeType      string `json:"mime_type"`
@@ -1075,16 +1073,26 @@ func (s *Server) handleCreateRequirement(w http.ResponseWriter, r *http.Request,
 	if strings.TrimSpace(body.Title) == "" {
 		return apperr.Validation("需求标题不能为空", map[string]string{"title": "必填"})
 	}
-	if body.Priority == "" {
-		body.Priority = "P1"
+	projDet, perr := s.repo.GetProjectDetail(r.Context(), org.OrganizationID, r.PathValue("id"))
+	if perr != nil {
+		return perr
 	}
-	criteria := body.Criteria
-	if len(criteria) == 0 {
-		projectType := "general"
-		if projDet, perr := s.repo.GetProjectDetail(r.Context(), org.OrganizationID, r.PathValue("id")); perr == nil {
-			projectType = projDet.Project.ProjectType
+	if _, ok := domain.ProfileForProjectType(projDet.Project.ProjectType); !ok {
+		return apperr.Validation("项目尚未设置有效的项目类型，请先在项目设置中明确项目类型", map[string]string{"project_type": "无效的项目类型"})
+	}
+	attachments := make([]domain.RequirementAttachment, 0, min(len(body.Attachments), 5))
+	for i, att := range body.Attachments {
+		if i >= 5 || strings.TrimSpace(att.Name) == "" || len(att.ContentBase64) > 5*1024*1024 {
+			continue
 		}
-		criteria = domain.ProfileForProjectType(projectType).DefaultCriteria(body.Title)
+		attachments = append(attachments, domain.RequirementAttachment{
+			Name:          strings.TrimSpace(att.Name),
+			MimeType:      att.MimeType,
+			Kind:          att.Kind,
+			SizeBytes:     att.SizeBytes,
+			ContentBase64: att.ContentBase64,
+			ExtractedText: att.ExtractedText,
+		})
 	}
 	req, jobID, err := s.repo.CreateRequirement(r.Context(), domain.Requirement{
 		OrganizationID: org.OrganizationID,
@@ -1092,26 +1100,9 @@ func (s *Server) handleCreateRequirement(w http.ResponseWriter, r *http.Request,
 		CreatedBy:      org.UserID,
 		Title:          body.Title,
 		Description:    body.Description,
-		Priority:       body.Priority,
-	}, criteria, body.StartNow)
+	}, attachments, body.StartNow)
 	if err != nil {
 		return err
-	}
-	// 在入队 AI 分析任务前先保存所有参考附件，确保分析与编码阶段第一时间可读取。
-	for i, att := range body.Attachments {
-		if i >= 5 || strings.TrimSpace(att.Name) == "" || len(att.ContentBase64) > 5*1024*1024 {
-			continue
-		}
-		_, _ = s.repo.CreateRequirementAttachment(r.Context(), domain.RequirementAttachment{
-			OrganizationID: org.OrganizationID,
-			RequirementID:  req.ID,
-			Name:           strings.TrimSpace(att.Name),
-			MimeType:       att.MimeType,
-			Kind:           att.Kind,
-			SizeBytes:      att.SizeBytes,
-			ContentBase64:  att.ContentBase64,
-			ExtractedText:  att.ExtractedText,
-		})
 	}
 	if jobID != "" && s.worker != nil {
 		s.worker.Enqueue(r.Context(), jobID)
@@ -1121,7 +1112,6 @@ func (s *Server) handleCreateRequirement(w http.ResponseWriter, r *http.Request,
 }
 
 func (s *Server) handleGetRequirement(w http.ResponseWriter, r *http.Request, org *auth.OrgContext, reqID string) error {
-	_ = s.repo.AdvanceMockJobs(r.Context(), time.Now())
 	det, err := s.repo.GetRequirementDetail(r.Context(), org.OrganizationID, r.PathValue("id"))
 	if err != nil {
 		return err
@@ -1149,6 +1139,19 @@ func (s *Server) handleTransitionRequirement(w http.ResponseWriter, r *http.Requ
 	if detErr != nil {
 		return detErr
 	}
+	if body.TargetStatus == domain.StatusDeploying {
+		projDet, perr := s.repo.GetProjectDetail(r.Context(), org.OrganizationID, curDet.Requirement.ProjectID)
+		if perr != nil {
+			return perr
+		}
+		profile, ok := domain.ProfileForProjectType(projDet.Project.ProjectType)
+		if !ok {
+			return apperr.Validation("项目尚未设置有效的项目类型，请先在项目设置中明确项目类型", map[string]string{"project_type": "无效的项目类型"})
+		}
+		if !profile.SupportsHostedDeployment() {
+			return apperr.Validation("CLI 与桌面端项目不部署到服务器，请直接在验收台下载构建产物", map[string]string{"project_type": "无需部署"})
+		}
+	}
 	// 职责分离：多人组织中，验收人不能是需求提交人本人；单人工作区允许自验（并在审计元数据中标注）。
 	selfAccepted := false
 	if body.TargetStatus == domain.StatusAccepted {
@@ -1158,12 +1161,6 @@ func (s *Server) handleTransitionRequirement(w http.ResponseWriter, r *http.Requ
 				return apperr.Forbidden("需求提交人不能验收自己提交的需求，请由其他管理员执行验收")
 			}
 			selfAccepted = true
-		}
-		// 逐条签核中明确标记为「不通过」的验收标准未解决前，不允许整体验收通过。
-		for _, ci := range curDet.CheckItems {
-			if ci.Verdict == "failed" {
-				return apperr.BadRequest("ACCEPTANCE_ITEMS_FAILED", fmt.Sprintf("验收标准「%s」已标记为不通过，请先退回修改或撤销该签核后再通过验收", ci.Title))
-			}
 		}
 	}
 	if body.TargetStatus == domain.StatusAccepted || body.TargetStatus == domain.StatusDeploying {
@@ -1177,13 +1174,22 @@ func (s *Server) handleTransitionRequirement(w http.ResponseWriter, r *http.Requ
 		return err
 	}
 
-	// 驳回修改进入新一轮开发时：先清空上一轮签核，再把本轮验收结论记录为 rejected，确保新一轮验收重新确认且结论可追溯。
-	if body.TargetStatus == domain.StatusDeveloping && curDet.Requirement.Status == domain.StatusReviewing {
-		if rerr := s.repo.ResetAcceptanceSignOffs(r.Context(), org.OrganizationID, updated.ID); rerr != nil {
-			return fmt.Errorf("重置上一轮验收签核失败: %w", rerr)
-		}
+	// 退回修改进入新一轮 AI 分析优化时：记录本轮验收报告结论为 rejected，确保修改原因可追溯。
+	if body.TargetStatus == domain.StatusPlanning && curDet.Requirement.Status == domain.StatusReviewing {
 		if derr := s.repo.RecordAcceptanceDecision(r.Context(), org.OrganizationID, updated.ID, "rejected", body.Note, time.Now()); derr != nil {
 			s.logger.WarnContext(r.Context(), "记录验收驳回结论失败", "requirement_id", updated.ID, "error", derr)
+		}
+	}
+	// 取消或停止进行中的分析/开发任务时，一并通知运行中 AgentSession 停止并取消在途 Job。
+	if body.TargetStatus == domain.StatusCancelled && s.worker != nil {
+		if sess, serr := s.repo.GetAgentSessionByScope(r.Context(), org.OrganizationID, "requirement", updated.ID); serr == nil {
+			s.worker.Controls().Stop(sess.ID)
+			sess.Status = "stopped"
+			sess.PendingInteraction = nil
+			_, _ = s.repo.UpsertAgentSession(r.Context(), sess)
+		}
+		if curDet.ActiveJobID != "" {
+			_ = s.repo.CancelJob(r.Context(), org.OrganizationID, curDet.ActiveJobID)
 		}
 	}
 
@@ -1324,7 +1330,6 @@ func (s *Server) handleTransitionRequirement(w http.ResponseWriter, r *http.Requ
 }
 
 func (s *Server) handleListJobs(w http.ResponseWriter, r *http.Request, org *auth.OrgContext, reqID string) error {
-	_ = s.repo.AdvanceMockJobs(r.Context(), time.Now())
 	jobs, err := s.repo.ListJobs(r.Context(), org.OrganizationID)
 	if err != nil {
 		return err
@@ -1334,7 +1339,6 @@ func (s *Server) handleListJobs(w http.ResponseWriter, r *http.Request, org *aut
 }
 
 func (s *Server) handleGetJob(w http.ResponseWriter, r *http.Request, org *auth.OrgContext, reqID string) error {
-	_ = s.repo.AdvanceMockJobs(r.Context(), time.Now())
 	sinceID, _ := strconv.ParseInt(r.URL.Query().Get("since"), 10, 64)
 	job, logs, err := s.repo.GetJobWithLogs(r.Context(), org.OrganizationID, r.PathValue("id"), sinceID)
 	if err != nil {
@@ -1371,7 +1375,6 @@ func (s *Server) handleJobSSE(w http.ResponseWriter, r *http.Request, org *auth.
 	defer ticker.Stop()
 
 	for {
-		_ = s.repo.AdvanceMockJobs(r.Context(), time.Now())
 		job, logs, err := s.repo.GetJobWithLogs(r.Context(), org.OrganizationID, jobID, cursor)
 		if err != nil {
 			return nil
@@ -1418,6 +1421,17 @@ func (s *Server) handleTriggerDeployment(w http.ResponseWriter, r *http.Request,
 	if body.VersionTag == "" {
 		body.VersionTag = "v1.9.0"
 	}
+	projDet, perr := s.repo.GetProjectDetail(r.Context(), org.OrganizationID, r.PathValue("id"))
+	if perr != nil {
+		return perr
+	}
+	profile, ok := domain.ProfileForProjectType(projDet.Project.ProjectType)
+	if !ok {
+		return apperr.Validation("项目尚未设置有效的项目类型，请先在项目设置中明确项目类型", map[string]string{"project_type": "无效的项目类型"})
+	}
+	if !profile.SupportsHostedDeployment() {
+		return apperr.Validation("CLI 与桌面端项目不部署到服务器，请直接在验收台下载构建产物", map[string]string{"project_type": "无需部署"})
+	}
 	dep, err := s.repo.TriggerDeployment(r.Context(), org.OrganizationID, r.PathValue("id"), body.EnvironmentID, body.VersionTag, body.RequirementIDs, body.RollbackOf)
 	if err != nil {
 		return err
@@ -1434,41 +1448,39 @@ func (s *Server) handleTriggerDeployment(w http.ResponseWriter, r *http.Request,
 		envKind := "production"
 		targetURL := ""
 		branchName := "main"
-		if pDet, perr := s.repo.GetProjectDetail(r.Context(), org.OrganizationID, r.PathValue("id")); perr == nil {
-			if pDet.Project.DefaultBranch != "" {
-				branchName = pDet.Project.DefaultBranch
-			}
-			for _, t := range pDet.DeployTargets {
-				if t.IsActive {
-					providerName = t.Provider
-					if u, ok := t.Config["target_url"].(string); ok {
-						targetURL = u
-					}
-					break
+		if projDet.Project.DefaultBranch != "" {
+			branchName = projDet.Project.DefaultBranch
+		}
+		for _, t := range projDet.DeployTargets {
+			if t.IsActive {
+				providerName = t.Provider
+				if u, ok := t.Config["target_url"].(string); ok {
+					targetURL = u
 				}
+				break
 			}
-			if providerName == "docker_ssh" && targetURL == "" {
-				var sshHost, sshUser string
-				for _, ev := range pDet.EnvVars {
-					if ev.Key == "DEPLOY_SSH_HOST" {
-						sshHost = ev.Value
-					} else if ev.Key == "DEPLOY_SSH_USER" {
-						sshUser = ev.Value
-					}
-				}
-				if sshHost != "" {
-					if sshUser != "" {
-						targetURL = sshUser + "@" + sshHost
-					} else {
-						targetURL = sshHost
-					}
+		}
+		if providerName == "docker_ssh" && targetURL == "" {
+			var sshHost, sshUser string
+			for _, ev := range projDet.EnvVars {
+				if ev.Key == "DEPLOY_SSH_HOST" {
+					sshHost = ev.Value
+				} else if ev.Key == "DEPLOY_SSH_USER" {
+					sshUser = ev.Value
 				}
 			}
-			for _, e := range pDet.Environments {
-				if e.ID == dep.EnvironmentID {
-					envKind = e.Kind
-					break
+			if sshHost != "" {
+				if sshUser != "" {
+					targetURL = sshUser + "@" + sshHost
+				} else {
+					targetURL = sshHost
 				}
+			}
+		}
+		for _, e := range projDet.Environments {
+			if e.ID == dep.EnvironmentID {
+				envKind = e.Kind
+				break
 			}
 		}
 		if j, jerr := s.repo.CreateJob(r.Context(), domain.Job{
@@ -1497,12 +1509,11 @@ func (s *Server) handleTriggerDeployment(w http.ResponseWriter, r *http.Request,
 // 沙箱隔离级别（sandbox_mode）等平台级安全配置只能由部署环境变量 MATRIX_SANDBOX_DRIVER 决定，
 // 不允许通过组织设置接口覆盖，避免租户将任务降级到宿主机本地沙箱执行。
 var allowedOrgSettingKeys = map[string]struct{}{
-	"ai_engine":           {},
-	"auto_fix_tests":      {},
-	"require_plan_review": {},
-	"auto_preview":        {},
-	"task_timeout_min":    {},
-	"max_concurrency":     {},
+	"ai_engine":        {},
+	"auto_fix_tests":   {},
+	"auto_preview":     {},
+	"task_timeout_min": {},
+	"max_concurrency":  {},
 }
 
 // filterOrgSettings 仅保留白名单内的设置项（GET 返回时剔除历史遗留的 sandbox_mode 等平台级字段）。
@@ -1529,7 +1540,7 @@ func validateOrgSettings(in map[string]any) (map[string]any, error) {
 			if !ok || (sv != "builtin" && sv != "cli" && sv != "hybrid") {
 				return nil, apperr.Validation("ai_engine 取值不合法", map[string]string{"ai_engine": "仅支持 builtin / cli / hybrid"})
 			}
-		case "auto_fix_tests", "require_plan_review", "auto_preview":
+		case "auto_fix_tests", "auto_preview":
 			if _, ok := v.(bool); !ok {
 				return nil, apperr.Validation(k+" 必须为布尔值", map[string]string{k: "类型不合法"})
 			}
@@ -1716,7 +1727,6 @@ func (s *Server) handleTestLLMProvider(w http.ResponseWriter, r *http.Request, o
 		BaseURL:      baseURL,
 		Model:        model,
 		APIKey:       apiKey,
-		IsBYOK:       true,
 		Messages:     []llm.Message{{Role: "user", Content: "Reply with OK only."}},
 	})
 	latency := time.Since(start).Milliseconds()
@@ -1736,76 +1746,6 @@ func (s *Server) handleTestLLMProvider(w http.ResponseWriter, r *http.Request, o
 		"reply":      strings.TrimSpace(resp.Content),
 		"message":    fmt.Sprintf("模型 %s 连通成功（耗时 %dms）", model, latency),
 	}, reqID)
-	return nil
-}
-
-func (s *Server) handleAIAssist(w http.ResponseWriter, r *http.Request, org *auth.OrgContext, reqID string) error {
-	var body struct {
-		Prompt    string        `json:"prompt"`
-		ProjectID string        `json:"project_id"`
-		History   []llm.Message `json:"history"`
-	}
-	if err := decodeJSON(r, &body); err != nil {
-		return err
-	}
-	if strings.TrimSpace(body.Prompt) == "" {
-		return apperr.Validation("请输入对话内容", map[string]string{"prompt": "必填"})
-	}
-
-	out, err := s.runAIAssistant(r.Context(), org, body.ProjectID, body.Prompt, body.History, nil)
-	if err != nil {
-		return apperr.BadRequest("LLM_ERROR", err.Error())
-	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"reply":        out.Reply,
-		"provider":     out.Provider,
-		"model":        out.Model,
-		"token_input":  out.TokenInput,
-		"token_output": out.TokenOutput,
-		"mutated":      out.Mutated,
-	}, reqID)
-	return nil
-}
-
-func (s *Server) handleAIAssistStream(w http.ResponseWriter, r *http.Request, org *auth.OrgContext, _ string) error {
-	var body struct {
-		Prompt    string        `json:"prompt"`
-		ProjectID string        `json:"project_id"`
-		History   []llm.Message `json:"history"`
-	}
-	if err := decodeJSON(r, &body); err != nil {
-		return err
-	}
-	if strings.TrimSpace(body.Prompt) == "" {
-		return apperr.Validation("请输入对话内容", map[string]string{"prompt": "必填"})
-	}
-
-	w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
-	w.Header().Set("Cache-Control", "no-cache")
-	w.Header().Set("Connection", "keep-alive")
-	rc := http.NewResponseController(w)
-	sendSSE := func(event string, payload any) {
-		b, _ := json.Marshal(payload)
-		_, _ = fmt.Fprintf(w, "event: %s\ndata: %s\n\n", event, b)
-		_ = rc.Flush()
-	}
-
-	out, err := s.runAIAssistant(r.Context(), org, body.ProjectID, body.Prompt, body.History, func(kind, text string) {
-		if text != "" {
-			sendSSE("delta", map[string]string{"kind": kind, "text": text})
-		}
-	})
-	if err != nil {
-		sendSSE("error", map[string]string{"message": err.Error()})
-		return nil
-	}
-	sendSSE("done", map[string]any{
-		"provider":     out.Provider,
-		"model":        out.Model,
-		"token_input":  out.TokenInput,
-		"token_output": out.TokenOutput,
-		"mutated":      out.Mutated,
-	})
 	return nil
 }
 
@@ -1855,13 +1795,13 @@ func (s *Server) handleListMembers(w http.ResponseWriter, r *http.Request, org *
 	return nil
 }
 
-// handleGetLedger 保留历史 Credits 账本只读查询以兼容存量审计；新计费请使用 /api/v1/billing/summary。
-func (s *Server) handleGetLedger(w http.ResponseWriter, r *http.Request, org *auth.OrgContext, reqID string) error {
-	bal, items, err := s.billSvc.ListLedger(r.Context(), org.OrganizationID, 50)
+// handleGetTokenSummary 返回组织 AI 调用 Token 统计汇总、近 7 天趋势、阶段分布与近期明细。
+func (s *Server) handleGetTokenSummary(w http.ResponseWriter, r *http.Request, org *auth.OrgContext, reqID string) error {
+	summary, err := s.tokenSvc.Summary(r.Context(), org.OrganizationID)
 	if err != nil {
 		return err
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"balance_micros": bal, "entries": items, "legacy": true}, reqID)
+	writeJSON(w, http.StatusOK, summary, reqID)
 	return nil
 }
 
@@ -2057,6 +1997,12 @@ func (s *Server) handleSPA(w http.ResponseWriter, r *http.Request) {
 	// Go 标准库未内置 .webmanifest 的 MIME 类型，显式声明以便浏览器正确识别 PWA 清单。
 	if strings.HasSuffix(path, ".webmanifest") {
 		w.Header().Set("Content-Type", "application/manifest+json")
+	}
+	// SPA 入口 HTML 禁止强缓存，确保发版更新后浏览器立即加载最新前端资源；带内容哈希的静态资产允许长期缓存。
+	if path == "index.html" {
+		w.Header().Set("Cache-Control", "no-cache, no-store, must-revalidate")
+	} else if strings.HasPrefix(path, "assets/") {
+		w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
 	}
 	http.ServeFileFS(w, r, sub, path)
 }

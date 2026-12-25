@@ -4,9 +4,9 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
-	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"mime"
 	"net"
 	"net/http"
 	"os"
@@ -41,13 +41,9 @@ func (s *Server) registerProjectGovernanceAndPRRoutes() {
 	s.api("GET /api/v1/projects/{id}/runtime-logs", authz.PermProjectRead, s.handleGetRuntimeLogs)
 	s.api("POST /api/v1/projects/{id}/diagnose", authz.PermProjectWrite, s.handleDiagnoseRuntimeError)
 
-	// P1.7 团队成员邀请、多组织切换、角色管理与审计日志
+	// 团队成员、多组织切换、角色管理与审计日志
 	s.authOnly("GET /api/v1/auth/orgs", s.handleListUserOrgs)
 	s.authOnly("POST /api/v1/auth/switch-org", s.handleSwitchOrg)
-	s.api("GET /api/v1/org/invitations", authz.PermMemberInvite, s.handleListOrgInvitations)
-	s.api("POST /api/v1/org/invitations", authz.PermMemberInvite, s.handleCreateOrgInvitation)
-	s.authOnly("POST /api/v1/org/invitations/accept", s.handleAcceptOrgInvitation)
-	s.api("DELETE /api/v1/org/invitations/{id}", authz.PermMemberInvite, s.handleRevokeOrgInvitation)
 	// 高风险需求技术复核（管理员执行；未复核前禁止验收通过与上线发布）
 	s.api("POST /api/v1/requirements/{id}/tech-review", authz.PermRequirementReview, s.handleTechReviewRequirement)
 	s.api("GET /api/v1/requirements/{id}/tech-review", authz.PermProjectRead, s.handleGetTechReviewStatus)
@@ -96,6 +92,16 @@ func (s *Server) handleServeArtifactFile(w http.ResponseWriter, r *http.Request,
 	}
 	if st, serr := os.Stat(fullPath); serr != nil || st.IsDir() {
 		return apperr.NotFound("验收产物不存在")
+	}
+	// 可下载交付产物（CLI 构建产物 / 桌面端安装包）强制以附件下载；截图等验收证据保持内联预览。
+	if art.Kind == "deliverable" {
+		filename := filepath.Base(strings.TrimSpace(art.RouteOrLabel))
+		if filename == "" || filename == "." || filename == "/" {
+			filename = baseName
+		}
+		if disposition := mime.FormatMediaType("attachment", map[string]string{"filename": filename}); disposition != "" {
+			w.Header().Set("Content-Disposition", disposition)
+		}
 	}
 	http.ServeFile(w, r, fullPath)
 	return nil
@@ -455,10 +461,10 @@ func (s *Server) handleDiagnoseRuntimeError(w http.ResponseWriter, r *http.Reque
 		reqObj, _, rerr := s.repo.CreateRequirement(r.Context(), domain.Requirement{
 			OrganizationID: org.OrganizationID,
 			ProjectID:      projID,
+			CreatedBy:      org.UserID,
 			Title:          "线上故障自动修复：" + time.Now().Format("01-02 15:04"),
 			Description:    fmt.Sprintf("【线上报错日志】\n%s\n\n【AI 诊断结论】\n%s", errLog, diagnosis),
-			Priority:       "high",
-		}, []string{"复现并消除线上报错", "补充回归测试防止复发"}, false)
+		}, nil, false)
 		if rerr == nil {
 			createdReq = &reqObj
 		}
@@ -497,79 +503,6 @@ func (s *Server) handleSwitchOrg(w http.ResponseWriter, r *http.Request, org *au
 		return err
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "organization_id": body.OrganizationID}, reqID)
-	return nil
-}
-
-func (s *Server) handleListOrgInvitations(w http.ResponseWriter, r *http.Request, org *auth.OrgContext, reqID string) error {
-	items, err := s.repo.ListOrgInvitations(r.Context(), org.OrganizationID)
-	if err != nil {
-		return err
-	}
-	writeJSON(w, http.StatusOK, items, reqID)
-	return nil
-}
-
-func (s *Server) handleCreateOrgInvitation(w http.ResponseWriter, r *http.Request, org *auth.OrgContext, reqID string) error {
-	var body struct {
-		Email string `json:"email"`
-		Role  string `json:"role"`
-	}
-	if err := decodeJSON(r, &body); err != nil {
-		return err
-	}
-	email := strings.ToLower(strings.TrimSpace(body.Email))
-	if email == "" || !strings.Contains(email, "@") {
-		return apperr.Validation("请输入有效的受邀人邮箱", map[string]string{"email": "格式无效"})
-	}
-	role := strings.ToLower(strings.TrimSpace(body.Role))
-	if role != "admin" && role != "member" {
-		role = "member"
-	}
-	// 领域不变量：管理员只能邀请 member，只有所有者可邀请 admin。
-	if !domain.CanInviteRole(org.Role, role) {
-		return apperr.Forbidden("当前角色无权邀请该角色成员")
-	}
-	raw := make([]byte, 12)
-	_, _ = rand.Read(raw)
-	code := "INV-" + strings.ToUpper(base64.RawURLEncoding.EncodeToString(raw))
-
-	inv, err := s.repo.CreateOrgInvitation(r.Context(), domain.OrgInvitation{
-		OrganizationID: org.OrganizationID,
-		Email:          email,
-		Role:           role,
-		InviteCode:     code,
-		InvitedBy:      org.Email,
-		ExpiresAt:      time.Now().Add(7 * 24 * time.Hour),
-	})
-	if err != nil {
-		return err
-	}
-	s.recordAudit(r.Context(), org, "member.invite", "org_invitation", inv.ID, fmt.Sprintf("邀请 %s 加入组织（角色：%s）", email, role), nil)
-	writeJSON(w, http.StatusCreated, inv, reqID)
-	return nil
-}
-
-func (s *Server) handleAcceptOrgInvitation(w http.ResponseWriter, r *http.Request, org *auth.OrgContext, reqID string) error {
-	var body struct {
-		InviteCode string `json:"invite_code"`
-	}
-	if err := decodeJSON(r, &body); err != nil {
-		return err
-	}
-	inv, err := s.repo.AcceptOrgInvitation(r.Context(), strings.TrimSpace(body.InviteCode), org.UserID)
-	if err != nil {
-		return err
-	}
-	writeJSON(w, http.StatusOK, inv, reqID)
-	return nil
-}
-
-func (s *Server) handleRevokeOrgInvitation(w http.ResponseWriter, r *http.Request, org *auth.OrgContext, _ string) error {
-	if err := s.repo.RevokeOrgInvitation(r.Context(), org.OrganizationID, r.PathValue("id")); err != nil {
-		return err
-	}
-	s.recordAudit(r.Context(), org, "member.invite_revoke", "org_invitation", r.PathValue("id"), "撤销组织成员邀请", nil)
-	w.WriteHeader(http.StatusNoContent)
 	return nil
 }
 

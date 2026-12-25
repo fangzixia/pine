@@ -14,17 +14,17 @@ type ActionDescriptor struct {
 }
 
 var allowedTransitions = map[RequirementStatus][]RequirementStatus{
-	StatusDraft:      {StatusPlanning, StatusDeveloping, StatusCancelled},
-	StatusPlanning:   {StatusPlanReview, StatusDeveloping, StatusFailed, StatusCancelled},
+	StatusDraft:      {StatusPlanning, StatusCancelled},
+	StatusPlanning:   {StatusPlanReview, StatusFailed, StatusCancelled},
 	StatusPlanReview: {StatusPlanning, StatusDeveloping, StatusCancelled},
 	StatusDeveloping: {StatusTesting, StatusFailed, StatusCancelled},
 	StatusTesting:    {StatusReviewing, StatusDeveloping, StatusFailed},
-	StatusReviewing:  {StatusDeveloping, StatusAccepted, StatusCancelled},
-	StatusAccepted:   {StatusDeploying, StatusDeveloping},
+	StatusReviewing:  {StatusPlanning, StatusAccepted, StatusCancelled},
+	StatusAccepted:   {StatusDeploying, StatusPlanning},
 	StatusDeploying:  {StatusDeployed, StatusAccepted, StatusFailed},
-	StatusDeployed:   {StatusDeveloping},
-	StatusFailed:     {StatusDeveloping, StatusCancelled},
-	StatusCancelled:  {StatusDraft},
+	StatusDeployed:   {StatusPlanning},
+	StatusFailed:     {StatusPlanning, StatusDeveloping, StatusCancelled},
+	StatusCancelled:  {StatusDraft, StatusPlanning},
 }
 
 // CanTransition 判断需求状态从 from 跃迁到 to 是否符合状态机规则。
@@ -44,12 +44,12 @@ func ValidateTransition(from, to RequirementStatus) error {
 	return nil
 }
 
-// AvailableActions 根据当前状态返回可执行操作列表，防止前端跳过测试或人工验收。
+// AvailableActions 根据当前状态返回可执行操作列表，确保全轮次均先经「AI 分析优化 → 待确认」再编码。
 func AvailableActions(status RequirementStatus) []ActionDescriptor {
 	switch status {
 	case StatusDraft:
 		return []ActionDescriptor{
-			{Action: "start_develop", Label: "开始 AI 分析与开发", Style: "primary"},
+			{Action: "start_analyze", Label: "开始 AI 分析优化", Style: "primary"},
 		}
 	case StatusPlanning:
 		return []ActionDescriptor{
@@ -57,7 +57,7 @@ func AvailableActions(status RequirementStatus) []ActionDescriptor {
 		}
 	case StatusPlanReview:
 		return []ActionDescriptor{
-			{Action: "approve_plan", Label: "确认需求并开始编码", Style: "primary"},
+			{Action: "approve_plan", Label: "确认并开始编码", Style: "primary"},
 			{Action: "stop", Label: "取消", Style: "danger"},
 		}
 	case StatusDeveloping:
@@ -76,7 +76,7 @@ func AvailableActions(status RequirementStatus) []ActionDescriptor {
 	case StatusAccepted:
 		return []ActionDescriptor{
 			{Action: "deploy", Label: "部署上线", Style: "primary"},
-			{Action: "reject", Label: "退回修改", Style: "outline"},
+			{Action: "reject", Label: "发起新一轮优化", Style: "outline"},
 		}
 	case StatusDeployed:
 		return []ActionDescriptor{
@@ -84,7 +84,7 @@ func AvailableActions(status RequirementStatus) []ActionDescriptor {
 		}
 	case StatusFailed:
 		return []ActionDescriptor{
-			{Action: "ai_fix", Label: "让 AI 修复", Style: "primary"},
+			{Action: "retry_analyze", Label: "重新 AI 分析", Style: "primary"},
 		}
 	case StatusCancelled:
 		return []ActionDescriptor{
@@ -102,7 +102,6 @@ func IsCorePath(relPath string) bool {
 		"internal/db/migrations/",
 		"internal/crypto/",
 		"internal/agent/",
-		"internal/pipeline/",
 		"tests/baseline/",
 	}
 	for _, prefix := range corePrefixes {

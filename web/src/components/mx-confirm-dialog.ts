@@ -111,6 +111,9 @@ export class MxConfirmDialog extends LitElement {
   /** 打开弹窗前获得焦点的元素，关闭后恢复焦点 */
   private previousFocus: HTMLElement | null = null;
 
+  /** 上一次更新时弹窗是否处于打开状态：仅真正从打开变为关闭时才恢复焦点。 */
+  private wasOpen = false;
+
   /** 弹窗内可聚焦的按钮列表（按 DOM 顺序）。 */
   private focusableButtons(): HTMLButtonElement[] {
     return Array.from(this.renderRoot.querySelectorAll<HTMLButtonElement>('button:not([disabled])'));
@@ -163,6 +166,7 @@ export class MxConfirmDialog extends LitElement {
   protected override updated(changed: Map<string, unknown>): void {
     if (!changed.has('open')) return;
     if (this.open) {
+      this.wasOpen = true;
       const focused = deepActiveElement();
       // 焦点在 body/documentElement 上不算有效的触发元素，避免关闭后把焦点丢回 body。
       this.previousFocus =
@@ -174,7 +178,10 @@ export class MxConfirmDialog extends LitElement {
           : this.renderRoot.querySelector<HTMLButtonElement>('.confirm-btn');
       const fallbackTarget = this.renderRoot.querySelector<HTMLElement>('.dialog');
       (primaryTarget ?? fallbackTarget)?.focus();
-    } else {
+    } else if (this.wasOpen) {
+      // 首次挂载时 Lit 也会把初始值 false 计入 changed，不能据此触发焦点恢复，
+      // 否则页面一加载就会把焦点抢到 <main> 上并在键盘操作时画出整块工作区的默认焦点环。
+      this.wasOpen = false;
       this.restoreFocus();
     }
   }

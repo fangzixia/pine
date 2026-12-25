@@ -12,6 +12,7 @@ import './views/mx-requirement-detail-view';
 import './views/mx-resources-view';
 import './views/mx-deployments-view';
 import './views/mx-jobs-view';
+import './views/mx-stats-view';
 import './views/mx-settings-view';
 import './views/mx-admin-view';
 import './views/mx-account-view';
@@ -58,12 +59,14 @@ export class MxApp extends LitElement {
         return '新建项目';
       case 'jobs':
         return '任务中心';
+      case 'stats':
+        return '用量统计';
       case 'settings':
         return '设置';
       case 'admin':
         return '平台管理';
       case 'account':
-        return '账号中心';
+        return '账号管理';
       case 'project-overview':
         return '项目总览';
       case 'project-requirements':
@@ -92,16 +95,21 @@ export class MxApp extends LitElement {
         return html`<mx-new-project-view></mx-new-project-view>`;
       case 'jobs':
         return html`<mx-jobs-view></mx-jobs-view>`;
+      case 'stats':
+        return html`<mx-stats-view></mx-stats-view>`;
       case 'settings':
         return html`<mx-settings-view></mx-settings-view>`;
       case 'admin':
         return html`<mx-admin-view .adminTab=${r.adminTab ?? 'overview'}></mx-admin-view>`;
       case 'account':
-        return html`<mx-account-view></mx-account-view>`;
+        return html`<mx-account-view .accountTab=${r.accountTab ?? 'profile'}></mx-account-view>`;
       case 'project-overview':
         return html`<mx-overview-view .projectId=${r.projectId ?? ''}></mx-overview-view>`;
       case 'project-requirements':
-        return html`<mx-requirements-view .projectId=${r.projectId ?? ''}></mx-requirements-view>`;
+        return html`<mx-requirements-view
+          .projectId=${r.projectId ?? ''}
+          .openNew=${r.openNew ?? false}
+        ></mx-requirements-view>`;
       case 'project-requirement-detail':
         return html`<mx-requirement-detail-view
           .projectId=${r.projectId ?? ''}

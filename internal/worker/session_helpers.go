@@ -7,7 +7,9 @@ import (
 	"maps"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -217,6 +219,20 @@ func detectJavaVersionFromPom(pom string) string {
 	return "17"
 }
 
+// hasTechToken 按词边界（仅字母与数字构成词元）检测技术栈/命令文本中是否包含目标词，
+// 避免类似 "javascript" 误命中 "java" 或 "mongo" 误命中 "go" 的子串误判。
+func hasTechToken(text string, targets ...string) bool {
+	tokens := strings.FieldsFunc(strings.ToLower(text), func(r rune) bool {
+		return !((r >= 'a' && r <= 'z') || (r >= '0' && r <= '9'))
+	})
+	for _, tok := range tokens {
+		if slices.Contains(targets, tok) {
+			return true
+		}
+	}
+	return false
+}
+
 // resolveSmartRuntimeImage 根据项目技术栈与构建命令自动匹配预装对应工具链的沙箱镜像，
 // 避免在裸容器里临时下载安装 JDK/Maven/Node/Python 拖慢 AI 执行速度。
 func resolveSmartRuntimeImage(proj *domain.Project) string {
@@ -229,26 +245,26 @@ func resolveSmartRuntimeImage(proj *domain.Project) string {
 	}
 	joined := strings.ToLower(strings.Join(proj.TechStack, " ") + " " + proj.BuildCmd + " " + proj.TestCmd + " " + proj.InstallCmd)
 	switch {
-	case strings.Contains(joined, "gradle"):
+	case hasTechToken(joined, "gradle", "gradlew"):
 		return "gradle:8-jdk17"
-	case strings.Contains(joined, "java") || strings.Contains(joined, "spring") || strings.Contains(joined, "mvn") || strings.Contains(joined, "maven"):
-		if strings.Contains(joined, "java 8") || strings.Contains(joined, "jdk8") || strings.Contains(joined, "jdk 8") || strings.Contains(joined, "1.8") {
+	case hasTechToken(joined, "java", "jdk", "jdk8", "jdk11", "jdk17", "jdk21", "spring", "springboot", "mvn", "maven"):
+		if strings.Contains(joined, "java 8") || hasTechToken(joined, "jdk8") || strings.Contains(joined, "jdk 8") || strings.Contains(joined, "1.8") {
 			return "maven:3.9-eclipse-temurin-8"
 		}
-		if strings.Contains(joined, "java 11") || strings.Contains(joined, "jdk11") || strings.Contains(joined, "jdk 11") {
+		if strings.Contains(joined, "java 11") || hasTechToken(joined, "jdk11") || strings.Contains(joined, "jdk 11") {
 			return "maven:3.9-eclipse-temurin-11"
 		}
-		if strings.Contains(joined, "java 21") || strings.Contains(joined, "jdk21") || strings.Contains(joined, "jdk 21") {
+		if strings.Contains(joined, "java 21") || hasTechToken(joined, "jdk21") || strings.Contains(joined, "jdk 21") {
 			return "maven:3.9-eclipse-temurin-21"
 		}
 		return "maven:3.9-eclipse-temurin-17"
-	case strings.Contains(joined, "go") && (strings.Contains(joined, "golang") || strings.Contains(joined, "go ") || strings.Contains(joined, "go.") || strings.TrimSpace(joined) == "go"):
+	case hasTechToken(joined, "go", "golang"):
 		return "golang:1.27-bookworm"
-	case strings.Contains(joined, "python") || strings.Contains(joined, "pytest") || strings.Contains(joined, "pip") || strings.Contains(joined, "fastapi") || strings.Contains(joined, "django"):
+	case hasTechToken(joined, "python", "python3", "pytest", "pip", "pip3", "fastapi", "django", "flask"):
 		return "python:3.12-slim"
-	case strings.Contains(joined, "node") || strings.Contains(joined, "npm") || strings.Contains(joined, "vite") || strings.Contains(joined, "react") || strings.Contains(joined, "vue") || strings.Contains(joined, "next") || strings.Contains(joined, "typescript"):
+	case hasTechToken(joined, "node", "nodejs", "npm", "pnpm", "yarn", "vite", "react", "vue", "next", "nextjs", "typescript", "javascript"):
 		return "node:22-bookworm-slim"
-	case strings.Contains(joined, "rust") || strings.Contains(joined, "cargo"):
+	case hasTechToken(joined, "rust", "cargo"):
 		return "rust:1.85-bookworm"
 	case explicit != "":
 		return explicit
@@ -301,6 +317,175 @@ command -v git >/dev/null 2>&1`
 	return true
 }
 
+// isLocalManagedRepoPath 判断仓库地址是否为控制面本机托管仓库路径（非 http/https/ssh/git@ 远程地址）。
+func isLocalManagedRepoPath(repoURL string) bool {
+	u := strings.TrimSpace(repoURL)
+	if u == "" || strings.Contains(u, "://") || strings.HasPrefix(u, "git@") {
+		return false
+	}
+	info, err := os.Stat(u)
+	return err == nil && info.IsDir()
+}
+
+// syncLocalManagedRepoToDocker 将控制面本地托管仓库通过单文件 git bundle 安全传入 Docker 沙箱，
+// 避免向沙箱容器挂载控制面数据卷导致跨租户暴露，同时兼容 Docker Named Volume 与远程 Docker Daemon。
+func syncLocalManagedRepoToDocker(
+	ctx context.Context,
+	sbx sandbox.Provider,
+	sandboxID, mp, repoPath, defaultBranch, branchName string,
+	logFn func(kind, text string),
+) bool {
+	// 若沙箱内该目录已有完整 .git，直接复用不再重复传输。
+	chk, cerr := sbx.Exec(ctx, sandboxID, sandbox.ExecCmd{
+		Command: fmt.Sprintf("if [ -d %s/.git ]; then echo SYNC_READY; fi", shellQuote(mp)),
+		Timeout: 10 * time.Second,
+	}, nil)
+	if cerr == nil && chk != nil && strings.Contains(chk.Stdout, "SYNC_READY") {
+		return true
+	}
+
+	// 检查托管仓库是否已有提交（空仓库直接初始化分支）。
+	cntOut, cntErr := exec.CommandContext(ctx, "git", "-C", repoPath, "rev-list", "--all", "--count").CombinedOutput()
+	hasCommits := cntErr == nil && strings.TrimSpace(string(cntOut)) != "" && strings.TrimSpace(string(cntOut)) != "0"
+	if !hasCommits {
+		initCmd := fmt.Sprintf(`set -e
+mkdir -p %s
+cd %s
+find . -mindepth 1 -maxdepth 1 -exec rm -rf -- {} + 2>/dev/null || true
+git init -b %s >/dev/null 2>&1 || git init >/dev/null 2>&1
+git checkout -b %s >/dev/null 2>&1 || true
+git config user.name "AI Agent"
+git config user.email "ai-agent@platform.local"`,
+			shellQuote(mp), shellQuote(mp), shellQuote(defaultBranch), shellQuote(branchName))
+		res, err := sbx.Exec(ctx, sandboxID, sandbox.ExecCmd{Command: initCmd, Timeout: 30 * time.Second}, nil)
+		if err != nil || res == nil || res.ExitCode != 0 {
+			logFn("err", fmt.Sprintf("Docker 沙箱初始化空托管仓库 [%s/] 失败", mp))
+			return false
+		}
+		logFn("ok", fmt.Sprintf("✓ 托管仓库 [%s/] 为空仓库，已在 Docker 沙箱初始化分支 %s", mp, branchName))
+		return true
+	}
+
+	tmpDir, err := os.MkdirTemp("", "mx-bundle-sync-*")
+	if err != nil {
+		logFn("err", fmt.Sprintf("创建托管仓库同步临时目录失败: %v", err))
+		return false
+	}
+	defer os.RemoveAll(tmpDir)
+	bundleHostPath := filepath.Join(tmpDir, "repo.bundle")
+	if out, berr := exec.CommandContext(ctx, "git", "-C", repoPath, "bundle", "create", bundleHostPath, "--all").CombinedOutput(); berr != nil {
+		logFn("err", fmt.Sprintf("打包托管仓库 [%s/] 失败: %s", mp, strings.TrimSpace(string(out))))
+		return false
+	}
+	bundleBytes, rerr := os.ReadFile(bundleHostPath)
+	if rerr != nil {
+		logFn("err", fmt.Sprintf("读取托管仓库同步包失败: %v", rerr))
+		return false
+	}
+	const bundleRel = ".mx-sync.bundle"
+	if werr := sbx.WriteFile(ctx, sandboxID, bundleRel, bundleBytes); werr != nil {
+		logFn("err", fmt.Sprintf("向 Docker 沙箱传输托管仓库 [%s/] 失败: %v", mp, werr))
+		return false
+	}
+
+	cloneCmd := fmt.Sprintf(`set -e
+mkdir -p %s
+cd %s
+find . -mindepth 1 -maxdepth 1 -exec rm -rf -- {} + 2>/dev/null || true
+if ! git clone --branch %s /workspace/%s . >/dev/null 2>&1; then
+  find . -mindepth 1 -maxdepth 1 -exec rm -rf -- {} + 2>/dev/null || true
+  git clone /workspace/%s . >/dev/null 2>&1
+  git checkout %s >/dev/null 2>&1 || git checkout -b %s >/dev/null 2>&1
+fi
+rm -f /workspace/%s
+git config user.name "AI Agent"
+git config user.email "ai-agent@platform.local"`,
+		shellQuote(mp), shellQuote(mp),
+		shellQuote(branchName), bundleRel,
+		bundleRel,
+		shellQuote(branchName), shellQuote(branchName),
+		bundleRel,
+	)
+	res, err := sbx.Exec(ctx, sandboxID, sandbox.ExecCmd{Command: cloneCmd, Timeout: 60 * time.Second}, nil)
+	if err != nil || res == nil || res.ExitCode != 0 {
+		detail := ""
+		if err != nil {
+			detail = err.Error()
+		} else if res != nil {
+			detail = strings.TrimSpace(res.Stderr)
+			if detail == "" {
+				detail = strings.TrimSpace(res.Stdout)
+			}
+		}
+		_, _ = sbx.Exec(ctx, sandboxID, sandbox.ExecCmd{Command: "rm -f /workspace/" + bundleRel, Timeout: 5 * time.Second}, nil)
+		logFn("err", fmt.Sprintf("Docker 沙箱解包托管仓库 [%s/] 失败: %s", mp, detail))
+		return false
+	}
+	logFn("ok", fmt.Sprintf("✓ 已通过隔离镜像包将托管仓库 [%s/] 同步至 Docker 沙箱并检出分支 %s", mp, branchName))
+	return true
+}
+
+// commitAndPushLocalManagedRepoFromDocker 在 Docker 沙箱提交变更后通过 git bundle 安全回推至控制面托管仓库分支。
+func commitAndPushLocalManagedRepoFromDocker(
+	ctx context.Context,
+	sbx sandbox.Provider,
+	sandboxID, mp, repoPath, branchName, commitMsg string,
+	logFn func(kind, text string),
+) string {
+	const pushBundleRel = ".mx-push.bundle"
+	cmd := fmt.Sprintf(`set -e
+cd %s
+git add -A
+if git diff --cached --quiet; then
+  exit 0
+fi
+git commit -m %s >/dev/null
+sha=$(git rev-parse --short HEAD 2>/dev/null || echo "")
+rm -f /workspace/%s
+git bundle create /workspace/%s HEAD >/dev/null
+echo "SHA=$sha"`,
+		shellQuote(mp), shellQuote(commitMsg), pushBundleRel, pushBundleRel,
+	)
+	res, err := sbx.Exec(ctx, sandboxID, sandbox.ExecCmd{Command: cmd, Timeout: 45 * time.Second}, nil)
+	if err != nil || res == nil || res.ExitCode != 0 {
+		logFn("err", fmt.Sprintf("托管仓库 [%s/] 代码提交失败，请检查沙箱 Git 状态", mp))
+		return ""
+	}
+	var sha string
+	for line := range strings.SplitSeq(res.Stdout, "\n") {
+		if after, ok := strings.CutPrefix(strings.TrimSpace(line), "SHA="); ok {
+			sha = strings.TrimSpace(after)
+		}
+	}
+	if sha == "" {
+		return ""
+	}
+	bundleBytes, rerr := sbx.ReadFile(ctx, sandboxID, pushBundleRel)
+	_, _ = sbx.Exec(ctx, sandboxID, sandbox.ExecCmd{Command: "rm -f /workspace/" + pushBundleRel, Timeout: 5 * time.Second}, nil)
+	if rerr != nil || len(bundleBytes) == 0 {
+		logFn("err", fmt.Sprintf("托管仓库 [%s/] 已提交 %s，但从沙箱读取回推包失败: %v", mp, sha, rerr))
+		return sha
+	}
+	tmpDir, terr := os.MkdirTemp("", "mx-bundle-push-*")
+	if terr != nil {
+		logFn("err", fmt.Sprintf("创建托管仓库回推临时目录失败: %v", terr))
+		return sha
+	}
+	defer os.RemoveAll(tmpDir)
+	bundleHostPath := filepath.Join(tmpDir, "push.bundle")
+	if werr := os.WriteFile(bundleHostPath, bundleBytes, 0o600); werr != nil {
+		logFn("err", fmt.Sprintf("写入托管仓库回推包失败: %v", werr))
+		return sha
+	}
+	refSpec := fmt.Sprintf("+HEAD:refs/heads/%s", branchName)
+	if out, ferr := exec.CommandContext(ctx, "git", "-C", repoPath, "fetch", bundleHostPath, refSpec).CombinedOutput(); ferr != nil {
+		logFn("err", fmt.Sprintf("托管仓库 [%s/] 已提交 %s，但同步到平台托管分支 %s 失败: %s", mp, sha, branchName, strings.TrimSpace(string(out))))
+		return sha
+	}
+	logFn("ok", fmt.Sprintf("✓ 已提交 %s 并安全同步至平台托管仓库 [%s/] 分支 %s", sha, mp, branchName))
+	return sha
+}
+
 // syncDockerSandboxGit 在 Docker 沙箱容器内的指定子目录拉取仓库并检出需求分支（凭据仅用于命令执行，不写入 .git/config）。
 // 与旧实现不同：远程非空仓库克隆失败时直接返回明确错误，不再静默 git init 伪装成功；
 // 若目标目录已是完整仓库则跳过，支持复用沙箱时自动补齐之前同步失败的仓库。
@@ -326,6 +511,9 @@ func syncDockerSandboxGit(
 	if !ensureDockerSandboxGit(ctx, sbx, sandboxID, logFn) {
 		logFn("err", fmt.Sprintf("Docker 沙箱缺少 git 且自动安装失败，无法同步仓库 [%s/]", mp))
 		return false
+	}
+	if isLocalManagedRepoPath(repoURL) {
+		return syncLocalManagedRepoToDocker(ctx, sbx, sandboxID, mp, strings.TrimSpace(repoURL), defaultBranch, branchName, logFn)
 	}
 	authURL := injectGitTokenIntoURL(repoURL, gitToken)
 	cmd := fmt.Sprintf(`set -u
@@ -411,6 +599,9 @@ func commitAndPushDockerSandboxGit(
 	mp := domain.NormalizeMountPath(mountPath)
 	if mp == "" {
 		mp = domain.DeriveRepoMountPath(repoURL, "repo")
+	}
+	if isLocalManagedRepoPath(repoURL) {
+		return commitAndPushLocalManagedRepoFromDocker(ctx, sbx, sandboxID, mp, strings.TrimSpace(repoURL), branchName, commitMsg, logFn)
 	}
 	authURL := injectGitTokenIntoURL(repoURL, gitToken)
 	cmd := fmt.Sprintf(

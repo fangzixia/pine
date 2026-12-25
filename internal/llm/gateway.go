@@ -1,4 +1,4 @@
-// Package llm 实现统一大模型网关，支持 OpenAI 兼容协议、Anthropic、Gemini 与确定性 MockProvider，并支持组织 BYOK 与平台托管池路由。
+// Package llm 实现统一大模型网关，支持 OpenAI 兼容协议、Anthropic、Gemini 与确定性 MockProvider，并支持组织自有渠道与平台内置引擎路由。
 package llm
 
 import (
@@ -50,8 +50,7 @@ type ChatRequest struct {
 	BaseURL      string
 	Model        string
 	APIKey       string
-	IsBYOK       bool
-	EngineCode   string // 平台内置引擎编码；BYOK 或 Mock 时为空
+	EngineCode   string // 平台内置引擎编码；组织自有渠道或 Mock 时为空
 	Messages     []Message
 	Tools        []ToolDef
 	MaxTokens    int
@@ -96,7 +95,6 @@ func (g *Gateway) emitUsage(ctx context.Context, req ChatRequest, resp *ChatResp
 		Provider:    req.ProviderType,
 		Model:       req.Model,
 		EngineCode:  req.EngineCode,
-		IsBYOK:      req.IsBYOK,
 		TokenInput:  resp.TokenInput,
 		TokenOutput: resp.TokenOutput,
 		DurationMS:  time.Since(start).Milliseconds(),
@@ -318,6 +316,35 @@ func (g *Gateway) buildOpenAIResponseReq(req ChatRequest) (*openai.Client, opena
 		role := m.Role
 		if role == "" {
 			role = "user"
+		}
+		// 若用户消息附带多模态图片，按 OpenAI Responses API 标准内容块数组编码，避免静默丢弃参考图。
+		if role == "user" && len(m.Images) > 0 {
+			parts := make([]map[string]any, 0, len(m.Images)+1)
+			if strings.TrimSpace(m.Content) != "" {
+				parts = append(parts, map[string]any{
+					"type": "input_text",
+					"text": m.Content,
+				})
+			}
+			for _, img := range m.Images {
+				b64 := strings.TrimSpace(img.DataBase64)
+				if b64 == "" {
+					continue
+				}
+				mimeType := strings.TrimSpace(img.MimeType)
+				if mimeType == "" {
+					mimeType = "image/png"
+				}
+				parts = append(parts, map[string]any{
+					"type":      "input_image",
+					"image_url": fmt.Sprintf("data:%s;base64,%s", mimeType, b64),
+				})
+			}
+			inputItems = append(inputItems, map[string]any{
+				"role":    role,
+				"content": parts,
+			})
+			continue
 		}
 		inputItems = append(inputItems, map[string]any{
 			"role":    role,

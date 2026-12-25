@@ -53,18 +53,18 @@ func CanAssignRole(actorRole, targetRole, newRole string) bool {
 	return RoleRank(newRole) < RoleRank(actor)
 }
 
-// CanInviteRole 判断操作者是否可以发出邀请角色：所有者可邀请 admin/member，管理员仅可邀请 member。
-func CanInviteRole(actorRole, invitedRole string) bool {
+// CanCreateMemberRole 判断操作者是否可以创建或添加指定角色的成员：所有者可添加 admin/member，管理员仅可添加 member。
+func CanCreateMemberRole(actorRole, targetRole string) bool {
 	actor := strings.ToLower(strings.TrimSpace(actorRole))
-	invitedRole = strings.ToLower(strings.TrimSpace(invitedRole))
-	if !IsOrgRole(invitedRole) {
+	targetRole = strings.ToLower(strings.TrimSpace(targetRole))
+	if !IsOrgRole(targetRole) {
 		return false
 	}
 	if actor == RoleOwner {
-		return invitedRole == RoleAdmin || invitedRole == RoleMember
+		return targetRole == RoleAdmin || targetRole == RoleMember
 	}
 	if actor == RoleAdmin {
-		return invitedRole == RoleMember
+		return targetRole == RoleMember
 	}
 	return false
 }

@@ -14,9 +14,9 @@ import (
 	"matrix/internal/domain"
 )
 
-// CreateOrgMemberAccount 由组织所有者/管理员为未注册邮箱开户并建立组织成员关系：
-// 账号是全局账号（不属于任何组织）、初始无密码（待账号本人通过激活邮件设置），
-// 按 input.Role 分配组织角色（admin 或 member，缺省为 member），不创建个人工作区。
+// CreateOrgMemberAccount 由组织所有者/管理员按邮箱为本组织新增成员：
+// 若邮箱尚未注册，创建全局账号（初始无密码、待激活）并建立组织成员关系；
+// 若邮箱已存在且尚未加入本组织，直接复用该账号建立组织成员关系；若已是本组织成员则返回冲突。
 func (p *PGStore) CreateOrgMemberAccount(ctx context.Context, input domain.CreateOrgMemberAccountInput) (*auth.OrgMember, error) {
 	email := strings.ToLower(strings.TrimSpace(input.Email))
 	displayName := strings.TrimSpace(input.DisplayName)
@@ -33,16 +33,27 @@ func (p *PGStore) CreateOrgMemberAccount(ctx context.Context, input domain.Creat
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	userID := db.NewUUIDv7()
 	now := time.Now().UTC()
-	if _, err := tx.Exec(ctx, `
-		INSERT INTO users (id, email, password_hash, display_name) VALUES ($1::uuid, $2, NULL, $3)
-	`, userID, email, displayName); err != nil {
-		if isUniqueViolation(err) {
-			return nil, apperr.Conflict("ACCOUNT_EXISTS", "该邮箱已有账号，请通过「邀请成员」发送加入邀请，由账号本人接受后建立组织关系")
+	var userID, resolvedName string
+	var pendingActivation bool
+	err = tx.QueryRow(ctx, `
+		SELECT id::text, display_name, (password_hash IS NULL OR password_hash = '')
+		FROM users
+		WHERE email = $1 AND deleted_at IS NULL
+	`, email).Scan(&userID, &resolvedName, &pendingActivation)
+	if err == pgx.ErrNoRows {
+		userID = db.NewUUIDv7()
+		resolvedName = displayName
+		pendingActivation = true
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO users (id, email, password_hash, display_name) VALUES ($1::uuid, $2, NULL, $3)
+		`, userID, email, resolvedName); err != nil {
+			return nil, fmt.Errorf("创建账号失败: %w", err)
 		}
-		return nil, fmt.Errorf("创建账号失败: %w", err)
+	} else if err != nil {
+		return nil, fmt.Errorf("查询邮箱账号失败: %w", err)
 	}
+
 	ct, err := tx.Exec(ctx, `
 		INSERT INTO organization_members (organization_id, user_id, role, created_at, updated_at)
 		SELECT o.id, $2::uuid, $3, $4, $4
@@ -50,6 +61,9 @@ func (p *PGStore) CreateOrgMemberAccount(ctx context.Context, input domain.Creat
 		WHERE o.id = $1::uuid AND o.deleted_at IS NULL
 	`, input.OrganizationID, userID, role, now)
 	if err != nil {
+		if isUniqueViolation(err) {
+			return nil, apperr.Conflict("ALREADY_MEMBER", "该邮箱已是当前组织成员")
+		}
 		return nil, fmt.Errorf("建立组织成员关系失败: %w", err)
 	}
 	if ct.RowsAffected() == 0 {
@@ -59,8 +73,8 @@ func (p *PGStore) CreateOrgMemberAccount(ctx context.Context, input domain.Creat
 		return nil, fmt.Errorf("提交开户事务失败: %w", err)
 	}
 	return &auth.OrgMember{
-		UserID: userID, Email: email, DisplayName: displayName, Role: role,
-		PendingActivation: true, JoinedAt: now,
+		UserID: userID, Email: email, DisplayName: resolvedName, Role: role,
+		PendingActivation: pendingActivation, JoinedAt: now,
 	}, nil
 }
 

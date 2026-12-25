@@ -12,10 +12,10 @@ var highRiskKeywords = []string{
 	"审批流", "多级审批", "财务", "合同", "订单",
 }
 
-// AssessRequirementRisk 根据需求标题、描述与验收项评估是否为高风险需求（L 级）。
+// AssessRequirementRisk 根据需求标题、描述与验收提示文本评估是否为高风险需求（L 级）。
 // 命中任意高风险特征即返回 "high" 及命中原因，否则返回 "standard"。
-func AssessRequirementRisk(title, description string, checkTitles []string) (string, []string) {
-	text := strings.ToLower(strings.Join([]string{title, description, strings.Join(checkTitles, " ")}, "\n"))
+func AssessRequirementRisk(title, description, acceptanceCriteria string) (string, []string) {
+	text := strings.ToLower(strings.Join([]string{title, description, acceptanceCriteria}, "\n"))
 	reasons := make([]string, 0, 4)
 	seen := make(map[string]bool)
 	for _, kw := range highRiskKeywords {

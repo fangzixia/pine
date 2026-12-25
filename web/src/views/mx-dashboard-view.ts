@@ -1,207 +1,384 @@
 import { LitElement, css, html } from 'lit';
 import { customElement, state } from 'lit/decorators.js';
-import {
-  api,
-  ApiClientError,
-  type DashboardSummary,
-  type Project,
-  type ProjectType,
-  type RequirementDraftClarifyResult,
-} from '../api/client';
+import { api, projectTypeLabel, type DashboardSummary, type Project, type Requirement } from '../api/client';
 import { appState, formatRelativeTime, requirementStatusMeta } from '../state/app-state';
-import {
-  mxBadgeStyles,
-  mxBaseStyles,
-  mxButtonStyles,
-  mxCardStyles,
-  mxFormStyles,
-} from '../styles/primitives';
+import { mxBadgeStyles, mxBaseStyles, mxButtonStyles, mxCardStyles } from '../styles/primitives';
 import { mxIcon } from '../components/mx-icons';
 import { projectAvatarClass } from '../components/mx-app-shell';
+import '../components/mx-charts';
 import '../components/mx-empty-state';
 
+type TrendRange = 7 | 14 | 30;
+type ReqFilter = 'all' | 'developing' | 'testing' | 'failed';
+
 /**
- * 面向非技术用户的网页版 Codex 研发首页：
- * 聚焦「① 一句话提需求并由 AI 按产品维度对齐」「② 待我验收（立即进入真实验收台体验）」「③ 制作中进展与我的项目」，
- * 彻底移除运维图表与底层技术指标噪音。
+ * 工作台视图：
+ * 4 列迷你趋势 KPI 卡 + 交付趋势双序列面积图 + 主题色交付健康度环形图 +
+ * 待我验收优先清单 + AI 实时流光运行卡 + 可筛选进行中需求表与项目速览。
  */
 @customElement('mx-dashboard-view')
 export class MxDashboardView extends LitElement {
   @state() private data: DashboardSummary | null = null;
   @state() private projects: Project[] = [];
   @state() private loading = true;
+  @state() private pickerOpen = false;
+  @state() private trendRange: TrendRange = 14;
+  @state() private reqFilter: ReqFilter = 'all';
+  @state() private tick = 0;
 
-  // 顶部 Codex 式快速需求对齐工作台状态
-  @state() private selectedProjectId = '';
-  @state() private quickAppName = '';
-  @state() private quickAppType: ProjectType = 'web';
-  @state() private ideaTitle = '';
-  @state() private ideaDesc = '';
-  @state() private clarifying = false;
-  @state() private launching = false;
-  @state() private clarifyResult: RequirementDraftClarifyResult | null = null;
-  @state() private answers: Record<string, string> = {};
-  @state() private criteriaText = '';
+  private clockTimer: number | null = null;
 
   static override styles = [
     mxBaseStyles,
     mxCardStyles,
     mxButtonStyles,
     mxBadgeStyles,
-    mxFormStyles,
     css`
-      .codex-hero {
-        padding: 20px 22px;
+      .hero-head {
+        display: flex;
+        align-items: flex-end;
+        justify-content: space-between;
+        gap: 16px;
+        margin-bottom: 20px;
+        flex-wrap: wrap;
+      }
+
+      .hero-date {
+        font-size: 12px;
+        font-weight: 500;
+        color: var(--mx-primary);
+        margin-bottom: 4px;
+      }
+
+      .hero-title {
+        margin: 0;
+        font-size: 24px;
+        font-weight: 700;
+        letter-spacing: -0.025em;
+        line-height: 1.2;
+        color: var(--mx-text);
+      }
+
+      .kpi-grid {
+        display: grid;
+        grid-template-columns: repeat(4, minmax(0, 1fr));
+        gap: 16px;
         margin-bottom: 18px;
       }
-      .hero-top {
+
+      @media (max-width: 1120px) {
+        .kpi-grid {
+          grid-template-columns: repeat(2, minmax(0, 1fr));
+        }
+      }
+
+      @media (max-width: 640px) {
+        .kpi-grid {
+          grid-template-columns: 1fr;
+        }
+      }
+
+      .kpi-card {
+        padding: 16px 18px 0;
+        display: flex;
+        flex-direction: column;
+        overflow: hidden;
+        text-align: left;
+      }
+
+      .kpi-top {
         display: flex;
         align-items: center;
         justify-content: space-between;
-        gap: 12px;
-        flex-wrap: wrap;
-        margin-bottom: 14px;
-      }
-      .hero-title {
-        display: flex;
-        align-items: center;
-        gap: 10px;
-        font-size: 17px;
-        font-weight: 600;
-        color: var(--mx-text);
-        margin: 0;
-      }
-      .hero-sub {
-        font-size: 13px;
-        color: var(--mx-text-muted);
-        margin: 4px 0 0;
-      }
-      .composer-grid {
-        display: grid;
-        grid-template-columns: 220px minmax(0, 1fr);
-        gap: 10px;
         margin-bottom: 10px;
       }
-      @media (max-width: 780px) {
-        .composer-grid {
+
+      .kpi-name {
+        font-size: 12.5px;
+        font-weight: 500;
+        color: var(--mx-text-muted);
+      }
+
+      .kpi-num-row {
+        display: flex;
+        align-items: baseline;
+        gap: 9px;
+      }
+
+      .kpi-val {
+        font-size: 26px;
+        font-weight: 700;
+        letter-spacing: -0.03em;
+        line-height: 1.1;
+        color: var(--mx-text);
+      }
+
+      .kpi-sub {
+        font-size: 11.5px;
+        color: var(--mx-text-faint);
+        margin: 5px 0 10px;
+      }
+
+      .spark-wrap {
+        margin: 0 -18px;
+        height: 40px;
+      }
+
+      .charts-grid {
+        display: grid;
+        grid-template-columns: minmax(0, 2fr) minmax(290px, 1fr);
+        gap: 18px;
+        margin-bottom: 18px;
+      }
+
+      .mid-grid {
+        display: grid;
+        grid-template-columns: minmax(0, 1.85fr) minmax(300px, 1fr);
+        gap: 18px;
+        margin-bottom: 18px;
+        align-items: start;
+      }
+
+      @media (max-width: 1080px) {
+        .charts-grid,
+        .mid-grid {
           grid-template-columns: 1fr;
         }
       }
-      .align-panel {
-        margin-top: 16px;
-        padding-top: 16px;
-        border-top: 1px solid var(--mx-border);
-      }
-      .align-banner {
-        padding: 10px 14px;
-        border-radius: 10px;
-        background: var(--mx-ai-soft);
-        border: 1px solid var(--mx-ai-border);
-        color: var(--mx-text);
-        font-size: 13px;
-        line-height: 1.55;
-        margin-bottom: 14px;
-      }
-      .q-box {
-        padding: 12px 14px;
-        border-radius: 10px;
-        border: 1px solid var(--mx-border);
-        background: var(--mx-surface);
-        margin-bottom: 10px;
-      }
-      .q-opt {
-        padding: 6px 12px;
-        border-radius: 9999px;
-        border: 1px solid var(--mx-border-strong);
+
+      .seg {
+        display: inline-flex;
+        padding: 3px;
         background: var(--mx-surface-subtle);
-        color: var(--mx-text-secondary);
-        font-size: 12.5px;
+        border: 1px solid var(--mx-border-subtle);
+        border-radius: 8px;
+        gap: 2px;
+      }
+
+      .seg-btn {
+        border: none;
+        background: transparent;
+        padding: 4px 10px;
+        border-radius: 6px;
+        font-family: inherit;
+        font-size: 12px;
+        font-weight: 500;
+        color: var(--mx-text-muted);
         cursor: pointer;
-        transition: border-color 140ms, background-color 140ms, color 140ms;
       }
-      .q-opt.selected {
-        border-color: var(--mx-primary);
-        background: var(--mx-primary-soft);
-        color: var(--mx-primary);
-        font-weight: 600;
+
+      .seg-btn.active {
+        background: var(--mx-surface);
+        color: var(--mx-text);
+        box-shadow: var(--mx-shadow-xs);
       }
-      .metrics-strip {
-        display: grid;
-        grid-template-columns: repeat(3, minmax(0, 1fr));
-        overflow: hidden;
-        margin-bottom: 18px;
-      }
-      .metric-cell {
-        padding: 15px 20px;
+
+      .legend {
         display: flex;
         align-items: center;
         gap: 14px;
-        cursor: pointer;
-        border-right: 1px solid var(--mx-border-subtle);
-        transition: background-color 140ms ease;
+        font-size: 12px;
+        color: var(--mx-text-muted);
       }
-      .metric-cell:last-child {
-        border-right: none;
+
+      .legend-item {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
       }
-      .metric-cell:hover {
-        background: var(--mx-surface-subtle);
+
+      .legend-dot {
+        width: 8px;
+        height: 8px;
+        border-radius: 999px;
       }
-      .metric-cell:focus-visible,
-      .row-list > li:focus-visible {
-        outline: 2px solid var(--mx-primary);
-        outline-offset: -2px;
+
+      .chart-stage {
+        padding: 14px 18px 14px;
       }
-      @media (max-width: 780px) {
-        .metrics-strip {
-          grid-template-columns: 1fr;
-        }
-        .metric-cell {
-          border-right: none;
-          border-bottom: 1px solid var(--mx-border-subtle);
-        }
-        .metric-cell:last-child {
-          border-bottom: none;
-        }
+
+      .donut-wrap {
+        padding: 18px;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        gap: 16px;
       }
-      .metric-val {
-        font-size: 22px;
-        font-weight: 600;
-        line-height: 1.15;
+
+      .donut-pct {
+        font-size: 25px;
+        font-weight: 700;
+        letter-spacing: -0.03em;
+        line-height: 1.1;
         color: var(--mx-text);
       }
-      .metric-label {
-        font-size: 12.5px;
+
+      .donut-lbl {
+        font-size: 11.5px;
         color: var(--mx-text-muted);
         margin-top: 2px;
       }
+
+      .donut-stats {
+        width: 100%;
+        display: grid;
+        grid-template-columns: repeat(3, 1fr);
+        gap: 8px;
+      }
+
+      .mini-stat {
+        padding: 10px 8px;
+        border-radius: 9px;
+        background: var(--mx-surface-subtle);
+        text-align: center;
+      }
+
+      .mini-stat-v {
+        font-size: 15px;
+        font-weight: 700;
+        line-height: 1.2;
+        color: var(--mx-text);
+      }
+
+      .mini-stat-k {
+        font-size: 11px;
+        color: var(--mx-text-faint);
+        margin-top: 2px;
+      }
+
       .row-list {
         list-style: none;
         margin: 0;
         padding: 0;
       }
+
       .row-list > li {
         display: flex;
         align-items: center;
+        justify-content: space-between;
         gap: 14px;
-        padding: 14px 20px;
+        padding: 13px 18px;
         border-bottom: 1px solid var(--mx-border-subtle);
         cursor: pointer;
         transition: background-color 140ms ease;
       }
+
       .row-list > li:last-child {
         border-bottom: none;
       }
+
       .row-list > li:hover {
-        background: var(--mx-surface-subtle);
+        background: var(--mx-surface-hover);
       }
-      .accept-pill {
-        border-radius: 9999px;
-        background: var(--mx-warning-soft);
-        color: var(--mx-warning);
-        border: 1px solid var(--mx-warning-border);
-        padding: 1px 8px;
+
+      .ai-task-list {
+        padding: 12px 14px;
+        display: flex;
+        flex-direction: column;
+        gap: 10px;
+      }
+
+      .ai-task {
+        padding: 12px 13px;
+        border-radius: 10px;
+        background: var(--mx-surface-subtle);
+        border: 1px solid var(--mx-border-subtle);
+        cursor: pointer;
+        transition: border-color 140ms ease;
+      }
+
+      .ai-task:hover {
+        border-color: var(--mx-primary-border);
+      }
+
+      .ai-task-head {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        margin-bottom: 6px;
+      }
+
+      .ai-task-cmd {
         font-size: 12px;
-        font-weight: 600;
+        color: var(--mx-ai);
+        margin-bottom: 6px;
+      }
+
+      .ai-task-foot {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        font-size: 11.5px;
+        color: var(--mx-text-faint);
+      }
+
+      .req-table {
+        width: 100%;
+        border-collapse: collapse;
+      }
+
+      .req-table th {
+        text-align: left;
+        padding: 10px 18px;
+        font-size: 11.5px;
+        font-weight: 500;
+        color: var(--mx-text-faint);
+        background: var(--mx-surface-subtle);
+        border-bottom: 1px solid var(--mx-border-subtle);
+      }
+
+      .req-table td {
+        padding: 12px 18px;
+        border-bottom: 1px solid var(--mx-border-subtle);
+        font-size: 13px;
+      }
+
+      .req-table tr:last-child td {
+        border-bottom: none;
+      }
+
+      .req-table tbody tr {
+        cursor: pointer;
+        transition: background-color 120ms ease;
+      }
+
+      .req-table tbody tr:hover {
+        background: var(--mx-surface-hover);
+      }
+
+      .modal-backdrop {
+        position: fixed;
+        inset: 0;
+        z-index: 80;
+        background: var(--mx-overlay);
+        backdrop-filter: blur(4px);
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        padding: 16px;
+      }
+
+      .modal {
+        width: 460px;
+        max-width: 100%;
+        max-height: 80vh;
+        overflow: auto;
+        background: var(--mx-surface);
+        border: 1px solid var(--mx-border);
+        border-radius: var(--mx-radius-xl);
+        box-shadow: var(--mx-shadow-lg);
+        padding: 18px 20px 10px;
+      }
+
+      .picker-list > li {
+        padding: 12px 6px;
+      }
+
+      .kpi-card:focus-visible,
+      .row-list > li:focus-visible {
+        outline: 2px solid var(--mx-primary);
+        outline-offset: -2px;
       }
     `,
   ];
@@ -209,6 +386,23 @@ export class MxDashboardView extends LitElement {
   override connectedCallback(): void {
     super.connectedCallback();
     void this.load();
+    this.clockTimer = window.setInterval(() => {
+      const d = this.data;
+      const hasActive =
+        Boolean(d?.active_jobs?.length) ||
+        Boolean(d?.in_progress_items?.some((r) => r.status === 'developing' || r.status === 'testing'));
+      if (hasActive) {
+        this.tick += 1;
+      }
+    }, 1000);
+  }
+
+  override disconnectedCallback(): void {
+    super.disconnectedCallback();
+    if (this.clockTimer !== null) {
+      window.clearInterval(this.clockTimer);
+      this.clockTimer = null;
+    }
   }
 
   private async load(): Promise<void> {
@@ -217,11 +411,7 @@ export class MxDashboardView extends LitElement {
       const [sum, projects] = await Promise.all([api.dashboard(), api.listProjects()]);
       this.data = sum;
       this.projects = projects ?? [];
-      appState.projects = this.projects;
-      if (!this.selectedProjectId && this.projects[0]?.id) {
-        this.selectedProjectId = this.projects[0].id;
-      }
-      await appState.refreshBilling();
+      appState.setProjects(this.projects);
     } catch {
       appState.showToast('加载工作台数据失败', 'danger');
     } finally {
@@ -236,107 +426,63 @@ export class MxDashboardView extends LitElement {
     return '晚上好';
   }
 
+  private formattedDate(): string {
+    const now = new Date();
+    const weekdays = ['星期日', '星期一', '星期二', '星期三', '星期四', '星期五', '星期六'];
+    return `${now.getFullYear()} 年 ${now.getMonth() + 1} 月 ${now.getDate()} 日 · ${weekdays[now.getDay()] ?? ''}`;
+  }
+
   private projectById(id: string): Project | undefined {
     return this.projects.find((p) => p.id === id);
   }
 
-  private defaultTemplateForType(pt: ProjectType): string {
-    switch (pt) {
-      case 'cli':
-        return 'cli-tool';
-      case 'backend':
-        return 'backend-api';
-      case 'desktop':
-        return 'desktop-app';
-      case 'general':
-        return 'general-tool';
+  private handleNewRequirement(): void {
+    if (this.projects.length === 0) {
+      appState.navigate('/projects/new');
+      return;
+    }
+    const only = this.projects[0];
+    if (this.projects.length === 1 && only) {
+      appState.navigate(`/projects/${only.id}/requirements/new`);
+      return;
+    }
+    this.pickerOpen = true;
+  }
+
+  private openNewRequirement(projectId: string): void {
+    this.pickerOpen = false;
+    appState.navigate(`/projects/${projectId}/requirements/new`);
+  }
+
+  private formatDuration(sec: number): string {
+    if (sec <= 0) return '—';
+    const m = Math.floor(sec / 60);
+    const s = sec % 60;
+    return m > 0 ? `${m}m ${s}s` : `${s}s`;
+  }
+
+  private formatElapsed(iso?: string): string {
+    void this.tick;
+    if (!iso) return '00:00';
+    const diffSec = Math.max(0, Math.floor((Date.now() - new Date(iso).getTime()) / 1000));
+    const m = Math.floor(diffSec / 60);
+    const s = diffSec % 60;
+    return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+  }
+
+  private badgeTone(status: Requirement['status']): string {
+    const tone = requirementStatusMeta(status).tone;
+    switch (tone) {
+      case 'ai':
+        return 'st-ai';
+      case 'success':
+        return 'st-ok';
+      case 'warning':
+        return 'st-gold';
+      case 'danger':
+        return 'st-err';
       default:
-        return 'crm';
-    }
-  }
-
-  private async ensureTargetProject(): Promise<string | null> {
-    if (this.selectedProjectId) return this.selectedProjectId;
-    const appName = this.quickAppName.trim() || this.ideaTitle.trim().slice(0, 16) || '我的新应用';
-    const created = await api.createProject({
-      name: appName,
-      description: this.ideaDesc.trim() || `${appName} 应用工作空间`,
-      project_type: this.quickAppType,
-      managed_mode: true,
-      template_id: this.defaultTemplateForType(this.quickAppType),
-      deploy_provider: 'docker_local',
-    });
-    this.projects = [created, ...this.projects];
-    appState.projects = this.projects;
-    this.selectedProjectId = created.id;
-    appState.showToast(`已创建应用空间「${created.name}」`, 'success');
-    return created.id;
-  }
-
-  private async handleClarify(withPreviousAnswers = false): Promise<void> {
-    const title = this.ideaTitle.trim();
-    if (!title) {
-      appState.showToast('请先用一句话写下想做的功能', 'warning');
-      return;
-    }
-    this.clarifying = true;
-    try {
-      const pid = await this.ensureTargetProject();
-      if (!pid) return;
-      const res = await api.clarifyRequirementDraft(pid, {
-        title,
-        description: this.ideaDesc.trim(),
-        previous_answers: withPreviousAnswers ? this.answers : undefined,
-      });
-      this.clarifyResult = res;
-      this.ideaDesc = res.refined_description || this.ideaDesc;
-      this.criteriaText = (res.suggested_criteria ?? []).join('\n');
-      const nextAns: Record<string, string> = {};
-      for (const q of res.questions ?? []) {
-        nextAns[q.id] = q.recommended || q.options?.[0] || '';
-      }
-      this.answers = nextAns;
-    } catch (err) {
-      appState.showToast(err instanceof ApiClientError ? err.message : '需求分析失败，请稍后重试', 'danger');
-    } finally {
-      this.clarifying = false;
-    }
-  }
-
-  private async handleLaunchRequirement(): Promise<void> {
-    const title = this.ideaTitle.trim();
-    if (!title) {
-      appState.showToast('请填写需求标题', 'warning');
-      return;
-    }
-    this.launching = true;
-    try {
-      const pid = await this.ensureTargetProject();
-      if (!pid) return;
-      let finalDesc = this.ideaDesc.trim();
-      const extraLines = Object.entries(this.answers)
-        .filter(([, v]) => v.trim())
-        .map(([, v]) => `- ${v.trim()}`);
-      if (extraLines.length > 0 && !finalDesc.includes('【已确认的产品细节】')) {
-        finalDesc = `${finalDesc ? `${finalDesc}\n\n` : ''}【已确认的产品细节】\n${extraLines.join('\n')}`;
-      }
-      const criteria = this.criteriaText
-        .split('\n')
-        .map((s) => s.trim())
-        .filter(Boolean);
-      const created = await api.createRequirement(pid, {
-        title,
-        description: finalDesc,
-        priority: 'P1',
-        criteria,
-        start_now: true,
-      });
-      appState.showToast(`已对齐需求「${title}」，AI 正在制作与自测中`, 'success');
-      appState.navigate(`/projects/${pid}/requirements/${created.requirement.id}`);
-    } catch (err) {
-      appState.showToast(err instanceof ApiClientError ? err.message : '启动制作失败', 'danger');
-    } finally {
-      this.launching = false;
+        return 'st-info';
     }
   }
 
@@ -344,418 +490,551 @@ export class MxDashboardView extends LitElement {
     const d = this.data;
     const pendingItems = d?.pending_review_items ?? [];
     const inProgress = d?.in_progress_items ?? [];
+    const activeJobs = d?.active_jobs ?? [];
+    const recentDeploys = d?.recent_deployments ?? [];
+
+    const fullTrend = d?.daily_trend ?? [];
+    const slicedTrend = fullTrend.slice(-this.trendRange);
+    const trendLabels = slicedTrend.length > 0 ? slicedTrend.map((p) => p.date) : ['暂无数据'];
+    const completedVals = slicedTrend.length > 0 ? slicedTrend.map((p) => p.completed_count) : [0];
+    const deliveryVals = slicedTrend.length > 0 ? slicedTrend.map((p) => p.delivery_count) : [0];
+
+    const okCount = d?.delivery_success_count ?? 0;
+    const failCount = d?.delivery_failed_count ?? 0;
+    const totalDeliveries = okCount + failCount;
+    const healthPct = totalDeliveries > 0 ? Math.round((okCount / totalDeliveries) * 1000) / 10 : null;
+    // 交付健康度环形图使用贴合主题的深海蓝/松青与暖金色板
+    const healthSegments =
+      totalDeliveries > 0
+        ? [
+            { value: okCount, color: 'var(--mx-ai-vivid)' },
+            ...(failCount > 0 ? [{ value: failCount, color: 'var(--mx-gold-vivid)' }] : []),
+          ]
+        : [{ value: 1, color: 'var(--mx-surface-muted)' }];
+
+    const filteredInProgress = inProgress.filter((r) => {
+      if (this.reqFilter === 'all') return true;
+      if (this.reqFilter === 'developing') return r.status === 'developing';
+      if (this.reqFilter === 'testing') return r.status === 'testing' || r.status === 'deploying';
+      if (this.reqFilter === 'failed') return r.status === 'failed';
+      return true;
+    });
+
+    const aiActiveReqs = inProgress.filter((r) => r.status === 'developing' || r.status === 'testing');
+    const hasAiActivity = activeJobs.length > 0 || aiActiveReqs.length > 0;
 
     return html`
-      <div class="page-header">
+      <div class="hero-head">
         <div>
-          <h1 class="page-title">${this.greetingPrefix()}，${appState.user?.display_name ?? '团队成员'}</h1>
+          <div class="hero-date">${this.formattedDate()}</div>
+          <h1 class="hero-title">${this.greetingPrefix()}，${appState.user?.display_name ?? '团队成员'}</h1>
         </div>
-        <button class="btn btn-outline" @click=${() => appState.navigate('/projects/new')}>
-          ${mxIcon('plus', 15)} 新建项目
-        </button>
+        <div style="display:flex;gap:10px;flex-wrap:wrap;">
+          <button type="button" class="btn btn-outline" @click=${() => appState.navigate('/projects/new')}>
+            ${mxIcon('plus', 15)} 新建项目
+          </button>
+          <button type="button" class="btn btn-primary" @click=${this.handleNewRequirement}>
+            ${mxIcon('plus', 15)} 新建需求
+          </button>
+        </div>
       </div>
 
-      <!-- 核心入口：网页版 Codex 风格需求对齐工作台 -->
-      <section class="card codex-hero">
-        <div class="hero-top">
-          <h2 class="hero-title">
-            <span class="tile tile-sm tile-violet">${mxIcon('sparkles', 14)}</span>
-            <span>新需求</span>
-          </h2>
-          ${this.clarifyResult
-            ? html`
-                <button
-                  type="button"
-                  class="btn btn-ghost btn-sm"
+      ${this.loading && !d
+        ? html`
+            <div class="kpi-grid">
+              <div class="card card-pad"><div class="skeleton" style="height:88px;"></div></div>
+              <div class="card card-pad"><div class="skeleton" style="height:88px;"></div></div>
+              <div class="card card-pad"><div class="skeleton" style="height:88px;"></div></div>
+              <div class="card card-pad"><div class="skeleton" style="height:88px;"></div></div>
+            </div>
+          `
+        : d
+          ? html`
+              <!-- Row 1: 4 列迷你趋势 KPI 卡 -->
+              <section class="kpi-grid">
+                <div
+                  class="card card-hover kpi-card"
+                  role="button"
+                  tabindex="0"
                   @click=${() => {
-                    this.clarifyResult = null;
-                    this.answers = {};
-                    this.criteriaText = '';
+                    const first = pendingItems[0];
+                    if (first) {
+                      appState.navigate(`/projects/${first.project_id}/requirements/${first.id}`);
+                    } else {
+                      appState.navigate('/projects');
+                    }
                   }}
                 >
-                  重新填写想法
-                </button>
-              `
-            : null}
-        </div>
-
-        <div class="composer-grid">
-          ${this.projects.length > 0
-            ? html`
-                <select
-                  class="select"
-                  aria-label="选择目标项目"
-                  .value=${this.selectedProjectId}
-                  @change=${(e: Event) => {
-                    this.selectedProjectId = (e.target as HTMLSelectElement).value;
-                  }}
-                >
-                  ${this.projects.map((p) => html`<option value=${p.id}>${p.name}</option>`)}
-                </select>
-              `
-            : html`
-                <div style="display:flex;flex-direction:column;gap:6px;min-width:0;">
-                  <input
-                    class="input"
-                    placeholder="给新应用起个名字..."
-                    .value=${this.quickAppName}
-                    @input=${(e: Event) => {
-                      this.quickAppName = (e.target as HTMLInputElement).value;
-                    }}
-                  />
-                  <select
-                    class="select"
-                    aria-label="要做成什么形态"
-                    .value=${this.quickAppType}
-                    @change=${(e: Event) => {
-                      this.quickAppType = (e.target as HTMLSelectElement).value as ProjectType;
-                    }}
-                  >
-                    <option value="web">网页 / 手机能打开的页面</option>
-                    <option value="cli">电脑上运行的小工具</option>
-                    <option value="backend">后台服务 / 接口</option>
-                    <option value="desktop">桌面软件</option>
-                    <option value="general">其他工具</option>
-                  </select>
+                  <div class="kpi-top">
+                    <span class="kpi-name">待我验收</span>
+                    <span class="tile tile-sm tile-amber">${mxIcon('eye', 14)}</span>
+                  </div>
+                  <div class="kpi-num-row">
+                    <span class="kpi-val tnum">${d.pending_review_count}</span>
+                    ${d.pending_review_count > 0 ? html`<span class="badge st-gold">优先</span>` : null}
+                  </div>
+                  <div class="kpi-sub">
+                    ${pendingItems[0] ? `最近更新 ${formatRelativeTime(pendingItems[0].updated_at)}` : '当前无待验收项'}
+                  </div>
+                  <div class="spark-wrap">
+                    <mx-sparkline
+                      .values=${completedVals.slice(-7)}
+                      color="var(--mx-gold-vivid)"
+                      .height=${40}
+                    ></mx-sparkline>
+                  </div>
                 </div>
-              `}
-          <input
-            class="input"
-            placeholder="一句话概括想法，例如：增加客户在线预约表单并支持按日期筛选"
-            .value=${this.ideaTitle}
-            @input=${(e: Event) => {
-              this.ideaTitle = (e.target as HTMLInputElement).value;
-            }}
-          />
-        </div>
 
-        <textarea
-          class="textarea"
-          style="min-height:72px;"
-          placeholder="补充需求细节（可选）"
-          .value=${this.ideaDesc}
-          @input=${(e: Event) => {
-            this.ideaDesc = (e.target as HTMLTextAreaElement).value;
-          }}
-        ></textarea>
-
-        ${this.clarifying
-          ? html`
-              <div style="margin-top:12px;display:flex;align-items:center;gap:8px;" class="muted">
-                <span class="dot pulse" style="background:var(--mx-primary);"></span>
-                <span style="font-size:13px;">正在梳理需求与验收标准...</span>
-              </div>
-            `
-          : null}
-
-        ${!this.clarifyResult
-          ? html`
-              <div style="display:flex;justify-content:flex-end;gap:10px;margin-top:12px;flex-wrap:wrap;">
-                <button
-                  type="button"
-                  class="btn btn-primary"
-                  ?disabled=${this.clarifying || !this.ideaTitle.trim()}
-                  @click=${() => this.handleClarify(false)}
+                <div
+                  class="card card-hover kpi-card"
+                  role="button"
+                  tabindex="0"
+                  @click=${() => appState.navigate('/projects')}
                 >
-                  ${mxIcon('sparkles', 14)} ${this.clarifying ? '正在理清需求...' : 'AI 帮我理清需求与验收标准'}
-                </button>
-              </div>
-            `
-          : html`
-              <div class="align-panel">
-                <div class="align-banner">${this.clarifyResult.summary}</div>
+                  <div class="kpi-top">
+                    <span class="kpi-name">进行中需求</span>
+                    <span class="tile tile-sm tile-violet">${mxIcon('sparkles', 14)}</span>
+                  </div>
+                  <div class="kpi-num-row">
+                    <span class="kpi-val tnum">${d.active_req_count}</span>
+                    ${hasAiActivity ? html`<span class="badge st-ai"><span class="dot pulse"></span>运行中</span>` : null}
+                  </div>
+                  <div class="kpi-sub">${aiActiveReqs.length} 项 AI 开发或自测中</div>
+                  <div class="spark-wrap">
+                    <mx-sparkline
+                      .values=${completedVals.slice(-7).map((v, idx) => v + (idx === 6 ? d.active_req_count : 0))}
+                      color="var(--mx-ai-vivid)"
+                      .height=${40}
+                    ></mx-sparkline>
+                  </div>
+                </div>
 
-                ${(this.clarifyResult.questions ?? []).map(
-                  (q, idx) => html`
-                    <div class="q-box">
-                      <div style="font-size:13px;font-weight:600;margin-bottom:8px;">
-                        ${idx + 1}. ${q.question}
+                <div
+                  class="card card-hover kpi-card"
+                  role="button"
+                  tabindex="0"
+                  @click=${() => appState.navigate('/projects')}
+                >
+                  <div class="kpi-top">
+                    <span class="kpi-name">我的项目</span>
+                    <span class="tile tile-sm tile-indigo">${mxIcon('projects', 14)}</span>
+                  </div>
+                  <div class="kpi-num-row">
+                    <span class="kpi-val tnum">${d.project_count}</span>
+                  </div>
+                  <div class="kpi-sub">Web · 后端 · 桌面 · CLI</div>
+                  <div class="spark-wrap">
+                    <mx-sparkline
+                      .values=${[0, 0, Math.max(0, d.project_count - 2), Math.max(0, d.project_count - 1), d.project_count]}
+                      color="var(--mx-primary-bright)"
+                      .height=${40}
+                    ></mx-sparkline>
+                  </div>
+                </div>
+
+                <div
+                  class="card card-hover kpi-card"
+                  role="button"
+                  tabindex="0"
+                  @click=${() => appState.navigate('/projects')}
+                >
+                  <div class="kpi-top">
+                    <span class="kpi-name">今日交付与上线</span>
+                    <span class="tile tile-sm tile-emerald">${mxIcon('rocket', 14)}</span>
+                  </div>
+                  <div class="kpi-num-row">
+                    <span class="kpi-val tnum">${d.today_deploy_count}</span>
+                  </div>
+                  <div class="kpi-sub">
+                    ${healthPct !== null ? `近 30 天成功率 ${healthPct}%` : '近 30 天暂无发布记录'}
+                  </div>
+                  <div class="spark-wrap">
+                    <mx-sparkline
+                      .values=${deliveryVals.slice(-7)}
+                      color="var(--mx-ai)"
+                      .height=${40}
+                    ></mx-sparkline>
+                  </div>
+                </div>
+              </section>
+
+              <!-- Row 2: 交付趋势面积图 + 主题色交付健康度环形图 -->
+              <section class="charts-grid">
+                <div class="card">
+                  <div class="section-head" style="flex-wrap:wrap;">
+                    <div>
+                      <h2>交付趋势</h2>
+                      <div class="muted" style="font-size:12px;margin-top:2px;">
+                        近 ${this.trendRange} 天需求验收完成与发布交付次数
                       </div>
-                      <div class="row-gap">
-                        ${q.options.map(
-                          (opt) => html`
+                    </div>
+                    <div style="display:flex;align-items:center;gap:14px;flex-wrap:wrap;">
+                      <div class="legend">
+                        <span class="legend-item">
+                          <span class="legend-dot" style="background:var(--mx-primary-bright);"></span>需求验收完成
+                        </span>
+                        <span class="legend-item">
+                          <span class="legend-dot" style="background:var(--mx-gold-vivid);"></span>发布交付
+                        </span>
+                      </div>
+                      <div class="seg">
+                        ${([7, 14, 30] as const).map(
+                          (days) => html`
                             <button
                               type="button"
-                              class="q-opt ${this.answers[q.id] === opt ? 'selected' : ''}"
+                              class="seg-btn ${this.trendRange === days ? 'active' : ''}"
                               @click=${() => {
-                                this.answers = { ...this.answers, [q.id]: opt };
+                                this.trendRange = days;
                               }}
                             >
-                              ${opt}${q.recommended === opt && !opt.includes('推荐') ? '（推荐）' : ''}
+                              ${days} 天
                             </button>
                           `
                         )}
                       </div>
                     </div>
-                  `
-                )}
-
-                <div class="field" style="margin-top:12px;">
-                  <label class="field-label">验收标准清单（每行一条，完成后 AI 会逐条自测并供您核对）</label>
-                  <textarea
-                    class="textarea"
-                    style="min-height:84px;"
-                    .value=${this.criteriaText}
-                    @input=${(e: Event) => {
-                      this.criteriaText = (e.target as HTMLTextAreaElement).value;
-                    }}
-                  ></textarea>
-                </div>
-
-                <div class="form-actions">
-                  <button
-                    type="button"
-                    class="btn btn-outline"
-                    ?disabled=${this.clarifying || this.launching}
-                    @click=${() => this.handleClarify(true)}
-                  >
-                    ${this.clarifying ? '细化中...' : '按我的选择再细化'}
-                  </button>
-                  <button
-                    type="button"
-                    class="btn btn-primary"
-                    ?disabled=${this.clarifying || this.launching}
-                    @click=${this.handleLaunchRequirement}
-                  >
-                    ${mxIcon('check', 14)} ${this.launching ? '正在启动制作...' : '确认需求并开始制作'}
-                  </button>
-                </div>
-              </div>
-            `}
-      </section>
-
-      ${this.loading && !d
-        ? html`<div class="card card-pad muted">正在加载工作台...</div>`
-        : d
-          ? html`
-              <!-- 3 列合并产品进度数据条 -->
-              <section class="card metrics-strip">
-                <div
-                  class="metric-cell"
-                  role="button"
-                  tabindex="0"
-                  @click=${() => {
-                    const firstPending = pendingItems[0];
-                    if (firstPending) {
-                      appState.navigate(`/projects/${firstPending.project_id}/requirements/${firstPending.id}`);
-                    } else {
-                      appState.navigate('/projects');
-                    }
-                  }}
-                  @keydown=${(e: KeyboardEvent) => {
-                    if (e.key === 'Enter' || e.key === ' ') {
-                      e.preventDefault();
-                      const firstPending = pendingItems[0];
-                      if (firstPending) {
-                        appState.navigate(`/projects/${firstPending.project_id}/requirements/${firstPending.id}`);
-                      } else {
-                        appState.navigate('/projects');
-                      }
-                    }
-                  }}
-                >
-                  <span class="tile tile-amber">${mxIcon('eye', 18)}</span>
-                  <div>
-                    <div class="metric-val tnum">${d.pending_review_count}</div>
-                    <div class="metric-label">待我体验验收</div>
+                  </div>
+                  <div class="chart-stage">
+                    <mx-area-trend
+                      .labels=${trendLabels}
+                      .series=${[
+                        { name: '需求验收完成', color: 'var(--mx-primary-bright)', values: completedVals },
+                        { name: '发布交付', color: 'var(--mx-gold-vivid)', values: deliveryVals },
+                      ]}
+                      .height=${210}
+                    ></mx-area-trend>
                   </div>
                 </div>
 
-                <div
-                  class="metric-cell"
-                  role="button"
-                  tabindex="0"
-                  @click=${() => appState.navigate('/projects')}
-                  @keydown=${(e: KeyboardEvent) => {
-                    if (e.key === 'Enter' || e.key === ' ') {
-                      e.preventDefault();
-                      appState.navigate('/projects');
-                    }
-                  }}
-                >
-                  <span class="tile tile-violet">${mxIcon('sparkles', 18)}</span>
-                  <div>
-                    <div class="metric-val tnum">${d.active_req_count}</div>
-                    <div class="metric-label">正在对齐 / 制作 / 自测</div>
-                  </div>
-                </div>
-
-                <div
-                  class="metric-cell"
-                  role="button"
-                  tabindex="0"
-                  @click=${() => appState.navigate('/projects')}
-                  @keydown=${(e: KeyboardEvent) => {
-                    if (e.key === 'Enter' || e.key === ' ') {
-                      e.preventDefault();
-                      appState.navigate('/projects');
-                    }
-                  }}
-                >
-                  <span class="tile tile-indigo">${mxIcon('projects', 18)}</span>
-                  <div>
-                    <div class="metric-val tnum">${d.project_count}</div>
-                    <div class="metric-label">我的软件项目</div>
-                  </div>
-                </div>
-              </section>
-
-              <!-- 优先板块：待我验收 -->
-              <section class="card" style="margin-bottom:20px;">
-                <div class="section-head">
-                  <div style="display:flex;align-items:center;gap:8px;">
-                    <h2 class="section-title">待我验收</h2>
-                    <span class="accept-pill tnum">${pendingItems.length}</span>
-                  </div>
-                </div>
-                ${pendingItems.length === 0
-                  ? html`
-                      <mx-empty-state
-                        icon="check"
-                        title="暂无待验收需求"
-                      ></mx-empty-state>
-                    `
-                  : html`
-                      <ul class="row-list">
-                        ${pendingItems.map((r) => {
-                          const proj = this.projectById(r.project_id);
-                          return html`
-                            <li
-                              role="link"
-                              tabindex="0"
-                              @click=${() => appState.navigate(`/projects/${r.project_id}/requirements/${r.id}`)}
-                              @keydown=${(e: KeyboardEvent) => {
-                                if (e.key === 'Enter') {
-                                  appState.navigate(`/projects/${r.project_id}/requirements/${r.id}`);
-                                }
-                              }}
-                            >
-                              <span class="tile tile-amber">${mxIcon('eye', 16)}</span>
-                              <div style="min-width:0;flex:1;">
-                                <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-                                  <span style="font-weight:600;" class="truncate">${r.title}</span>
-                                  ${proj ? html`<span class="badge st-neutral">${proj.name}</span>` : null}
-                                  <span class="badge st-ok">已就绪可体验</span>
-                                </div>
-                                <div class="muted truncate" style="font-size:12.5px;margin-top:3px;">
-                                  ${r.business_summary || r.description || '点击进入真实验收台查看自测体检报告并体验界面'}
-                                </div>
-                              </div>
-                              <button
-                                class="btn btn-primary btn-sm"
-                                @click=${(e: Event) => {
-                                  e.stopPropagation();
-                                  appState.navigate(`/projects/${r.project_id}/requirements/${r.id}`);
-                                }}
-                              >
-                                进入验收台 ${mxIcon('arrow-right', 13)}
-                              </button>
-                            </li>
-                          `;
-                        })}
-                      </ul>
-                    `}
-              </section>
-
-              <!-- 双栏：进行中需求 + 我的项目 -->
-              <div class="grid-2" style="align-items:start;">
-                <section class="card">
+                <div class="card">
                   <div class="section-head">
-                    <h2 class="section-title">正在进行中</h2>
-                    <span class="badge st-ai tnum">${inProgress.length}</span>
+                    <div>
+                      <h2>交付健康度</h2>
+                      <div class="muted" style="font-size:12px;margin-top:2px;">
+                        近 30 天 · ${totalDeliveries} 次交付
+                      </div>
+                    </div>
                   </div>
-                  ${inProgress.length === 0
-                    ? html`<mx-empty-state compact icon="sparkles" title="当前没有进行中的需求"></mx-empty-state>`
+                  <div class="donut-wrap">
+                    <mx-donut-chart .segments=${healthSegments} .size=${150} .stroke=${14}>
+                      <div>
+                        <div class="donut-pct tnum">${healthPct !== null ? `${healthPct}%` : '—'}</div>
+                        <div class="donut-lbl">交付成功率</div>
+                      </div>
+                    </mx-donut-chart>
+                    <div class="donut-stats">
+                      <div class="mini-stat">
+                        <div class="mini-stat-v tnum" style="color:var(--mx-ai-vivid);">${okCount}</div>
+                        <div class="mini-stat-k">成功</div>
+                      </div>
+                      <div class="mini-stat">
+                        <div class="mini-stat-v tnum" style="color:var(--mx-gold-vivid);">${failCount}</div>
+                        <div class="mini-stat-k">异常</div>
+                      </div>
+                      <div class="mini-stat">
+                        <div class="mini-stat-v tnum">${this.formatDuration(d.avg_delivery_seconds ?? 0)}</div>
+                        <div class="mini-stat-k">平均耗时</div>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </section>
+
+              <!-- Row 3: 待我验收 + AI 正在工作（流光旋转描边） -->
+              <section class="mid-grid">
+                <div class="card">
+                  <div class="section-head">
+                    <div style="display:flex;align-items:center;gap:8px;">
+                      <h2>待我验收</h2>
+                      <span class="badge st-gold tnum">${pendingItems.length}</span>
+                    </div>
+                    <button type="button" class="btn btn-ghost btn-sm" @click=${() => appState.navigate('/projects')}>
+                      全部项目 ${mxIcon('arrow-right', 13)}
+                    </button>
+                  </div>
+                  ${pendingItems.length === 0
+                    ? html`<mx-empty-state icon="check" title="暂无待验收需求"></mx-empty-state>`
                     : html`
                         <ul class="row-list">
-                          ${inProgress.map((r) => {
+                          ${pendingItems.map((r) => {
                             const proj = this.projectById(r.project_id);
-                            const meta = requirementStatusMeta(r.status);
                             return html`
                               <li
-                              role="link"
-                              tabindex="0"
-                              @click=${() => appState.navigate(`/projects/${r.project_id}/requirements/${r.id}`)}
-                              @keydown=${(e: KeyboardEvent) => {
-                                if (e.key === 'Enter') {
-                                  appState.navigate(`/projects/${r.project_id}/requirements/${r.id}`);
-                                }
-                              }}
-                            >
-                                <div style="min-width:0;flex:1;">
-                                  <div style="font-weight:500;" class="truncate">${r.title}</div>
-                                  <div class="muted" style="font-size:12px;margin-top:2px;">
-                                    ${proj?.name ?? '项目'} · ${formatRelativeTime(r.updated_at)}
+                                tabindex="0"
+                                @click=${() => appState.navigate(`/projects/${r.project_id}/requirements/${r.id}`)}
+                              >
+                                <div style="display:flex;align-items:center;gap:12px;min-width:0;flex:1;">
+                                  <span class="tile tile-sm tile-amber">${mxIcon('eye', 14)}</span>
+                                  <div style="min-width:0;flex:1;">
+                                    <div style="font-weight:600;margin-bottom:2px;" class="truncate">${r.title}</div>
+                                    <div class="muted" style="font-size:12px;display:flex;gap:8px;flex-wrap:wrap;">
+                                      <span>${proj?.name ?? '项目'}</span>
+                                      ${proj ? html`<span>· ${projectTypeLabel(proj.project_type)}</span>` : null}
+                                      <span>${formatRelativeTime(r.updated_at)}</span>
+                                    </div>
                                   </div>
                                 </div>
-                                <span
-                                  class="badge ${meta.tone === 'ai'
-                                    ? 'st-ai'
-                                    : meta.tone === 'warning'
-                                      ? 'st-warn'
-                                      : meta.tone === 'danger'
-                                        ? 'st-err'
-                                        : 'st-info'}"
+                                <button
+                                  type="button"
+                                  class="btn btn-primary btn-sm"
+                                  @click=${(e: Event) => {
+                                    e.stopPropagation();
+                                    appState.navigate(`/projects/${r.project_id}/requirements/${r.id}`);
+                                  }}
                                 >
-                                  <span class="dot ${meta.tone === 'ai' ? 'pulse' : ''}"></span>${meta.label}
-                                </span>
+                                  去验收
+                                </button>
                               </li>
                             `;
                           })}
                         </ul>
                       `}
-                </section>
+                </div>
 
-                <section class="card">
+                <div class="card ${hasAiActivity ? 'ai-flow' : ''}">
                   <div class="section-head">
-                    <h2 class="section-title">我的项目</h2>
-                    <button class="btn btn-ghost btn-sm" @click=${() => appState.navigate('/projects')}>
-                      全部项目 ${mxIcon('arrow-right', 13)}
+                    <h2>AI 正在工作</h2>
+                    ${hasAiActivity
+                      ? html`<span class="badge st-ai"><span class="dot pulse"></span>${aiActiveReqs.length || activeJobs.length} 运行中</span>`
+                      : html`<span class="badge st-neutral">空闲</span>`}
+                  </div>
+                  ${!hasAiActivity
+                    ? html`<mx-empty-state compact icon="sparkles" title="当前无运行中 AI 任务"></mx-empty-state>`
+                    : html`
+                        <div class="ai-task-list">
+                          ${aiActiveReqs.slice(0, 3).map((r) => {
+                            const proj = this.projectById(r.project_id);
+                            const meta = requirementStatusMeta(r.status);
+                            return html`
+                              <div
+                                class="ai-task"
+                                @click=${() => appState.navigate(`/projects/${r.project_id}/requirements/${r.id}`)}
+                              >
+                                <div class="ai-task-head">
+                                  <strong style="font-size:13px;" class="truncate">${r.title}</strong>
+                                  <span class="mono tnum" style="font-size:11.5px;color:var(--mx-text-faint);">
+                                    ${this.formatElapsed(r.updated_at)}
+                                  </span>
+                                </div>
+                                <div class="ai-task-cmd mono caret">${meta.label}中</div>
+                                <div class="ai-task-foot">
+                                  <span>${proj?.name ?? '项目'}</span>
+                                  <span>${proj ? projectTypeLabel(proj.project_type) : ''}</span>
+                                </div>
+                              </div>
+                            `;
+                          })}
+                          ${aiActiveReqs.length === 0
+                            ? activeJobs.slice(0, 3).map(
+                                (j) => html`
+                                  <div class="ai-task" @click=${() => appState.navigate('/jobs')}>
+                                    <div class="ai-task-head">
+                                      <strong style="font-size:13px;" class="truncate">${j.kind}</strong>
+                                      <span class="mono tnum" style="font-size:11.5px;color:var(--mx-text-faint);">
+                                        ${this.formatElapsed(j.created_at)}
+                                      </span>
+                                    </div>
+                                    <div class="ai-task-cmd mono caret">${j.status}</div>
+                                  </div>
+                                `
+                              )
+                            : null}
+                        </div>
+                      `}
+                </div>
+              </section>
+
+              <!-- Row 4: 可筛选进行中需求表 + 项目速览/最近交付 -->
+              <section class="mid-grid" style="margin-bottom:0;">
+                <div class="card">
+                  <div class="section-head" style="flex-wrap:wrap;">
+                    <h2>进行中需求</h2>
+                    <div class="seg">
+                      ${([
+                        ['all', '全部'],
+                        ['developing', '开发中'],
+                        ['testing', '自测中'],
+                        ['failed', '需修复'],
+                      ] as const).map(
+                        ([key, label]) => html`
+                          <button
+                            type="button"
+                            class="seg-btn ${this.reqFilter === key ? 'active' : ''}"
+                            @click=${() => {
+                              this.reqFilter = key;
+                            }}
+                          >
+                            ${label}
+                          </button>
+                        `
+                      )}
+                    </div>
+                  </div>
+                  ${filteredInProgress.length === 0
+                    ? html`<mx-empty-state compact icon="list" title="暂无匹配的需求"></mx-empty-state>`
+                    : html`
+                        <table class="req-table">
+                          <thead>
+                            <tr>
+                              <th>需求</th>
+                              <th>项目</th>
+                              <th>状态</th>
+                              <th>进展</th>
+                              <th style="text-align:right;">更新</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            ${filteredInProgress.slice(0, 6).map((r) => {
+                              const proj = this.projectById(r.project_id);
+                              const meta = requirementStatusMeta(r.status);
+                              const isRunning = r.status === 'developing' || r.status === 'testing';
+                              return html`
+                                <tr @click=${() => appState.navigate(`/projects/${r.project_id}/requirements/${r.id}`)}>
+                                  <td><strong>${r.title}</strong></td>
+                                  <td class="muted">${proj?.name ?? '—'}</td>
+                                  <td>
+                                    <span class="badge ${this.badgeTone(r.status)}">
+                                      <span class="dot ${isRunning ? 'pulse' : ''}"></span>${meta.label}
+                                    </span>
+                                  </td>
+                                  <td>
+                                    ${r.status === 'testing'
+                                      ? html`<span class="prog-track"><span class="prog-fill" style="width:68%;"></span></span>`
+                                      : r.status === 'developing'
+                                        ? html`<span class="mono caret" style="font-size:12px;color:var(--mx-ai);">AI 构建中</span>`
+                                        : html`<span class="muted" style="font-size:12px;">${meta.label}</span>`}
+                                  </td>
+                                  <td class="muted tnum" style="text-align:right;font-size:12px;">
+                                    ${formatRelativeTime(r.updated_at)}
+                                  </td>
+                                </tr>
+                              `;
+                            })}
+                          </tbody>
+                        </table>
+                      `}
+                </div>
+
+                <div class="card">
+                  <div class="section-head">
+                    <h2>${recentDeploys.length > 0 ? '最近上线与交付' : '我的项目'}</h2>
+                    <button type="button" class="btn btn-ghost btn-sm" @click=${() => appState.navigate('/projects')}>
+                      全部
                     </button>
                   </div>
-                  ${this.projects.length === 0
+                  ${recentDeploys.length > 0
                     ? html`
-                        <mx-empty-state
-                          icon="projects"
-                          title="暂无项目"
-                        ></mx-empty-state>
-                      `
-                    : html`
                         <ul class="row-list">
-                          ${this.projects.slice(0, 6).map(
-                            (p, idx) => html`
-                              <li
-                                role="link"
-                                tabindex="0"
-                                @click=${() => appState.navigate(`/projects/${p.id}/requirements`)}
-                                @keydown=${(e: KeyboardEvent) => {
-                                  if (e.key === 'Enter') {
-                                    appState.navigate(`/projects/${p.id}/requirements`);
-                                  }
-                                }}
-                              >
-                                <span
-                                  class="avatar ${projectAvatarClass(p, idx)}"
-                                  style="width:32px;height:32px;border-radius:9px;font-size:13px;"
-                                >
-                                  ${p.name.slice(0, 1)}
-                                </span>
+                          ${recentDeploys.slice(0, 5).map((dep) => {
+                            const proj = this.projectById(dep.project_id);
+                            const ok = dep.status === 'active' || dep.status === 'succeeded';
+                            return html`
+                              <li @click=${() => appState.navigate(`/projects/${dep.project_id}/deployments`)}>
                                 <div style="min-width:0;flex:1;">
-                                  <div style="font-weight:600;" class="truncate">${p.name}</div>
-                                  <div class="muted truncate" style="font-size:12px;">
-                                    ${p.description || (p.managed_mode ? '零配置全托管应用' : '外部仓库接入项目')}
+                                  <div style="font-weight:600;font-size:13px;" class="truncate">
+                                    ${proj?.name ?? '项目'}
+                                    <span class="mono muted" style="font-weight:400;margin-left:6px;">
+                                      ${dep.version_tag || dep.commit_sha?.slice(0, 7) || ''}
+                                    </span>
+                                  </div>
+                                  <div class="muted" style="font-size:11.5px;margin-top:2px;">
+                                    ${formatRelativeTime(dep.created_at)}
+                                    ${dep.duration_ms > 0 ? ` · ${this.formatDuration(Math.round(dep.duration_ms / 1000))}` : ''}
                                   </div>
                                 </div>
-                                <span class="muted" style="font-size:12px;">需求与验收 →</span>
+                                <span class="badge ${ok ? 'st-ai' : 'st-gold'}">${ok ? '成功' : dep.status}</span>
                               </li>
-                            `
-                          )}
+                            `;
+                          })}
                         </ul>
-                      `}
-                </section>
-              </div>
+                      `
+                    : this.projects.length === 0
+                      ? html`
+                          <mx-empty-state
+                            compact
+                            icon="projects"
+                            title="还没有项目"
+                            actionLabel="新建项目"
+                            @action=${() => appState.navigate('/projects/new')}
+                          ></mx-empty-state>
+                        `
+                      : html`
+                          <ul class="row-list">
+                            ${this.projects.slice(0, 5).map(
+                              (p, idx) => html`
+                                <li @click=${() => appState.navigate(`/projects/${p.id}/overview`)}>
+                                  <div style="display:flex;align-items:center;gap:10px;min-width:0;flex:1;">
+                                    <span
+                                      class="avatar ${projectAvatarClass(p, idx)}"
+                                      style="width:28px;height:28px;border-radius:7px;font-size:12px;"
+                                    >
+                                      ${p.name.slice(0, 1).toUpperCase()}
+                                    </span>
+                                    <div style="min-width:0;flex:1;">
+                                      <div style="font-weight:600;font-size:13px;" class="truncate">${p.name}</div>
+                                      <div class="muted" style="font-size:11.5px;">${projectTypeLabel(p.project_type)}</div>
+                                    </div>
+                                  </div>
+                                  <button
+                                    type="button"
+                                    class="btn btn-ghost btn-sm"
+                                    @click=${(e: Event) => {
+                                      e.stopPropagation();
+                                      this.openNewRequirement(p.id);
+                                    }}
+                                  >
+                                    + 需求
+                                  </button>
+                                </li>
+                              `
+                            )}
+                          </ul>
+                        `}
+                </div>
+              </section>
             `
           : null}
+
+      ${this.pickerOpen
+        ? html`
+            <div
+              class="modal-backdrop"
+              @click=${(e: Event) => {
+                if (e.target === e.currentTarget) this.pickerOpen = false;
+              }}
+            >
+              <div class="modal">
+                <div class="row-between" style="margin-bottom:10px;">
+                  <strong style="font-size:15px;">选择要提需求的项目</strong>
+                  <button type="button" class="btn btn-ghost btn-sm" @click=${() => (this.pickerOpen = false)}>
+                    取消
+                  </button>
+                </div>
+                <ul class="row-list picker-list">
+                  ${this.projects.map(
+                    (p, idx) => html`
+                      <li @click=${() => this.openNewRequirement(p.id)}>
+                        <div style="display:flex;align-items:center;gap:10px;min-width:0;">
+                          <span
+                            class="avatar ${projectAvatarClass(p, idx)}"
+                            style="width:30px;height:30px;border-radius:8px;font-size:12px;"
+                          >
+                            ${p.name.slice(0, 1).toUpperCase()}
+                          </span>
+                          <div style="min-width:0;">
+                            <div style="font-weight:600;font-size:13.5px;" class="truncate">${p.name}</div>
+                            <div class="muted" style="font-size:12px;">${projectTypeLabel(p.project_type)}</div>
+                          </div>
+                        </div>
+                        ${mxIcon('chevron-right', 15)}
+                      </li>
+                    `
+                  )}
+                </ul>
+              </div>
+            </div>
+          `
+        : null}
     `;
   }
 }

@@ -16,7 +16,7 @@ const PHASES: StepNode[] = [
   { key: 'deployed', label: '发布上线' },
 ];
 
-function phaseIndexForStatus(status: string): { index: number; failed: boolean } {
+function phaseIndexForStatus(status: string, failedPhase: string): { index: number; failed: boolean } {
   switch (status) {
     case 'draft':
       return { index: 0, failed: false };
@@ -27,8 +27,22 @@ function phaseIndexForStatus(status: string): { index: number; failed: boolean }
       return { index: 2, failed: false };
     case 'testing':
       return { index: 3, failed: false };
-    case 'failed':
-      return { index: 3, failed: true };
+    case 'failed': {
+      switch (failedPhase) {
+        case 'analyze':
+          return { index: 1, failed: true };
+        case 'develop':
+        case 'build':
+          return { index: 2, failed: true };
+        case 'test':
+        case 'preview':
+          return { index: 3, failed: true };
+        case 'deploy':
+          return { index: 6, failed: true };
+        default:
+          return { index: 1, failed: true };
+      }
+    }
     case 'reviewing':
       return { index: 4, failed: false };
     case 'cancelled':
@@ -44,11 +58,13 @@ function phaseIndexForStatus(status: string): { index: number; failed: boolean }
 }
 
 /**
- * 需求生命周期水平步骤条组件（支持 11 状态映射）。
+ * 需求生命周期水平步骤条组件（支持 11 状态与真实失败阶段精准定位）。
  */
 @customElement('mx-status-stepper')
 export class MxStatusStepper extends LitElement {
   @property({ type: String }) status = 'draft';
+  /** 失败时对应的真实任务阶段（analyze / develop / test / deploy），避免误标在自动门禁 */
+  @property({ type: String }) failedPhase = '';
 
   static override styles = css`
     .stepper {
@@ -135,7 +151,7 @@ export class MxStatusStepper extends LitElement {
   `;
 
   override render() {
-    const { index, failed } = phaseIndexForStatus(this.status);
+    const { index, failed } = phaseIndexForStatus(this.status, this.failedPhase);
     return html`
       <div class="stepper">
         ${PHASES.map((p, i) => {

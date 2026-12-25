@@ -119,7 +119,59 @@ export const mxBaseStyles = css`
     }
   }
 
-  /* AI 运行中流光旋转描边（1:1 base.css .ai-flow） */
+  /* 顶部纯净氛围柔光（无网格、无点阵） */
+  .hero-bg {
+    position: absolute;
+    inset: 0 0 auto 0;
+    height: 240px;
+    pointer-events: none;
+    z-index: 0;
+    background:
+      radial-gradient(52% 115% at 10% 0%, var(--mx-hero-glow-1), transparent 62%),
+      radial-gradient(42% 95% at 86% 0%, var(--mx-hero-glow-2), transparent 58%),
+      radial-gradient(36% 85% at 52% 0%, var(--mx-hero-glow-3), transparent 56%);
+  }
+
+  /* 流光进度条 */
+  .prog-track {
+    width: 96px;
+    height: 6px;
+    border-radius: 999px;
+    background: var(--mx-surface-muted);
+    overflow: hidden;
+    display: inline-block;
+    vertical-align: middle;
+    position: relative;
+  }
+
+  .prog-fill {
+    display: block;
+    height: 100%;
+    border-radius: 999px;
+    background: linear-gradient(90deg, var(--mx-primary-bright), var(--mx-ai-vivid));
+    position: relative;
+    overflow: hidden;
+  }
+
+  .prog-fill::after {
+    content: '';
+    position: absolute;
+    inset: 0;
+    width: 45%;
+    background: linear-gradient(90deg, transparent, rgba(255, 255, 255, 0.42), transparent);
+    animation: mxProgShimmer 1.8s ease-in-out infinite;
+  }
+
+  @keyframes mxProgShimmer {
+    0% {
+      transform: translateX(-100%);
+    }
+    100% {
+      transform: translateX(220%);
+    }
+  }
+
+  /* AI 运行中流光旋转描边（深海蓝 → 松青 → 暖金） */
   .ai-flow {
     position: relative;
     border-color: transparent !important;
@@ -296,11 +348,11 @@ export const mxCardStyles = css`
 
   .card-hover {
     cursor: pointer;
-    transition: transform 160ms ease-out, box-shadow 160ms ease-out, border-color 160ms ease-out;
+    transition: transform 180ms cubic-bezier(0.2, 0.8, 0.2, 1), box-shadow 180ms ease-out, border-color 180ms ease-out;
   }
 
   .card-hover:hover {
-    transform: translateY(-1px);
+    transform: translateY(-2px);
     box-shadow: var(--mx-shadow-hover);
     border-color: var(--mx-primary-border);
   }
@@ -698,6 +750,12 @@ export const mxBadgeStyles = css`
     border-color: var(--mx-ai-border);
   }
 
+  .st-gold {
+    background: var(--mx-gold-soft);
+    color: var(--mx-gold);
+    border-color: var(--mx-gold-border);
+  }
+
   .badge-testing,
   .badge-info,
   .st-info {
@@ -774,24 +832,6 @@ export const mxBadgeStyles = css`
     font-size: 12px;
     font-weight: 500;
     white-space: nowrap;
-  }
-
-  .tag-p0 {
-    background: var(--mx-danger-soft);
-    color: var(--mx-danger);
-    border-color: var(--mx-danger-border);
-  }
-
-  .tag-p1 {
-    background: var(--mx-warning-soft);
-    color: var(--mx-warning);
-    border-color: var(--mx-warning-border);
-  }
-
-  .tag-p2 {
-    background: var(--mx-surface-muted);
-    color: var(--mx-text-secondary);
-    border-color: var(--mx-border);
   }
 
   .switch {

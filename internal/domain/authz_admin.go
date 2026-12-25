@@ -63,35 +63,25 @@ type PlatformAuditLog struct {
 
 // AdminOverview 表示平台管理端概览统计。
 type AdminOverview struct {
-	OrganizationCount int         `json:"organization_count"`
-	ActiveOrgs        int         `json:"active_orgs"`
-	SuspendedOrgs     int         `json:"suspended_orgs"`
-	UserCount         int         `json:"user_count"`
-	SystemAdminCount  int         `json:"system_admin_count"`
-	ProjectCount      int         `json:"project_count"`
-	PlanDistribution  []PlanCount `json:"plan_distribution"`
-}
-
-// PlanCount 表示某个套餐下的组织数量。
-type PlanCount struct {
-	PlanCode string `json:"plan_code"`
-	Count    int    `json:"count"`
+	OrganizationCount int   `json:"organization_count"`
+	ActiveOrgs        int   `json:"active_orgs"`
+	SuspendedOrgs     int   `json:"suspended_orgs"`
+	UserCount         int   `json:"user_count"`
+	SystemAdminCount  int   `json:"system_admin_count"`
+	ProjectCount      int   `json:"project_count"`
+	TokenTotal        int64 `json:"token_total"`
 }
 
 // AdminOrg 表示平台管理端可见的组织元数据视图（不含租户项目/需求/密钥内容）。
 type AdminOrg struct {
-	ID               string    `json:"id"`
-	Slug             string    `json:"slug"`
-	Name             string    `json:"name"`
-	Status           string    `json:"status"`
-	SuspendedReason  string    `json:"suspended_reason,omitempty"`
-	PlanCode         string    `json:"plan_code"`
-	SubscriptionStat string    `json:"subscription_status,omitempty"`
-	AutoOverage      bool      `json:"auto_overage"`
-	MonthlyCapMicros int64     `json:"monthly_cap_micros"`
-	MemberCount      int       `json:"member_count"`
-	ProjectCount     int       `json:"project_count"`
-	CreatedAt        time.Time `json:"created_at"`
+	ID              string    `json:"id"`
+	Slug            string    `json:"slug"`
+	Name            string    `json:"name"`
+	Status          string    `json:"status"`
+	SuspendedReason string    `json:"suspended_reason,omitempty"`
+	MemberCount     int       `json:"member_count"`
+	ProjectCount    int       `json:"project_count"`
+	CreatedAt       time.Time `json:"created_at"`
 	// OwnerPendingActivation 仅在创建组织的响应中返回：表示本次创建为未注册的所有者邮箱
 	// 自动新建了待激活账号（已发送激活邮件，由本人在激活链接中设置密码）。
 	OwnerPendingActivation bool `json:"owner_pending_activation,omitempty"`
@@ -99,13 +89,10 @@ type AdminOrg struct {
 
 // UpdateAdminOrgPatch 表示系统管理员可修改的组织元数据字段。
 type UpdateAdminOrgPatch struct {
-	Name             *string `json:"name"`
-	Slug             *string `json:"slug"`
-	Status           *string `json:"status"`
-	Reason           string  `json:"reason"`
-	PlanCode         *string `json:"plan_code"`
-	AutoOverage      *bool   `json:"auto_overage"`
-	MonthlyCapMicros *int64  `json:"monthly_cap_micros"`
+	Name   *string `json:"name"`
+	Slug   *string `json:"slug"`
+	Status *string `json:"status"`
+	Reason string  `json:"reason"`
 }
 
 // CreateAdminOrgInput 表示系统管理员创建组织的请求参数。
@@ -113,7 +100,6 @@ type CreateAdminOrgInput struct {
 	Name       string `json:"name"`
 	Slug       string `json:"slug"`
 	OwnerEmail string `json:"owner_email,omitempty"`
-	PlanCode   string `json:"plan_code,omitempty"`
 	Reason     string `json:"reason,omitempty"`
 	// CreatedBy 由服务端从当前系统管理员会话注入，用于记录组织创建者。
 	CreatedBy string `json:"-"`

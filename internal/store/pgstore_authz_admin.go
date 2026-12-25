@@ -440,19 +440,15 @@ func (p *PGStore) DeleteAdminUser(ctx context.Context, userID string) (*domain.A
 }
 
 const adminOrgSelect = `
-	SELECT o.id::text, o.slug, o.name, o.status, o.suspended_reason,
-	       COALESCE(s.plan_code, ''), COALESCE(s.status, ''), COALESCE(s.auto_overage, FALSE), COALESCE(s.monthly_cap_micros, 0),
-	       o.created_at,
+	SELECT o.id::text, o.slug, o.name, o.status, o.suspended_reason, o.created_at,
 	       (SELECT COUNT(*) FROM organization_members om JOIN users u ON u.id = om.user_id WHERE om.organization_id = o.id AND u.deleted_at IS NULL),
 	       (SELECT COUNT(*) FROM projects p WHERE p.organization_id = o.id AND p.deleted_at IS NULL)
 	FROM organizations o
-	LEFT JOIN org_subscriptions s ON s.organization_id = o.id
 `
 
 func scanAdminOrg(row pgx.Row) (domain.AdminOrg, error) {
 	var o domain.AdminOrg
 	err := row.Scan(&o.ID, &o.Slug, &o.Name, &o.Status, &o.SuspendedReason,
-		&o.PlanCode, &o.SubscriptionStat, &o.AutoOverage, &o.MonthlyCapMicros,
 		&o.CreatedAt, &o.MemberCount, &o.ProjectCount)
 	return o, err
 }
@@ -517,16 +513,12 @@ func isUniqueViolation(err error) bool {
 	return errors.As(err, &pgErr) && pgErr.Code == "23505"
 }
 
-// CreateAdminOrg 由系统管理员创建组织：可指定所有者邮箱并初始化订阅（默认体验套餐）。
+// CreateAdminOrg 由系统管理员创建组织：可指定所有者邮箱。
 // 账号不归属组织，组织只维护成员关系：所有者邮箱已注册时直接绑定为 owner；
 // 尚未注册时自动新建待激活账号（password_hash IS NULL）并绑定为 owner，由调用方签发激活令牌发邮件。
 func (p *PGStore) CreateAdminOrg(ctx context.Context, input domain.CreateAdminOrgInput) (*domain.AdminOrg, *domain.AdminUser, error) {
 	name := strings.TrimSpace(input.Name)
 	slug := strings.TrimSpace(input.Slug)
-	planCode := strings.TrimSpace(input.PlanCode)
-	if planCode == "" {
-		planCode = "trial"
-	}
 
 	tx, err := p.pool.Begin(ctx)
 	if err != nil {
@@ -567,8 +559,8 @@ func (p *PGStore) CreateAdminOrg(ctx context.Context, input domain.CreateAdminOr
 		createdBy = v
 	}
 	if _, err := tx.Exec(ctx, `
-		INSERT INTO organizations (id, slug, name, credits_balance_micros, created_by, status)
-		VALUES ($1::uuid, $2, $3, 0, $4::uuid, 'active')
+		INSERT INTO organizations (id, slug, name, created_by, status)
+		VALUES ($1::uuid, $2, $3, $4::uuid, 'active')
 	`, orgID, slug, name, createdBy); err != nil {
 		if isUniqueViolation(err) {
 			return nil, nil, apperr.Conflict("ORG_SLUG_EXISTS", "组织标识 slug 已被占用")
@@ -581,19 +573,6 @@ func (p *PGStore) CreateAdminOrg(ctx context.Context, input domain.CreateAdminOr
 		`, orgID, ownerID); err != nil {
 			return nil, nil, fmt.Errorf("绑定组织所有者失败: %w", err)
 		}
-	}
-	now := time.Now().UTC()
-	subStatus := "trialing"
-	periodEnd := now.AddDate(0, 0, 30)
-	if planCode != "trial" {
-		subStatus = "active"
-		periodEnd = now.AddDate(0, 1, 0)
-	}
-	if _, err := tx.Exec(ctx, `
-		INSERT INTO org_subscriptions (id, organization_id, plan_code, status, period_start, period_end, auto_overage, monthly_cap_micros)
-		VALUES ($1::uuid, $2::uuid, $3, $4, $5, $6, FALSE, 0)
-	`, db.NewUUIDv7(), orgID, planCode, subStatus, now, periodEnd); err != nil {
-		return nil, nil, fmt.Errorf("初始化组织订阅失败: %w", err)
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return nil, nil, fmt.Errorf("提交创建组织事务失败: %w", err)
@@ -662,31 +641,12 @@ func (p *PGStore) GetAdminOverview(ctx context.Context) (domain.AdminOverview, e
 			(SELECT COUNT(*) FROM organizations WHERE deleted_at IS NULL AND status = 'suspended'),
 			(SELECT COUNT(*) FROM users WHERE deleted_at IS NULL),
 			(SELECT COUNT(*) FROM users WHERE deleted_at IS NULL AND platform_role = 'system_admin'),
-			(SELECT COUNT(*) FROM projects WHERE deleted_at IS NULL)
-	`).Scan(&out.OrganizationCount, &out.ActiveOrgs, &out.SuspendedOrgs, &out.UserCount, &out.SystemAdminCount, &out.ProjectCount); err != nil {
+			(SELECT COUNT(*) FROM projects WHERE deleted_at IS NULL),
+			(SELECT COALESCE(SUM(token_input + token_output), 0) FROM ai_usage_events)
+	`).Scan(&out.OrganizationCount, &out.ActiveOrgs, &out.SuspendedOrgs, &out.UserCount, &out.SystemAdminCount, &out.ProjectCount, &out.TokenTotal); err != nil {
 		return domain.AdminOverview{}, err
 	}
-	rows, err := p.pool.Query(ctx, `
-		SELECT COALESCE(s.plan_code, 'unassigned') AS plan_code, COUNT(*)::int
-		FROM organizations o
-		LEFT JOIN org_subscriptions s ON s.organization_id = o.id
-		WHERE o.deleted_at IS NULL
-		GROUP BY COALESCE(s.plan_code, 'unassigned')
-		ORDER BY plan_code
-	`)
-	if err != nil {
-		return domain.AdminOverview{}, err
-	}
-	defer rows.Close()
-	out.PlanDistribution = make([]domain.PlanCount, 0)
-	for rows.Next() {
-		var pc domain.PlanCount
-		if err := rows.Scan(&pc.PlanCode, &pc.Count); err != nil {
-			return domain.AdminOverview{}, err
-		}
-		out.PlanDistribution = append(out.PlanDistribution, pc)
-	}
-	return out, rows.Err()
+	return out, nil
 }
 
 // AppendPlatformAuditLog 追加平台级审计日志。

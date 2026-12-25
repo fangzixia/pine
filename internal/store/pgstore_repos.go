@@ -2,6 +2,8 @@ package store
 
 import (
 	"context"
+	"fmt"
+	"strings"
 	"time"
 
 	"matrix/internal/apperr"
@@ -110,4 +112,48 @@ func (p *PGStore) ReplaceProjectRepositories(ctx context.Context, orgID, project
 		}
 	}
 	return norm, tx.Commit(ctx)
+}
+
+func normalizeProjectRepos(orgID, projectID string, repos []domain.ProjectRepository) []domain.ProjectRepository {
+	now := time.Now()
+	usedMount := make(map[string]bool, len(repos))
+	out := make([]domain.ProjectRepository, 0, len(repos))
+	hasPrimary := false
+	for _, r := range repos {
+		urlStr := strings.TrimSpace(r.RepoURL)
+		if urlStr == "" {
+			continue
+		}
+		if r.ID == "" {
+			r.ID = db.NewUUIDv7()
+		}
+		r.OrganizationID = orgID
+		r.ProjectID = projectID
+		r.RepoURL = urlStr
+		base := domain.NormalizeMountPath(r.MountPath)
+		if base == "" {
+			base = domain.DeriveRepoMountPath(urlStr, r.Name)
+		}
+		mp := base
+		for suffix := 2; usedMount[mp]; suffix++ {
+			mp = fmt.Sprintf("%s-%d", base, suffix)
+		}
+		usedMount[mp] = true
+		r.MountPath = mp
+		if strings.TrimSpace(r.Name) == "" {
+			r.Name = mp
+		}
+		if r.IsPrimary {
+			hasPrimary = true
+		}
+		if r.CreatedAt.IsZero() {
+			r.CreatedAt = now
+		}
+		r.UpdatedAt = now
+		out = append(out, r)
+	}
+	if len(out) > 0 && !hasPrimary {
+		out[0].IsPrimary = true
+	}
+	return out
 }

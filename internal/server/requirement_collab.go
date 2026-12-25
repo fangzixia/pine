@@ -3,7 +3,6 @@ package server
 import (
 	"crypto/rand"
 	"encoding/base64"
-	"encoding/json"
 	"fmt"
 	"html"
 	"net/http"
@@ -19,26 +18,19 @@ import (
 	"matrix/internal/authz"
 	"matrix/internal/domain"
 	"matrix/internal/gitops"
-	"matrix/internal/llm"
 	"matrix/internal/onboarding"
 	"matrix/internal/preview"
 	"matrix/internal/store"
 )
 
 func (s *Server) registerRequirementCollabRoutes() {
-	// P0.1 双轨项目冷启动：内置模板与外部 Git AI 自动探测
-	s.api("GET /api/v1/project-templates", authz.PermProjectRead, s.handleListProjectTemplates)
+	// 外部 Git 仓库 AI 自动探测
 	s.api("POST /api/v1/projects/detect-repo", authz.PermProjectWrite, s.handleDetectExternalRepo)
 
-	// P0.2 需求多模态附件与 AI 需求澄清共创
-	s.api("POST /api/v1/projects/{id}/requirements/clarify-draft", authz.PermProjectWrite, s.handleClarifyRequirementDraft)
+	// 需求多模态附件、自动化自测与交互式试跑
 	s.api("GET /api/v1/requirements/{id}/attachments", authz.PermProjectRead, s.handleListRequirementAttachments)
 	s.api("POST /api/v1/requirements/{id}/attachments", authz.PermProjectWrite, s.handleCreateRequirementAttachment)
 	s.api("DELETE /api/v1/requirements/{id}/attachments/{attId}", authz.PermProjectWrite, s.handleDeleteRequirementAttachment)
-	s.api("POST /api/v1/requirements/{id}/clarify", authz.PermProjectWrite, s.handleClarifyRequirement)
-	s.api("POST /api/v1/requirements/{id}/confirm-prd", authz.PermProjectWrite, s.handleConfirmRequirementPRD)
-	s.api("PUT /api/v1/requirements/{id}/acceptance-items", authz.PermProjectWrite, s.handleReplaceAcceptanceItems)
-	s.api("POST /api/v1/requirements/{id}/acceptance-items/{itemId}/signoff", authz.PermRequirementAccept, s.handleSignOffAcceptanceItem)
 	s.api("POST /api/v1/requirements/{id}/retest", authz.PermProjectWrite, s.handleRetestRequirement)
 	s.api("POST /api/v1/requirements/{id}/try-accept", authz.PermProjectWrite, s.handleTryAcceptRequirement)
 
@@ -59,11 +51,6 @@ func (s *Server) registerRequirementCollabRoutes() {
 	s.api("POST /api/v1/org/notification-channels", authz.PermOrgManage, s.handleCreateNotificationChannel)
 	s.api("POST /api/v1/org/notification-channels/{id}/test", authz.PermOrgManage, s.handleTestNotificationChannel)
 	s.api("DELETE /api/v1/org/notification-channels/{id}", authz.PermOrgManage, s.handleDeleteNotificationChannel)
-}
-
-func (s *Server) handleListProjectTemplates(w http.ResponseWriter, _ *http.Request, _ *auth.OrgContext, reqID string) error {
-	writeJSON(w, http.StatusOK, onboarding.BuiltinTemplates(), reqID)
-	return nil
 }
 
 func (s *Server) handleDetectExternalRepo(w http.ResponseWriter, r *http.Request, org *auth.OrgContext, reqID string) error {
@@ -143,432 +130,6 @@ func (s *Server) handleDeleteRequirementAttachment(w http.ResponseWriter, r *htt
 	return nil
 }
 
-func (s *Server) handleClarifyRequirementDraft(w http.ResponseWriter, r *http.Request, org *auth.OrgContext, reqID string) error {
-	projID := r.PathValue("id")
-	projDet, err := s.repo.GetProjectDetail(r.Context(), org.OrganizationID, projID)
-	if err != nil {
-		return err
-	}
-	var body struct {
-		Title           string            `json:"title"`
-		Description     string            `json:"description"`
-		PreviousAnswers map[string]string `json:"previous_answers"`
-	}
-	if err := decodeJSON(r, &body); err != nil {
-		return err
-	}
-	title := strings.TrimSpace(body.Title)
-	if title == "" {
-		return apperr.Validation("请先填写需求标题", map[string]string{"title": "必填"})
-	}
-	desc := strings.TrimSpace(body.Description)
-
-	type draftQuestion struct {
-		ID          string   `json:"id"`
-		Question    string   `json:"question"`
-		Options     []string `json:"options"`
-		Recommended string   `json:"recommended"`
-	}
-	type draftResult struct {
-		Ready              bool            `json:"ready"`
-		Summary            string          `json:"summary"`
-		Questions          []draftQuestion `json:"questions"`
-		RefinedDescription string          `json:"refined_description"`
-		SuggestedCriteria  []string        `json:"suggested_criteria"`
-	}
-
-	profile := domain.ProfileForProjectType(projDet.Project.ProjectType)
-
-	// 离线/未配置真实模型时的产品维度智能澄清兜底：
-	// 按项目形态（Web / CLI / 后端 / 桌面 / 通用）提供对应产品维度选择题，避免拿网页问题套 CLI/后端项目。
-	fallbackQuestions := []draftQuestion{}
-	fallbackReady := true
-	if len(body.PreviousAnswers) == 0 && len([]rune(desc)) < 45 {
-		fallbackReady = false
-		for _, q := range profile.FallbackQuestions {
-			fallbackQuestions = append(fallbackQuestions, draftQuestion{
-				ID:          q.ID,
-				Question:    q.Question,
-				Options:     q.Options,
-				Recommended: q.Recommended,
-			})
-		}
-	}
-	refinedFallback := desc
-	if refinedFallback == "" {
-		refinedFallback = fmt.Sprintf("围绕「%s」（%s）完成核心产品功能，确保流程清晰、反馈明确。", title, profile.Label)
-	}
-	if len(body.PreviousAnswers) > 0 {
-		var ansLines []string
-		for _, v := range body.PreviousAnswers {
-			if tv := strings.TrimSpace(v); tv != "" {
-				ansLines = append(ansLines, "- "+tv)
-			}
-		}
-		if len(ansLines) > 0 {
-			refinedFallback += "\n\n【已确认的产品细节】\n" + strings.Join(ansLines, "\n")
-		}
-	}
-	fallbackSummary := fmt.Sprintf("已按「%s」整理需求说明与验收标准，确认后即可开始制作。", profile.Label)
-	if !fallbackReady {
-		fallbackSummary = fmt.Sprintf("针对「%s」请先确认下面 %d 个产品细节（已标出推荐项）。", profile.Label, len(fallbackQuestions))
-	}
-	fallback := draftResult{
-		Ready:              fallbackReady,
-		Summary:            fallbackSummary,
-		Questions:          fallbackQuestions,
-		RefinedDescription: refinedFallback,
-		SuggestedCriteria:  profile.DefaultCriteria(title),
-	}
-
-	llmReq := s.resolveOrgLLMRequest(r.Context(), org.OrganizationID)
-	if s.gateway == nil || llmReq.ProviderType == "mock" {
-		writeJSON(w, http.StatusOK, fallback, reqID)
-		return nil
-	}
-
-	var ctxSB strings.Builder
-	fmt.Fprintf(&ctxSB, "项目名称：%s\n项目形态：%s（%s）\n本形态澄清重点：%s\n", projDet.Project.Name, profile.Label, profile.Type, profile.ClarifyFocus)
-	if strings.TrimSpace(projDet.Project.Description) != "" {
-		fmt.Fprintf(&ctxSB, "项目简介：%s\n", projDet.Project.Description)
-	}
-	if projDet.Style != nil && strings.TrimSpace(projDet.Style.StyleSummary) != "" {
-		fmt.Fprintf(&ctxSB, "产品风格：%s\n", projDet.Style.StyleSummary)
-	}
-	fmt.Fprintf(&ctxSB, "待创建需求标题：%s\n", title)
-	if desc != "" {
-		fmt.Fprintf(&ctxSB, "待创建需求说明：%s\n", desc)
-	}
-	if len(body.PreviousAnswers) > 0 {
-		ctxSB.WriteString("用户已确认的产品澄清选择：\n")
-		for k, v := range body.PreviousAnswers {
-			if tv := strings.TrimSpace(v); tv != "" {
-				fmt.Fprintf(&ctxSB, "- %s: %s\n", k, tv)
-			}
-		}
-	}
-
-	prompt := ctxSB.String() + `
-请基于以上项目实际情况与待创建需求，在正式进入开发前对齐关键业务预期，并结合项目现状提供体验与界面优化推荐。
-期望结果：
-- 需求已足够清晰时，questions 返回空数组 []，ready 为 true；若存在影响最终效果的关键业务歧义或值得确认的优化方向，用直白业务语言给出简短选择题并标明 recommended 推荐项。
-- 输出整理后的业务需求说明 refined_description（融入针对本项目的优化推荐）和可验证的只读验收标准 suggested_criteria。
-严格返回合法 JSON：
-{
-  "ready": false,
-  "summary": "一句话总结核心确认点或结论",
-  "questions": [
-    {
-      "id": "q1",
-      "question": "待确认问题",
-      "options": ["推荐方案", "备选方案"],
-      "recommended": "推荐方案"
-    }
-  ],
-  "refined_description": "整理后的需求说明",
-  "suggested_criteria": ["验收标准 1", "验收标准 2"]
-}`
-
-	llmReq.MaxTokens = 1200
-	llmReq.Messages = []llm.Message{
-		{Role: "system", Content: "你是面向非技术业务团队的资深产品经理，擅长在需求立项前快速消除关键歧义，让后续研发过程免打扰、一次交付到位。"},
-		{Role: "user", Content: prompt},
-	}
-	resp, callErr := s.gateway.Chat(r.Context(), llmReq)
-	if callErr != nil {
-		writeJSON(w, http.StatusOK, fallback, reqID)
-		return nil
-	}
-
-	raw := strings.TrimSpace(resp.Content)
-	if l := strings.IndexByte(raw, '{'); l >= 0 {
-		if rIdx := strings.LastIndexByte(raw, '}'); rIdx > l {
-			raw = raw[l : rIdx+1]
-		}
-	}
-	var parsed draftResult
-	if json.Unmarshal([]byte(raw), &parsed) != nil {
-		writeJSON(w, http.StatusOK, fallback, reqID)
-		return nil
-	}
-	if parsed.Questions == nil {
-		parsed.Questions = []draftQuestion{}
-	}
-	if len(parsed.Questions) > 3 {
-		parsed.Questions = parsed.Questions[:3]
-	}
-	if strings.TrimSpace(parsed.RefinedDescription) == "" {
-		parsed.RefinedDescription = fallback.RefinedDescription
-	}
-	if len(parsed.SuggestedCriteria) == 0 {
-		parsed.SuggestedCriteria = fallback.SuggestedCriteria
-	}
-	if strings.TrimSpace(parsed.Summary) == "" {
-		parsed.Summary = fallback.Summary
-	}
-	writeJSON(w, http.StatusOK, parsed, reqID)
-	return nil
-}
-
-func (s *Server) handleClarifyRequirement(w http.ResponseWriter, r *http.Request, org *auth.OrgContext, reqID string) error {
-	reqIDPath := r.PathValue("id")
-	det, err := s.repo.GetRequirementDetail(r.Context(), org.OrganizationID, reqIDPath)
-	if err != nil {
-		return err
-	}
-	var body struct {
-		Answers string `json:"answers"`
-	}
-	_ = decodeJSON(r, &body)
-
-	projDet, _ := s.repo.GetProjectDetail(r.Context(), org.OrganizationID, det.Requirement.ProjectID)
-	var memContext strings.Builder
-	if projDet != nil {
-		for _, m := range projDet.Memories {
-			if m.Pinned {
-				fmt.Fprintf(&memContext, "- [%s] %s: %s\n", m.Category, m.Title, m.Content)
-			}
-		}
-	}
-	var attContext strings.Builder
-	var attImages []llm.ImagePart
-	for _, a := range det.Attachments {
-		fmt.Fprintf(&attContext, "- 附件 %s (%s): %s\n", a.Name, a.Kind, a.ExtractedText)
-		if (a.Kind == "image" || a.Kind == "mockup") && strings.TrimSpace(a.ContentBase64) != "" {
-			attImages = append(attImages, llm.ImagePart{
-				MimeType:   a.MimeType,
-				DataBase64: a.ContentBase64,
-			})
-		}
-	}
-
-	type clarifyResp struct {
-		ClarifyingQuestions []string `json:"clarifying_questions"`
-		ClarifiedPRD        string   `json:"clarified_prd"`
-		SuggestedCriteria   []string `json:"suggested_criteria"`
-	}
-
-	llmReq := s.resolveOrgLLMRequest(r.Context(), org.OrganizationID)
-	if s.gateway != nil && llmReq.ProviderType != "" && llmReq.ProviderType != "mock" {
-		prompt := fmt.Sprintf(`请基于以下真实需求与项目上下文，整理结构化 PRD 草案与只读验收标准，并结合项目实际情况在草案和问题中给出可落地的体验与界面优化推荐。
-严格输出合法 JSON（不含 Markdown 代码块围栏）：
-{"clarifying_questions":["待确认问题或优化方向"],"clarified_prd":"Markdown 格式需求说明（含结合本项目现状的优化推荐）","suggested_criteria":["验收标准1","验收标准2"]}
-
-需求标题：%s
-需求描述：%s
-用户补充回答：%s
-项目长期记忆与设计规范：
-%s
-参考附件：
-%s`, det.Requirement.Title, det.Requirement.Description, body.Answers, memContext.String(), attContext.String())
-		llmReq.Messages = []llm.Message{
-			{Role: "system", Content: "你是面向业务团队的 AI 产品经理，只输出合法 JSON。"},
-			{Role: "user", Content: prompt, Images: attImages},
-		}
-		if chatRes, cerr := s.gateway.Chat(r.Context(), llmReq); cerr == nil {
-			raw := strings.TrimSpace(chatRes.Content)
-			raw = strings.TrimPrefix(raw, "```json")
-			raw = strings.TrimPrefix(raw, "```")
-			raw = strings.TrimSuffix(raw, "```")
-			var parsed clarifyResp
-			if json.Unmarshal([]byte(strings.TrimSpace(raw)), &parsed) == nil && parsed.ClarifiedPRD != "" {
-				writeJSON(w, http.StatusOK, parsed, reqID)
-				return nil
-			}
-		}
-	}
-
-	// 离线/未配置 LLM 时的确定性 PRD 模板兜底：必须按项目形态给出对应的问题与验收标准，不得一律套用 Web/移动端模板。
-	projectType := "general"
-	if projDet != nil {
-		projectType = projDet.Project.ProjectType
-	}
-	profile := domain.ProfileForProjectType(projectType)
-	questions := make([]string, 0, len(profile.FallbackQuestions))
-	for _, q := range profile.FallbackQuestions {
-		questions = append(questions, q.Question)
-	}
-	prd := fmt.Sprintf("## 需求目标\n%s\n\n## 背景说明\n%s\n\n## 验收关注点（%s）\n%s\n", det.Requirement.Title, det.Requirement.Description, profile.Label, profile.ClarifyFocus)
-	if strings.TrimSpace(body.Answers) != "" {
-		prd += "\n## 已确认的业务补充规则\n" + strings.TrimSpace(body.Answers) + "\n"
-	}
-	fallback := clarifyResp{
-		ClarifyingQuestions: questions,
-		ClarifiedPRD:        prd,
-		SuggestedCriteria:   profile.DefaultCriteria(det.Requirement.Title),
-	}
-	writeJSON(w, http.StatusOK, fallback, reqID)
-	return nil
-}
-
-func (s *Server) handleConfirmRequirementPRD(w http.ResponseWriter, r *http.Request, org *auth.OrgContext, reqID string) error {
-	reqIDPath := r.PathValue("id")
-	var body struct {
-		ClarifiedPRD string   `json:"clarified_prd"`
-		Criteria     []string `json:"criteria"`
-		StartDevelop bool     `json:"start_develop"`
-	}
-	if err := decodeJSON(r, &body); err != nil {
-		return err
-	}
-	// 验收标准采用整表替换语义：未传 criteria 时不改动，传入时复用同名条目 ID，避免反复保存造成重复追加与签核丢失。
-	if len(body.Criteria) > 0 {
-		det, derr := s.repo.GetRequirementDetail(r.Context(), org.OrganizationID, reqIDPath)
-		if derr != nil {
-			return derr
-		}
-		byTitle := make(map[string]string, len(det.CheckItems))
-		for _, ci := range det.CheckItems {
-			if _, exists := byTitle[ci.Title]; !exists {
-				byTitle[ci.Title] = ci.ID
-			}
-		}
-		items := make([]domain.AcceptanceCheckItem, 0, len(body.Criteria))
-		for _, raw := range body.Criteria {
-			title := strings.TrimSpace(raw)
-			if title == "" {
-				continue
-			}
-			items = append(items, domain.AcceptanceCheckItem{ID: byTitle[title], Title: title})
-		}
-		if _, err := s.repo.ReplaceCheckItems(r.Context(), org.OrganizationID, reqIDPath, items); err != nil {
-			return err
-		}
-	}
-	updated, err := s.repo.UpdateRequirementMeta(r.Context(), org.OrganizationID, reqIDPath, map[string]any{
-		"clarified_prd": body.ClarifiedPRD,
-	})
-	if err != nil {
-		return err
-	}
-	var jobID string
-	if body.StartDevelop && updated.Status == domain.StatusDraft {
-		updated, jobID, err = s.repo.TransitionRequirement(r.Context(), org.OrganizationID, reqIDPath, domain.StatusDeveloping, "按已确认 PRD 开始 AI 开发")
-		if err != nil {
-			return err
-		}
-		if s.worker != nil && jobID != "" {
-			s.worker.Enqueue(r.Context(), jobID)
-		}
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"requirement": updated, "job_id": jobID}, reqID)
-	return nil
-}
-
-// acceptanceItemsEditable 判断需求当前状态是否允许修改验收标准：已验收、上线中与已上线的需求保持冻结，避免改变验收依据。
-func acceptanceItemsEditable(status domain.RequirementStatus) bool {
-	switch status {
-	case domain.StatusAccepted, domain.StatusDeploying, domain.StatusDeployed:
-		return false
-	}
-	return true
-}
-
-// handleReplaceAcceptanceItems 以整表替换方式保存用户编辑后的验收标准（支持新增、修改、删除与排序）。
-func (s *Server) handleReplaceAcceptanceItems(w http.ResponseWriter, r *http.Request, org *auth.OrgContext, reqID string) error {
-	reqIDPath := r.PathValue("id")
-	var body struct {
-		Items []struct {
-			ID    string `json:"id"`
-			Title string `json:"title"`
-		} `json:"items"`
-	}
-	if err := decodeJSON(r, &body); err != nil {
-		return err
-	}
-	det, err := s.repo.GetRequirementDetail(r.Context(), org.OrganizationID, reqIDPath)
-	if err != nil {
-		return err
-	}
-	if !acceptanceItemsEditable(det.Requirement.Status) {
-		return apperr.Conflict("ACCEPTANCE_FROZEN", "需求已验收或上线中，验收标准已冻结；如需调整请先驳回修改或新建需求")
-	}
-	seen := make(map[string]struct{}, len(body.Items))
-	items := make([]domain.AcceptanceCheckItem, 0, len(body.Items))
-	for _, raw := range body.Items {
-		title := strings.TrimSpace(raw.Title)
-		if title == "" {
-			continue
-		}
-		if len([]rune(title)) > 300 {
-			return apperr.Validation("单条验收标准不能超过 300 字", map[string]string{"items": "标题过长"})
-		}
-		if _, dup := seen[title]; dup {
-			return apperr.Validation("验收标准存在重复条目", map[string]string{"items": "存在重复：" + title})
-		}
-		seen[title] = struct{}{}
-		items = append(items, domain.AcceptanceCheckItem{ID: strings.TrimSpace(raw.ID), Title: title})
-	}
-	if len(items) == 0 {
-		return apperr.Validation("至少保留 1 条验收标准", map[string]string{"items": "至少 1 条"})
-	}
-	if len(items) > 50 {
-		return apperr.Validation("验收标准最多 50 条", map[string]string{"items": "数量超出上限"})
-	}
-	saved, err := s.repo.ReplaceCheckItems(r.Context(), org.OrganizationID, reqIDPath, items)
-	if err != nil {
-		return err
-	}
-	s.recordAudit(r.Context(), org, "requirement.acceptance_items_update", "requirement", reqID,
-		fmt.Sprintf("更新需求 #%d 的验收标准（共 %d 条）", det.Requirement.SeqNumber, len(saved)),
-		map[string]any{"count": len(saved)})
-	writeJSON(w, http.StatusOK, map[string]any{"check_items": saved}, reqID)
-	return nil
-}
-
-// handleSignOffAcceptanceItem 记录真人对某条验收标准的逐条签核结论（通过 / 不通过 / 撤销签核）。
-func (s *Server) handleSignOffAcceptanceItem(w http.ResponseWriter, r *http.Request, org *auth.OrgContext, reqID string) error {
-	reqIDPath := r.PathValue("id")
-	itemID := r.PathValue("itemId")
-	var body struct {
-		Verdict string `json:"verdict"`
-		Note    string `json:"note"`
-	}
-	if err := decodeJSON(r, &body); err != nil {
-		return err
-	}
-	verdict := strings.ToLower(strings.TrimSpace(body.Verdict))
-	switch verdict {
-	case "passed", "failed", "pending":
-	default:
-		return apperr.Validation("无效的签核结论，仅支持 passed / failed / pending", map[string]string{"verdict": "无效"})
-	}
-	if verdict == "failed" && strings.TrimSpace(body.Note) == "" {
-		return apperr.Validation("标记不通过时请填写具体原因", map[string]string{"note": "必填"})
-	}
-	det, err := s.repo.GetRequirementDetail(r.Context(), org.OrganizationID, reqIDPath)
-	if err != nil {
-		return err
-	}
-	if det.Requirement.Status != domain.StatusReviewing {
-		return apperr.Conflict("SIGNOFF_NOT_AVAILABLE", "仅待验收的需求可以逐条签核验收标准")
-	}
-	signedBy := strings.TrimSpace(org.Email)
-	if signedBy == "" {
-		signedBy = org.UserID
-	}
-	item, err := s.repo.SignOffCheckItem(r.Context(), org.OrganizationID, reqIDPath, itemID, verdict, body.Note, signedBy, time.Now())
-	if err != nil {
-		return err
-	}
-	s.recordAudit(r.Context(), org, "requirement.acceptance_item_signoff", "requirement", reqID,
-		fmt.Sprintf("对需求 #%d 的验收标准「%s」签核：%s", det.Requirement.SeqNumber, item.Title, signOffVerdictLabel(verdict)),
-		map[string]any{"item_id": item.ID, "verdict": verdict, "note": item.SignNote})
-	writeJSON(w, http.StatusOK, map[string]any{"item": item}, reqID)
-	return nil
-}
-
-func signOffVerdictLabel(v string) string {
-	switch v {
-	case "passed":
-		return "通过"
-	case "failed":
-		return "不通过"
-	default:
-		return "撤销签核"
-	}
-}
-
 // handleRetestRequirement 允许在制作与自测阶段重新触发自动化门禁与独立验收智能体复检。
 func (s *Server) handleRetestRequirement(w http.ResponseWriter, r *http.Request, org *auth.OrgContext, reqID string) error {
 	reqIDPath := r.PathValue("id")
@@ -577,8 +138,8 @@ func (s *Server) handleRetestRequirement(w http.ResponseWriter, r *http.Request,
 		return err
 	}
 	st := det.Requirement.Status
-	if st == domain.StatusDeveloping || st == domain.StatusTesting || st == domain.StatusDeploying {
-		return apperr.BadRequest("REQUIREMENT_BUSY", "当前需求正在执行中，请等待本轮完成后再重新自测")
+	if st == domain.StatusDraft || st == domain.StatusPlanning || st == domain.StatusPlanReview || st == domain.StatusDeveloping || st == domain.StatusTesting || st == domain.StatusDeploying {
+		return apperr.BadRequest("REQUIREMENT_BUSY", "当前需求尚未完成编码或正在执行中，暂不可重新自测")
 	}
 
 	var runID string
@@ -621,9 +182,10 @@ func (s *Server) handleRetestRequirement(w http.ResponseWriter, r *http.Request,
 	return nil
 }
 
-// handleTryAcceptRequirement 为 CLI / 后端 / 桌面端 / 通用软件项目提供验收台交互式试跑能力：
-// - mode="http"（后端服务）：构造安全的本机/沙箱 HTTP 探测命令并返回状态码与响应体；
-// - mode="command"（CLI/通用，默认）：在当前需求的隔离沙箱内执行指定命令，返回退出码、耗时与输出。
+// handleTryAcceptRequirement 提供按项目形态严格区分的验收台交互式试跑能力：
+// - 后端服务（mode="http"）：构造安全的本机/沙箱 HTTP 探测命令并返回状态码与响应体；
+// - CLI 工具（mode="command"）：在当前需求的隔离沙箱内执行指定命令，返回退出码、耗时与输出；
+// - Web 与桌面端不接受在线试跑：Web 使用实时页面预览验收，桌面端下载构建产物验收。
 func (s *Server) handleTryAcceptRequirement(w http.ResponseWriter, r *http.Request, org *auth.OrgContext, reqID string) error {
 	reqIDPath := r.PathValue("id")
 	det, err := s.repo.GetRequirementDetail(r.Context(), org.OrganizationID, reqIDPath)
@@ -633,6 +195,10 @@ func (s *Server) handleTryAcceptRequirement(w http.ResponseWriter, r *http.Reque
 	projDet, err := s.repo.GetProjectDetail(r.Context(), org.OrganizationID, det.Requirement.ProjectID)
 	if err != nil {
 		return err
+	}
+	profile, ok := domain.ProfileForProjectType(projDet.Project.ProjectType)
+	if !ok {
+		return apperr.Validation("项目尚未设置有效的项目类型，请先在项目设置中明确项目类型", map[string]string{"project_type": "无效的项目类型"})
 	}
 	var body struct {
 		Mode    string `json:"mode"` // command | http
@@ -645,8 +211,31 @@ func (s *Server) handleTryAcceptRequirement(w http.ResponseWriter, r *http.Reque
 		return err
 	}
 
+	// 每种项目形态只开放与其对应的验收通道，避免用错误的验收方式给出误导性的通过结论。
+	mode := strings.ToLower(strings.TrimSpace(body.Mode))
+	switch profile.Type {
+	case "backend":
+		if mode == "" {
+			mode = "http"
+		}
+		if mode != "http" {
+			return apperr.Validation("后端服务项目请使用 HTTP 接口试调进行验收", map[string]string{"mode": "仅支持 http"})
+		}
+	case "cli":
+		if mode == "" {
+			mode = "command"
+		}
+		if mode != "command" {
+			return apperr.Validation("CLI 项目请使用命令集试跑进行验收", map[string]string{"mode": "仅支持 command"})
+		}
+	case "web":
+		return apperr.Validation("Web 项目请直接在实时预览页面中验收", map[string]string{"project_type": "使用实时预览"})
+	default:
+		return apperr.Validation("桌面端项目请下载构建产物进行验收", map[string]string{"project_type": "使用产物下载"})
+	}
+
 	cmd := strings.TrimSpace(body.Command)
-	if strings.EqualFold(strings.TrimSpace(body.Mode), "http") {
+	if mode == "http" {
 		method := strings.ToUpper(strings.TrimSpace(body.Method))
 		switch method {
 		case "GET", "POST", "PUT", "PATCH", "DELETE":
@@ -785,8 +374,8 @@ func (s *Server) handleApplyPreviewAnnotations(w http.ResponseWriter, r *http.Re
 	if len(openIDs) == 0 {
 		return apperr.BadRequest("NO_OPEN_ANNOTATIONS", "当前没有待提交的预览标注")
 	}
-	note := "请根据以下预览页可视化标注逐项修改：\n" + strings.Join(lines, "\n")
-	updated, jobID, err := s.repo.TransitionRequirement(r.Context(), org.OrganizationID, reqIDPath, domain.StatusDeveloping, note)
+	note := "请根据以下预览页可视化标注调整需求并逐项修改：\n" + strings.Join(lines, "\n")
+	updated, jobID, err := s.repo.TransitionRequirement(r.Context(), org.OrganizationID, reqIDPath, domain.StatusPlanning, note)
 	if err != nil {
 		return err
 	}

@@ -373,7 +373,10 @@ func RunVisualSmokeCheck(ctx context.Context, targetURL, staticDir, artifactDir,
 				savedPaths = append(savedPaths, fullPath)
 				artifacts = append(artifacts, domain.AcceptanceArtifact{
 					Kind:         "screenshot",
+					Name:         fname,
 					RouteOrLabel: label,
+					MimeType:     "image/png",
+					SizeBytes:    int64(len(data)),
 					StoragePath:  "/api/v1/artifacts/file/" + fname,
 				})
 			}

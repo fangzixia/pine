@@ -2,8 +2,10 @@ package store
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"strings"
+	"time"
 
 	"matrix/internal/db"
 	"matrix/internal/domain"
@@ -54,4 +56,126 @@ func (p *PGStore) GetRequirementTokenTotal(ctx context.Context, orgID, reqID str
 	}
 	t := stats[reqID]
 	return t.input, t.output, nil
+}
+
+// AggregateTokenStats 在数据库侧对组织全量 AI 调用事件聚合累计值、近 7 天趋势与阶段分布。
+func (p *PGStore) AggregateTokenStats(ctx context.Context, orgID string, since time.Time) (domain.TokenStatsAggregate, error) {
+	out := domain.TokenStatsAggregate{DailyTrend: make([]domain.TokenDailyStat, 0), ByPhase: make([]domain.TokenPhaseStat, 0)}
+	if err := p.pool.QueryRow(ctx, `
+		SELECT COALESCE(SUM(token_input), 0), COALESCE(SUM(token_output), 0), COUNT(*)::int
+		FROM ai_usage_events WHERE organization_id = $1::uuid
+	`, orgID).Scan(&out.TotalInput, &out.TotalOutput, &out.CallCount); err != nil {
+		return domain.TokenStatsAggregate{}, fmt.Errorf("聚合组织 Token 累计值失败: %w", err)
+	}
+	rows, err := p.pool.Query(ctx, `
+		SELECT to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD') AS day,
+		       COUNT(*)::int, SUM(token_input), SUM(token_output)
+		FROM ai_usage_events
+		WHERE organization_id = $1::uuid AND created_at >= $2
+		GROUP BY day ORDER BY day
+	`, orgID, since)
+	if err != nil {
+		return domain.TokenStatsAggregate{}, fmt.Errorf("聚合 Token 每日趋势失败: %w", err)
+	}
+	for rows.Next() {
+		var d domain.TokenDailyStat
+		if err := rows.Scan(&d.Date, &d.Calls, &d.TokenInput, &d.TokenOutput); err != nil {
+			rows.Close()
+			return domain.TokenStatsAggregate{}, fmt.Errorf("扫描 Token 每日趋势失败: %w", err)
+		}
+		d.TokenTotal = d.TokenInput + d.TokenOutput
+		out.DailyTrend = append(out.DailyTrend, d)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return domain.TokenStatsAggregate{}, fmt.Errorf("遍历 Token 每日趋势失败: %w", err)
+	}
+	rows.Close()
+
+	phaseRows, err := p.pool.Query(ctx, `
+		SELECT phase, COUNT(*)::int, SUM(token_input), SUM(token_output)
+		FROM ai_usage_events WHERE organization_id = $1::uuid
+		GROUP BY phase
+	`, orgID)
+	if err != nil {
+		return domain.TokenStatsAggregate{}, fmt.Errorf("聚合 Token 阶段分布失败: %w", err)
+	}
+	defer phaseRows.Close()
+	for phaseRows.Next() {
+		var ps domain.TokenPhaseStat
+		if err := phaseRows.Scan(&ps.Phase, &ps.Calls, &ps.TokenInput, &ps.TokenOutput); err != nil {
+			return domain.TokenStatsAggregate{}, fmt.Errorf("扫描 Token 阶段分布失败: %w", err)
+		}
+		ps.TokenTotal = ps.TokenInput + ps.TokenOutput
+		out.ByPhase = append(out.ByPhase, ps)
+	}
+	if err := phaseRows.Err(); err != nil {
+		return domain.TokenStatsAggregate{}, fmt.Errorf("遍历 Token 阶段分布失败: %w", err)
+	}
+	return out, nil
+}
+
+// ListTokenUsageEvents 返回组织近期 Token 统计明细（limit<=0 时最多返回 5000 条，按时间倒序）。
+func (p *PGStore) ListTokenUsageEvents(ctx context.Context, orgID string, limit int) ([]domain.TokenUsageEvent, error) {
+	if limit <= 0 || limit > 5000 {
+		limit = 5000
+	}
+	rows, err := p.pool.Query(ctx, `
+		SELECT id::text, organization_id::text, COALESCE(project_id::text, ''), COALESCE(requirement_id::text, ''),
+		       COALESCE(job_id::text, ''), phase, provider, model, token_input, token_output, duration_ms, created_at
+		FROM ai_usage_events
+		WHERE organization_id = $1::uuid
+		ORDER BY created_at DESC
+		LIMIT $2
+	`, orgID, limit)
+	if err != nil {
+		return nil, fmt.Errorf("查询 Token 统计明细失败: %w", err)
+	}
+	defer rows.Close()
+	out := make([]domain.TokenUsageEvent, 0)
+	for rows.Next() {
+		var ev domain.TokenUsageEvent
+		if err := rows.Scan(&ev.ID, &ev.OrganizationID, &ev.ProjectID, &ev.RequirementID, &ev.JobID,
+			&ev.Phase, &ev.Provider, &ev.Model, &ev.TokenInput, &ev.TokenOutput, &ev.DurationMS, &ev.CreatedAt); err != nil {
+			return nil, fmt.Errorf("扫描 Token 统计明细失败: %w", err)
+		}
+		out = append(out, ev)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("遍历 Token 统计明细失败: %w", err)
+	}
+	return out, nil
+}
+
+// ListAIEngines 返回平台内置 AI 引擎目录。
+func (p *PGStore) ListAIEngines(ctx context.Context) ([]domain.AIEngine, error) {
+	rows, err := p.pool.Query(ctx, `
+		SELECT id::text, code, display_name, tier, provider_type, base_url, model, api_key_env,
+		       capabilities, enabled, sort_order, created_at
+		FROM ai_engines
+		ORDER BY sort_order ASC, code ASC
+	`)
+	if err != nil {
+		return nil, fmt.Errorf("查询平台内置引擎目录失败: %w", err)
+	}
+	defer rows.Close()
+	out := make([]domain.AIEngine, 0)
+	for rows.Next() {
+		var eng domain.AIEngine
+		var caps []byte
+		if err := rows.Scan(&eng.ID, &eng.Code, &eng.DisplayName, &eng.Tier, &eng.ProviderType,
+			&eng.BaseURL, &eng.Model, &eng.ApiKeyEnv, &caps, &eng.Enabled, &eng.SortOrder, &eng.CreatedAt); err != nil {
+			return nil, fmt.Errorf("扫描平台内置引擎目录失败: %w", err)
+		}
+		if len(caps) > 0 {
+			if err := json.Unmarshal(caps, &eng.Capabilities); err != nil {
+				eng.Capabilities = []string{}
+			}
+		}
+		out = append(out, eng)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("遍历平台内置引擎目录失败: %w", err)
+	}
+	return out, nil
 }

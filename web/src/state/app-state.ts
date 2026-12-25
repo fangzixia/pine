@@ -2,8 +2,8 @@ import {
   api,
   ApiClientError,
   setUnauthorizedHandler,
-  type BillingSummary,
   type NotificationItem,
+  type TokenSummary,
   type OrgContext,
   type Project,
 } from '../api/client';
@@ -40,6 +40,7 @@ export interface RouteMatch {
     | 'projects'
     | 'new-project'
     | 'jobs'
+    | 'stats'
     | 'settings'
     | 'admin'
     | 'account'
@@ -51,25 +52,26 @@ export interface RouteMatch {
     | 'dev-components';
   projectId?: string;
   requirementId?: string;
+  openNew?: boolean;
   adminTab?: 'overview' | 'orgs' | 'users' | 'authz' | 'audit';
+  accountTab?: 'profile' | 'members';
 }
 
 const THEME_KEY = 'matrix_theme';
 
 /**
- * 全局应用状态管理器：负责 URL 路由、主题、认证会话、套餐用量、项目缓存、Toast 与命令面板状态。
+ * 全局应用状态管理器：负责 URL 路由、主题、认证会话、Token 统计、项目缓存、Toast 与命令面板状态。
  */
 class AppState extends EventTarget {
   theme: ThemeMode = 'light';
   route: RouteMatch = { view: 'dashboard' };
   user: OrgContext | null = null;
-  billing: BillingSummary | null = null;
+  tokenSummary: TokenSummary | null = null;
   projects: Project[] = [];
   notifications: NotificationItem[] = [];
   unreadNotifications = 0;
   toasts: ToastItem[] = [];
   commandMenuOpen = false;
-  aiDrawerOpen = false;
   confirmDialog: ConfirmDialogState = {
     open: false,
     title: '',
@@ -79,9 +81,15 @@ class AppState extends EventTarget {
     tone: 'danger',
   };
   private confirmResolver: ((ok: boolean) => void) | null = null;
+  /** 首次认证引导完成后 resolve，供依赖权限点的视图等待登录态就绪。 */
+  readonly ready: Promise<void>;
+  private resolveReady!: () => void;
 
   constructor() {
     super();
+    this.ready = new Promise<void>((resolve) => {
+      this.resolveReady = resolve;
+    });
     const saved = localStorage.getItem(THEME_KEY);
     this.theme = saved === 'dark' ? 'dark' : 'light';
     document.documentElement.dataset.theme = this.theme;
@@ -111,8 +119,10 @@ class AppState extends EventTarget {
     if (clean === '/forgot-password' || clean === '/reset-password') {
       return { view: 'auth' };
     }
-    if (clean === '/account') {
-      return { view: 'account' };
+    if (clean === '/account' || clean.startsWith('/account/')) {
+      const tab = clean.split('/')[2] ?? 'profile';
+      const accountTab = tab === 'members' ? 'members' : 'profile';
+      return { view: 'account', accountTab };
     }
     if (clean === '/' || clean === '/dashboard') {
       return { view: 'dashboard' };
@@ -126,6 +136,9 @@ class AppState extends EventTarget {
     if (clean === '/jobs') {
       return { view: 'jobs' };
     }
+    if (clean === '/stats') {
+      return { view: 'stats' };
+    }
     if (clean === '/settings') {
       return { view: 'settings' };
     }
@@ -137,6 +150,14 @@ class AppState extends EventTarget {
     }
     if (clean === '/dev/components') {
       return { view: 'dev-components' };
+    }
+    const reqNewMatch = /^\/projects\/([^/]+)\/requirements\/new$/.exec(clean);
+    if (reqNewMatch && reqNewMatch[1]) {
+      return {
+        view: 'project-requirements',
+        projectId: decodeURIComponent(reqNewMatch[1]),
+        openNew: true,
+      };
     }
     const reqDetailMatch = /^\/projects\/([^/]+)\/requirements\/([^/]+)$/.exec(clean);
     if (reqDetailMatch && reqDetailMatch[1] && reqDetailMatch[2]) {
@@ -186,9 +207,20 @@ class AppState extends EventTarget {
     this.emit('change');
   }
 
-  setAiDrawerOpen(open: boolean): void {
-    this.aiDrawerOpen = open;
-    this.emit('change');
+  /** 退出当前登录会话并跳转至登录页。 */
+  async logout(): Promise<void> {
+    try {
+      await api.logout();
+    } catch {
+      // 忽略网络错误，始终清理本地态
+    } finally {
+      this.user = null;
+      this.projects = [];
+      this.tokenSummary = null;
+      this.notifications = [];
+      this.unreadNotifications = 0;
+      this.navigate('/auth');
+    }
   }
 
   showToast(message: string, tone: ToastItem['tone'] = 'info'): void {
@@ -223,16 +255,16 @@ class AppState extends EventTarget {
       // 组织被停用后仅保留 /auth/me 信息，跳过会返回 403 的租户业务请求，让界面展示停用提示。
       if (me.org_status && me.org_status !== 'active') {
         this.projects = [];
-        this.billing = null;
+        this.tokenSummary = null;
         this.emit('change');
         return;
       }
-      const [projects, billing] = await Promise.all([
+      const [projects, tokenSummary] = await Promise.all([
         api.listProjects().catch(() => []),
-        api.getBillingSummary().catch(() => null),
+        this.can('tokens:read') ? api.getTokenSummary().catch(() => null) : Promise.resolve(null),
       ]);
       this.projects = projects ?? [];
-      this.billing = billing;
+      this.tokenSummary = tokenSummary;
       this.emit('change');
     } catch (err) {
       this.user = null;
@@ -244,7 +276,15 @@ class AppState extends EventTarget {
       ) {
         this.navigate('/auth');
       }
+    } finally {
+      this.resolveReady();
     }
+  }
+
+  /** 更新缓存的项目列表并通知依赖视图（如侧边栏项目计数与常用项目）同步刷新。 */
+  setProjects(projects: Project[]): void {
+    this.projects = projects;
+    this.emit('change');
   }
 
   async refreshProjects(): Promise<void> {
@@ -256,10 +296,11 @@ class AppState extends EventTarget {
     }
   }
 
-  /** 刷新当前组织的套餐与本期用量（Plan + Usage）。 */
-  async refreshBilling(): Promise<void> {
+  /** 刷新当前组织的 AI Token 统计（无权限时跳过请求）。 */
+  async refreshTokenSummary(): Promise<void> {
+    if (!this.can('tokens:read')) return;
     try {
-      this.billing = await api.getBillingSummary();
+      this.tokenSummary = await api.getTokenSummary();
       this.emit('change');
     } catch {
       // ignore
@@ -287,19 +328,6 @@ class AppState extends EventTarget {
     } catch {
       // ignore
     }
-  }
-
-  /** 触发全局产品级 AI 助手流式对话。 */
-  async streamAssistant(
-    payload: {
-      prompt: string;
-      project_id?: string;
-      history: Array<{ role: 'user' | 'assistant'; content: string }>;
-    },
-    onDelta: (delta: { kind: string; text: string }) => void,
-    onDone?: (info: { mutated?: boolean }) => void
-  ): Promise<void> {
-    await api.aiAssistStream(payload, onDelta, onDone);
   }
 
   /**
@@ -351,11 +379,13 @@ export function orgRoleLabel(role?: string): string {
 }
 
 /**
- * 格式化金额（输入为微元，1 元 = 1,000,000 micros），用于展示套餐用量费用。
+ * 格式化 Token 数量（千/万/亿量级用紧凑单位，其余使用千分位）。
  */
-export function formatYuan(micros: number, fractionDigits = 2): string {
-  const val = (micros ?? 0) / 1_000_000;
-  return `¥${val.toLocaleString('zh-CN', { minimumFractionDigits: 0, maximumFractionDigits: fractionDigits })}`;
+export function formatTokens(tokens: number): string {
+  const val = tokens ?? 0;
+  if (val >= 100_000_000) return `${(val / 100_000_000).toFixed(1)} 亿`;
+  if (val >= 10_000) return `${(val / 10_000).toFixed(1)} 万`;
+  return val.toLocaleString('zh-CN');
 }
 
 /**
@@ -402,7 +432,7 @@ export function requirementStatusMeta(status: string): { label: string; tone: st
     plan_review: { label: '待确认方案', tone: 'warning' },
     developing: { label: 'AI 编码中', tone: 'ai' },
     testing: { label: '自动测试中', tone: 'info' },
-    reviewing: { label: '待验收评审', tone: 'primary' },
+    reviewing: { label: '待验收', tone: 'primary' },
     accepted: { label: '已通过验收', tone: 'success' },
     deploying: { label: '部署发布中', tone: 'info' },
     deployed: { label: '已发布上线', tone: 'success' },

@@ -27,7 +27,7 @@ func NewPGStore(pool *pgxpool.Pool) *PGStore {
 	return &PGStore{pool: pool}
 }
 
-func (p *PGStore) RegisterUserWithDefaultOrg(ctx context.Context, email, passwordHash, displayName, orgName, orgSlug string, initialCreditsMicros int64) (string, string, error) {
+func (p *PGStore) RegisterUserWithDefaultOrg(ctx context.Context, email, passwordHash, displayName, orgName, orgSlug string) (string, string, error) {
 	tx, err := p.pool.Begin(ctx)
 	if err != nil {
 		return "", "", fmt.Errorf("开启注册事务失败: %w", err)
@@ -43,20 +43,14 @@ func (p *PGStore) RegisterUserWithDefaultOrg(ctx context.Context, email, passwor
 		return "", "", apperr.Conflict("EMAIL_EXISTS", "该邮箱已注册")
 	}
 	if _, err := tx.Exec(ctx, `
-		INSERT INTO organizations (id, slug, name, credits_balance_micros, created_by, is_personal) VALUES ($1, $2, $3, $4, $5, TRUE)
-	`, orgID, orgSlug, orgName, initialCreditsMicros, userID); err != nil {
+		INSERT INTO organizations (id, slug, name, created_by, is_personal) VALUES ($1, $2, $3, $4, TRUE)
+	`, orgID, orgSlug, orgName, userID); err != nil {
 		return "", "", fmt.Errorf("初始化默认组织失败: %w", err)
 	}
 	if _, err := tx.Exec(ctx, `
 		INSERT INTO organization_members (organization_id, user_id, role) VALUES ($1, $2, 'owner')
 	`, orgID, userID); err != nil {
 		return "", "", fmt.Errorf("绑定组织成员失败: %w", err)
-	}
-	if _, err := tx.Exec(ctx, `
-		INSERT INTO usage_ledger (id, organization_id, entry_type, amount_micros, balance_after_micros, quantity, unit, idempotency_key, created_by)
-		VALUES ($1, $2, 'credit_grant', $3, $3, $4, 'credits', $5, $6)
-	`, db.NewUUIDv7(), orgID, initialCreditsMicros, initialCreditsMicros/1_000_000, "register:"+orgID, userID); err != nil {
-		return "", "", fmt.Errorf("写入初始额度账本失败: %w", err)
 	}
 
 	if err := tx.Commit(ctx); err != nil {
@@ -135,7 +129,7 @@ func (p *PGStore) DeleteSession(ctx context.Context, tokenHash []byte) error {
 
 func (p *PGStore) ListUserOrgs(ctx context.Context, userID string) ([]domain.Organization, error) {
 	rows, err := p.pool.Query(ctx, `
-		SELECT o.id::text, o.slug, o.name, o.credits_balance_micros, o.settings, o.created_at
+		SELECT o.id::text, o.slug, o.name, o.settings, o.created_at
 		FROM organizations o
 		JOIN organization_members om ON om.organization_id = o.id
 		WHERE om.user_id = $1::uuid AND o.deleted_at IS NULL
@@ -148,7 +142,7 @@ func (p *PGStore) ListUserOrgs(ctx context.Context, userID string) ([]domain.Org
 	for rows.Next() {
 		var org domain.Organization
 		var rawSettings []byte
-		if err := rows.Scan(&org.ID, &org.Slug, &org.Name, &org.CreditsBalanceMicros, &rawSettings, &org.CreatedAt); err != nil {
+		if err := rows.Scan(&org.ID, &org.Slug, &org.Name, &rawSettings, &org.CreatedAt); err != nil {
 			return nil, err
 		}
 		_ = json.Unmarshal(rawSettings, &org.Settings)
@@ -220,70 +214,6 @@ func (p *PGStore) GetEncryptedSecret(ctx context.Context, orgID, secretID string
 		SELECT ciphertext, nonce FROM secrets WHERE id = $1::uuid AND organization_id = $2::uuid AND deleted_at IS NULL
 	`, secretID, orgID).Scan(&ct, &nonce)
 	return ct, nonce, err
-}
-
-func (p *PGStore) GetOrgCreditsBalance(ctx context.Context, orgID string) (int64, error) {
-	var bal int64
-	err := p.pool.QueryRow(ctx, `SELECT credits_balance_micros FROM organizations WHERE id = $1::uuid AND deleted_at IS NULL`, orgID).Scan(&bal)
-	return bal, err
-}
-
-func (p *PGStore) AppendLedgerEntry(ctx context.Context, entry domain.UsageLedgerEntry) (domain.UsageLedgerEntry, error) {
-	tx, err := p.pool.Begin(ctx)
-	if err != nil {
-		return domain.UsageLedgerEntry{}, err
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
-
-	var existing domain.UsageLedgerEntry
-	err = tx.QueryRow(ctx, `SELECT id::text, balance_after_micros, created_at FROM usage_ledger WHERE idempotency_key = $1`, entry.IdempotencyKey).
-		Scan(&existing.ID, &existing.BalanceAfterMicros, &existing.CreatedAt)
-	if err == nil {
-		entry.ID = existing.ID
-		entry.BalanceAfterMicros = existing.BalanceAfterMicros
-		entry.CreatedAt = existing.CreatedAt
-		return entry, nil
-	}
-
-	var newBal int64
-	if err := tx.QueryRow(ctx, `
-		UPDATE organizations SET credits_balance_micros = credits_balance_micros + $2, updated_at = NOW()
-		WHERE id = $1::uuid RETURNING credits_balance_micros
-	`, entry.OrganizationID, entry.AmountMicros).Scan(&newBal); err != nil {
-		return domain.UsageLedgerEntry{}, err
-	}
-
-	entry.ID = db.NewUUIDv7()
-	entry.BalanceAfterMicros = newBal
-	entry.CreatedAt = time.Now()
-	metaBytes, _ := json.Marshal(entry.Metadata)
-	if _, err := tx.Exec(ctx, `
-		INSERT INTO usage_ledger (id, organization_id, entry_type, amount_micros, balance_after_micros, is_byok, provider, model, quantity, unit, idempotency_key, metadata)
-		VALUES ($1, $2::uuid, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
-	`, entry.ID, entry.OrganizationID, entry.EntryType, entry.AmountMicros, newBal, entry.IsBYOK, entry.Provider, entry.Model, entry.Quantity, entry.Unit, entry.IdempotencyKey, metaBytes); err != nil {
-		return domain.UsageLedgerEntry{}, err
-	}
-	return entry, tx.Commit(ctx)
-}
-
-func (p *PGStore) ListLedgerEntries(ctx context.Context, orgID string, limit int) ([]domain.UsageLedgerEntry, error) {
-	rows, err := p.pool.Query(ctx, `
-		SELECT id::text, organization_id::text, entry_type, amount_micros, balance_after_micros, is_byok, provider, model, quantity, unit, idempotency_key, created_at
-		FROM usage_ledger WHERE organization_id = $1::uuid ORDER BY created_at DESC LIMIT $2
-	`, orgID, limit)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []domain.UsageLedgerEntry
-	for rows.Next() {
-		var e domain.UsageLedgerEntry
-		if err := rows.Scan(&e.ID, &e.OrganizationID, &e.EntryType, &e.AmountMicros, &e.BalanceAfterMicros, &e.IsBYOK, &e.Provider, &e.Model, &e.Quantity, &e.Unit, &e.IdempotencyKey, &e.CreatedAt); err != nil {
-			return nil, err
-		}
-		out = append(out, e)
-	}
-	return out, rows.Err()
 }
 
 func (p *PGStore) GetOrgSettings(ctx context.Context, orgID string) (map[string]any, error) {
@@ -392,6 +322,25 @@ func (p *PGStore) GetDashboard(ctx context.Context, orgID string) (DashboardSumm
 	if deps, derr := p.ListDeployments(ctx, orgID, ""); derr == nil && len(deps) > 0 {
 		sum.RecentDeployments = deps
 	}
+	// 近 30 天全量部署遥测（不受 ListDeployments LIMIT 50 截断，且排除已软删项目）。
+	var windowDeps []domain.Deployment
+	if rows, err := p.pool.Query(ctx, `
+		SELECT d.status, d.duration_ms, d.created_at
+		FROM deployments d
+		JOIN projects p ON p.id = d.project_id AND p.deleted_at IS NULL
+		WHERE d.organization_id = $1::uuid AND d.created_at >= NOW() - INTERVAL '30 days'
+	`, orgID); err == nil {
+		defer rows.Close()
+		for rows.Next() {
+			var dep domain.Deployment
+			if err := rows.Scan(&dep.Status, &dep.DurationMS, &dep.CreatedAt); err == nil {
+				windowDeps = append(windowDeps, dep)
+			}
+		}
+	} else {
+		windowDeps = sum.RecentDeployments
+	}
+	sum.DailyTrend, sum.DeliverySuccessCount, sum.DeliveryFailedCount, sum.AvgDeliverySeconds = buildDashboardTelemetry(reqs, windowDeps)
 	jobs, _ := p.ListJobs(ctx, orgID)
 	for _, j := range jobs {
 		if j.Status == "running" || j.Status == "queued" {
@@ -399,4 +348,59 @@ func (p *PGStore) GetDashboard(ctx context.Context, orgID string) (DashboardSumm
 		}
 	}
 	return sum, nil
+}
+
+// buildDashboardTelemetry 聚合近 30 天每日验收完成/发布交付趋势、交付成功与失败次数以及平均交付耗时（秒）。
+func buildDashboardTelemetry(reqs []domain.Requirement, deps []domain.Deployment) ([]DashboardTrendPoint, int, int, int) {
+	const windowDays = 30
+	now := time.Now()
+	today := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
+	start := today.AddDate(0, 0, -(windowDays - 1))
+
+	trend := make([]DashboardTrendPoint, windowDays)
+	indexByDay := make(map[string]int, windowDays)
+	for i := range windowDays {
+		d := start.AddDate(0, 0, i)
+		key := d.Format("2006-01-02")
+		trend[i] = DashboardTrendPoint{Date: d.Format("01-02")}
+		indexByDay[key] = i
+	}
+
+	for _, r := range reqs {
+		if r.Status != domain.StatusAccepted && r.Status != domain.StatusDeployed {
+			continue
+		}
+		key := r.UpdatedAt.In(now.Location()).Format("2006-01-02")
+		if idx, ok := indexByDay[key]; ok {
+			trend[idx].CompletedCount++
+		}
+	}
+
+	var successCount, failedCount int
+	var totalDurationMS int64
+	var durationSamples int64
+	for _, dep := range deps {
+		key := dep.CreatedAt.In(now.Location()).Format("2006-01-02")
+		idx, ok := indexByDay[key]
+		if !ok {
+			continue
+		}
+		trend[idx].DeliveryCount++
+		switch dep.Status {
+		case "active", "succeeded", "deployed":
+			successCount++
+		case "failed":
+			failedCount++
+		}
+		if dep.DurationMS > 0 {
+			totalDurationMS += dep.DurationMS
+			durationSamples++
+		}
+	}
+
+	avgSeconds := 0
+	if durationSamples > 0 {
+		avgSeconds = int((totalDurationMS / durationSamples) / 1000)
+	}
+	return trend, successCount, failedCount, avgSeconds
 }

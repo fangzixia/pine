@@ -2,7 +2,6 @@ package server
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"net/http"
 	"regexp"
@@ -14,7 +13,6 @@ import (
 	"matrix/internal/apperr"
 	"matrix/internal/auth"
 	"matrix/internal/authz"
-	"matrix/internal/billing"
 	"matrix/internal/domain"
 )
 
@@ -106,7 +104,7 @@ func (s *Server) handleAdminGetOrg(w http.ResponseWriter, r *http.Request, _ *au
 	return nil
 }
 
-// handleAdminCreateOrg 创建组织：可指定所有者邮箱与初始套餐，并记录平台审计。
+// handleAdminCreateOrg 创建组织：可指定所有者邮箱，并记录平台审计。
 // 所有者邮箱已注册时直接绑定为 owner；尚未注册时自动创建待激活账号（不设密码）并发送激活邮件，
 // 由所有者本人在激活链接中设置密码，平台管理员全程不接触密码。
 func (s *Server) handleAdminCreateOrg(w http.ResponseWriter, r *http.Request, actor *auth.OrgContext, reqID string) error {
@@ -120,7 +118,6 @@ func (s *Server) handleAdminCreateOrg(w http.ResponseWriter, r *http.Request, ac
 	}
 	body.Name = name
 	body.Slug = slug
-	body.PlanCode = strings.TrimSpace(body.PlanCode)
 	body.Reason = strings.TrimSpace(body.Reason)
 	body.OwnerEmail = strings.TrimSpace(body.OwnerEmail)
 	if body.OwnerEmail != "" {
@@ -130,20 +127,12 @@ func (s *Server) handleAdminCreateOrg(w http.ResponseWriter, r *http.Request, ac
 		}
 		body.OwnerEmail = ownerEmail
 	}
-	if body.PlanCode != "" && body.PlanCode != "trial" {
-		if _, err := s.repo.GetBillingPlan(r.Context(), body.PlanCode); err != nil {
-			if errors.Is(err, billing.ErrNotFound) {
-				return apperr.BadRequest("PLAN_NOT_FOUND", "套餐不存在或已下架")
-			}
-			return err
-		}
-	}
 	body.CreatedBy = actor.UserID
 	created, pendingOwner, err := s.repo.CreateAdminOrg(r.Context(), body)
 	if err != nil {
 		return err
 	}
-	meta := map[string]any{"name": created.Name, "slug": created.Slug, "plan_code": created.PlanCode}
+	meta := map[string]any{"name": created.Name, "slug": created.Slug}
 	summary := fmt.Sprintf("平台管理员创建组织 %s（%s）", created.Name, created.Slug)
 	if body.OwnerEmail != "" {
 		meta["owner_email"] = body.OwnerEmail
@@ -179,8 +168,8 @@ func (s *Server) handleAdminUpdateOrg(w http.ResponseWriter, r *http.Request, or
 	if err := decodeJSON(r, &body); err != nil {
 		return err
 	}
-	if body.Name == nil && body.Slug == nil && body.Status == nil && body.PlanCode == nil && body.AutoOverage == nil && body.MonthlyCapMicros == nil {
-		return apperr.Validation("请至少提供组织名称、标识、状态、套餐或预算护栏中的一项", map[string]string{"body": "无变更字段"})
+	if body.Name == nil && body.Slug == nil && body.Status == nil {
+		return apperr.Validation("请至少提供组织名称、标识或状态中的一项", map[string]string{"body": "无变更字段"})
 	}
 	reason := strings.TrimSpace(body.Reason)
 
@@ -213,38 +202,8 @@ func (s *Server) handleAdminUpdateOrg(w http.ResponseWriter, r *http.Request, or
 		return apperr.Validation("组织信息校验失败", fields)
 	}
 
-	current, err := s.repo.GetAdminOrg(r.Context(), orgID)
-	if err != nil {
-		return err
-	}
-	// 套餐合法性前置校验：避免基础信息或状态已更新后套餐变更才失败造成部分生效。
-	if body.PlanCode != nil {
-		*body.PlanCode = strings.TrimSpace(*body.PlanCode)
-		if *body.PlanCode == "trial" && current.PlanCode != "" && current.PlanCode != "trial" {
-			return apperr.BadRequest("PLAN_NOT_SWITCHABLE", "不能切换回体验套餐")
-		}
-		if *body.PlanCode != "" && *body.PlanCode != "trial" {
-			if _, err := s.repo.GetBillingPlan(r.Context(), *body.PlanCode); err != nil {
-				if errors.Is(err, billing.ErrNotFound) {
-					return apperr.BadRequest("PLAN_NOT_FOUND", "套餐不存在或已下架")
-				}
-				return err
-			}
-		}
-	}
-
 	if body.Name != nil || body.Slug != nil {
 		if err := s.repo.UpdateAdminOrgProfile(r.Context(), orgID, body.Name, body.Slug); err != nil {
-			return err
-		}
-	}
-	// 套餐/预算变更复用计费服务，保证周期与预算护栏规则一致。
-	if body.PlanCode != nil || body.AutoOverage != nil || body.MonthlyCapMicros != nil {
-		change := billing.SubscriptionChange{AutoOverage: body.AutoOverage, MonthlyCapMicros: body.MonthlyCapMicros}
-		if body.PlanCode != nil {
-			change.PlanCode = *body.PlanCode
-		}
-		if _, err := s.billSvc.ChangeSubscription(r.Context(), orgID, change); err != nil {
 			return err
 		}
 	}
@@ -266,15 +225,6 @@ func (s *Server) handleAdminUpdateOrg(w http.ResponseWriter, r *http.Request, or
 	}
 	if body.Status != nil {
 		meta["status"] = *body.Status
-	}
-	if body.PlanCode != nil {
-		meta["plan_code"] = updated.PlanCode
-	}
-	if body.AutoOverage != nil {
-		meta["auto_overage"] = updated.AutoOverage
-	}
-	if body.MonthlyCapMicros != nil {
-		meta["monthly_cap_micros"] = updated.MonthlyCapMicros
 	}
 	summary := fmt.Sprintf("平台管理员更新组织 %s（%s）", updated.Name, updated.Slug)
 	if reason != "" {

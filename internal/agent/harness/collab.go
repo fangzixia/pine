@@ -19,7 +19,6 @@ type CollabOptions struct {
 	CurrentDepth    int
 	BaseLLMRequest  llm.ChatRequest
 	BaseSystemHint  string
-	BudgetGuard     BudgetGuard
 	OnTodosUpdate   func([]domain.AgentTodo)
 	OnSubagentUsage func(tokIn, tokOut int64)
 }
@@ -270,7 +269,6 @@ func RegisterCollabTools(reg *Registry, opts CollabOptions) {
 					SystemPrompt:  childSys,
 					Messages:      []llm.Message{{Role: "user", Content: task}},
 					Tools:         childTools,
-					BudgetGuard:   opts.BudgetGuard,
 					OnEvent:       emit,
 				})
 				if subRes != nil && opts.OnSubagentUsage != nil && (subRes.TokenInput > 0 || subRes.TokenOutput > 0) {

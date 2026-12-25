@@ -1,10 +1,16 @@
 import { LitElement, css, html, svg } from 'lit';
-import { customElement, property } from 'lit/decorators.js';
+import { customElement, property, state } from 'lit/decorators.js';
 
-function smoothPath(pts: Array<[number, number]>): string {
+function smoothPath(pts: Array<[number, number]>, minY?: number, maxY?: number): string {
   if (pts.length < 2) return '';
   const first = pts[0];
   if (!first) return '';
+  const clampY = (y: number): number => {
+    let v = y;
+    if (minY !== undefined && v < minY) v = minY;
+    if (maxY !== undefined && v > maxY) v = maxY;
+    return v;
+  };
   let d = `M${first[0].toFixed(1)},${first[1].toFixed(1)}`;
   for (let i = 0; i < pts.length - 1; i++) {
     const p0 = pts[i - 1] ?? pts[i]!;
@@ -12,9 +18,9 @@ function smoothPath(pts: Array<[number, number]>): string {
     const p2 = pts[i + 1]!;
     const p3 = pts[i + 2] ?? p2;
     const c1x = p1[0] + (p2[0] - p0[0]) / 6;
-    const c1y = p1[1] + (p2[1] - p0[1]) / 6;
+    const c1y = clampY(p1[1] + (p2[1] - p0[1]) / 6);
     const c2x = p2[0] - (p3[0] - p1[0]) / 6;
-    const c2y = p2[1] - (p3[1] - p1[1]) / 6;
+    const c2y = clampY(p2[1] - (p3[1] - p1[1]) / 6);
     d += ` C${c1x.toFixed(1)},${c1y.toFixed(1)} ${c2x.toFixed(1)},${c2y.toFixed(1)} ${p2[0].toFixed(1)},${p2[1].toFixed(1)}`;
   }
   return d;
@@ -65,16 +71,20 @@ export class MxSparkline extends LitElement {
     const vals = this.values.length > 1 ? this.values : [0, ...this.values];
     const w = 240;
     const h = this.height;
-    const maxVal = Math.max(...vals) * 1.1 || 1;
-    const minVal = Math.min(...vals) * 0.8;
-    const pts = mapPoints(vals, w, h, 4, 2, maxVal, minVal);
-    const line = smoothPath(pts);
-    const last = pts[pts.length - 1] ?? [w, h / 2];
+    const rawMax = Math.max(...vals);
+    const rawMin = Math.min(...vals);
+    const allZero = rawMax <= 0;
+    const padTop = 4;
+    const padBottom = 3;
+    const pts: Array<[number, number]> = allZero
+      ? vals.map((_, i) => [(i * w) / Math.max(1, vals.length - 1), h - padBottom])
+      : mapPoints(vals, w, h, padTop, padBottom, rawMax * 1.12 || 1, Math.max(0, rawMin * 0.85));
+    const line = smoothPath(pts, padTop, h - padBottom);
 
     return html`
       <svg
         role="img"
-        aria-label=${`趋势图：最高 ${Math.max(...vals)}，最低 ${Math.min(...vals)}，共 ${vals.length} 个数据点`}
+        aria-label=${`趋势图：最高 ${rawMax}，最低 ${rawMin}，共 ${vals.length} 个数据点`}
         viewBox="0 0 ${w} ${h}"
         preserveAspectRatio="none"
         style="height:${h}px"
@@ -82,13 +92,16 @@ export class MxSparkline extends LitElement {
         ${svg`
           <defs>
             <linearGradient id="${this.gradId}" x1="0" y1="0" x2="0" y2="1">
-              <stop offset="0%" stop-color="${this.color}" stop-opacity="0.22" />
+              <stop offset="0%" stop-color="${this.color}" stop-opacity="0.2" />
               <stop offset="100%" stop-color="${this.color}" stop-opacity="0" />
             </linearGradient>
           </defs>
-          <path d="${line} L${w},${h} L0,${h} Z" fill="url(#${this.gradId})" />
-          <path d="${line}" fill="none" stroke="${this.color}" stroke-width="1.8" stroke-linecap="round" />
-          <circle cx="${(last[0] - 2).toFixed(1)}" cy="${last[1].toFixed(1)}" r="2.8" fill="var(--mx-surface)" stroke="${this.color}" stroke-width="1.6" />
+          ${line
+            ? svg`
+                <path d="${line} L${w},${h} L0,${h} Z" fill="url(#${this.gradId})" />
+                <path d="${line}" fill="none" stroke="${this.color}" stroke-width="1.8" stroke-linecap="round" vector-effect="non-scaling-stroke" />
+              `
+            : null}
         `}
       </svg>
     `;
@@ -135,24 +148,23 @@ export class MxMiniBars extends LitElement {
 }
 
 export interface AreaSeries {
+  name?: string;
   color: string;
   values: number[];
 }
 
 /**
- * 1:1 多序列平滑面积趋势图（含 Y 轴刻度、虚线网格、X 轴与焦点标记）。
+ * 多序列平滑面积趋势图（含 Y 轴刻度、虚线网格、X 轴与实时悬浮准线/浮窗）。
  */
 @customElement('mx-area-trend')
 export class MxAreaTrend extends LitElement {
   @property({ type: Array }) series: AreaSeries[] = [
-    { color: 'var(--mx-primary)', values: [3, 4, 3, 6, 5, 4, 7, 6, 8, 7, 9, 8, 11, 10] },
-    { color: 'var(--mx-success)', values: [1, 2, 2, 3, 2, 2, 4, 3, 4, 4, 5, 4, 6, 5] },
+    { name: '需求验收完成', color: 'var(--mx-primary-bright)', values: [0, 0, 0, 0, 0, 0, 0] },
+    { name: '发布与产物交付', color: 'var(--mx-gold-vivid)', values: [0, 0, 0, 0, 0, 0, 0] },
   ];
-  @property({ type: Array }) labels: string[] = [
-    '12/01', '12/02', '12/03', '12/04', '12/05', '12/06', '12/07',
-    '12/08', '12/09', '12/10', '12/11', '12/12', '12/13', '12/14',
-  ];
-  @property({ type: Number }) height = 220;
+  @property({ type: Array }) labels: string[] = ['-', '-', '-', '-', '-', '-', '-'];
+  @property({ type: Number }) height = 216;
+  @state() private hoverIdx: number | null = null;
 
   private readonly uid = ++chartUid;
 
@@ -160,68 +172,164 @@ export class MxAreaTrend extends LitElement {
     :host {
       display: block;
       width: 100%;
+      position: relative;
+    }
+    .wrap {
+      position: relative;
+      width: 100%;
+    }
+    .tooltip {
+      position: absolute;
+      pointer-events: none;
+      background: var(--mx-surface);
+      border: 1px solid var(--mx-border-strong);
+      border-radius: 9px;
+      padding: 8px 11px;
+      box-shadow: var(--mx-shadow-lg);
+      font-size: 12px;
+      color: var(--mx-text);
+      z-index: 10;
+      min-width: 136px;
+      transform: translate(-50%, -108%);
+      transition: left 80ms ease;
+    }
+    .tip-title {
+      font-weight: 600;
+      margin-bottom: 4px;
+      color: var(--mx-text);
+    }
+    .tip-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      line-height: 1.5;
+    }
+    .tip-lbl {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      color: var(--mx-text-secondary);
+    }
+    .tip-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 999px;
+      flex-shrink: 0;
     }
   `;
+
+  private handleMove(e: MouseEvent, left: number, cw: number, count: number): void {
+    const svgEl = e.currentTarget as SVGSVGElement;
+    const rect = svgEl.getBoundingClientRect();
+    if (rect.width <= 0 || count <= 1) return;
+    const xInSvg = ((e.clientX - rect.left) / rect.width) * 680;
+    const rel = Math.max(0, Math.min(cw, xInSvg - left));
+    this.hoverIdx = Math.round((rel / cw) * (count - 1));
+  }
 
   override render() {
     const w = 680;
     const h = this.height;
-    const left = 28;
-    const bottom = 24;
-    const top = 10;
-    const cw = w - left - 8;
+    const left = 30;
+    const right = 12;
+    const bottom = 26;
+    const top = 12;
+    const cw = w - left - right;
     const all = this.series.flatMap((s) => s.values);
     const max = Math.max(4, Math.ceil((Math.max(...all, 1) * 1.2) / 4) * 4);
+    const count = Math.max(1, this.labels.length);
+
+    const mapped = this.series.map((s) =>
+      mapPoints(s.values, cw, h - bottom, top, 0, max).map(([x, y]): [number, number] => [x + left, y])
+    );
+    const activeIdx = this.hoverIdx !== null && this.hoverIdx < count ? this.hoverIdx : null;
+    const activeX = activeIdx !== null ? left + (cw * activeIdx) / Math.max(1, count - 1) : 0;
+    const activeTopY =
+      activeIdx !== null
+        ? Math.min(...mapped.map((pts) => pts[activeIdx]?.[1] ?? h - bottom))
+        : top;
+    const tipLeftPct = Math.min(86, Math.max(14, (activeX / w) * 100));
 
     return html`
-      <svg
-        role="img"
-        aria-label=${`面积趋势图：${this.series.length} 组序列，横轴 ${this.labels.length} 个时间点`}
-        viewBox="0 0 ${w} ${h}"
-        style="width:100%;height:${h}px;display:block"
-      >
-        ${svg`
-          <defs>
-            ${this.series.map(
-              (s, idx) => svg`
-                <linearGradient id="mxar-${this.uid}-${idx}" x1="0" y1="0" x2="0" y2="1">
-                  <stop offset="0%" stop-color="${s.color}" stop-opacity="0.2" />
-                  <stop offset="100%" stop-color="${s.color}" stop-opacity="0" />
-                </linearGradient>
-              `
-            )}
-          </defs>
-          ${[0, 1, 2, 3, 4].map((i) => {
-            const y = top + ((h - top - bottom) * i) / 4;
-            return svg`
-              <line x1="${left}" x2="${w}" y1="${y}" y2="${y}" stroke="var(--mx-border-subtle)" stroke-dasharray="${i === 4 ? '' : '3 4'}" />
-              <text x="${left - 8}" y="${y + 4}" text-anchor="end" font-size="11" fill="var(--mx-text-faint)">${Math.round(max - (max * i) / 4)}</text>
-            `;
-          })}
-          ${this.labels.map((l, i) => {
-            if (this.labels.length > 8 && i % 2 === 1) return null;
-            const x = left + (cw * i) / Math.max(1, this.labels.length - 1);
-            return svg`<text x="${x.toFixed(1)}" y="${h - 6}" text-anchor="middle" font-size="11" fill="var(--mx-text-faint)">${l}</text>`;
-          })}
-          ${this.series.map((s, idx) => {
-            const pts = mapPoints(s.values, cw, h - bottom, top, 0, max).map(
-              ([x, y]): [number, number] => [x + left, y]
-            );
-            const line = smoothPath(pts);
-            const focusPt = idx === 0 && pts.length >= 3 ? pts[pts.length - 3] : null;
-            return svg`
-              <path d="${line} L${left + cw},${h - bottom} L${left},${h - bottom} Z" fill="url(#mxar-${this.uid}-${idx})" />
-              <path d="${line}" fill="none" stroke="${s.color}" stroke-width="2" stroke-linecap="round" />
-              ${focusPt
-                ? svg`
-                    <line x1="${focusPt[0]}" x2="${focusPt[0]}" y1="${top}" y2="${h - bottom}" stroke="var(--mx-primary-border)" stroke-dasharray="3 3" />
-                    <circle cx="${focusPt[0]}" cy="${focusPt[1]}" r="4" fill="var(--mx-surface)" stroke="${s.color}" stroke-width="2" />
+      <div class="wrap">
+        <svg
+          role="img"
+          aria-label=${`面积趋势图：${this.series.length} 组序列，横轴 ${this.labels.length} 个时间点`}
+          viewBox="0 0 ${w} ${h}"
+          style="width:100%;height:${h}px;display:block;cursor:crosshair"
+          @mousemove=${(e: MouseEvent) => this.handleMove(e, left, cw, count)}
+          @mouseleave=${() => {
+            this.hoverIdx = null;
+          }}
+        >
+          ${svg`
+            <defs>
+              ${this.series.map(
+                (s, idx) => svg`
+                  <linearGradient id="mxar-${this.uid}-${idx}" x1="0" y1="0" x2="0" y2="1">
+                    <stop offset="0%" stop-color="${s.color}" stop-opacity="0.22" />
+                    <stop offset="100%" stop-color="${s.color}" stop-opacity="0" />
+                  </linearGradient>
+                `
+              )}
+            </defs>
+            ${[0, 1, 2, 3, 4].map((i) => {
+              const y = top + ((h - top - bottom) * i) / 4;
+              return svg`
+                <line x1="${left}" x2="${w - right}" y1="${y}" y2="${y}" stroke="var(--mx-chart-grid, var(--mx-border-subtle))" stroke-dasharray="${i === 4 ? '' : '3 4'}" />
+                <text x="${left - 8}" y="${y + 4}" text-anchor="end" font-size="11" fill="var(--mx-text-faint)">${Math.round(max - (max * i) / 4)}</text>
+              `;
+            })}
+            ${this.labels.map((l, i) => {
+              const step = this.labels.length > 16 ? 4 : this.labels.length > 8 ? 2 : 1;
+              if (i % step !== 0 && i !== this.labels.length - 1) return null;
+              const x = left + (cw * i) / Math.max(1, this.labels.length - 1);
+              return svg`<text x="${x.toFixed(1)}" y="${h - 6}" text-anchor="middle" font-size="11" fill="var(--mx-text-faint)">${l}</text>`;
+            })}
+            ${this.series.map((s, idx) => {
+              const pts = mapped[idx] ?? [];
+              const line = smoothPath(pts, top, h - bottom);
+              if (!line) return null;
+              return svg`
+                <path d="${line} L${left + cw},${h - bottom} L${left},${h - bottom} Z" fill="url(#mxar-${this.uid}-${idx})" />
+                <path d="${line}" fill="none" stroke="${s.color}" stroke-width="2.1" stroke-linecap="round" />
+              `;
+            })}
+            ${activeIdx !== null
+              ? svg`
+                  <line x1="${activeX}" x2="${activeX}" y1="${top}" y2="${h - bottom}" stroke="var(--mx-primary-border)" stroke-dasharray="3 3" />
+                  ${this.series.map((s, idx) => {
+                    const pt = mapped[idx]?.[activeIdx];
+                    if (!pt) return null;
+                    return svg`<circle cx="${pt[0]}" cy="${pt[1]}" r="4.2" fill="var(--mx-surface)" stroke="${s.color}" stroke-width="2.2" />`;
+                  })}
+                `
+              : null}
+          `}
+        </svg>
+        ${activeIdx !== null
+          ? html`
+              <div
+                class="tooltip"
+                style="left:${tipLeftPct.toFixed(1)}%;top:${Math.max(54, activeTopY)}px;"
+              >
+                <div class="tip-title">${this.labels[activeIdx]}</div>
+                ${this.series.map(
+                  (s, idx) => html`
+                    <div class="tip-row">
+                      <span class="tip-lbl">
+                        <span class="tip-dot" style="background:${s.color};"></span>
+                        ${s.name ?? `序列 ${idx + 1}`}
+                      </span>
+                      <strong class="tnum">${s.values[activeIdx] ?? 0}</strong>
+                    </div>
                   `
-                : null}
-            `;
-          })}
-        `}
-      </svg>
+                )}
+              </div>
+            `
+          : null}
+      </div>
     `;
   }
 }
@@ -237,8 +345,8 @@ export interface DonutSegment {
 @customElement('mx-donut-chart')
 export class MxDonutChart extends LitElement {
   @property({ type: Array }) segments: DonutSegment[] = [
-    { value: 96, color: 'var(--mx-success)' },
-    { value: 4, color: 'var(--mx-danger)' },
+    { value: 96, color: 'var(--mx-ai-vivid)' },
+    { value: 4, color: 'var(--mx-gold-vivid)' },
   ];
   @property({ type: Number }) size = 148;
   @property({ type: Number }) stroke = 14;
@@ -287,6 +395,7 @@ export class MxDonutChart extends LitElement {
                   stroke-width="${this.stroke}"
                   stroke-dasharray="${Math.max(len - gap, 0.1)} ${circ}"
                   stroke-dashoffset="${-offset}"
+                  stroke-linecap="round"
                 />
               `;
               offset += len;

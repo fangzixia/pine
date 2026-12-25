@@ -11,11 +11,11 @@ import (
 	"matrix/internal/domain"
 )
 
-// handleCreateOrgMemberAccount 由组织所有者或管理员（需 member:account 权限）为未注册邮箱开户并建立本组织成员关系，
+// handleCreateOrgMemberAccount 由组织所有者或管理员（需 member:account 权限）按邮箱为本组织新增成员，
 // 开户时可分配组织角色（admin 或 member，默认 member），权限随角色由权限矩阵自动生效。
-// 领域不变量：所有者可为管理员或成员开户，管理员仅可为成员开户。
-// 账号是全局账号、初始无密码（待激活），激活邮件由账号本人设置密码；组织管理员不能设定、查看或代改密码。
-// 若邮箱已存在账号，返回 409 ACCOUNT_EXISTS，引导使用成员邀请由账号本人接受后建立关系。
+// 领域不变量：所有者可添加管理员或成员，管理员仅可添加成员。
+// 若邮箱尚未注册，创建全局账号（初始无密码、待激活）并发送激活邮件由本人设置密码；
+// 若邮箱已注册但尚未加入本组织，直接建立本组织成员关系（不重复开户）。
 func (s *Server) handleCreateOrgMemberAccount(w http.ResponseWriter, r *http.Request, org *auth.OrgContext, reqID string) error {
 	var body struct {
 		Email       string `json:"email"`
@@ -48,8 +48,8 @@ func (s *Server) handleCreateOrgMemberAccount(w http.ResponseWriter, r *http.Req
 	if len(fields) > 0 {
 		return apperr.Validation("成员开户信息校验失败", fields)
 	}
-	if !domain.CanInviteRole(org.Role, role) {
-		return apperr.Forbidden("当前角色仅可为普通成员开户，仅组织所有者可直接创建管理员账号")
+	if !domain.CanCreateMemberRole(org.Role, role) {
+		return apperr.Forbidden("当前角色仅可添加普通成员，仅组织所有者可直接添加管理员")
 	}
 	reason := strings.TrimSpace(body.Reason)
 	created, err := s.repo.CreateOrgMemberAccount(r.Context(), domain.CreateOrgMemberAccountInput{
@@ -64,19 +64,24 @@ func (s *Server) handleCreateOrgMemberAccount(w http.ResponseWriter, r *http.Req
 		return err
 	}
 	mailSent := false
-	if rawToken, terr := s.authSvc.IssueActivationToken(r.Context(), created.UserID); terr == nil {
-		if sendErr := s.sendActivationEmail(r.Context(), created.Email, created.DisplayName, rawToken); sendErr == nil {
-			mailSent = true
+	if created.PendingActivation {
+		if rawToken, terr := s.authSvc.IssueActivationToken(r.Context(), created.UserID); terr == nil {
+			if sendErr := s.sendActivationEmail(r.Context(), created.Email, created.DisplayName, rawToken); sendErr == nil {
+				mailSent = true
+			}
+		} else {
+			s.logger.WarnContext(r.Context(), "签发激活令牌失败", "user_id", created.UserID, "error", terr)
 		}
-	} else {
-		s.logger.WarnContext(r.Context(), "签发激活令牌失败", "user_id", created.UserID, "error", terr)
 	}
 	roleName := "成员"
 	if created.Role == domain.RoleAdmin {
 		roleName = "管理员"
 	}
-	summary := fmt.Sprintf("为 %s（%s）开户并作为%s加入组织（待激活）", created.DisplayName, created.Email, roleName)
-	meta := map[string]any{"email": created.Email, "role": created.Role, "pending_activation": true, "activation_mail_sent": mailSent}
+	summary := fmt.Sprintf("将 %s（%s）作为%s加入组织", created.DisplayName, created.Email, roleName)
+	if created.PendingActivation {
+		summary = fmt.Sprintf("为 %s（%s）开户并作为%s加入组织（待激活）", created.DisplayName, created.Email, roleName)
+	}
+	meta := map[string]any{"email": created.Email, "role": created.Role, "pending_activation": created.PendingActivation, "activation_mail_sent": mailSent}
 	if reason != "" {
 		meta["reason"] = reason
 		summary += "：" + reason

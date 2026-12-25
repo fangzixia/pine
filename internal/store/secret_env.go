@@ -14,9 +14,6 @@ const encryptedEnvPrefix = "enc:v1:"
 // SetCipher 注入主密钥加密器，用于项目敏感环境变量的静态加密与透明解密。
 func (p *PGStore) SetCipher(c *crypto.Cipher) { p.cipher = c }
 
-// SetCipher 注入主密钥加密器，用于项目敏感环境变量的静态加密与透明解密。
-func (m *MemStore) SetCipher(c *crypto.Cipher) { m.cipher = c }
-
 // encryptEnvVarSecret 对 is_secret=true 的环境变量值做静态加密，返回待落库副本。
 func encryptEnvVarSecret(c *crypto.Cipher, v domain.ProjectEnvVar) domain.ProjectEnvVar {
 	original := v.Value

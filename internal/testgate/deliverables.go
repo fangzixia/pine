@@ -7,7 +7,6 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
-	"unicode/utf8"
 )
 
 // DesktopDeliverable 表示桌面端项目产出的单个安装包或可执行产物信息。
@@ -28,23 +27,11 @@ type DesktopVerifyResult struct {
 	Artifacts []DesktopDeliverable `json:"artifacts,omitempty"`
 }
 
-// GeneralDeliverableSummary 描述通用软件项目的文档、测试与交付产物概览。
-type GeneralDeliverableSummary struct {
-	HasReadme     bool     `json:"has_readme"`
-	ReadmeFile    string   `json:"readme_file,omitempty"`
-	ReadmeChars   int      `json:"readme_chars,omitempty"`
-	ReadmeValid   bool     `json:"readme_valid,omitempty"`
-	TestFileCount int      `json:"test_file_count"`
-	DocCount      int      `json:"doc_count"`
-	OutputCount   int      `json:"output_count"`
-	DocFiles      []string `json:"doc_files,omitempty"`
-	OutputFiles   []string `json:"output_files,omitempty"`
-}
-
-// GeneralVerifyResult 汇总通用软件项目的交付物完整性检查结果。
-type GeneralVerifyResult struct {
-	Check   GateCheck                 `json:"check"`
-	Summary GeneralDeliverableSummary `json:"summary"`
+// BuildDeliverable 表示 CLI 项目可供用户直接下载的单个构建产物。
+type BuildDeliverable struct {
+	Name      string `json:"name"`
+	RelPath   string `json:"rel_path"`
+	SizeBytes int64  `json:"size_bytes"`
 }
 
 // RunDesktopArtifactCheck 识别桌面端框架（Electron/Tauri/Wails/通用），校验项目入口结构完整性，
@@ -289,6 +276,10 @@ func discoverDesktopDeliverables(workDir string) []DesktopDeliverable {
 		if !ok {
 			return nil
 		}
+		// 仅接受常规文件：符号链接等特殊文件可能指向工作目录之外，不能作为可下载安装包产物。
+		if !d.Type().IsRegular() {
+			return nil
+		}
 		info, infoErr := d.Info()
 		if infoErr != nil {
 			return nil
@@ -351,115 +342,50 @@ func validateDesktopArtifact(fullPath, ext string, size int64) (bool, string) {
 	return true, ""
 }
 
-// RunGeneralDeliverableCheck 检查通用软件项目的 README 有效内容、测试文件数量与构建产物完整性。
-// 仅当 README 存在且去除空白后超过 20 个字符，同时存在至少一个测试文件或构建产物时才判定通过。
-func RunGeneralDeliverableCheck(workDir string) GeneralVerifyResult {
-	started := time.Now()
-	summary := GeneralDeliverableSummary{}
-	var readmePath string
-	var readmeContentLen int
-	if strings.TrimSpace(workDir) != "" {
-		_ = filepath.WalkDir(workDir, func(p string, d os.DirEntry, err error) error {
-			if err != nil {
+// DiscoverCLIDeliverables 扫描 CLI 项目常见构建输出目录（bin / dist / build / out / release），
+// 收集可直接分发的构建产物（可执行文件、压缩包、安装包等），最多返回 8 个，按路径排序保证结果稳定。
+func DiscoverCLIDeliverables(workDir string) []BuildDeliverable {
+	if strings.TrimSpace(workDir) == "" {
+		return nil
+	}
+	outputDirs := []string{"bin", "dist", "build", "out", "release"}
+	var out []BuildDeliverable
+	for _, dir := range outputDirs {
+		root := filepath.Join(workDir, dir)
+		if info, err := os.Stat(root); err != nil || !info.IsDir() {
+			continue
+		}
+		_ = filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
+			if err != nil || len(out) >= 8 {
 				return nil
 			}
 			if d.IsDir() {
-				name := d.Name()
-				if name == ".git" || name == "node_modules" || name == "vendor" {
+				if name := d.Name(); name == "node_modules" || strings.HasPrefix(name, ".") {
 					return filepath.SkipDir
 				}
 				return nil
 			}
-			rel, _ := filepath.Rel(workDir, p)
-			relSlash := filepath.ToSlash(rel)
-			lower := strings.ToLower(d.Name())
-			if isReadmeName(lower) && !strings.Contains(relSlash, "/") && readmePath == "" {
-				readmePath = p
-				summary.HasReadme = true
-				summary.ReadmeFile = relSlash
-				if raw, readErr := os.ReadFile(p); readErr == nil {
-					trimmed := strings.TrimSpace(string(raw))
-					readmeContentLen = utf8.RuneCountInString(trimmed)
-					summary.ReadmeChars = readmeContentLen
-				}
+			if !d.Type().IsRegular() {
+				return nil
 			}
-			if strings.HasSuffix(lower, ".md") || isReadmeName(lower) {
-				summary.DocCount++
-				if len(summary.DocFiles) < 6 {
-					summary.DocFiles = append(summary.DocFiles, relSlash)
-				}
+			info, infoErr := d.Info()
+			if infoErr != nil || info.Size() <= 0 {
+				return nil
 			}
-			if isTestFileName(lower) {
-				summary.TestFileCount++
+			rel, relErr := filepath.Rel(workDir, p)
+			if relErr != nil {
+				return nil
 			}
-			if strings.HasPrefix(relSlash, "dist/") || strings.HasPrefix(relSlash, "bin/") ||
-				strings.HasPrefix(relSlash, "build/") || strings.HasPrefix(relSlash, "out/") {
-				summary.OutputCount++
-				if len(summary.OutputFiles) < 8 {
-					summary.OutputFiles = append(summary.OutputFiles, relSlash)
-				}
-			}
+			out = append(out, BuildDeliverable{
+				Name:      d.Name(),
+				RelPath:   filepath.ToSlash(rel),
+				SizeBytes: info.Size(),
+			})
 			return nil
 		})
+		if len(out) >= 8 {
+			break
+		}
 	}
-	summary.ReadmeValid = summary.HasReadme && readmeContentLen > 20
-	dur := time.Since(started).Milliseconds()
-
-	hasTests := summary.TestFileCount > 0
-	hasOutputs := summary.OutputCount > 0
-	status := "passed"
-	var msg string
-	switch {
-	case !summary.HasReadme && !hasTests && !hasOutputs:
-		status = "skipped"
-		msg = "未检测到 README 文档、自动化测试文件或构建产物，建议核对交付清单或导出源码确认。"
-	case !summary.HasReadme:
-		status = "failed"
-		msg = fmt.Sprintf("缺少 README 使用说明文档（已发现 %d 个测试文件、%d 个产物文件），交付物说明不完整。", summary.TestFileCount, summary.OutputCount)
-	case !summary.ReadmeValid:
-		status = "failed"
-		msg = fmt.Sprintf("README 文档内容为空或过短（仅 %d 个字符，需超过 20 个字符），不能作为有效使用说明。", summary.ReadmeChars)
-	case !hasTests && !hasOutputs:
-		status = "failed"
-		msg = "README 文档有效，但未检测到自动化测试文件或构建产物，交付完整性不足。"
-	default:
-		msg = fmt.Sprintf("交付物结构完整：README 文档有效（%d 个字符），文档 %d 个、测试文件 %d 个、构建产物 %d 个。",
-			summary.ReadmeChars, summary.DocCount, summary.TestFileCount, summary.OutputCount)
-	}
-	outputLines := []string{
-		fmt.Sprintf("README: %s（%d 字符）", summary.ReadmeFile, summary.ReadmeChars),
-		fmt.Sprintf("文档文件数: %d；测试文件数: %d；产物文件数: %d", summary.DocCount, summary.TestFileCount, summary.OutputCount),
-	}
-	if len(summary.DocFiles) > 0 {
-		outputLines = append(outputLines, "文档: "+strings.Join(summary.DocFiles, ", "))
-	}
-	if len(summary.OutputFiles) > 0 {
-		outputLines = append(outputLines, "产物: "+strings.Join(summary.OutputFiles, ", "))
-	}
-	return GeneralVerifyResult{
-		Summary: summary,
-		Check: GateCheck{
-			ID:         "general_deliverable",
-			Title:      "通用软件交付物与文档完整性体检",
-			Category:   "quality",
-			Status:     status,
-			Summary:    msg,
-			DurationMS: dur,
-			Output:     strings.Join(outputLines, "\n"),
-		},
-	}
-}
-
-func isReadmeName(lower string) bool {
-	switch lower {
-	case "readme", "readme.md", "readme.markdown", "readme.txt", "readme.rst":
-		return true
-	default:
-		return false
-	}
-}
-
-func isTestFileName(lower string) bool {
-	return strings.Contains(lower, "_test.") || strings.Contains(lower, ".test.") ||
-		strings.Contains(lower, ".spec.") || strings.HasPrefix(lower, "test_")
+	return out
 }

@@ -693,8 +693,17 @@ export class MxAgentSessionPanel extends LitElement {
         Boolean(lg.meta && typeof lg.meta['agent_id'] === 'string' && lg.meta['agent_id'] !== 'main')
     );
     const pending = this.session?.pending_interaction ?? null;
-    const showPlan = this.session?.status === 'waiting_approval' && Boolean(this.session.plan_markdown);
-    const showQuestion = this.session?.status === 'waiting_answer' && Boolean(pending?.question);
+    // analysis_ready / analysis_clarify 由需求详情页「需求说明」Tab 专属工作区呈现，避免重复渲染审批卡片。
+    const isAnalysisInteraction =
+      pending?.kind === 'analysis_ready' || pending?.kind === 'analysis_clarify';
+    const showPlan =
+      !isAnalysisInteraction &&
+      this.session?.status === 'waiting_approval' &&
+      Boolean(this.session.plan_markdown);
+    const showQuestion =
+      !isAnalysisInteraction &&
+      this.session?.status === 'waiting_answer' &&
+      Boolean(pending?.question);
     const showControlBar = Boolean(this.session) && !this.hideControlBar;
 
     if (!showPlan && !showQuestion && todos.length === 0 && !hasSubagents && !showControlBar) {

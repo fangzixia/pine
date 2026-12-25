@@ -100,7 +100,7 @@ export interface AdminOverview {
   user_count: number;
   system_admin_count: number;
   project_count: number;
-  plan_distribution: Array<{ plan_code: string; count: number }>;
+  token_total: number;
 }
 
 export interface AdminOrg {
@@ -109,10 +109,6 @@ export interface AdminOrg {
   name: string;
   status: 'active' | 'suspended' | string;
   suspended_reason?: string;
-  plan_code: string;
-  subscription_status?: string;
-  auto_overage: boolean;
-  monthly_cap_micros: number;
   member_count: number;
   project_count: number;
   created_at: string;
@@ -140,16 +136,12 @@ export interface AdminOrgPatch {
   slug?: string;
   status?: 'active' | 'suspended';
   reason?: string;
-  plan_code?: string;
-  auto_overage?: boolean;
-  monthly_cap_micros?: number;
 }
 
 export interface CreateAdminOrgPayload {
   name: string;
   slug: string;
   owner_email?: string;
-  plan_code?: string;
   reason?: string;
 }
 
@@ -237,11 +229,10 @@ export function primaryRepoDisplay(p: Project): string {
   return repos.length > 1 ? `${primary.repo_url} (+${repos.length - 1})` : primary.repo_url;
 }
 
-export type ProjectType = 'web' | 'backend' | 'desktop' | 'cli' | 'general';
+export type ProjectType = 'web' | 'backend' | 'desktop' | 'cli';
 
-/** 项目类型选项列表（供新建项目与存量项目设置共用）。 */
+/** 项目类型选项列表（供新建项目与存量项目设置共用）；项目类型必须显式选择，无兜底类型。 */
 export const PROJECT_TYPE_OPTIONS: ReadonlyArray<{ value: ProjectType; label: string }> = [
-  { value: 'general', label: '通用软件' },
   { value: 'web', label: 'Web 应用' },
   { value: 'backend', label: '后端服务 / API' },
   { value: 'desktop', label: '桌面端应用' },
@@ -260,7 +251,7 @@ export function projectTypeLabel(pt?: string): string {
     case 'cli':
       return 'CLI 工具';
     default:
-      return '通用软件';
+      return '未设置项目类型';
   }
 }
 
@@ -290,7 +281,6 @@ export interface Project {
   managed_mode?: boolean;
   template_id?: string;
   detected_summary?: string;
-  plan_first_default?: boolean;
   agent_mode: 'builtin' | 'cli';
   agent_cli_driver?: string;
   llm_provider_id?: string;
@@ -381,7 +371,6 @@ export interface Requirement {
   seq_number: number;
   title: string;
   description: string;
-  priority: 'P0' | 'P1' | 'P2';
   status: RequirementStatus;
   branch_name: string;
   base_commit_sha: string;
@@ -389,6 +378,7 @@ export interface Requirement {
   pr_url?: string;
   plan_markdown: string;
   clarified_prd?: string;
+  acceptance_criteria?: string;
   business_summary?: string;
   current_round: number;
   agent_mode_override?: string;
@@ -430,7 +420,6 @@ export interface RequirementRun {
   deletions: number;
   token_input: number;
   token_output: number;
-  cost_micros: number;
   summary: string;
   error_message?: string;
   started_at?: string;
@@ -481,23 +470,6 @@ export interface AcceptanceReport {
   created_at: string;
 }
 
-export interface AcceptanceCheckItem {
-  id: string;
-  requirement_id: string;
-  report_id?: string;
-  sort_order: number;
-  title: string;
-  ai_status: string;
-  evidence?: string;
-  /** 人工签核结论：pending 未签核 / passed 认可通过 / failed 不认可 */
-  verdict: 'pending' | 'passed' | 'failed' | string;
-  sign_note?: string;
-  signed_by?: string;
-  confirmed: boolean;
-  fixed_in_round?: number;
-  checked_at?: string;
-}
-
 export interface DeploymentStep {
   name: string;
   status: string;
@@ -529,7 +501,7 @@ export interface Job {
   organization_id: string;
   project_id?: string;
   requirement_id?: string;
-  kind: 'develop' | 'test' | 'preview' | 'deploy' | 'build';
+  kind: 'analyze' | 'develop' | 'test' | 'preview' | 'deploy' | 'build';
   title: string;
   status: 'queued' | 'running' | 'succeeded' | 'failed' | 'canceled' | 'dead';
   progress: number;
@@ -557,11 +529,20 @@ export interface AgentTodo {
   note?: string;
 }
 
+/** AI 分析优化阶段提出的结构化业务澄清选择题 */
+export interface AnalysisQuestion {
+  id: string;
+  question: string;
+  options: string[];
+  recommended?: string;
+}
+
 /** 模型挂起会话等待人工响应的交互载荷 */
 export interface AgentInteraction {
-  kind?: 'approval' | 'question';
+  kind?: 'analysis_clarify' | 'analysis_ready' | 'approval' | 'question';
   question?: string;
   options?: string[];
+  questions?: AnalysisQuestion[];
   plan_title?: string;
   context?: string;
 }
@@ -593,11 +574,21 @@ export interface AgentSessionResponse {
   running: boolean;
 }
 
+export interface DashboardTrendPoint {
+  date: string;
+  completed_count: number;
+  delivery_count: number;
+}
+
 export interface DashboardSummary {
   project_count: number;
   active_req_count: number;
   pending_review_count: number;
   today_deploy_count: number;
+  delivery_success_count?: number;
+  delivery_failed_count?: number;
+  avg_delivery_seconds?: number;
+  daily_trend?: DashboardTrendPoint[];
   pending_review_items: Requirement[];
   in_progress_items: Requirement[];
   recent_deployments: Deployment[];
@@ -671,16 +662,6 @@ export interface ProjectDetail {
   style?: ProjectStyle;
 }
 
-export interface ProjectTemplate {
-  id: string;
-  name: string;
-  project_type: ProjectType | string;
-  description: string;
-  tech_stack: string[];
-  app_port: number;
-  health_path: string;
-}
-
 export interface RepoDetectResult {
   tech_stack: string[];
   install_cmd: string;
@@ -705,12 +686,6 @@ export interface RequirementAttachment {
   content_base64?: string;
   extracted_text?: string;
   created_at: string;
-}
-
-export interface ClarifyPRDResponse {
-  clarifying_questions: string[];
-  clarified_prd: string;
-  suggested_criteria: string[];
 }
 
 export interface PreviewAnnotation {
@@ -792,18 +767,6 @@ export interface ProjectDomain {
   created_at: string;
 }
 
-export interface OrgInvitation {
-  id: string;
-  organization_id: string;
-  email: string;
-  role: 'owner' | 'admin' | 'member';
-  invite_code: string;
-  status: 'pending' | 'accepted' | 'revoked';
-  invited_by: string;
-  expires_at: string;
-  created_at: string;
-}
-
 export interface AuditLogItem {
   id: string;
   organization_id: string;
@@ -848,13 +811,6 @@ export interface MCPServer {
   created_at: string;
 }
 
-export interface RequirementDraftQuestion {
-  id: string;
-  question: string;
-  options: string[];
-  recommended: string;
-}
-
 export interface AcceptanceTrialResult {
   command: string;
   exit_code: number;
@@ -877,14 +833,6 @@ export interface SelfTestCheck {
   error?: string;
 }
 
-export interface RequirementDraftClarifyResult {
-  ready: boolean;
-  summary: string;
-  questions: RequirementDraftQuestion[];
-  refined_description: string;
-  suggested_criteria: string[];
-}
-
 export interface RequirementDetail {
   requirement: Requirement;
   actions: ActionDescriptor[];
@@ -892,12 +840,15 @@ export interface RequirementDetail {
   file_changes: FileChange[];
   test_runs: TestRun[];
   reports: AcceptanceReport[];
-  check_items: AcceptanceCheckItem[];
   artifacts: Array<Record<string, unknown>>;
   attachments?: RequirementAttachment[];
   annotations?: PreviewAnnotation[];
   deployments: Deployment[];
   active_job_id?: string;
+  latest_job_id?: string;
+  latest_job_kind?: string;
+  latest_job_status?: string;
+  latest_job_error?: string;
 }
 
 export type OrgSettingsMap = Record<string, unknown>;
@@ -945,80 +896,47 @@ export interface CreateOrgMemberAccountPayload {
   reason?: string;
 }
 
-export interface BillingPlan {
-  code: string;
-  name: string;
-  description: string;
-  monthly_price_micros: number;
-  included_usage_micros: number;
-  max_apps: number;
-  max_members: number;
-  max_concurrency: number;
-  trial_days: number;
-  features: string[];
-  sort_order: number;
-}
-
-export interface OrgSubscription {
-  id: string;
-  organization_id: string;
-  plan_code: string;
-  status: 'trialing' | 'active' | 'past_due' | 'canceled' | string;
-  period_start: string;
-  period_end: string;
-  auto_overage: boolean;
-  monthly_cap_micros: number;
-  created_at: string;
-  updated_at: string;
-}
-
-export interface UsageCharge {
+export interface TokenUsageEvent {
   id: string;
   organization_id: string;
   project_id?: string;
   requirement_id?: string;
   job_id?: string;
-  engine_code: string;
-  engine_id?: string;
   phase: string;
+  provider: string;
   model: string;
   token_input: number;
   token_output: number;
-  input_price_micros_per_million: number;
-  output_price_micros_per_million: number;
-  amount_micros: number;
-  platform_cost_micros: number;
-  idempotency_key: string;
+  duration_ms: number;
   created_at: string;
 }
 
-export interface BillingSummary {
-  plan: BillingPlan;
-  subscription: OrgSubscription;
+export interface TokenPhaseStat {
+  phase: string;
+  calls: number;
+  token_input: number;
+  token_output: number;
+  token_total: number;
+}
+
+export interface TokenDailyStat {
+  date: string;
+  calls: number;
+  token_input: number;
+  token_output: number;
+  token_total: number;
+}
+
+export interface TokenSummary {
   period_start: string;
   period_end: string;
-  used_micros: number;
-  included_micros: number;
-  overage_micros: number;
-  remaining_micros: number;
-  usage_percent: number;
-  auto_overage: boolean;
-  monthly_cap_micros: number;
-  charges: UsageCharge[];
-}
-
-export interface PlatformEngineView {
-  code: string;
-  display_name: string;
-  tier: string;
-  enabled: boolean;
-  configured: boolean;
-  capabilities: string[];
-}
-
-export interface BillingCatalog {
-  plans: BillingPlan[];
-  engines: PlatformEngineView[];
+  total_input: number;
+  total_output: number;
+  total_tokens: number;
+  call_count: number;
+  daily_trend: TokenDailyStat[];
+  by_phase: TokenPhaseStat[];
+  events: TokenUsageEvent[];
 }
 
 export interface SSHTestResult {
@@ -1158,9 +1076,8 @@ export const api = {
     name?: string;
     slug?: string;
     description?: string;
-    project_type?: 'web' | 'backend' | 'desktop' | 'cli' | 'general';
+    project_type: ProjectType;
     managed_mode?: boolean;
-    template_id?: string;
     detected_summary?: string;
     repo_provider?: string;
     repositories?: Array<{ name?: string; repo_url: string; mount_path: string; is_primary?: boolean }>;
@@ -1258,17 +1175,6 @@ export const api = {
 
   listRequirements: (projectId: string) =>
     request<Requirement[]>(`/api/v1/projects/${encodeURIComponent(projectId)}/requirements`),
-  clarifyRequirementDraft: (
-    projectId: string,
-    payload: { title: string; description: string; previous_answers?: Record<string, string> }
-  ) =>
-    request<RequirementDraftClarifyResult>(
-      `/api/v1/projects/${encodeURIComponent(projectId)}/requirements/clarify-draft`,
-      {
-        method: 'POST',
-        body: JSON.stringify(payload),
-      }
-    ),
   retestRequirement: (reqId: string) =>
     request<{ job_id: string; status: string }>(
       `/api/v1/requirements/${encodeURIComponent(reqId)}/retest`,
@@ -1287,8 +1193,6 @@ export const api = {
     payload: {
       title: string;
       description: string;
-      priority: 'P0' | 'P1' | 'P2';
-      criteria: string[];
       start_now: boolean;
       attachments?: Array<{
         name: string;
@@ -1428,29 +1332,7 @@ export const api = {
     request<{ ok: boolean }>(`/api/v1/org/members/${encodeURIComponent(userId)}/activation`, {
       method: 'POST',
     }),
-  getBillingCatalog: () => request<BillingCatalog>('/api/v1/billing/plans'),
-  getBillingSummary: () => request<BillingSummary>('/api/v1/billing/summary'),
-  changeSubscription: (payload: { plan_code?: string; auto_overage?: boolean; monthly_cap_micros?: number }) =>
-    request<BillingSummary>('/api/v1/billing/subscription', {
-      method: 'PATCH',
-      body: JSON.stringify(payload),
-    }),
-
-  aiAssist: (payload: {
-    prompt: string;
-    project_id?: string;
-    history?: Array<{ role: 'user' | 'assistant'; content: string }>;
-  }) =>
-    request<{
-      reply: string;
-      provider: string;
-      model: string;
-      token_input: number;
-      token_output: number;
-    }>('/api/v1/ai/assist', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    }),
+  getTokenSummary: () => request<TokenSummary>('/api/v1/tokens/summary'),
 
   /** 按业务域（requirement / deployment）查询绑定的通用 Agent Session */
   getAgentSessionByScope: (scopeType: 'requirement' | 'deployment', scopeId: string) =>
@@ -1499,9 +1381,6 @@ export const api = {
 
   // --- 需求协作、通知、项目记忆/域名、团队治理、Git PR 与 MCP API ---
 
-  /** 获取零配置全托管项目内置模板列表 */
-  listProjectTemplates: () => request<ProjectTemplate[]>('/api/v1/project-templates'),
-
   /** 探测外部 Git 仓库的技术栈、构建命令与核心功能摘要 */
   detectExternalRepo: (payload: { repo_url: string; branch?: string; token?: string }) =>
     request<RepoDetectResult>('/api/v1/projects/detect-repo', {
@@ -1535,41 +1414,6 @@ export const api = {
     request<void>(`/api/v1/requirements/${encodeURIComponent(reqId)}/attachments/${encodeURIComponent(attId)}`, {
       method: 'DELETE',
     }),
-
-  /** 触发 AI 需求澄清并生成结构化 PRD 与验收标准草案 */
-  clarifyRequirement: (reqId: string, answers?: string) =>
-    request<ClarifyPRDResponse>(`/api/v1/requirements/${encodeURIComponent(reqId)}/clarify`, {
-      method: 'POST',
-      body: JSON.stringify({ answers: answers ?? '' }),
-    }),
-
-  /** 确认结构化 PRD 并可选直接启动 AI 开发 */
-  confirmRequirementPRD: (
-    reqId: string,
-    payload: { clarified_prd: string; criteria: string[]; start_develop: boolean }
-  ) =>
-    request<{ requirement: Requirement; job_id: string }>(
-      `/api/v1/requirements/${encodeURIComponent(reqId)}/confirm-prd`,
-      { method: 'POST', body: JSON.stringify(payload) }
-    ),
-
-  /** 整表保存用户编辑后的验收标准（新增 / 修改 / 删除 / 排序） */
-  replaceAcceptanceItems: (reqId: string, items: Array<{ id?: string; title: string }>) =>
-    request<{ check_items: AcceptanceCheckItem[] }>(
-      `/api/v1/requirements/${encodeURIComponent(reqId)}/acceptance-items`,
-      { method: 'PUT', body: JSON.stringify({ items }) }
-    ),
-
-  /** 对单条验收标准做人工签核（通过 / 不通过 / 撤销签核） */
-  signOffAcceptanceItem: (
-    reqId: string,
-    itemId: string,
-    payload: { verdict: 'pending' | 'passed' | 'failed'; note?: string }
-  ) =>
-    request<{ item: AcceptanceCheckItem }>(
-      `/api/v1/requirements/${encodeURIComponent(reqId)}/acceptance-items/${encodeURIComponent(itemId)}/signoff`,
-      { method: 'POST', body: JSON.stringify(payload) }
-    ),
 
   /** 获取预览页可视化标注列表 */
   listPreviewAnnotations: (reqId: string) =>
@@ -1715,27 +1559,6 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ organization_id: organizationId }),
     }),
-
-  /** 获取组织成员邀请列表 */
-  listOrgInvitations: () => request<OrgInvitation[]>('/api/v1/org/invitations'),
-
-  /** 创建组织成员邀请 */
-  createOrgInvitation: (payload: { email: string; role: 'admin' | 'member' }) =>
-    request<OrgInvitation>('/api/v1/org/invitations', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    }),
-
-  /** 通过邀请码加入组织 */
-  acceptOrgInvitation: (inviteCode: string) =>
-    request<OrgInvitation>('/api/v1/org/invitations/accept', {
-      method: 'POST',
-      body: JSON.stringify({ invite_code: inviteCode }),
-    }),
-
-  /** 撤销组织邀请 */
-  revokeOrgInvitation: (inviteId: string) =>
-    request<void>(`/api/v1/org/invitations/${encodeURIComponent(inviteId)}`, { method: 'DELETE' }),
 
   /** 调整组织成员角色 */
   updateOrgMemberRole: (userId: string, role: 'owner' | 'admin' | 'member') =>
@@ -1890,53 +1713,4 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({}),
     }),
-
-  aiAssistStream: async (
-    payload: {
-      prompt: string;
-      project_id?: string;
-      history?: Array<{ role: 'user' | 'assistant'; content: string }>;
-    },
-    onDelta: (delta: { kind: string; text: string }) => void,
-    onDone?: (info: { mutated?: boolean }) => void
-  ): Promise<void> => {
-    const streamHeaders = new Headers({ 'Content-Type': 'application/json' });
-    applyCSRFHeader(streamHeaders, 'POST');
-    const resp = await fetch('/api/v1/ai/assist/stream', {
-      method: 'POST',
-      credentials: 'include',
-      headers: streamHeaders,
-      body: JSON.stringify(payload),
-    });
-    if (!resp.ok || !resp.body) {
-      throw new ApiClientError(`HTTP_${resp.status}`, `流式请求失败 (${resp.status})`, resp.status);
-    }
-    const reader = resp.body.getReader();
-    const decoder = new TextDecoder();
-    let buffer = '';
-    for (;;) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      buffer += decoder.decode(value, { stream: true });
-      const blocks = buffer.split('\n\n');
-      buffer = blocks.pop() ?? '';
-      for (const block of blocks) {
-        let evName = 'message';
-        let dataStr = '';
-        for (const line of block.split('\n')) {
-          if (line.startsWith('event:')) evName = line.slice(6).trim();
-          else if (line.startsWith('data:')) dataStr += line.slice(5).trim();
-        }
-        if (!dataStr) continue;
-        const parsed = JSON.parse(dataStr) as { kind?: string; text?: string; message?: string; mutated?: boolean };
-        if (evName === 'delta' && parsed.text) {
-          onDelta({ kind: parsed.kind ?? 'text', text: parsed.text });
-        } else if (evName === 'done') {
-          onDone?.({ mutated: Boolean(parsed.mutated) });
-        } else if (evName === 'error') {
-          throw new Error(parsed.message || '流式对话失败');
-        }
-      }
-    }
-  },
 };

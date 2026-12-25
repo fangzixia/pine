@@ -30,32 +30,30 @@ type Event struct {
 
 // ExecuteRequest 描述一次需求开发、追改或会话续跑请求。
 type ExecuteRequest struct {
-	SandboxID        string
-	AgentMode        string // builtin | cli
-	CLIDriver        string // claude | codex | opencode（预留 SDK 扩展口）
-	Title            string
-	Description      string
-	ProjectType      string // web | backend | desktop | cli | general
-	Instruction      string
-	CodingGuidelines string
-	CheckItems       []domain.AcceptanceCheckItem
-	PlanFirst        bool // 偏好提示：为 true 时建议模型先提交方案审批
-	Repositories     []domain.ProjectRepository
-	TechStack        []string
-	InstallCmd       string
-	BuildCmd         string
-	TestCmd          string
-	SandboxDriver    string // local | docker | cloud
-	Timeout          time.Duration
-	ResumeMessages   []llm.Message // 若从历史 AgentSession 恢复，传入完整检查点消息
-	BudgetGuard      harness.BudgetGuard
-	SteerProvider    harness.SteerProvider
-	OnTodosUpdate    func([]domain.AgentTodo)
-	OnTurnComplete   func(turn int, msgs []llm.Message, totalIn, totalOut, lastIn int64)
-	LLMRequest       llm.ChatRequest
-	MCPServers       []domain.MCPServer
-	MCPCreds         map[string]mcp.Credentials
-	OnEvent          func(Event)
+	SandboxID          string
+	AgentMode          string // builtin | cli
+	CLIDriver          string // claude | codex | opencode（预留 SDK 扩展口）
+	Title              string
+	Description        string
+	ProjectType        string // web | backend | desktop | cli
+	Instruction        string
+	CodingGuidelines   string
+	AcceptanceCriteria string
+	Repositories       []domain.ProjectRepository
+	TechStack          []string
+	InstallCmd         string
+	BuildCmd           string
+	TestCmd            string
+	SandboxDriver      string // local | docker | cloud
+	Timeout            time.Duration
+	ResumeMessages     []llm.Message // 若从历史 AgentSession 恢复，传入完整检查点消息
+	SteerProvider      harness.SteerProvider
+	OnTodosUpdate      func([]domain.AgentTodo)
+	OnTurnComplete     func(turn int, msgs []llm.Message, totalIn, totalOut, lastIn int64)
+	LLMRequest         llm.ChatRequest
+	MCPServers         []domain.MCPServer
+	MCPCreds           map[string]mcp.Credentials
+	OnEvent            func(Event)
 }
 
 // ExecuteResult 记录本轮执行统计、变更文件明细、挂起状态与摘要。
@@ -70,7 +68,7 @@ type ExecuteResult struct {
 	TokenInput       int64
 	TokenOutput      int64
 	LastInputTokens  int64
-	StopReason       string // completed | suspended | canceled | timeout | budget_exceeded
+	StopReason       string // completed | suspended | canceled | timeout
 	SuspendKind      string // approval | question
 	SuspendData      map[string]any
 	FileChanges      []domain.FileChange
@@ -118,7 +116,6 @@ func (d *DualExecutor) Execute(ctx context.Context, sbx sandbox.Provider, req Ex
 		CurrentDepth:   0,
 		BaseLLMRequest: req.LLMRequest,
 		BaseSystemHint: buildCodingEnvSummary(req),
-		BudgetGuard:    req.BudgetGuard,
 		OnTodosUpdate:  req.OnTodosUpdate,
 		OnSubagentUsage: func(inTok, outTok int64) {
 			subTokIn.Add(inTok)
@@ -146,7 +143,6 @@ func (d *DualExecutor) Execute(ctx context.Context, sbx sandbox.Provider, req Ex
 		Messages:      initialMsgs,
 		Tools:         tools,
 		Timeout:       req.Timeout,
-		BudgetGuard:   req.BudgetGuard,
 		SteerProvider: req.SteerProvider,
 		OnTurnComplete: func(turn int, msgs []llm.Message, totalIn, totalOut, lastIn int64) {
 			if req.OnTurnComplete != nil {
@@ -273,11 +269,10 @@ func buildCodingEnvSummary(req ExecuteRequest) string {
 	if s := strings.TrimSpace(req.TestCmd); s != "" {
 		sb.WriteString("- 测试命令：" + s + "\n")
 	}
-	if len(req.CheckItems) > 0 {
-		sb.WriteString("\n【需求验收标准清单（请确保逐条达成，并在完成后给出验证依据）】\n")
-		for i, item := range req.CheckItems {
-			fmt.Fprintf(&sb, "%d. %s\n", i+1, item.Title)
-		}
+	if ac := strings.TrimSpace(req.AcceptanceCriteria); ac != "" {
+		sb.WriteString("\n【验收标准提示（供实现与自测参考）】\n")
+		sb.WriteString(ac)
+		sb.WriteString("\n")
 	}
 	return sb.String()
 }
@@ -291,15 +286,12 @@ func buildCodingSystemPrompt(req ExecuteRequest) string {
 
 	sb.WriteString("\n【期望目标】\n")
 	sb.WriteString("- 结合当前代码库现状、已有规范与需求说明，自主规划并完成功能实现。\n")
-	if req.PlanFirst {
-		sb.WriteString("- 当前需求设置了先审方案偏好：在正式改动代码前，先通过 request_plan_review 提交实施方案待用户确认。\n")
-	} else {
-		sb.WriteString("- 需求核心意图已确认，请保持高度自治完成交付；仅在存在无法自行决断的硬性阻断或缺失必要外部凭据时，才暂停向用户确认。\n")
-	}
-	profile := domain.ProfileForProjectType(req.ProjectType)
+	sb.WriteString("- 需求范围与验收标准已在分析阶段由用户确认，请保持高度自治完成交付；仅在存在无法自行决断的硬性阻断或缺失必要外部凭据时，才暂停向用户确认。\n")
 	sb.WriteString("- 交付的代码必须经过实际构建与自动化验证通过，确保满足需求与各条验收标准。\n")
-	if stp := strings.TrimSpace(profile.CodingSelfTestPrompt); stp != "" {
-		sb.WriteString("- " + strings.ReplaceAll(stp, "\n", "\n  ") + "\n")
+	if profile, ok := domain.ProfileForProjectType(req.ProjectType); ok {
+		if stp := strings.TrimSpace(profile.CodingSelfTestPrompt); stp != "" {
+			sb.WriteString("- " + strings.ReplaceAll(stp, "\n", "\n  ") + "\n")
+		}
 	}
 	sb.WriteString("- 任务完成时，用面向业务用户的清晰中文总结本次交付的功能变化与验证结果。\n")
 

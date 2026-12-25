@@ -131,7 +131,7 @@ export class MxSelfTestCard extends LitElement {
         return {
           label: '自测全部通过',
           cls: 'st-ok',
-          fallbackSummary: '自动化构建与核心自测均已通过，可前往真实验收台直接体验并签收。',
+          fallbackSummary: '自动化构建与核心测试均已通过，可前往人工验收确认。',
         };
       case 'failed':
         return {
@@ -143,11 +143,11 @@ export class MxSelfTestCard extends LitElement {
         return {
           label: '需人工重点体验',
           cls: 'st-warn',
-          fallbackSummary: '当前项目暂无自动化测试脚本，请在真实验收台亲自体验确认。',
+          fallbackSummary: '当前项目暂无自动化测试脚本，请在人工验收中亲自确认。',
         };
       case 'running':
         return {
-          label: '正在自动自测',
+          label: '自动测试中',
           cls: 'st-ai',
           fallbackSummary: '系统正在隔离环境中自动验证构建与核心功能，请稍候。',
         };

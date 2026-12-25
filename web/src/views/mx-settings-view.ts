@@ -3,16 +3,11 @@ import { customElement, state } from 'lit/decorators.js';
 import {
   api,
   ApiClientError,
-  type BillingCatalog,
-  type BillingSummary,
-  type Job,
   type OrgLLMProvider,
-  type OrgMember,
-  type OrgRolesReadonly,
   type OrgSettingsMap,
   type SecretMeta,
 } from '../api/client';
-import { appState, formatRelativeTime, formatYuan } from '../state/app-state';
+import { appState, formatRelativeTime } from '../state/app-state';
 import {
   mxBadgeStyles,
   mxBaseStyles,
@@ -21,7 +16,6 @@ import {
   mxFormStyles,
 } from '../styles/primitives';
 import { mxIcon, type MxIconName } from '../components/mx-icons';
-import '../components/mx-charts';
 import './mx-settings-integrations-panel';
 
 type SettingsSection =
@@ -29,10 +23,9 @@ type SettingsSection =
   | 'llm'
   | 'runtime'
   | 'secrets'
-  | 'team'
   | 'notifications'
-  | 'governance'
   | 'mcp'
+  | 'audit'
   | 'appearance';
 
 interface LLMPreset {
@@ -112,7 +105,7 @@ const LLM_PRESETS: LLMPreset[] = [
 ];
 
 /**
- * 平台设置视图（1:1 对齐 design/settings.html：左侧纵向菜单 + 内置引擎与 BYOK/策略/密钥/套餐与用量/外观 + 底部悬浮保存栏）。
+ * 平台设置视图（左侧纵向菜单：AI 引擎/模型渠道/运行环境/密钥库/外部通知渠道/MCP 外部工具/操作审计/外观）。
  */
 @customElement('mx-settings-view')
 export class MxSettingsView extends LitElement {
@@ -123,21 +116,6 @@ export class MxSettingsView extends LitElement {
 
   @state() private providers: OrgLLMProvider[] = [];
   @state() private secrets: SecretMeta[] = [];
-  @state() private members: OrgMember[] = [];
-  // 成员开户（组织所有者/管理员为未注册邮箱开户并分配角色，账号密码由本人通过激活邮件设置）
-  @state() private memberCreating = false;
-  @state() private newMemberEmail = '';
-  @state() private newMemberName = '';
-  @state() private newMemberRole: 'admin' | 'member' = 'member';
-  @state() private newMemberReason = '';
-  @state() private memberBusy = false;
-  /** 当前组织的角色权限矩阵（只读），用于开户时展示所选角色的权限范围。 */
-  @state() private orgRoles: OrgRolesReadonly | null = null;
-  @state() private billing: BillingSummary | null = null;
-  @state() private catalog: BillingCatalog = { plans: [], engines: [] };
-  @state() private billingBusy = false;
-  @state() private capYuan = 0;
-  @state() private jobs: Job[] = [];
 
   @state() private llmPresetId = 'openai';
   @state() private llmType: 'openai_compat' | 'anthropic' | 'gemini' = 'openai_compat';
@@ -222,17 +200,6 @@ export class MxSettingsView extends LitElement {
       .setting-row:first-of-type {
         padding-top: 4px;
       }
-      .usage-grid {
-        display: grid;
-        grid-template-columns: repeat(3, minmax(0, 1fr));
-        gap: 14px;
-      }
-      .usage-card {
-        padding: 16px;
-        border-radius: var(--mx-radius-md);
-        background: var(--mx-bg-subtle);
-        border: 1px solid var(--mx-line);
-      }
       button.select-card {
         width: 100%;
         font-family: inherit;
@@ -313,9 +280,6 @@ export class MxSettingsView extends LitElement {
           flex-direction: row;
           flex-wrap: wrap;
         }
-        .usage-grid {
-          grid-template-columns: 1fr;
-        }
       }
     `,
   ];
@@ -336,25 +300,18 @@ export class MxSettingsView extends LitElement {
   }
 
   private async load(): Promise<void> {
+    // 权限点来自 /auth/me，必须等首次认证引导完成再判定，避免视图挂载早于登录态就绪。
+    await appState.ready;
     try {
       const canSecret = appState.can('secret:manage');
-      const canBilling = appState.can('billing:read');
-      const canMemberAccount = appState.can('member:account');
-      const emptyCatalog: BillingCatalog = { plans: [], engines: [] };
-      const [settings, providers, secrets, members, billing, catalog, jobs, roles] = await Promise.all([
+      const [settings, providers, secrets] = await Promise.all([
         api.getOrgSettings(),
         api.listLLMProviders(),
         canSecret ? api.listSecrets().catch(() => [] as SecretMeta[]) : Promise.resolve([] as SecretMeta[]),
-        api.listMembers(),
-        canBilling ? api.getBillingSummary().catch(() => null) : Promise.resolve(null),
-        canBilling ? api.getBillingCatalog().catch(() => emptyCatalog) : Promise.resolve(emptyCatalog),
-        api.listJobs().catch(() => [] as Job[]),
-        canMemberAccount ? api.getOrgRoles().catch(() => null) : Promise.resolve(null),
       ]);
       const base: OrgSettingsMap = {
         ai_engine: 'builtin',
         auto_fix_tests: true,
-        require_plan_review: true,
         auto_preview: true,
         task_timeout_min: 20,
         max_concurrency: 3,
@@ -364,347 +321,8 @@ export class MxSettingsView extends LitElement {
       this.draftSettings = { ...base };
       this.providers = providers ?? [];
       this.secrets = secrets ?? [];
-      this.members = members ?? [];
-      this.jobs = jobs ?? [];
-      this.orgRoles = roles ?? null;
-      this.catalog = catalog ?? { plans: [], engines: [] };
-      this.applyBilling(billing ?? null);
     } catch {
       appState.showToast('加载平台设置失败', 'danger');
-    }
-  }
-
-  private applyBilling(billing: BillingSummary | null): void {
-    this.billing = billing;
-    appState.billing = billing;
-    if (billing) {
-      const fallbackCap = Math.ceil(billing.included_micros / 1_000_000) + 100;
-      const currentCap = billing.monthly_cap_micros > 0 ? Math.ceil(billing.monthly_cap_micros / 1_000_000) : 0;
-      this.capYuan = currentCap > 0 ? currentCap : fallbackCap;
-    }
-  }
-
-  private statusLabel(status: string): string {
-    switch (status) {
-      case 'trialing':
-        return '体验期';
-      case 'active':
-        return '生效中';
-      case 'past_due':
-        return '已欠费';
-      case 'canceled':
-        return '已取消';
-      default:
-        return status;
-    }
-  }
-
-  private phaseLabel(phase: string): string {
-    const names: Record<string, string> = {
-      analyze: '需求分析',
-      develop: '编码开发',
-      verify: '验收核验',
-      deploy: '发布部署',
-      clarify: '需求澄清',
-      assistant: '智能助手',
-      style: '风格分析',
-      diagnose: '故障诊断',
-      ui_review: '界面审查',
-    };
-    return names[phase] ?? (phase || '其他');
-  }
-
-  private fmtDate(iso: string): string {
-    const d = new Date(iso);
-    if (Number.isNaN(d.getTime())) return '—';
-    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
-  }
-
-  /** 重新加载组织成员列表（开户、重发激活或移除成员后刷新展示）。 */
-  private async refreshMembers(): Promise<void> {
-    try {
-      this.members = (await api.listMembers()) ?? [];
-    } catch {
-      // 刷新失败时保留现有列表
-    }
-  }
-
-  private resetMemberForms(): void {
-    this.memberCreating = false;
-    this.newMemberEmail = '';
-    this.newMemberName = '';
-    this.newMemberRole = 'member';
-    this.newMemberReason = '';
-  }
-
-  /** 当前操作者可分配的开户角色（与后端 domain.CanInviteRole 保持一致）：所有者可选管理员/成员，管理员仅可为成员开户。 */
-  private memberRoleOptions(): Array<'admin' | 'member'> {
-    const actor = appState.user?.role ?? '';
-    if (actor === 'owner') return ['admin', 'member'];
-    if (actor === 'admin') return ['member'];
-    return [];
-  }
-
-  private roleLabel(role: string): string {
-    if (role === 'owner') return '所有者';
-    if (role === 'admin') return '管理员';
-    return '成员';
-  }
-
-  /** 查询所选角色生效权限的中文名称（来自只读组织角色矩阵），用于开户时直观展示“角色即权限”。 */
-  private rolePermissionLabels(role: string): string[] {
-    const matrix = this.orgRoles;
-    if (!matrix) return [];
-    const labelByCode = new Map(matrix.permissions.map((p) => [p.code, p.label]));
-    return (matrix.effective[role] ?? []).map((code) => labelByCode.get(code) ?? code);
-  }
-
-  private async openMemberCreate(): Promise<void> {
-    this.resetMemberForms();
-    this.memberCreating = true;
-    if (!this.orgRoles) {
-      try {
-        this.orgRoles = await api.getOrgRoles();
-      } catch {
-        // 权限矩阵加载失败时仍可开户，仅不展示角色权限预览
-      }
-    }
-  }
-
-  /** 为未注册邮箱开户并加入当前组织并分配角色：账号不归属组织，密码由本人在激活邮件中设置。 */
-  private async createMemberAccount(): Promise<void> {
-    if (!appState.can('member:account')) {
-      appState.showToast('当前角色缺少 member:account 权限，无法为成员开户', 'warning');
-      return;
-    }
-    const email = this.newMemberEmail.trim().toLowerCase();
-    if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
-      appState.showToast('请输入有效的邮箱地址', 'warning');
-      return;
-    }
-    const role = this.newMemberRole;
-    if (!this.memberRoleOptions().includes(role)) {
-      appState.showToast('当前角色无权创建该角色成员', 'warning');
-      return;
-    }
-    this.memberBusy = true;
-    try {
-      const created = await api.createOrgMemberAccount({
-        email,
-        display_name: this.newMemberName.trim() || undefined,
-        role,
-        reason: this.newMemberReason.trim() || undefined,
-      });
-      this.resetMemberForms();
-      appState.showToast(
-        `${this.roleLabel(created.role)}「${created.email}」已开户并加入本组织，已按角色分配权限；激活邮件已发送，由本人点击链接设置密码后即可登录`,
-        'success'
-      );
-      await this.refreshMembers();
-    } catch (err) {
-      appState.showToast(err instanceof ApiClientError ? err.message : '成员开户失败', 'danger');
-    } finally {
-      this.memberBusy = false;
-    }
-  }
-
-  /** 对待激活成员重发激活邮件（签发新令牌并使旧令牌失效）。 */
-  private async resendMemberActivation(m: OrgMember): Promise<void> {
-    if (!appState.can('member:account')) {
-      appState.showToast('当前角色缺少 member:account 权限，无法重发激活', 'warning');
-      return;
-    }
-    const ok = await appState.confirm({
-      title: `向「${m.email}」重发激活邮件？`,
-      message: '系统将向该邮箱发送新的激活链接（7 天内有效），此前未使用的激活链接将立即失效。',
-      confirmText: '确认发送',
-      tone: 'primary',
-    });
-    if (!ok) return;
-    this.memberBusy = true;
-    try {
-      await api.resendOrgMemberActivation(m.user_id);
-      appState.showToast(`激活邮件已重新发送至 ${m.email}`, 'success');
-      await this.refreshMembers();
-    } catch (err) {
-      appState.showToast(err instanceof ApiClientError ? err.message : '重发激活邮件失败', 'danger');
-    } finally {
-      this.memberBusy = false;
-    }
-  }
-
-  private renderMemberCreatePanel() {
-    if (!this.memberCreating) return null;
-    const busy = this.memberBusy;
-    const roleOptions = this.memberRoleOptions();
-    const activeRole = roleOptions.includes(this.newMemberRole) ? this.newMemberRole : (roleOptions[0] ?? 'member');
-    const permLabels = this.rolePermissionLabels(activeRole);
-    const roleDesc = this.orgRoles?.roles.find((r) => r.code === activeRole)?.description ?? '';
-    return html`
-      <div class="card card-pad" style="margin-bottom:16px;border:1px solid var(--mx-border);">
-        <div class="section-head" style="margin-bottom:10px;">
-          <h2 style="font-size:15px;">成员开户</h2>
-          <button class="btn btn-ghost btn-sm" @click=${() => this.resetMemberForms()}>关闭</button>
-        </div>
-        <div class="grid-2">
-          <div class="field">
-            <label class="field-label">登录邮箱</label>
-            <input
-              class="input"
-              type="email"
-              placeholder="member@example.com"
-              .value=${this.newMemberEmail}
-              @input=${(e: Event) => {
-                this.newMemberEmail = (e.target as HTMLInputElement).value;
-              }}
-            />
-          </div>
-          <div class="field">
-            <label class="field-label">显示名（可选）</label>
-            <input
-              class="input"
-              placeholder="例如：李四"
-              .value=${this.newMemberName}
-              @input=${(e: Event) => {
-                this.newMemberName = (e.target as HTMLInputElement).value;
-              }}
-            />
-          </div>
-          <div class="field">
-            <label class="field-label">组织角色</label>
-            <select
-              class="select"
-              .value=${activeRole}
-              @change=${(e: Event) => {
-                this.newMemberRole = (e.target as HTMLSelectElement).value as 'admin' | 'member';
-              }}
-            >
-              ${roleOptions.map(
-                (r) => html`<option value=${r} ?selected=${r === activeRole}>
-                  ${r === 'admin' ? '管理员 (admin)' : '成员 (member)'}
-                </option>`
-              )}
-            </select>
-            ${roleOptions.length <= 1
-              ? html`<div class="muted" style="font-size:12px;margin-top:4px;">当前角色仅可为普通成员开户，管理员账号需由组织所有者创建</div>`
-              : roleDesc
-                ? html`<div class="muted" style="font-size:12px;margin-top:4px;">${roleDesc}</div>`
-                : null}
-          </div>
-          <div class="field">
-            <label class="field-label">开户原因（可选）</label>
-            <input
-              class="input"
-              placeholder="例如：新员工入职"
-              .value=${this.newMemberReason}
-              @input=${(e: Event) => {
-                this.newMemberReason = (e.target as HTMLInputElement).value;
-              }}
-            />
-          </div>
-        </div>
-        <div class="field" style="margin-top:12px;">
-          <label class="field-label">角色权限（选择角色后自动分配）</label>
-          <div style="display:flex;flex-wrap:wrap;gap:6px;">
-            ${permLabels.length > 0
-              ? permLabels.map((label) => html`<span class="badge st-info">${label}</span>`)
-              : html`<span class="muted" style="font-size:12px;">所选角色将按组织权限矩阵自动获得对应权限</span>`}
-          </div>
-        </div>
-        <div style="display:flex;gap:8px;align-items:center;margin-top:12px;">
-          <button class="btn btn-primary btn-sm" ?disabled=${busy} @click=${() => this.createMemberAccount()}>
-            ${busy ? '开户中...' : '开户并发送激活邮件'}
-          </button>
-          <button class="btn btn-ghost btn-sm" @click=${() => this.resetMemberForms()}>取消</button>
-        </div>
-      </div>
-    `;
-  }
-
-  /** 根据操作者角色计算可授予的目标角色（与后端 domain.CanAssignRole 保持一致）。 */
-  private assignableRoles(targetRole: string): Array<'owner' | 'admin' | 'member'> {
-    const actor = appState.user?.role ?? '';
-    if (actor === 'owner') return ['owner', 'admin', 'member'];
-    if (actor === 'admin' && targetRole === 'member') return ['member'];
-    return [];
-  }
-
-  /** 切换套餐：切换后开启新的计费周期，预算护栏恢复默认关闭。 */
-  private async changePlan(planCode: string): Promise<void> {
-    if (!appState.can('billing:manage')) {
-      appState.showToast('当前角色无权修改套餐与预算', 'warning');
-      return;
-    }
-    const plan = this.catalog.plans.find((p) => p.code === planCode);
-    const ok = await appState.confirm({
-      title: `切换至「${plan?.name ?? planCode}」套餐？`,
-      message: '切换后将开启新的计费周期，本期用量重新累计，超量后付默认关闭。',
-      confirmText: '确认切换',
-      tone: 'primary',
-    });
-    if (!ok) return;
-    this.billingBusy = true;
-    try {
-      const summary = await api.changeSubscription({ plan_code: planCode });
-      this.applyBilling(summary);
-      appState.showToast(`已切换至${summary.plan.name}`, 'success');
-    } catch (err) {
-      appState.showToast(err instanceof ApiClientError ? err.message : '切换套餐失败', 'danger');
-    } finally {
-      this.billingBusy = false;
-    }
-  }
-
-  /** 开启/关闭超量后付；开启时必须设置高于套餐包含额度的月度硬上限。 */
-  private async toggleAutoOverage(): Promise<void> {
-    if (!this.billing) return;
-    if (!appState.can('billing:manage')) {
-      appState.showToast('当前角色无权修改套餐与预算', 'warning');
-      return;
-    }
-    const next = !this.billing.auto_overage;
-    if (next) {
-      const includedYuan = this.billing.included_micros / 1_000_000;
-      if (this.capYuan <= includedYuan) {
-        this.capYuan = Math.ceil(includedYuan) + 100;
-      }
-      const ok = await appState.confirm({
-        title: '开启超量后付？',
-        message: `开启后，本期用量超过包含额度（${formatYuan(this.billing.included_micros)}）的部分将按实际用量计费，且不超过月度上限 ${this.capYuan.toLocaleString('zh-CN')} 元。`,
-        confirmText: '开启',
-        tone: 'primary',
-      });
-      if (!ok) return;
-    }
-    this.billingBusy = true;
-    try {
-      const summary = next
-        ? await api.changeSubscription({ auto_overage: true, monthly_cap_micros: Math.round(this.capYuan * 1_000_000) })
-        : await api.changeSubscription({ auto_overage: false });
-      this.applyBilling(summary);
-      appState.showToast(next ? '已开启超量后付并设置月度上限' : '已关闭超量后付，用量用尽后暂停新任务', 'success');
-    } catch (err) {
-      appState.showToast(err instanceof ApiClientError ? err.message : '更新预算保护失败', 'danger');
-    } finally {
-      this.billingBusy = false;
-    }
-  }
-
-  private async saveCap(): Promise<void> {
-    if (!this.billing || !this.billing.auto_overage) return;
-    if (!appState.can('billing:manage')) {
-      appState.showToast('当前角色无权修改套餐与预算', 'warning');
-      return;
-    }
-    this.billingBusy = true;
-    try {
-      const summary = await api.changeSubscription({ monthly_cap_micros: Math.round(this.capYuan * 1_000_000) });
-      this.applyBilling(summary);
-      appState.showToast('月度上限已更新', 'success');
-    } catch (err) {
-      appState.showToast(err instanceof ApiClientError ? err.message : '保存月度上限失败', 'danger');
-    } finally {
-      this.billingBusy = false;
     }
   }
 
@@ -838,7 +456,7 @@ export class MxSettingsView extends LitElement {
       if (appState.can('secret:manage')) {
         this.secrets = await api.listSecrets().catch(() => []);
       }
-      appState.showToast('BYOK 模型渠道已添加', 'success');
+      appState.showToast('模型渠道已添加', 'success');
     } catch (err) {
       appState.showToast(err instanceof ApiClientError ? err.message : '添加模型渠道失败', 'danger');
     }
@@ -886,26 +504,20 @@ export class MxSettingsView extends LitElement {
   override render() {
     const aiEngine = String(this.draftSettings['ai_engine'] ?? 'builtin');
     const autoFix = Boolean(this.draftSettings['auto_fix_tests']);
-    const requirePlan = Boolean(this.draftSettings['require_plan_review']);
     const autoPreview = Boolean(this.draftSettings['auto_preview']);
     const timeoutMin = Number(this.draftSettings['task_timeout_min'] ?? 20);
     const maxConc = Number(this.draftSettings['max_concurrency'] ?? 3);
     const canOrgManage = appState.can('org:manage');
     const canSecretManage = appState.can('secret:manage');
-    const canBillingRead = appState.can('billing:read');
-    const canBillingManage = appState.can('billing:manage');
-    const canMemberManage = appState.can('member:manage');
-    const canMemberAccount = appState.can('member:account');
 
     const navItems: Array<{ k: SettingsSection; l: string; icon: MxIconName }> = [
       { k: 'engine', l: 'AI 引擎', icon: 'cpu' },
-      { k: 'llm', l: '内置引擎与 BYOK', icon: 'sparkles' },
+      { k: 'llm', l: '模型渠道', icon: 'sparkles' },
       { k: 'runtime', l: '运行环境', icon: 'box' },
       { k: 'secrets', l: '密钥库', icon: 'key' },
-      { k: 'team', l: '套餐与用量', icon: 'users' },
       { k: 'notifications', l: '外部通知渠道', icon: 'bell' },
-      { k: 'governance', l: '邀请与审计日志', icon: 'key' },
       { k: 'mcp', l: 'MCP 外部工具', icon: 'globe' },
+      { k: 'audit', l: '操作审计', icon: 'file-text' },
       { k: 'appearance', l: '外观', icon: 'sun' },
     ];
 
@@ -1001,17 +613,6 @@ export class MxSettingsView extends LitElement {
                   </div>
                   <div class="setting-row">
                     <div>
-                      <div style="font-weight:600;font-size:13.5px;">开发前生成实现计划</div>
-                    </div>
-                    <button
-                      type="button"
-                      class="switch ${requirePlan ? 'on' : ''}"
-                      aria-label="开发前生成实现计划"
-                      @click=${() => this.patchDraft({ require_plan_review: !requirePlan })}
-                    ></button>
-                  </div>
-                  <div class="setting-row">
-                    <div>
                       <div style="font-weight:600;font-size:13.5px;">验收阶段自动拉起预览环境</div>
                     </div>
                     <button
@@ -1041,88 +642,6 @@ export class MxSettingsView extends LitElement {
                     </div>
                   </div>
                 </div>
-
-                <div class="card card-pad">
-                  <div class="section-head">
-                    <h2>本周 AI 用量趋势</h2>
-                    <button
-                      class="btn btn-ghost btn-sm"
-                      @click=${() => {
-                        this.section = 'team';
-                      }}
-                    >
-                      查看本期用量明细 ${mxIcon('chevron-right', 14)}
-                    </button>
-                  </div>
-                  <div class="usage-grid">
-                    ${(() => {
-                      const charges = this.billing?.charges ?? [];
-                      const todayStart = new Date();
-                      todayStart.setHours(0, 0, 0, 0);
-                      const dayTotals = Array.from({ length: 7 }, () => 0);
-                      for (const c of charges) {
-                        const ts = new Date(c.created_at).getTime();
-                        if (Number.isNaN(ts)) continue;
-                        const idx = 6 - Math.floor((todayStart.getTime() + 86_400_000 - ts) / 86_400_000);
-                        if (idx >= 0 && idx < 7) dayTotals[idx] = (dayTotals[idx] ?? 0) + c.amount_micros;
-                      }
-                      const rawSpark = dayTotals.map((v) => Math.round((v / 1_000_000) * 100) / 100);
-                      const costSpark = rawSpark.some((v) => v > 0) ? rawSpark : [0, 0, 0, 0, 0, 0];
-
-                      const sevenDaysAgo = Date.now() - 7 * 24 * 3600 * 1000;
-                      const recentDurs = this.jobs
-                        .filter((j) => j.started_at && j.finished_at && new Date(j.created_at).getTime() >= sevenDaysAgo)
-                        .map((j) =>
-                          Math.max(
-                            1,
-                            Math.round((new Date(j.finished_at!).getTime() - new Date(j.started_at!).getTime()) / 1000)
-                          )
-                        );
-                      const avgSec =
-                        recentDurs.length > 0
-                          ? Math.round(recentDurs.reduce((a, b) => a + b, 0) / recentDurs.length)
-                          : 0;
-                      const avgLabel =
-                        recentDurs.length === 0
-                          ? '—'
-                          : avgSec < 60
-                            ? `${avgSec}s`
-                            : `${Math.floor(avgSec / 60)}m ${avgSec % 60}s`;
-                      const durSpark = recentDurs.length >= 2 ? recentDurs.slice(-7) : [0, 0, 0, 0, 0, 0];
-                      const provSpark =
-                        this.providers.length > 0
-                          ? Array.from({ length: 6 }, (_, i) => (i === 5 ? this.providers.length : this.providers.length))
-                          : [0, 0, 0, 0, 0, 0];
-
-                      return html`
-                        <div class="usage-card">
-                          <div class="muted" style="font-size:12px;">本期已用 / 包含用量</div>
-                          <div class="tnum" style="font-size:20px;font-weight:700;margin:4px 0 8px;">
-                            ${this.billing
-                              ? html`${formatYuan(this.billing.used_micros)}
-                                  <span class="muted" style="font-size:12px;font-weight:500;">
-                                    / ${formatYuan(this.billing.included_micros)}
-                                  </span>`
-                              : '—'}
-                          </div>
-                          <mx-sparkline .values=${costSpark} color="var(--mx-primary)"></mx-sparkline>
-                        </div>
-                        <div class="usage-card">
-                          <div class="muted" style="font-size:12px;">当前套餐</div>
-                          <div class="tnum" style="font-size:20px;font-weight:700;margin:4px 0 8px;">
-                            ${this.billing ? this.billing.plan.name : '—'}
-                          </div>
-                          <mx-sparkline .values=${provSpark} color="var(--mx-ai)"></mx-sparkline>
-                        </div>
-                        <div class="usage-card">
-                          <div class="muted" style="font-size:12px;">近 7 天平均耗时（${recentDurs.length} 次任务）</div>
-                          <div class="tnum" style="font-size:22px;font-weight:700;margin:4px 0 8px;">${avgLabel}</div>
-                          <mx-sparkline .values=${durSpark} color="var(--mx-success)"></mx-sparkline>
-                        </div>
-                      `;
-                    })()}
-                  </div>
-                </div>
               `
             : null}
 
@@ -1130,28 +649,7 @@ export class MxSettingsView extends LitElement {
             ? html`
                 <div class="card card-pad">
                   <div class="section-head">
-                    <h2>平台内置 AI 引擎</h2>
-                    <span class="badge st-ai">默认使用 · 按套餐用量计费</span>
-                  </div>
-                  <div class="grid-3">
-                    ${(this.catalog.engines ?? []).map(
-                      (e) => html`
-                        <div class="usage-card" style="cursor:default;">
-                          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
-                            <div style="font-weight:600;font-size:13.5px;">${e.display_name}</div>
-                            <span class="badge ${e.enabled && e.configured ? 'st-ok' : 'st-muted'}">
-                              ${!e.enabled ? '已停用' : e.configured ? '已就绪' : '未配置密钥'}
-                            </span>
-                          </div>
-                        </div>
-                      `
-                    )}
-                  </div>
-                </div>
-
-                <div class="card card-pad">
-                  <div class="section-head">
-                    <h2>自有模型渠道（BYOK）</h2>
+                    <h2>自有模型渠道</h2>
                   </div>
                   <div class="preset-grid">
                     ${LLM_PRESETS.map(
@@ -1469,315 +967,12 @@ export class MxSettingsView extends LitElement {
               `
             : null}
 
-          ${this.section === 'team'
-            ? html`
-                <div class="card card-pad">
-                  <div class="section-head">
-                    <h2>当前套餐与本期用量</h2>
-                    ${this.billing
-                      ? html`<span class="badge ${this.billing.subscription.status === 'active' ? 'st-ok' : 'st-info'}">
-                          ${this.statusLabel(this.billing.subscription.status)}
-                        </span>`
-                      : null}
-                  </div>
-                  ${this.billing
-                    ? html`
-                        <div style="display:flex;justify-content:space-between;flex-wrap:wrap;gap:16px;align-items:flex-end;">
-                          <div>
-                            <div class="muted" style="font-size:12.5px;">当前套餐</div>
-                            <div style="font-size:26px;font-weight:700;margin-top:2px;">${this.billing.plan.name}</div>
-                            <div class="muted" style="font-size:12px;margin-top:4px;">
-                              ${this.billing.plan.monthly_price_micros > 0
-                                ? `${formatYuan(this.billing.plan.monthly_price_micros)} / 月`
-                                : this.billing.plan.code === 'enterprise'
-                                  ? '按合同定价'
-                                  : '免费'} · 本期 ${this.fmtDate(this.billing.period_start)} 至
-                              ${this.fmtDate(this.billing.period_end)}
-                            </div>
-                          </div>
-                          <div style="text-align:right;">
-                            <div class="muted" style="font-size:12.5px;">本期已用 / 包含用量</div>
-                            <div class="tnum" style="font-size:26px;font-weight:700;margin-top:2px;">
-                              ${formatYuan(this.billing.used_micros)}
-                              <span class="muted" style="font-size:14px;font-weight:500;">
-                                / ${formatYuan(this.billing.included_micros)}
-                              </span>
-                            </div>
-                            <div class="muted" style="font-size:12px;margin-top:4px;">
-                              剩余 ${formatYuan(this.billing.remaining_micros)}${this.billing.overage_micros > 0
-                                ? ` · 超量 ${formatYuan(this.billing.overage_micros)}`
-                                : ''}
-                            </div>
-                          </div>
-                        </div>
-                        <div style="margin-top:14px;height:8px;border-radius:9999px;background:var(--mx-surface-muted);overflow:hidden;">
-                          <div
-                            style="height:100%;width:${Math.min(100, Math.max(1, Math.round(this.billing.usage_percent)))}%;border-radius:9999px;background:${this.billing.usage_percent >= 90
-                              ? 'linear-gradient(90deg,var(--mx-warning),var(--mx-danger))'
-                              : 'linear-gradient(90deg,var(--mx-primary),var(--mx-ai))'};"
-                          ></div>
-                        </div>
-                      `
-                    : html`
-                        <div class="muted" style="font-size:13px;">
-                          ${canBillingRead
-                            ? '暂无套餐信息'
-                            : '当前角色缺少 billing:read 权限，无法查看套餐与用量。'}
-                        </div>
-                      `}
-                </div>
-
-                <div class="card card-pad">
-                  <div class="section-head">
-                    <h2>用量预算保护</h2>
-                  </div>
-                  ${this.billing
-                    ? html`
-                        <div class="setting-row">
-                          <div>
-                            <div style="font-weight:600;font-size:13.5px;">允许超量后付</div>
-                          </div>
-                          <button
-                            type="button"
-                            class="switch ${this.billing.auto_overage ? 'on' : ''}"
-                            aria-label="允许超量后付"
-                            ?disabled=${this.billingBusy || !canBillingManage}
-                            @click=${() => this.toggleAutoOverage()}
-                          ></button>
-                        </div>
-                        ${this.billing.auto_overage
-                          ? html`
-                              <div class="setting-row">
-                                <div>
-                                  <div style="font-weight:600;font-size:13.5px;">月度硬上限</div>
-                                </div>
-                                <div style="display:flex;gap:8px;align-items:center;">
-                                  <input
-                                    class="input"
-                                    type="number"
-                                    min="1"
-                                    step="100"
-                                    style="width:140px;"
-                                    .value=${String(this.capYuan)}
-                                    @input=${(e: Event) => {
-                                      this.capYuan = Number((e.target as HTMLInputElement).value) || 0;
-                                    }}
-                                  />
-                                  <span class="muted" style="font-size:12px;">元</span>
-                                  <button
-                                    class="btn btn-secondary btn-sm"
-                                    ?disabled=${this.billingBusy || !canBillingManage}
-                                    @click=${() => this.saveCap()}
-                                  >
-                                    保存上限
-                                  </button>
-                                </div>
-                              </div>
-                            `
-                          : null}
-                      `
-                    : null}
-                </div>
-
-                <div class="card card-pad">
-                  <div class="section-head">
-                    <h2>套餐目录</h2>
-                    <span class="badge st-info">Plan + Usage</span>
-                  </div>
-                  <div class="grid-3">
-                    ${(this.catalog.plans ?? []).map(
-                      (plan) => html`
-                        <div
-                          class="select-card ${this.billing?.plan.code === plan.code ? 'selected' : ''}"
-                          style="cursor:default;display:flex;flex-direction:column;"
-                        >
-                          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
-                            <div style="font-weight:600;font-size:14px;">${plan.name}</div>
-                            ${this.billing?.plan.code === plan.code
-                              ? html`<span class="badge st-ok">当前套餐</span>`
-                              : null}
-                          </div>
-                          <div class="tnum" style="font-size:18px;font-weight:700;margin-bottom:4px;">
-                            ${plan.code === 'enterprise'
-                              ? '按合同定价'
-                              : plan.monthly_price_micros > 0
-                                ? `${formatYuan(plan.monthly_price_micros)}/月`
-                                : '免费'}
-                          </div>
-                          <div class="muted" style="font-size:12px;line-height:1.5;margin-bottom:8px;">
-                            ${plan.description}
-                          </div>
-                          <div class="muted" style="font-size:12px;line-height:1.6;flex:1;">
-                            包含用量：${plan.included_usage_micros > 0
-                              ? `${formatYuan(plan.included_usage_micros)} / 月`
-                              : '按合同约定'}<br />
-                            应用 ${plan.max_apps} 个 · 成员 ${plan.max_members} 人 · 并发 ${plan.max_concurrency}
-                          </div>
-                          ${this.billing?.plan.code !== plan.code && plan.code !== 'trial' && canBillingManage
-                            ? html`
-                                <button
-                                  class="btn btn-secondary btn-sm"
-                                  style="margin-top:10px;"
-                                  ?disabled=${this.billingBusy}
-                                  @click=${() => this.changePlan(plan.code)}
-                                >
-                                  切换到此套餐
-                                </button>
-                              `
-                            : null}
-                        </div>
-                      `
-                    )}
-                  </div>
-                </div>
-
-                ${this.renderMemberCreatePanel()}
-                <div class="card">
-                  <div class="card-header">
-                    <div style="display:flex;align-items:center;gap:10px;">
-                      <span style="font-weight:600;">组织成员</span>
-                      <span class="muted" style="font-size:12px;">${this.members.length} 名成员</span>
-                    </div>
-                    ${canMemberAccount
-                      ? html`
-                          <button class="btn btn-primary btn-sm" @click=${() => this.openMemberCreate()}>
-                            + 成员开户
-                          </button>
-                        `
-                      : null}
-                  </div>
-                  <div class="table-wrap">
-                    <table class="mx-table">
-                      <thead>
-                        <tr>
-                          <th>成员</th>
-                          <th>邮箱</th>
-                          <th>角色</th>
-                          <th>加入时间</th>
-                          ${canMemberAccount ? html`<th style="text-align:right;">账号管理</th>` : null}
-                        </tr>
-                      </thead>
-                      <tbody>
-                        ${this.members.map(
-                          (m, idx) => html`
-                            <tr>
-                              <td>
-                                <div style="display:flex;align-items:center;gap:10px;">
-                                  <span class="avatar av-${(idx % 5) + 1}" style="width:28px;height:28px;font-size:12px;">
-                                    ${(m.display_name || m.email).slice(0, 1).toUpperCase()}
-                                  </span>
-                                  <span style="font-weight:600;">${m.display_name}</span>
-                                </div>
-                              </td>
-                              <td class="mono">${m.email}</td>
-                              <td>
-                                ${canMemberManage &&
-                                m.user_id !== appState.user?.user_id &&
-                                this.assignableRoles(m.role).length > 0
-                                  ? html`
-                                      <select
-                                        class="select"
-                                        style="height:28px;padding:0 8px;font-size:12px;width:auto;"
-                                        .value=${m.role}
-                                        @change=${async (e: Event) => {
-                                          const nextRole = (e.target as HTMLSelectElement).value as
-                                            | 'owner'
-                                            | 'admin'
-                                            | 'member';
-                                          try {
-                                            await api.updateOrgMemberRole(m.user_id, nextRole);
-                                            appState.showToast(`已将 ${m.display_name || m.email} 调整为 ${nextRole}`, 'success');
-                                            await this.refreshMembers();
-                                          } catch (err) {
-                                            appState.showToast(
-                                              err instanceof ApiClientError ? err.message : '调整角色失败',
-                                              'danger'
-                                            );
-                                            await this.refreshMembers();
-                                          }
-                                        }}
-                                      >
-                                        ${this.assignableRoles(m.role).map(
-                                          (r) => html`<option value=${r} ?selected=${r === m.role}>${r}</option>`
-                                        )}
-                                      </select>
-                                    `
-                                  : html`<span class="badge st-info">${m.role}</span>`}
-                              </td>
-                              <td class="muted">${formatRelativeTime(m.joined_at)}</td>
-                              ${canMemberAccount
-                                ? html`
-                                    <td style="text-align:right;">
-                                      ${m.pending_activation
-                                        ? html`
-                                            <div style="display:flex;gap:6px;justify-content:flex-end;align-items:center;">
-                                              <span class="badge st-warn">待激活</span>
-                                              <button
-                                                class="btn btn-outline btn-sm"
-                                                ?disabled=${this.memberBusy}
-                                                @click=${() => this.resendMemberActivation(m)}
-                                              >
-                                                重发激活
-                                              </button>
-                                            </div>
-                                          `
-                                        : null}
-                                    </td>
-                                  `
-                                : null}
-                            </tr>
-                          `
-                        )}
-                      </tbody>
-                    </table>
-                  </div>
-                </div>
-
-                <div class="card">
-                  <div class="card-header">
-                    <span style="font-weight:600;">本期用量明细</span>
-                    <span class="muted" style="font-size:12px;">
-                      近 ${(this.billing?.charges ?? []).length} 条
-                    </span>
-                  </div>
-                  <div class="table-wrap">
-                    <table class="mx-table">
-                      <thead>
-                        <tr>
-                          <th>时间</th>
-                          <th>阶段</th>
-                          <th>引擎 / 模型</th>
-                          <th>Token（输入 / 输出）</th>
-                          <th>费用</th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        ${(this.billing?.charges ?? []).length === 0
-                          ? html`<tr><td colspan="5" class="muted" style="text-align:center;padding:24px;">本期暂无 AI 用量记录</td></tr>`
-                          : (this.billing?.charges ?? []).map(
-                              (c) => html`
-                                <tr>
-                                  <td class="muted">${formatRelativeTime(c.created_at)}</td>
-                                  <td><span class="badge st-muted">${this.phaseLabel(c.phase)}</span></td>
-                                  <td class="mono">${c.engine_code} · ${c.model || '—'}</td>
-                                  <td class="tnum">${c.token_input.toLocaleString()} / ${c.token_output.toLocaleString()}</td>
-                                  <td class="tnum" style="font-weight:600;">${formatYuan(c.amount_micros, 4)}</td>
-                                </tr>
-                              `
-                            )}
-                      </tbody>
-                    </table>
-                  </div>
-                </div>
-              `
-            : null}
-
           ${this.section === 'notifications'
             ? html`<mx-settings-integrations-panel mode="notifications"></mx-settings-integrations-panel>`
             : null}
 
-          ${this.section === 'governance'
-            ? html`<mx-settings-integrations-panel mode="governance"></mx-settings-integrations-panel>`
+          ${this.section === 'audit'
+            ? html`<mx-settings-integrations-panel mode="audit"></mx-settings-integrations-panel>`
             : null}
 
           ${this.section === 'mcp'

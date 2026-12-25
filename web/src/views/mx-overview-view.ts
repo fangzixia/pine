@@ -10,13 +10,13 @@ import {
 } from '../styles/primitives';
 import { mxIcon, type MxIconName } from '../components/mx-icons';
 import { projectAvatarClass } from '../components/mx-app-shell';
+import '../components/mx-charts';
 import '../components/mx-empty-state';
 import './mx-project-ops-panel';
 
 /**
  * 面向非技术用户的项目产品总览视图：
- * 聚焦「需求与验收进度」「待体验交付物」「产品风格与偏好」「最近动态」，
- * 将代码仓库、分支、容器环境、数据库与线上运维诊断收敛在可折叠的「研发与运维信息」区域中。
+ * 4 列 KPI 卡 + 主题色需求状态环形图 + 近期需求交付分布柱状图 + 重点需求与动态 + 可折叠研发运维信息。
  */
 @customElement('mx-overview-view')
 export class MxOverviewView extends LitElement {
@@ -35,22 +35,25 @@ export class MxOverviewView extends LitElement {
         align-items: flex-start;
         justify-content: space-between;
         gap: 16px;
-        margin-bottom: 24px;
+        margin-bottom: 20px;
         flex-wrap: wrap;
       }
+
       .proj-hero-left {
         display: flex;
         align-items: center;
-        gap: 16px;
+        gap: 14px;
         min-width: 0;
       }
+
       .proj-av-lg {
-        width: 54px;
-        height: 54px;
-        border-radius: 15px;
-        font-size: 20px;
+        width: 48px;
+        height: 48px;
+        border-radius: 13px;
+        font-size: 18px;
         flex-shrink: 0;
       }
+
       .stat-card {
         padding: 16px 18px;
         display: flex;
@@ -58,39 +61,85 @@ export class MxOverviewView extends LitElement {
         gap: 14px;
         cursor: pointer;
       }
-      .stat-card:focus-visible,
-      .row-list > li:focus-visible {
-        outline: 2px solid var(--mx-primary);
-        outline-offset: 2px;
-      }
+
       .stat-val {
         font-size: 24px;
-        font-weight: 600;
+        font-weight: 700;
         line-height: 1.15;
         color: var(--mx-text);
       }
+
       .stat-label {
         font-size: 12.5px;
         color: var(--mx-text-muted);
         margin-top: 2px;
       }
+
+      .charts-row {
+        margin-top: 18px;
+        display: grid;
+        grid-template-columns: minmax(0, 1fr) minmax(0, 1.35fr);
+        gap: 18px;
+      }
+
       .main-grid {
-        margin-top: 20px;
+        margin-top: 18px;
         display: grid;
         grid-template-columns: minmax(0, 1.8fr) minmax(300px, 1fr);
-        gap: 20px;
+        gap: 18px;
         align-items: start;
       }
+
       @media (max-width: 980px) {
+        .charts-row,
         .main-grid {
           grid-template-columns: 1fr;
         }
       }
+
+      .donut-body {
+        padding: 18px 20px;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        gap: 28px;
+        flex-wrap: wrap;
+      }
+
+      .donut-legend {
+        display: flex;
+        flex-direction: column;
+        gap: 9px;
+        min-width: 140px;
+        font-size: 12.5px;
+      }
+
+      .legend-row {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 14px;
+      }
+
+      .legend-lbl {
+        display: inline-flex;
+        align-items: center;
+        gap: 7px;
+        color: var(--mx-text-secondary);
+      }
+
+      .legend-dot {
+        width: 8px;
+        height: 8px;
+        border-radius: 999px;
+      }
+
       .row-list {
         list-style: none;
         margin: 0;
         padding: 0;
       }
+
       .row-list > li {
         display: flex;
         align-items: center;
@@ -100,12 +149,15 @@ export class MxOverviewView extends LitElement {
         cursor: pointer;
         transition: background-color 140ms ease;
       }
+
       .row-list > li:last-child {
         border-bottom: none;
       }
+
       .row-list > li:hover {
-        background: var(--mx-surface-subtle);
+        background: var(--mx-surface-hover);
       }
+
       .act-list {
         list-style: none;
         margin: 0;
@@ -114,19 +166,22 @@ export class MxOverviewView extends LitElement {
         flex-direction: column;
         gap: 12px;
       }
+
       .act-item {
         display: flex;
         align-items: flex-start;
         gap: 10px;
         font-size: 13px;
       }
+
       .tech-fold {
-        margin-top: 22px;
+        margin-top: 20px;
         border: 1px solid var(--mx-border);
         border-radius: var(--mx-radius-lg);
         background: var(--mx-surface);
         overflow: hidden;
       }
+
       .tech-fold > summary {
         padding: 14px 18px;
         cursor: pointer;
@@ -138,9 +193,11 @@ export class MxOverviewView extends LitElement {
         align-items: center;
         justify-content: space-between;
       }
+
       .tech-fold > summary:hover {
         background: var(--mx-surface-subtle);
       }
+
       .tech-fold-body {
         padding: 16px 18px 18px;
         border-top: 1px solid var(--mx-border-subtle);
@@ -148,6 +205,7 @@ export class MxOverviewView extends LitElement {
         flex-direction: column;
         gap: 16px;
       }
+
       .kv-row {
         display: flex;
         justify-content: space-between;
@@ -157,6 +215,7 @@ export class MxOverviewView extends LitElement {
         border-bottom: 1px solid var(--mx-border-subtle);
         font-size: 12.5px;
       }
+
       .kv-row:last-child {
         border-bottom: none;
       }
@@ -170,13 +229,19 @@ export class MxOverviewView extends LitElement {
   }
 
   private async load(): Promise<void> {
+    const targetId = this.projectId;
     this.loading = true;
     try {
-      this.detail = await api.getProject(this.projectId);
+      const result = await api.getProject(targetId);
+      if (this.projectId !== targetId) return;
+      this.detail = result;
     } catch {
+      if (this.projectId !== targetId) return;
       appState.showToast('加载项目总览失败', 'danger');
     } finally {
-      this.loading = false;
+      if (this.projectId === targetId) {
+        this.loading = false;
+      }
     }
   }
 
@@ -188,7 +253,7 @@ export class MxOverviewView extends LitElement {
       case 'success':
         return 'st-ok';
       case 'warning':
-        return 'st-warn';
+        return 'st-gold';
       case 'danger':
         return 'st-err';
       default:
@@ -204,7 +269,7 @@ export class MxOverviewView extends LitElement {
 
   override render() {
     if (this.loading && !this.detail) {
-      return html`<div class="card card-pad muted">正在加载项目总览...</div>`;
+      return html`<div class="card card-pad"><div class="skeleton" style="height:180px;"></div></div>`;
     }
     const d = this.detail;
     if (!d) return html`<div class="card card-pad muted">项目不存在</div>`;
@@ -216,13 +281,32 @@ export class MxOverviewView extends LitElement {
     const res = d.resources ?? [];
     const acts = d.activities ?? [];
     const prodEnv = envs.find((e) => e.kind === 'production') ?? envs[0];
-    const hasDeployed = deps.some((x) => x.status === 'active' || x.status === 'succeeded');
-    const liveUrl = prodEnv?.url || (hasDeployed && p.slug ? `/apps/${p.slug}/` : '');
+    const isHostedProject = p.project_type === 'web' || p.project_type === 'backend';
+    const hasDeployed = isHostedProject && deps.some((x) => x.status === 'active' || x.status === 'succeeded');
+    const liveUrl = isHostedProject ? prodEnv?.url || (hasDeployed && p.slug ? `/apps/${p.slug}/` : '') : '';
 
     const alignCount = reqs.filter((r) => ['draft', 'planning', 'plan_review'].includes(r.status)).length;
     const activeCount = reqs.filter((r) => ['developing', 'testing'].includes(r.status)).length;
     const reviewCount = reqs.filter((r) => r.status === 'reviewing').length;
     const doneCount = reqs.filter((r) => ['accepted', 'deployed'].includes(r.status)).length;
+    const totalReqs = reqs.length;
+    const donePct = totalReqs > 0 ? Math.round((doneCount / totalReqs) * 100) : 0;
+
+    // 主题协调色板：松青(已交付) / 暖金(待验收) / 深海蓝(AI 构建) / 淡蓝(需求对齐)
+    const statusSegments =
+      totalReqs > 0
+        ? [
+            ...(doneCount > 0 ? [{ value: doneCount, color: 'var(--mx-ai-vivid)' }] : []),
+            ...(reviewCount > 0 ? [{ value: reviewCount, color: 'var(--mx-gold-vivid)' }] : []),
+            ...(activeCount > 0 ? [{ value: activeCount, color: 'var(--mx-primary-bright)' }] : []),
+            ...(alignCount > 0 ? [{ value: alignCount, color: 'var(--mx-border-strong)' }] : []),
+          ]
+        : [{ value: 1, color: 'var(--mx-surface-muted)' }];
+
+    const recentReqs = reqs.slice(0, 6).reverse();
+    const barLabels = recentReqs.length > 0 ? recentReqs.map((_, idx) => `#${idx + 1}`) : ['暂无'];
+    const barInputK = recentReqs.length > 0 ? recentReqs.map((r) => Math.round((r.token_input ?? 0) / 1000)) : [0];
+    const barOutputK = recentReqs.length > 0 ? recentReqs.map((r) => Math.round((r.token_output ?? 0) / 1000)) : [0];
 
     const focusReqs = [
       ...reqs.filter((r) => r.status === 'reviewing'),
@@ -239,11 +323,9 @@ export class MxOverviewView extends LitElement {
             <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
               <h1 class="page-title">${p.name}</h1>
               ${hasDeployed
-                ? html`<span class="badge st-ok"><span class="dot"></span>已上线运行</span>`
-                : html`<span class="badge st-neutral"><span class="dot"></span>持续制作中</span>`}
-              ${reviewCount > 0
-                ? html`<span class="badge st-warn">${reviewCount} 项待验收</span>`
-                : null}
+                ? html`<span class="badge st-ai"><span class="dot"></span>已上线运行</span>`
+                : html`<span class="badge st-neutral"><span class="dot"></span>构建中</span>`}
+              ${reviewCount > 0 ? html`<span class="badge st-gold">${reviewCount} 项待验收</span>` : null}
             </div>
             ${p.description ? html`<p class="page-subtitle">${p.description}</p>` : null}
           </div>
@@ -258,6 +340,7 @@ export class MxOverviewView extends LitElement {
               `
             : null}
           <button
+            type="button"
             class="btn btn-primary"
             @click=${() => appState.navigate(`/projects/${p.id}/requirements`)}
           >
@@ -272,17 +355,11 @@ export class MxOverviewView extends LitElement {
           role="button"
           tabindex="0"
           @click=${() => appState.navigate(`/projects/${p.id}/requirements`)}
-          @keydown=${(e: KeyboardEvent) => {
-            if (e.key === 'Enter' || e.key === ' ') {
-              e.preventDefault();
-              appState.navigate(`/projects/${p.id}/requirements`);
-            }
-          }}
         >
           <span class="tile tile-amber">${mxIcon('eye', 16)}</span>
           <div>
             <div class="stat-val tnum">${reviewCount}</div>
-            <div class="stat-label">待我体验验收</div>
+            <div class="stat-label">待验收</div>
           </div>
         </div>
         <div
@@ -290,17 +367,11 @@ export class MxOverviewView extends LitElement {
           role="button"
           tabindex="0"
           @click=${() => appState.navigate(`/projects/${p.id}/requirements`)}
-          @keydown=${(e: KeyboardEvent) => {
-            if (e.key === 'Enter' || e.key === ' ') {
-              e.preventDefault();
-              appState.navigate(`/projects/${p.id}/requirements`);
-            }
-          }}
         >
           <span class="tile tile-violet">${mxIcon('sparkles', 16)}</span>
           <div>
             <div class="stat-val tnum">${activeCount}</div>
-            <div class="stat-label">AI 制作与自测中</div>
+            <div class="stat-label">构建中</div>
           </div>
         </div>
         <div
@@ -308,37 +379,81 @@ export class MxOverviewView extends LitElement {
           role="button"
           tabindex="0"
           @click=${() => appState.navigate(`/projects/${p.id}/requirements`)}
-          @keydown=${(e: KeyboardEvent) => {
-            if (e.key === 'Enter' || e.key === ' ') {
-              e.preventDefault();
-              appState.navigate(`/projects/${p.id}/requirements`);
-            }
-          }}
         >
           <span class="tile tile-indigo">${mxIcon('list', 16)}</span>
           <div>
             <div class="stat-val tnum">${alignCount}</div>
-            <div class="stat-label">需求对齐中</div>
+            <div class="stat-label">需求对齐</div>
           </div>
         </div>
         <div
           class="card card-hover stat-card"
           role="button"
           tabindex="0"
-          @click=${() => appState.navigate(`/projects/${p.id}/deployments`)}
-          @keydown=${(e: KeyboardEvent) => {
-            if (e.key === 'Enter' || e.key === ' ') {
-              e.preventDefault();
-              appState.navigate(`/projects/${p.id}/deployments`);
-            }
-          }}
+          @click=${() =>
+            appState.navigate(isHostedProject ? `/projects/${p.id}/deployments` : `/projects/${p.id}/requirements`)}
         >
           <span class="tile tile-emerald">${mxIcon('check', 16)}</span>
           <div>
             <div class="stat-val tnum">${doneCount}</div>
-            <div class="stat-label">已验收与上线</div>
+            <div class="stat-label">${isHostedProject ? '已验收与上线' : '已验收交付'}</div>
           </div>
         </div>
+      </div>
+
+      <div class="charts-row">
+        <section class="card">
+          <div class="section-head">
+            <h2>需求状态分布</h2>
+            <span class="muted tnum" style="font-size:12px;">共 ${totalReqs} 项</span>
+          </div>
+          <div class="donut-body">
+            <mx-donut-chart .segments=${statusSegments} .size=${142} .stroke=${13}>
+              <div>
+                <div style="font-size:22px;font-weight:700;line-height:1.1;" class="tnum">${donePct}%</div>
+                <div class="muted" style="font-size:11.5px;margin-top:2px;">已交付</div>
+              </div>
+            </mx-donut-chart>
+            <div class="donut-legend">
+              <div class="legend-row">
+                <span class="legend-lbl"><span class="legend-dot" style="background:var(--mx-ai-vivid);"></span>已交付</span>
+                <strong class="tnum">${doneCount}</strong>
+              </div>
+              <div class="legend-row">
+                <span class="legend-lbl"><span class="legend-dot" style="background:var(--mx-gold-vivid);"></span>待验收</span>
+                <strong class="tnum">${reviewCount}</strong>
+              </div>
+              <div class="legend-row">
+                <span class="legend-lbl"><span class="legend-dot" style="background:var(--mx-primary-bright);"></span>构建中</span>
+                <strong class="tnum">${activeCount}</strong>
+              </div>
+              <div class="legend-row">
+                <span class="legend-lbl"><span class="legend-dot" style="background:var(--mx-border-strong);"></span>需求对齐</span>
+                <strong class="tnum">${alignCount}</strong>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <section class="card">
+          <div class="section-head">
+            <h2>近期需求 Token 消耗（千 Token）</h2>
+            <div style="display:flex;gap:12px;font-size:12px;" class="muted">
+              <span class="legend-lbl"><span class="legend-dot" style="background:var(--mx-primary-bright);"></span>输入 (K)</span>
+              <span class="legend-lbl"><span class="legend-dot" style="background:var(--mx-gold-vivid);"></span>输出 (K)</span>
+            </div>
+          </div>
+          <div style="padding:14px 18px;">
+            <mx-grouped-bars
+              .labels=${barLabels}
+              .series=${[
+                { color: 'var(--mx-primary-bright)', values: barInputK },
+                { color: 'var(--mx-gold-vivid)', values: barOutputK },
+              ]}
+              .height=${156}
+            ></mx-grouped-bars>
+          </div>
+        </section>
       </div>
 
       <div class="main-grid">
@@ -346,6 +461,7 @@ export class MxOverviewView extends LitElement {
           <div class="section-head">
             <h2>当前重点需求与验收</h2>
             <button
+              type="button"
               class="btn btn-ghost btn-sm"
               @click=${() => appState.navigate(`/projects/${p.id}/requirements`)}
             >
@@ -370,11 +486,6 @@ export class MxOverviewView extends LitElement {
                         role="link"
                         tabindex="0"
                         @click=${() => appState.navigate(`/projects/${p.id}/requirements/${r.id}`)}
-                        @keydown=${(e: KeyboardEvent) => {
-                          if (e.key === 'Enter') {
-                            appState.navigate(`/projects/${p.id}/requirements/${r.id}`);
-                          }
-                        }}
                       >
                         <div style="min-width:0;flex:1;">
                           <div style="font-weight:600;font-size:13.5px;" class="truncate">${r.title}</div>
@@ -397,6 +508,7 @@ export class MxOverviewView extends LitElement {
             <div class="section-head">
               <h2>产品风格与约束</h2>
               <button
+                type="button"
                 class="btn btn-ghost btn-sm"
                 @click=${() => appState.navigate(`/projects/${p.id}/resources`)}
               >
@@ -447,7 +559,7 @@ export class MxOverviewView extends LitElement {
             <div>
               <div class="kv-row">
                 <span class="muted">代码来源</span>
-                <span class="mono">${p.managed_mode ? '平台全托管仓库' : primaryRepoDisplay(p)}</span>
+                <span class="mono">${p.managed_mode || p.repo_provider === 'managed' ? '平台托管仓库' : primaryRepoDisplay(p)}</span>
               </div>
               <div class="kv-row">
                 <span class="muted">默认分支</span>

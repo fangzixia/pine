@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/docker/docker/api/types/container"
+	imagetypes "github.com/docker/docker/api/types/image"
 	"github.com/docker/docker/api/types/mount"
 	"github.com/docker/docker/api/types/network"
 	"github.com/docker/docker/client"
@@ -48,6 +49,24 @@ func (d *Driver) getClient() (*client.Client, error) {
 	return d.cli, nil
 }
 
+// ensureImage 检查本地 Docker 是否已有目标镜像，缺失时通过官方 SDK 自动拉取，避免直接创建容器报 No such image。
+func (d *Driver) ensureImage(ctx context.Context, cli *client.Client, img string) error {
+	if _, err := cli.ImageInspect(ctx, img); err == nil {
+		return nil
+	}
+	pullCtx, cancel := context.WithTimeout(ctx, 5*time.Minute)
+	defer cancel()
+	rc, err := cli.ImagePull(pullCtx, img, imagetypes.PullOptions{})
+	if err != nil {
+		return fmt.Errorf("自动拉取镜像 %s 失败: %w", img, err)
+	}
+	defer rc.Close()
+	if _, err := io.Copy(io.Discard, rc); err != nil {
+		return fmt.Errorf("下载镜像 %s 数据流中断: %w", img, err)
+	}
+	return nil
+}
+
 // Create 创建专属隔离 Bridge 网络、按需拉起资源 Sidecar 并启动工作容器。
 func (d *Driver) Create(ctx context.Context, spec sandbox.CreateSpec) (*sandbox.Instance, error) {
 	cli, err := d.getClient()
@@ -66,6 +85,9 @@ func (d *Driver) Create(ctx context.Context, spec sandbox.CreateSpec) (*sandbox.
 	maps.Copy(envMap, spec.EnvVars)
 
 	startSidecar := func(scName, img string, env []string, cmd []string) error {
+		if err := d.ensureImage(ctx, cli, img); err != nil {
+			return err
+		}
 		resp, cerr := cli.ContainerCreate(ctx,
 			&container.Config{Image: img, Env: env, Cmd: cmd},
 			&container.HostConfig{AutoRemove: false},
@@ -124,9 +146,13 @@ func (d *Driver) Create(ctx context.Context, spec sandbox.CreateSpec) (*sandbox.
 		}
 	}
 
-	image := spec.RuntimeImage
+	image := strings.TrimSpace(spec.RuntimeImage)
 	if image == "" {
-		image = "golang:1.27-bookworm"
+		image = "debian:bookworm-slim"
+	}
+	if err := d.ensureImage(ctx, cli, image); err != nil {
+		_ = d.Destroy(ctx, spec.SandboxID)
+		return nil, fmt.Errorf("准备沙箱镜像失败: %w", err)
 	}
 	envSlice := make([]string, 0, len(envMap))
 	for k, v := range envMap {

@@ -17,7 +17,7 @@
   - **空白标识符与错误处理**：禁止在提交代码中残留 `var _ = pkg.Sym` 等临时屏蔽未用导入的占位符（编译期接口实现断言 `var _ Interface = (*Impl)(nil)` 除外）；库代码禁止调用 `panic`；错误信息不以句号/感叹号结尾。
 - **包组织（Feature-sliced 领域分包）**：
   - `cmd/matrix`：仅负责配置加载、依赖装配、HTTP 启动与信号优雅退出，不写业务逻辑。
-  - `internal/<domain>/`：按业务域分包（`auth`、`billing`、`domain`、`gitops`、`sandbox`、`preview`、`llm`、`agent`、`testgate`、`pipeline`、`deploy`、`queue`），接口定义在消费侧且保持小巧。
+  - `internal/<domain>/`：按业务域分包（`auth`、`tokens`、`domain`、`gitops`、`sandbox`、`preview`、`llm`、`agent`、`testgate`、`pipeline`、`deploy`、`queue`），接口定义在消费侧且保持小巧。
   - `internal/server/`：集中处理路由、参数解析校验、统一响应/错误编码与 SSE 推送。
   - 严禁包级可变全局变量与隐式 `init()` 副作用。
 - **Context、错误与日志**：

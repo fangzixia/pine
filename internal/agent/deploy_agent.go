@@ -1,6 +1,6 @@
 // Package agent 提供基于统一 Thin Harness 的 AI 自主部署 Profile：
 // 复用内核级无固定轮次循环、物理兜底压缩、协作原语（update_plan/ask_user/request_plan_review/spawn_subagent）、
-// 实时纠偏与完整 Token 计费，同时在工具层守住防误删与密钥脱敏底线。
+// 实时纠偏与完整 Token 统计，同时在工具层守住防误删与密钥脱敏底线。
 package agent
 
 import (
@@ -37,7 +37,6 @@ type DeployAgentRequest struct {
 	Instruction    string        // 审批/提问恢复或追改指令
 	ResumeMessages []llm.Message // 若从挂起的部署 AgentSession 续跑，传入历史消息
 	Timeout        time.Duration
-	BudgetGuard    harness.BudgetGuard
 	SteerProvider  harness.SteerProvider
 	OnTodosUpdate  func([]domain.AgentTodo)
 	OnTurnComplete func(turn int, msgs []llm.Message, totalIn, totalOut, lastIn int64)
@@ -59,7 +58,7 @@ type DeployAgentResult struct {
 	TokenInput       int64
 	TokenOutput      int64
 	LastInputTokens  int64
-	StopReason       string // completed | tool_stop | suspended | canceled | timeout | budget_exceeded
+	StopReason       string // completed | tool_stop | suspended | canceled | timeout
 	SuspendKind      string // approval | question
 	SuspendData      map[string]any
 	DurationMS       int64
@@ -127,7 +126,6 @@ func (d *DeployAgent) Execute(ctx context.Context, req DeployAgentRequest) (*Dep
 		CurrentDepth:   0,
 		BaseLLMRequest: req.LLMRequest,
 		BaseSystemHint: fmt.Sprintf("部署目标：%s，本地工作区：%s", targetDesc, req.WorkDir),
-		BudgetGuard:    req.BudgetGuard,
 		OnTodosUpdate:  req.OnTodosUpdate,
 		OnSubagentUsage: func(inTok, outTok int64) {
 			subTokIn.Add(inTok)
@@ -158,7 +156,6 @@ func (d *DeployAgent) Execute(ctx context.Context, req DeployAgentRequest) (*Dep
 		Messages:       initialMsgs,
 		Tools:          tools,
 		Timeout:        req.Timeout,
-		BudgetGuard:    req.BudgetGuard,
 		SteerProvider:  req.SteerProvider,
 		OnTurnComplete: req.OnTurnComplete,
 		OnEvent: func(ev harness.Event) {

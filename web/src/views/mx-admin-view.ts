@@ -13,7 +13,7 @@ import {
   type AuthzRevision,
   type PlatformAuditLog,
 } from '../api/client';
-import { appState, formatRelativeTime } from '../state/app-state';
+import { appState, formatRelativeTime, formatTokens } from '../state/app-state';
 import {
   mxBadgeStyles,
   mxBaseStyles,
@@ -33,13 +33,6 @@ const ADMIN_TABS: Array<{ key: AdminTab; label: string }> = [
   { key: 'audit', label: '平台审计' },
 ];
 
-const PLAN_OPTIONS = [
-  { code: 'trial', label: '体验套餐 (trial)' },
-  { code: 'lite', label: '轻量套餐 (lite)' },
-  { code: 'team', label: '团队套餐 (team)' },
-  { code: 'enterprise', label: '企业套餐 (enterprise)' },
-];
-
 function cloneDirect(input: Record<string, string[]> | undefined): Record<string, string[]> {
   const out: Record<string, string[]> = {};
   for (const [role, codes] of Object.entries(input ?? {})) {
@@ -50,7 +43,7 @@ function cloneDirect(input: Record<string, string[]> | undefined): Record<string
 
 /**
  * 平台管理控制台（仅系统管理员可见）：
- * 平台概览、组织/用户增删改与组织停用/套餐治理、系统管理员任免、基于 Casbin 的角色权限矩阵编辑与版本回滚、平台审计日志。
+ * 平台概览、组织/用户增删改与组织停用治理、系统管理员任免、基于 Casbin 的角色权限矩阵编辑与版本回滚、平台审计日志。
  * 系统管理员与组织角色正交，本页面不展示任何租户项目、需求与密钥内容。
  */
 @customElement('mx-admin-view')
@@ -79,7 +72,6 @@ export class MxAdminView extends LitElement {
   @state() private newOrgName = '';
   @state() private newOrgSlug = '';
   @state() private newOrgOwnerEmail = '';
-  @state() private newOrgPlan = 'trial';
   @state() private newOrgReason = '';
 
   // 组织编辑内联面板状态
@@ -87,7 +79,6 @@ export class MxAdminView extends LitElement {
   @state() private orgEditName = '';
   @state() private orgEditSlug = '';
   @state() private orgEditStatus: 'active' | 'suspended' = 'active';
-  @state() private orgEditPlan = 'trial';
   @state() private orgEditReason = '';
   @state() private orgDeleteMode = false;
   @state() private orgDeleteReason = '';
@@ -321,7 +312,6 @@ export class MxAdminView extends LitElement {
     this.newOrgName = '';
     this.newOrgSlug = '';
     this.newOrgOwnerEmail = '';
-    this.newOrgPlan = 'trial';
     this.newOrgReason = '';
   }
 
@@ -343,7 +333,6 @@ export class MxAdminView extends LitElement {
         name,
         slug,
         owner_email: ownerEmail || undefined,
-        plan_code: this.newOrgPlan || 'trial',
         reason: this.newOrgReason.trim() || undefined,
       });
       this.orgs = [created, ...this.orgs];
@@ -368,7 +357,6 @@ export class MxAdminView extends LitElement {
     this.orgEditName = org.name;
     this.orgEditSlug = org.slug;
     this.orgEditStatus = nextStatus ?? (org.status === 'suspended' ? 'suspended' : 'active');
-    this.orgEditPlan = org.plan_code || 'trial';
     this.orgEditReason = '';
     this.orgDeleteMode = deleteMode;
     this.orgDeleteReason = '';
@@ -404,10 +392,7 @@ export class MxAdminView extends LitElement {
         return;
       }
     }
-    if (this.orgEditPlan && this.orgEditPlan !== org.plan_code) {
-      patch.plan_code = this.orgEditPlan;
-    }
-    if (!patch.name && !patch.slug && !patch.status && !patch.plan_code) {
+    if (!patch.name && !patch.slug && !patch.status) {
       appState.showToast('未检测到需要保存的变更', 'info');
       return;
     }
@@ -541,7 +526,7 @@ export class MxAdminView extends LitElement {
     const currentRole = u.platform_role === 'system_admin' ? 'system_admin' : '';
     const nextRole = this.userEditPlatformRole === 'system_admin' ? 'system_admin' : '';
     if (nextRole === currentRole) {
-      appState.showToast('平台角色未发生变化；账号资料与密码只能由账号本人在账号中心维护', 'info');
+      appState.showToast('平台角色未发生变化；账号资料与密码只能由账号本人在账号管理中维护', 'info');
       return;
     }
     const reason = this.userEditReason.trim();
@@ -817,13 +802,14 @@ export class MxAdminView extends LitElement {
   private renderOverview() {
     const o = this.overview;
     if (!o) return html`<mx-empty-state compact icon="layers" title="暂无平台统计数据"></mx-empty-state>`;
-    const stats: Array<{ label: string; value: number; tone?: string }> = [
+    const stats: Array<{ label: string; value: number | string; tone?: string }> = [
       { label: '组织总数', value: o.organization_count },
       { label: '活跃组织', value: o.active_orgs },
       { label: '已停用组织', value: o.suspended_orgs },
       { label: '用户总数', value: o.user_count },
       { label: '系统管理员', value: o.system_admin_count },
       { label: '项目总数', value: o.project_count },
+      { label: '累计 Token', value: formatTokens(o.token_total) },
     ];
     return html`
       <div class="stat-grid">
@@ -835,34 +821,6 @@ export class MxAdminView extends LitElement {
             </div>
           `
         )}
-      </div>
-      <div class="card card-pad">
-        <div class="section-head">
-          <h2>套餐分布</h2>
-          <span class="badge st-info">按组织订阅统计</span>
-        </div>
-        <div class="table-wrap">
-          <table class="mx-table">
-            <thead>
-              <tr>
-                <th>套餐编码</th>
-                <th>组织数量</th>
-              </tr>
-            </thead>
-            <tbody>
-              ${o.plan_distribution.length === 0
-                ? html`<tr><td colspan="2" class="muted" style="text-align:center;padding:20px;">暂无套餐数据</td></tr>`
-                : o.plan_distribution.map(
-                    (p) => html`
-                      <tr>
-                        <td class="mono">${p.plan_code === 'unassigned' ? '未分配套餐' : p.plan_code}</td>
-                        <td>${p.count}</td>
-                      </tr>
-                    `
-                  )}
-            </tbody>
-          </table>
-        </div>
       </div>
     `;
   }
@@ -910,20 +868,6 @@ export class MxAdminView extends LitElement {
                 this.newOrgOwnerEmail = (e.target as HTMLInputElement).value;
               }}
             />
-          </div>
-          <div class="field">
-            <label class="field-label">初始套餐</label>
-            <select
-              class="select"
-              .value=${this.newOrgPlan}
-              @change=${(e: Event) => {
-                this.newOrgPlan = (e.target as HTMLSelectElement).value;
-              }}
-            >
-              ${PLAN_OPTIONS.map(
-                (p) => html`<option value=${p.code} ?selected=${p.code === this.newOrgPlan}>${p.label}</option>`
-              )}
-            </select>
           </div>
           <div class="field">
             <label class="field-label">创建原因（可选）</label>
@@ -992,24 +936,10 @@ export class MxAdminView extends LitElement {
             </select>
           </div>
           <div class="field">
-            <label class="field-label">订阅套餐</label>
-            <select
-              class="select"
-              .value=${this.orgEditPlan}
-              @change=${(e: Event) => {
-                this.orgEditPlan = (e.target as HTMLSelectElement).value;
-              }}
-            >
-              ${PLAN_OPTIONS.map(
-                (p) => html`<option value=${p.code} ?selected=${p.code === this.orgEditPlan}>${p.label}</option>`
-              )}
-            </select>
-          </div>
-          <div class="field">
             <label class="field-label">变更原因（必填）</label>
             <input
               class="input"
-              placeholder=${suspending ? '例如：欠费核查' : '例如：客户升级套餐'}
+              placeholder=${suspending ? '例如：安全合规核查' : '例如：组织信息调整'}
               .value=${this.orgEditReason}
               @input=${(e: Event) => {
                 this.orgEditReason = (e.target as HTMLInputElement).value;
@@ -1111,7 +1041,6 @@ export class MxAdminView extends LitElement {
               <tr>
                 <th>组织</th>
                 <th>状态</th>
-                <th>套餐</th>
                 <th>成员</th>
                 <th>项目</th>
                 <th>创建时间</th>
@@ -1120,7 +1049,7 @@ export class MxAdminView extends LitElement {
             </thead>
             <tbody>
               ${this.orgs.length === 0
-                ? html`<tr><td colspan="7" class="muted" style="text-align:center;padding:24px;">未找到匹配的组织</td></tr>`
+                ? html`<tr><td colspan="6" class="muted" style="text-align:center;padding:24px;">未找到匹配的组织</td></tr>`
                 : this.orgs.map(
                     (o) => html`
                       <tr>
@@ -1134,12 +1063,6 @@ export class MxAdminView extends LitElement {
                           </span>
                           ${o.status === 'suspended' && o.suspended_reason
                             ? html`<div class="muted" style="font-size:11px;margin-top:2px;">${o.suspended_reason}</div>`
-                            : null}
-                        </td>
-                        <td>
-                          <span class="mono">${o.plan_code || '—'}</span>
-                          ${o.subscription_status
-                            ? html`<div class="muted" style="font-size:11px;">${o.subscription_status}</div>`
                             : null}
                         </td>
                         <td>${o.member_count}</td>
@@ -1195,9 +1118,6 @@ export class MxAdminView extends LitElement {
         <div class="section-head" style="margin-bottom:10px;">
           <h2 style="font-size:15px;">新建管理员账号</h2>
           <button class="btn btn-ghost btn-sm" @click=${() => (this.userCreating = false)}>关闭</button>
-        </div>
-        <div class="muted" style="font-size:12px;line-height:1.6;margin-bottom:10px;">
-          平台创建的账号固定为「非系统管理员」，并在所选组织中担任所有者；如需系统管理员，可在创建后于列表中单独授予。普通管理员与成员账号请由组织所有者或管理员在组织设置中创建并分配角色。
         </div>
         <div class="grid">
           <div class="field">

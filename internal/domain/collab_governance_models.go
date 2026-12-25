@@ -104,19 +104,6 @@ type ProjectDomain struct {
 	CreatedAt         time.Time  `json:"created_at"`
 }
 
-// OrgInvitation 表示组织成员邀请记录。
-type OrgInvitation struct {
-	ID             string    `json:"id"`
-	OrganizationID string    `json:"organization_id"`
-	Email          string    `json:"email"`
-	Role           string    `json:"role"` // owner | admin | member
-	InviteCode     string    `json:"invite_code"`
-	Status         string    `json:"status"` // pending | accepted | revoked
-	InvitedBy      string    `json:"invited_by"`
-	ExpiresAt      time.Time `json:"expires_at"`
-	CreatedAt      time.Time `json:"created_at"`
-}
-
 // AuditLog 表示不可变的组织级操作审计日志记录。
 type AuditLog struct {
 	ID             string         `json:"id"`
@@ -164,15 +151,4 @@ type MCPServer struct {
 	CachedResources []MCPResourceMeta `json:"cached_resources"`
 	LastCheckedAt   *time.Time        `json:"last_checked_at,omitempty"`
 	CreatedAt       time.Time         `json:"created_at"`
-}
-
-// ProjectTemplate 表示从 0 创建全托管项目时可选的内置场景模板。
-type ProjectTemplate struct {
-	ID          string   `json:"id"`
-	Name        string   `json:"name"`
-	ProjectType string   `json:"project_type"`
-	Description string   `json:"description"`
-	TechStack   []string `json:"tech_stack"`
-	AppPort     int      `json:"app_port"`
-	HealthPath  string   `json:"health_path"`
 }

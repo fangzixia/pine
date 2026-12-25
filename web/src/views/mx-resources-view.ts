@@ -31,10 +31,11 @@ const INTERNAL_DEPLOY_KEYS = new Set([
 ]);
 
 /**
- * 项目三大核心资源统一配置视图：
- * 1. 代码仓库（地址、分支、凭据与连通性测试）
- * 2. 部署目标（本平台 Docker / 远程 SSH 主机信息与 AI 辅助部署说明）
- * 3. 存储资源与自定义环境变量（PostgreSQL / Redis / MinIO + 运行期密钥）
+ * 项目核心资源配置视图：
+ * 1. 项目基本信息（名称、描述与必填项目类型）
+ * 2. 代码仓库（地址、分支、凭据与连通性测试）
+ * 3. 部署目标（仅 Web 与后端服务：本平台 Docker / 远程 SSH 主机信息与 AI 辅助部署说明）
+ * 4. 存储资源与自定义环境变量（PostgreSQL / Redis / MinIO + 运行期密钥）
  */
 @customElement('mx-resources-view')
 export class MxResourcesView extends LitElement {
@@ -44,7 +45,7 @@ export class MxResourcesView extends LitElement {
   // ① 项目基本信息表单状态
   @state() private projectName = '';
   @state() private projectDesc = '';
-  @state() private projectType: ProjectType = 'general';
+  @state() private projectType: ProjectType | '' = '';
   @state() private savingBasic = false;
 
   // ② 代码仓库表单状态
@@ -233,7 +234,7 @@ export class MxResourcesView extends LitElement {
       const p = d.project;
       this.projectName = p.name || '';
       this.projectDesc = p.description || '';
-      this.projectType = p.project_type || 'general';
+      this.projectType = p.project_type || '';
       this.repoProvider =
         p.repo_provider === 'github' ||
         p.repo_provider === 'gitlab' ||
@@ -276,6 +277,10 @@ export class MxResourcesView extends LitElement {
     const name = this.projectName.trim();
     if (!name) {
       appState.showToast('项目名称不能为空', 'warning');
+      return;
+    }
+    if (!this.projectType) {
+      appState.showToast('请先选择项目类型', 'warning');
       return;
     }
     this.savingBasic = true;
@@ -624,6 +629,9 @@ export class MxResourcesView extends LitElement {
     const activeTarget = d.deploy_targets?.find((t) => t.is_active) ?? d.deploy_targets?.[0];
     const activeProvider = activeTarget?.provider ?? 'docker_local';
     const customEnvVars = (d.env_vars ?? []).filter((ev) => !INTERNAL_DEPLOY_KEYS.has(ev.key));
+    // 部署目标仅对 Web 与后端服务开放；CLI 与桌面端直接把构建产物交付给用户下载。
+    const isHostedType = this.projectType === 'web' || this.projectType === 'backend';
+    const storageSectionNo = isHostedType ? 4 : 3;
 
     return html`
       <div class="page-header">
@@ -670,7 +678,7 @@ export class MxResourcesView extends LitElement {
         </div>
 
         <div class="field" style="margin-bottom:0;">
-          <label class="field-label">项目类型</label>
+          <label class="field-label">项目类型 *</label>
           <div class="seg" style="margin-top:6px;">
             ${PROJECT_TYPE_OPTIONS.map(
               (opt) => html`
@@ -765,6 +773,8 @@ export class MxResourcesView extends LitElement {
         </mx-repo-card>
       </form>
 
+      ${isHostedType
+        ? html`
       <!-- ③ 部署目标资源 -->
       <div class="card card-pad" style="margin-bottom:20px;">
         <div class="section-head">
@@ -936,12 +946,14 @@ export class MxResourcesView extends LitElement {
           </div>
         </form>
       </div>
+          `
+        : null}
 
-      <!-- ④ 存储与环境变量资源 -->
+      <!-- 存储与环境变量资源 -->
       <div class="card card-pad" style="margin-bottom:20px;">
         <div class="section-head">
           <div class="section-title-wrap">
-            <span class="section-num">4</span>
+            <span class="section-num">${storageSectionNo}</span>
             <h2>存储资源与中间件</h2>
           </div>
         </div>

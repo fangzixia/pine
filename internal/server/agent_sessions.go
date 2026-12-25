@@ -47,11 +47,40 @@ func (s *Server) handleApproveAgentPlan(w http.ResponseWriter, r *http.Request, 
 		Note string `json:"note"`
 	}
 	_ = json.NewDecoder(r.Body).Decode(&body)
+	sess, err := s.repo.GetAgentSessionByID(r.Context(), org.OrganizationID, r.PathValue("id"))
+	if err != nil {
+		return err
+	}
+	if sess.ScopeType == "requirement" {
+		det, derr := s.repo.GetRequirementDetail(r.Context(), org.OrganizationID, sess.ScopeID)
+		if derr != nil {
+			return derr
+		}
+		// 需求分析确认阶段统一走状态机流转（含未解答问题门禁校验）。
+		if det.Requirement.Status == domain.StatusPlanReview {
+			if sess.PendingInteraction == nil || sess.PendingInteraction.Kind == "analysis_ready" || sess.PendingInteraction.Kind == "analysis_clarify" {
+				updated, jobID, terr := s.repo.TransitionRequirement(r.Context(), org.OrganizationID, sess.ScopeID, domain.StatusDeveloping, strings.TrimSpace(body.Note))
+				if terr != nil {
+					return terr
+				}
+				if s.worker != nil && jobID != "" {
+					s.worker.Enqueue(r.Context(), jobID)
+				}
+				writeJSON(w, http.StatusOK, map[string]any{"requirement": updated, "job_id": jobID}, reqID)
+				return nil
+			}
+		} else {
+			return apperr.Conflict("INVALID_SESSION_STATE", "当前需求不处于待确认方案状态，无法通过会话接口确认方案")
+		}
+		if sess.Status != "waiting_approval" {
+			return apperr.Conflict("INVALID_SESSION_STATE", "当前会话未挂起待审批方案")
+		}
+	}
 	instruction := "用户已确认实施方案，请立即按方案开始执行并在完成后进行完整验证。"
 	if n := strings.TrimSpace(body.Note); n != "" {
 		instruction += "\n用户补充说明：" + n
 	}
-	return s.resumeAgentSession(w, r, org, reqID, r.PathValue("id"), instruction, true)
+	return s.resumeAgentSession(w, r, org, reqID, sess.ID, instruction, true)
 }
 
 func (s *Server) handleReviseAgentPlan(w http.ResponseWriter, r *http.Request, org *auth.OrgContext, reqID string) error {
@@ -59,10 +88,37 @@ func (s *Server) handleReviseAgentPlan(w http.ResponseWriter, r *http.Request, o
 		Feedback string `json:"feedback"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || strings.TrimSpace(body.Feedback) == "" {
-		return apperr.BadRequest("FEEDBACK_REQUIRED", "请填写方案调整意见")
+		return apperr.BadRequest("FEEDBACK_REQUIRED", "请填写调整意见")
+	}
+	sess, err := s.repo.GetAgentSessionByID(r.Context(), org.OrganizationID, r.PathValue("id"))
+	if err != nil {
+		return err
+	}
+	if sess.ScopeType == "requirement" {
+		det, derr := s.repo.GetRequirementDetail(r.Context(), org.OrganizationID, sess.ScopeID)
+		if derr != nil {
+			return derr
+		}
+		if det.Requirement.Status != domain.StatusPlanReview {
+			return apperr.Conflict("INVALID_SESSION_STATE", "当前需求不处于待确认方案状态，请通过需求状态流转发起新一轮分析")
+		}
+		if sess.PendingInteraction == nil || sess.PendingInteraction.Kind == "analysis_ready" || sess.PendingInteraction.Kind == "analysis_clarify" {
+			updated, jobID, terr := s.repo.TransitionRequirement(r.Context(), org.OrganizationID, sess.ScopeID, domain.StatusPlanning, strings.TrimSpace(body.Feedback))
+			if terr != nil {
+				return terr
+			}
+			if s.worker != nil && jobID != "" {
+				s.worker.Enqueue(r.Context(), jobID)
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"requirement": updated, "job_id": jobID}, reqID)
+			return nil
+		}
+		if sess.Status != "waiting_approval" {
+			return apperr.Conflict("INVALID_SESSION_STATE", "当前会话未挂起待审批方案")
+		}
 	}
 	instruction := "用户对当前方案提出以下调整意见，请根据意见修订方案（如需再次确认可重新调用 request_plan_review）：\n" + strings.TrimSpace(body.Feedback)
-	return s.resumeAgentSession(w, r, org, reqID, r.PathValue("id"), instruction, false)
+	return s.resumeAgentSession(w, r, org, reqID, sess.ID, instruction, false)
 }
 
 func (s *Server) handleAnswerAgentQuestion(w http.ResponseWriter, r *http.Request, org *auth.OrgContext, reqID string) error {
@@ -72,8 +128,33 @@ func (s *Server) handleAnswerAgentQuestion(w http.ResponseWriter, r *http.Reques
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || strings.TrimSpace(body.Answer) == "" {
 		return apperr.BadRequest("ANSWER_REQUIRED", "请填写回复内容")
 	}
+	sess, err := s.repo.GetAgentSessionByID(r.Context(), org.OrganizationID, r.PathValue("id"))
+	if err != nil {
+		return err
+	}
+	if sess.ScopeType == "requirement" {
+		det, derr := s.repo.GetRequirementDetail(r.Context(), org.OrganizationID, sess.ScopeID)
+		if derr != nil {
+			return derr
+		}
+		// 分析阶段待确认问题回复后一律回到 planning 重新分析，更新需求说明与只读验收标准，不直接跳进编码。
+		if det.Requirement.Status == domain.StatusPlanReview && sess.PendingInteraction != nil && sess.PendingInteraction.Kind == "analysis_clarify" {
+			updated, jobID, terr := s.repo.TransitionRequirement(r.Context(), org.OrganizationID, sess.ScopeID, domain.StatusPlanning, strings.TrimSpace(body.Answer))
+			if terr != nil {
+				return terr
+			}
+			if s.worker != nil && jobID != "" {
+				s.worker.Enqueue(r.Context(), jobID)
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"requirement": updated, "job_id": jobID}, reqID)
+			return nil
+		}
+		if det.Requirement.Status != domain.StatusDeveloping || sess.Status != "waiting_answer" || sess.PendingInteraction == nil || sess.PendingInteraction.Kind != "question" {
+			return apperr.Conflict("INVALID_SESSION_STATE", "当前会话没有处于编码阶段待回复的问题")
+		}
+	}
 	instruction := "用户对你的提问给出如下回复，请基于此继续执行任务：\n" + strings.TrimSpace(body.Answer)
-	return s.resumeAgentSession(w, r, org, reqID, r.PathValue("id"), instruction, true)
+	return s.resumeAgentSession(w, r, org, reqID, sess.ID, instruction, true)
 }
 
 func (s *Server) handleSteerAgentSession(w http.ResponseWriter, r *http.Request, org *auth.OrgContext, reqID string) error {
@@ -96,7 +177,16 @@ func (s *Server) handleSteerAgentSession(w http.ResponseWriter, r *http.Request,
 		writeJSON(w, http.StatusOK, map[string]any{"injected": true, "session_id": sess.ID}, reqID)
 		return nil
 	}
-	// 若会话当前已暂停/等待中，则以新指令直接唤醒续跑。
+	// 非运行态严禁借由 steer 绕过需求状态机与分析确认门禁直接跳入编码：仅允许编码期挂起/暂停的会话续跑。
+	if sess.ScopeType == "requirement" {
+		det, derr := s.repo.GetRequirementDetail(r.Context(), org.OrganizationID, sess.ScopeID)
+		if derr != nil {
+			return derr
+		}
+		if det.Requirement.Status != domain.StatusDeveloping || (sess.Status != "paused" && sess.Status != "waiting_answer") {
+			return apperr.Conflict("SESSION_NOT_RESUMABLE", "当前阶段无法直接续跑编码，请通过需求分析确认或发起新一轮优化继续")
+		}
+	}
 	return s.resumeAgentSession(w, r, org, reqID, sess.ID, ins, true)
 }
 
@@ -104,6 +194,11 @@ func (s *Server) handleStopAgentSession(w http.ResponseWriter, r *http.Request, 
 	sess, err := s.repo.GetAgentSessionByID(r.Context(), org.OrganizationID, r.PathValue("id"))
 	if err != nil {
 		return err
+	}
+	// 严禁对处于静态分析确认态（analysis_clarify / analysis_ready）的会话执行停止而擦除 pending_interaction 门禁。
+	if sess.ScopeType == "requirement" && sess.PendingInteraction != nil &&
+		(sess.PendingInteraction.Kind == "analysis_clarify" || sess.PendingInteraction.Kind == "analysis_ready") {
+		return apperr.Conflict("SESSION_NOT_RUNNING", "当前需求处于分析待确认态，请通过取消需求操作中止，不能清空待确认问题")
 	}
 	stopped := false
 	if s.worker != nil {
@@ -114,6 +209,14 @@ func (s *Server) handleStopAgentSession(w http.ResponseWriter, r *http.Request, 
 	_, _ = s.repo.UpsertAgentSession(r.Context(), sess)
 	if sess.JobID != "" {
 		_ = s.repo.CancelJob(r.Context(), org.OrganizationID, sess.JobID)
+	}
+	// 同步把仍在运行中的需求（planning / developing）标记为 cancelled，防止界面永久卡在运行态轮询。
+	if sess.ScopeType == "requirement" {
+		if det, derr := s.repo.GetRequirementDetail(r.Context(), org.OrganizationID, sess.ScopeID); derr == nil {
+			if det.Requirement.Status == domain.StatusPlanning || det.Requirement.Status == domain.StatusDeveloping {
+				_ = s.repo.UpdateRequirementRuntime(r.Context(), org.OrganizationID, sess.ScopeID, domain.StatusCancelled, "", det.Requirement.ActiveSandboxID)
+			}
+		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"stopped": stopped, "session_id": sess.ID}, reqID)
 	return nil

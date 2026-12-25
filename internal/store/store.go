@@ -1,4 +1,4 @@
-// Package store 定义业务数据仓储接口、PostgreSQL 生产仓储实现以及仅供单元测试使用的内存仓储实现。
+// Package store 定义业务数据仓储接口与 PostgreSQL 仓储实现。
 package store
 
 import (
@@ -6,36 +6,50 @@ import (
 	"time"
 
 	"matrix/internal/auth"
-	"matrix/internal/billing"
 	"matrix/internal/domain"
+	"matrix/internal/tokens"
 )
 
-// DashboardSummary 汇总工作台首页所需的统计与列表数据。
+// DashboardTrendPoint 表示工作台按天聚合的交付与验收趋势点。
+type DashboardTrendPoint struct {
+	Date           string `json:"date"`
+	CompletedCount int    `json:"completed_count"`
+	DeliveryCount  int    `json:"delivery_count"`
+}
+
+// DashboardSummary 汇总工作台首页所需的统计、趋势图表与列表数据。
 type DashboardSummary struct {
-	ProjectCount       int                  `json:"project_count"`
-	ActiveReqCount     int                  `json:"active_req_count"`
-	PendingReviewCount int                  `json:"pending_review_count"`
-	TodayDeployCount   int                  `json:"today_deploy_count"`
-	PendingReviewItems []domain.Requirement `json:"pending_review_items"`
-	InProgressItems    []domain.Requirement `json:"in_progress_items"`
-	RecentDeployments  []domain.Deployment  `json:"recent_deployments"`
-	ActiveJobs         []domain.Job         `json:"active_jobs"`
+	ProjectCount         int                   `json:"project_count"`
+	ActiveReqCount       int                   `json:"active_req_count"`
+	PendingReviewCount   int                   `json:"pending_review_count"`
+	TodayDeployCount     int                   `json:"today_deploy_count"`
+	DeliverySuccessCount int                   `json:"delivery_success_count"`
+	DeliveryFailedCount  int                   `json:"delivery_failed_count"`
+	AvgDeliverySeconds   int                   `json:"avg_delivery_seconds"`
+	DailyTrend           []DashboardTrendPoint `json:"daily_trend"`
+	PendingReviewItems   []domain.Requirement  `json:"pending_review_items"`
+	InProgressItems      []domain.Requirement  `json:"in_progress_items"`
+	RecentDeployments    []domain.Deployment   `json:"recent_deployments"`
+	ActiveJobs           []domain.Job          `json:"active_jobs"`
 }
 
 // RequirementDetail 聚合需求详情页 5 个 Tab 所需的完整视图数据。
 type RequirementDetail struct {
-	Requirement domain.Requirement             `json:"requirement"`
-	Actions     []domain.ActionDescriptor      `json:"actions"`
-	Runs        []domain.RequirementRun        `json:"runs"`
-	FileChanges []domain.FileChange            `json:"file_changes"`
-	TestRuns    []domain.TestRun               `json:"test_runs"`
-	Reports     []domain.AcceptanceReport      `json:"reports"`
-	CheckItems  []domain.AcceptanceCheckItem   `json:"check_items"`
-	Artifacts   []domain.AcceptanceArtifact    `json:"artifacts"`
-	Attachments []domain.RequirementAttachment `json:"attachments"`
-	Annotations []domain.PreviewAnnotation     `json:"annotations"`
-	Deployments []domain.Deployment            `json:"deployments"`
-	ActiveJobID string                         `json:"active_job_id,omitempty"`
+	Requirement     domain.Requirement             `json:"requirement"`
+	Actions         []domain.ActionDescriptor      `json:"actions"`
+	Runs            []domain.RequirementRun        `json:"runs"`
+	FileChanges     []domain.FileChange            `json:"file_changes"`
+	TestRuns        []domain.TestRun               `json:"test_runs"`
+	Reports         []domain.AcceptanceReport      `json:"reports"`
+	Artifacts       []domain.AcceptanceArtifact    `json:"artifacts"`
+	Attachments     []domain.RequirementAttachment `json:"attachments"`
+	Annotations     []domain.PreviewAnnotation     `json:"annotations"`
+	Deployments     []domain.Deployment            `json:"deployments"`
+	ActiveJobID     string                         `json:"active_job_id,omitempty"`
+	LatestJobID     string                         `json:"latest_job_id,omitempty"`
+	LatestJobKind   string                         `json:"latest_job_kind,omitempty"`
+	LatestJobStatus string                         `json:"latest_job_status,omitempty"`
+	LatestJobError  string                         `json:"latest_job_error,omitempty"`
 }
 
 // ProjectDetail 聚合项目概览与资源配置所需的数据。
@@ -53,10 +67,10 @@ type ProjectDetail struct {
 	Style         *domain.ProjectStyle         `json:"style,omitempty"`
 }
 
-// Repository 定义控制面全量持久化契约，同时满足 auth.Store 与 billing.Store。
+// Repository 定义控制面全量持久化契约，同时满足 auth.Store 与 tokens.Store。
 type Repository interface {
 	auth.Store
-	billing.Store
+	tokens.Store
 
 	GetDashboard(ctx context.Context, orgID string) (DashboardSummary, error)
 	ListProjects(ctx context.Context, orgID string) ([]domain.Project, error)
@@ -77,7 +91,7 @@ type Repository interface {
 	UpdateDeployTarget(ctx context.Context, orgID, projectID, provider string) error
 
 	ListRequirements(ctx context.Context, orgID, projectID string) ([]domain.Requirement, error)
-	CreateRequirement(ctx context.Context, r domain.Requirement, criteria []string, startNow bool) (domain.Requirement, string, error)
+	CreateRequirement(ctx context.Context, r domain.Requirement, attachments []domain.RequirementAttachment, startNow bool) (domain.Requirement, string, error)
 	GetRequirementDetail(ctx context.Context, orgID, reqID string) (*RequirementDetail, error)
 	TransitionRequirement(ctx context.Context, orgID, reqID string, target domain.RequirementStatus, note string) (domain.Requirement, string, error)
 
@@ -95,7 +109,7 @@ type Repository interface {
 	GetAgentSessionByScope(ctx context.Context, orgID, scopeType, scopeID string) (domain.AgentSession, error)
 
 	CreateRun(ctx context.Context, run domain.RequirementRun) (domain.RequirementRun, error)
-	FinishRun(ctx context.Context, runID, status, summary, errMsg, commitSHA string, toolCalls, additions, deletions int, tokIn, tokOut, costMicros int64) error
+	FinishRun(ctx context.Context, runID, status, summary, errMsg, commitSHA string, toolCalls, additions, deletions int, tokIn, tokOut int64) error
 	SaveFileChanges(ctx context.Context, orgID, reqID, runID string, changes []domain.FileChange) error
 	SaveTestRun(ctx context.Context, tr domain.TestRun) (domain.TestRun, error)
 	SaveAcceptanceReport(ctx context.Context, report domain.AcceptanceReport) (domain.AcceptanceReport, error)
@@ -146,10 +160,6 @@ type Repository interface {
 	DeleteProjectDomain(ctx context.Context, orgID, domainID string) error
 	MarkProjectDomainVerified(ctx context.Context, orgID, domainID string) error
 
-	CreateOrgInvitation(ctx context.Context, inv domain.OrgInvitation) (domain.OrgInvitation, error)
-	ListOrgInvitations(ctx context.Context, orgID string) ([]domain.OrgInvitation, error)
-	AcceptOrgInvitation(ctx context.Context, inviteCode, userID string) (domain.OrgInvitation, error)
-	RevokeOrgInvitation(ctx context.Context, orgID, inviteID string) error
 	UpdateOrgMemberRole(ctx context.Context, orgID, userID, role string) error
 	RemoveOrgMember(ctx context.Context, orgID, userID string) error
 	CreateOrgMemberAccount(ctx context.Context, input domain.CreateOrgMemberAccountInput) (*auth.OrgMember, error)
@@ -169,18 +179,12 @@ type Repository interface {
 
 	GetProjectStyle(ctx context.Context, orgID, projectID string) (*domain.ProjectStyle, error)
 	UpsertProjectStyle(ctx context.Context, style domain.ProjectStyle) (domain.ProjectStyle, error)
-	UpsertCheckItems(ctx context.Context, orgID, reqID string, items []domain.AcceptanceCheckItem) ([]domain.AcceptanceCheckItem, error)
-	// ReplaceCheckItems 以给定顺序整表替换需求的验收标准：保留已有条目的 AI 证据与签核记录，删除缺失条目。
-	ReplaceCheckItems(ctx context.Context, orgID, reqID string, items []domain.AcceptanceCheckItem) ([]domain.AcceptanceCheckItem, error)
-	// SignOffCheckItem 记录真人对某条验收标准的签核结论（pending / passed / failed）与说明。
-	SignOffCheckItem(ctx context.Context, orgID, reqID, itemID, verdict, note, signedBy string, checkedAt time.Time) (domain.AcceptanceCheckItem, error)
 	// RecordAcceptanceDecision 将本轮验收报告的结论（accepted / rejected）与评语落库，报告无记录时忽略。
 	RecordAcceptanceDecision(ctx context.Context, orgID, reqID, decision, note string, reviewedAt time.Time) error
-	// ResetAcceptanceSignOffs 在开启新一轮开发时清空上一轮的人工签核结论与报告结论，避免旧签核被误当成新一轮确认。
-	ResetAcceptanceSignOffs(ctx context.Context, orgID, reqID string) error
 
 	RecordAIUsage(ctx context.Context, ev domain.AIUsageEvent) error
 	GetRequirementTokenTotal(ctx context.Context, orgID, reqID string) (tokIn, tokOut int64, err error)
+	ListAIEngines(ctx context.Context) ([]domain.AIEngine, error)
 
 	// 平台管理端与可配置 RBAC 权限策略
 	SetUserPlatformRoleByEmail(ctx context.Context, email, role string) error
@@ -214,7 +218,4 @@ type Repository interface {
 	UpsertSandboxLease(ctx context.Context, lease domain.SandboxLease) error
 	ListSandboxLeases(ctx context.Context) ([]domain.SandboxLease, error)
 	DeleteSandboxLease(ctx context.Context, sandboxID string) error
-
-	// AdvanceMockJobs 用于在无后台常驻循环时惰性推进模拟任务日志并触发状态机跃迁。
-	AdvanceMockJobs(ctx context.Context, now time.Time) error
 }

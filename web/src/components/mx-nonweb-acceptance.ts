@@ -39,12 +39,13 @@ export interface DesktopDeliverableItem {
   platform: string;
 }
 
-/** 通用软件交付物摘要 */
-export interface GeneralDeliverableInfo {
-  has_readme: boolean;
-  test_file_count: number;
-  doc_files: string[];
-  output_files: string[];
+/** 可下载构建产物（CLI 构建产物 / 桌面端安装包） */
+export interface DeliverableArtifactItem {
+  label: string;
+  rel_path: string;
+  url: string;
+  size_bytes: number;
+  mime_type: string;
 }
 
 /** 单次交互式试跑执行结果 */
@@ -67,21 +68,20 @@ export interface AcceptanceTrialEventDetail {
 }
 
 /**
- * 面向 CLI / 后端服务 / 桌面端 / 通用软件的差异化真实验收体验台：
- * - cli     : 命令行运行证据 + 在线命令/参数试跑台
+ * 面向 CLI / 后端服务 / 桌面端的差异化真实验收体验台：
+ * - cli     : 命令集试跑台（预设样例命令 + 自定义命令）+ 构建产物下载
  * - backend : 业务接口清单（点选填充）+ HTTP 接口试调台（方法/路径/JSON 请求体）
- * - desktop : 桌面框架标识 + 安装包/可执行产物清单 + 导出源码包
- * - general : 文档/测试/产物概览 + 导出源码包 + 可选命令验证
+ * - desktop : 桌面框架标识 + 安装包/可执行产物下载 + 导出源码包
  * 严禁直接调用 `api/`，通过 `run-trial` / `export-source` 事件交由视图层处理。
  */
 @customElement('mx-nonweb-acceptance')
 export class MxNonWebAcceptance extends LitElement {
-  @property({ type: String }) projectType = 'general';
+  @property({ type: String }) projectType = '';
   @property({ type: Array }) samples: NonWebSampleRun[] = [];
   @property({ type: Array }) endpoints: APIEndpointItem[] = [];
   @property({ type: String }) desktopFramework = '';
   @property({ type: Array }) desktopArtifacts: DesktopDeliverableItem[] = [];
-  @property({ type: Object }) generalSummary: GeneralDeliverableInfo | null = null;
+  @property({ type: Array }) deliverables: DeliverableArtifactItem[] = [];
   @property({ type: Object }) trialResult: NonWebTrialOutput | null = null;
   @property({ type: Boolean }) busy = false;
 
@@ -286,6 +286,7 @@ export class MxNonWebAcceptance extends LitElement {
           </button>
         </div>
 
+        <div style="font-size:12px;font-weight:600;color:var(--mx-text-muted);margin:0 0 8px;">命令集</div>
         <div class="scenario-bar">
           ${this.samples.length > 0
             ? this.samples.map(
@@ -362,8 +363,41 @@ export class MxNonWebAcceptance extends LitElement {
           </div>
         </details>
         ${this.renderTrialResult()}
+        ${this.renderDeliverableDownloads()}
       </div>
     `;
+  }
+
+  private renderDeliverableDownloads() {
+    if (this.deliverables.length === 0) {
+      return html`
+        <div style="font-size:12px;font-weight:600;color:var(--mx-text-muted);margin:16px 0 8px;">构建产物</div>
+        <mx-empty-state compact icon="box" title="暂无可下载的构建产物，可导出源码包在本地运行"></mx-empty-state>
+      `;
+    }
+    return html`
+      <div style="font-size:12px;font-weight:600;color:var(--mx-text-muted);margin:16px 0 8px;">构建产物</div>
+      ${this.deliverables.map(
+        (d) => html`
+          <div class="artifact-row" style="margin-bottom:8px;">
+            <div style="display:flex;align-items:center;gap:10px;min-width:0;">
+              <span class="tile tile-sm tile-emerald">${mxIcon('box', 14)}</span>
+              <div style="min-width:0;">
+                <div style="font-weight:600;font-size:13.5px;" class="truncate">${d.rel_path}</div>
+                <div class="muted tnum" style="font-size:11.5px;">${this.formatBytes(d.size_bytes)}</div>
+              </div>
+            </div>
+            <a class="btn btn-primary btn-sm" href=${d.url} download=${d.label}>
+              ${mxIcon('download', 13)} 下载
+            </a>
+          </div>
+        `
+      )}
+    `;
+  }
+
+  private findDeliverable(relPath: string, name: string): DeliverableArtifactItem | undefined {
+    return this.deliverables.find((d) => d.rel_path === relPath || d.label === name);
   }
 
   private presetEndpoints(): APIEndpointItem[] {
@@ -501,15 +535,16 @@ export class MxNonWebAcceptance extends LitElement {
             <h2>桌面端产物验收台</h2>
             <span class="badge st-ai">${this.desktopFramework || '桌面端应用'}</span>
           </div>
-          <button type="button" class="btn btn-primary btn-sm" @click=${this.emitExport}>
-            ${mxIcon('external', 13)} 导出完整源码与产物
+          <button type="button" class="btn btn-outline btn-sm" @click=${this.emitExport}>
+            ${mxIcon('external', 13)} 导出完整源码
           </button>
         </div>
 
         ${this.desktopArtifacts.length === 0
           ? html`<mx-empty-state compact icon="box" title="暂未检测到安装包产物"></mx-empty-state>`
-          : this.desktopArtifacts.map(
-              (a) => html`
+          : this.desktopArtifacts.map((a) => {
+              const dl = this.findDeliverable(a.rel_path, a.name);
+              return html`
                 <div class="artifact-row">
                   <div style="display:flex;align-items:center;gap:10px;min-width:0;">
                     <span class="tile tile-sm tile-emerald">${mxIcon('box', 14)}</span>
@@ -521,88 +556,17 @@ export class MxNonWebAcceptance extends LitElement {
                   <div style="display:flex;align-items:center;gap:8px;flex-shrink:0;">
                     <span class="badge st-info">${a.platform}</span>
                     <span class="muted tnum" style="font-size:12px;">${this.formatBytes(a.size_bytes)}</span>
+                    ${dl
+                      ? html`
+                          <a class="btn btn-primary btn-sm" href=${dl.url} download=${dl.label}>
+                            ${mxIcon('download', 13)} 下载应用
+                          </a>
+                        `
+                      : null}
                   </div>
                 </div>
-              `
-            )}
-      </div>
-    `;
-  }
-
-  private renderGeneral() {
-    const g = this.generalSummary;
-    return html`
-      <div class="card card-pad">
-        <div class="section-head">
-          <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
-            <span class="tile tile-sm tile-indigo">${mxIcon('box', 14)}</span>
-            <h2>软件交付物核验台</h2>
-            <span class="badge st-neutral">通用软件</span>
-          </div>
-          <button type="button" class="btn btn-outline btn-sm" @click=${this.emitExport}>
-            ${mxIcon('external', 13)} 导出源码包
-          </button>
-        </div>
-
-        <div class="grid-3" style="gap:10px;margin-bottom:14px;">
-          <div class="stat-tile">
-            <div class="muted" style="font-size:12px;">交付文档</div>
-            <div class="stat-num tnum">${g?.doc_files?.length ?? 0}</div>
-          </div>
-          <div class="stat-tile">
-            <div class="muted" style="font-size:12px;">自动化检查</div>
-            <div class="stat-num tnum">${g?.test_file_count ?? 0}</div>
-          </div>
-          <div class="stat-tile">
-            <div class="muted" style="font-size:12px;">可运行产物</div>
-            <div class="stat-num tnum">${g?.output_files?.length ?? 0}</div>
-          </div>
-        </div>
-
-        ${(g?.output_files?.length ?? 0) > 0
-          ? html`
-              <div class="row-gap" style="margin-bottom:14px;">
-                ${(g?.output_files ?? []).map((f) => html`<span class="tag mono">${f}</span>`)}
-              </div>
-            `
-          : null}
-
-        <div class="scenario-bar">
-          <button
-            type="button"
-            class="btn btn-outline btn-sm"
-            ?disabled=${this.busy}
-            @click=${() => this.runPresetCommand(this.samples[0]?.command ?? '')}
-          >
-            ${mxIcon('play', 12)} 运行项目自检
-          </button>
-        </div>
-
-        <details class="dev-fold">
-          <summary>自定义命令验证</summary>
-          <div class="dev-fold-body">
-            <form
-              class="trial-bar"
-              @submit=${(e: Event) => {
-                e.preventDefault();
-                if (this.cmdInput.trim()) this.emitTrial({ mode: 'command', command: this.cmdInput.trim() });
-              }}
-            >
-              <input
-                class="input mono"
-                placeholder="输入命令试跑（可选）"
-                .value=${this.cmdInput}
-                @input=${(e: Event) => {
-                  this.cmdInput = (e.target as HTMLInputElement).value;
-                }}
-              />
-              <button type="submit" class="btn btn-primary btn-sm" ?disabled=${this.busy || !this.cmdInput.trim()}>
-                ${mxIcon('terminal', 13)} ${this.busy ? '运行中...' : '运行验证'}
-              </button>
-            </form>
-          </div>
-        </details>
-        ${this.renderTrialResult()}
+              `;
+            })}
       </div>
     `;
   }
@@ -616,7 +580,7 @@ export class MxNonWebAcceptance extends LitElement {
       case 'desktop':
         return this.renderDesktop();
       default:
-        return this.renderGeneral();
+        return html``;
     }
   }
 }

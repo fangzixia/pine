@@ -21,7 +21,6 @@ type UsageEvent struct {
 	Provider    string
 	Model       string
 	EngineCode  string
-	IsBYOK      bool
 	TokenInput  int64
 	TokenOutput int64
 	DurationMS  int64

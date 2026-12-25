@@ -27,7 +27,7 @@ type VerifyRequest struct {
 	RequirementTitle       string
 	RequirementDescription string
 	StyleSpecMD            string
-	CheckItems             []domain.AcceptanceCheckItem
+	AcceptanceCriteria     string
 	ChangedFiles           []string
 	GateEvidence           string
 	ScreenshotPaths        []string
@@ -36,30 +36,22 @@ type VerifyRequest struct {
 	SandboxID              string
 	LLMRequest             llm.ChatRequest
 	Timeout                time.Duration
-	BudgetGuard            harness.BudgetGuard
 	OnEvent                func(Event)
 }
 
-// VerifyCriteriaItem 表示独立验收智能体对单条验收标准的客观核验结论。
-type VerifyCriteriaItem struct {
-	ID       string `json:"id"`
-	Title    string `json:"title"`
-	AIStatus string `json:"ai_status"` // passed | failed | needs_review
-	Evidence string `json:"evidence"`
+// VerifyReportSummary 表示持久化在验收报告中的独立验收核验摘要（不维护逐条结构化状态）。
+type VerifyReportSummary struct {
+	Passed             bool     `json:"passed"`
+	Summary            string   `json:"summary"`
+	VerificationMethod string   `json:"verification_method"` // unit_test | api_probe | cli_check | web_preview | mixed
+	Issues             []string `json:"issues,omitempty"`
 }
 
-// VerifyCriteriaReport 表示持久化在验收报告中的逐条验收核验摘要。
-type VerifyCriteriaReport struct {
-	Summary            string               `json:"summary"`
-	VerificationMethod string               `json:"verification_method"` // unit_test | api_probe | cli_check | web_preview | mixed
-	Items              []VerifyCriteriaItem `json:"items"`
-}
-
-// VerifyResult 记录独立验收测试智能体的结构化检查结果与自检自修决策信号。
+// VerifyResult 记录独立验收测试智能体的核验总评与自检自修决策信号。
 type VerifyResult struct {
-	CriteriaReport     *VerifyCriteriaReport
+	Report             *VerifyReportSummary
 	UIReview           *domain.UIReviewReport
-	HasFailedCriteria  bool
+	HasFailedChecks    bool
 	HasHighVisualIssue bool
 	FixInstruction     string
 	Rounds             int
@@ -127,9 +119,8 @@ func (v *VerifyAgent) Execute(ctx context.Context, req VerifyRequest) (*VerifyRe
 			Messages: []llm.Message{
 				{Role: "user", Content: userPrompt, Images: imgs},
 			},
-			Tools:       tools,
-			Timeout:     timeout,
-			BudgetGuard: req.BudgetGuard,
+			Tools:   tools,
+			Timeout: timeout,
 			OnEvent: func(ev harness.Event) {
 				emit(Event{
 					Kind:          ev.Kind,
@@ -156,12 +147,12 @@ func (v *VerifyAgent) Execute(ctx context.Context, req VerifyRequest) (*VerifyRe
 
 	runRes, err := runWithImages(images)
 	accumulateRun(runRes)
-	// 仅在上下文未取消、非预算超限且首轮尚未产出工具调用时，判定为模型不支持多模态图片并降级纯文本重试。
+	// 仅在上下文未取消且首轮尚未产出工具调用时，判定为模型不支持多模态图片并降级纯文本重试。
 	shouldFallbackText := err != nil &&
 		len(images) > 0 &&
 		submitted.Load() == nil &&
 		ctx.Err() == nil &&
-		(runRes == nil || (runRes.StopReason != "budget_exceeded" && runRes.StopReason != "canceled" && runRes.ToolCalls == 0))
+		(runRes == nil || (runRes.StopReason != "canceled" && runRes.ToolCalls == 0))
 	if shouldFallbackText {
 		emit(Event{Kind: "info", Text: "当前模型不支持图片输入，已降级为代码与门禁证据核验..."})
 		runRes, err = runWithImages(nil)
@@ -190,9 +181,10 @@ func (v *VerifyAgent) Execute(ctx context.Context, req VerifyRequest) (*VerifyRe
 }
 
 type verifySubmissionPayload struct {
+	Passed             bool                   `json:"passed"`
 	Summary            string                 `json:"summary"`
 	VerificationMethod string                 `json:"verification_method"`
-	CriteriaItems      []VerifyCriteriaItem   `json:"criteria_items"`
+	Issues             []string               `json:"issues,omitempty"`
 	UIReview           *domain.UIReviewReport `json:"ui_review,omitempty"`
 }
 
@@ -201,11 +193,15 @@ func registerVerifySubmitTool(tools *harness.Registry, out *atomic.Pointer[verif
 		ReadOnly: true,
 		Def: llm.ToolDef{
 			Name:        "submit_verification_report",
-			Description: "提交独立验收核验的结构化最终结论并结束本轮核验。",
+			Description: "提交独立验收核验的最终总评与客观缺陷（如有）并结束本轮核验。",
 			Parameters: map[string]any{
 				"type":     "object",
-				"required": []string{"summary", "verification_method"},
+				"required": []string{"passed", "summary", "verification_method"},
 				"properties": map[string]any{
+					"passed": map[string]any{
+						"type":        "boolean",
+						"description": "核心功能与验收提示整体是否核验通过",
+					},
 					"summary": map[string]any{
 						"type":        "string",
 						"description": "面向业务与研发的简明客观核验总评",
@@ -214,19 +210,10 @@ func registerVerifySubmitTool(tools *harness.Registry, out *atomic.Pointer[verif
 						"type":        "string",
 						"description": "核验方式：unit_test | api_probe | cli_check | web_preview | mixed",
 					},
-					"criteria_items": map[string]any{
+					"issues": map[string]any{
 						"type":        "array",
-						"description": "逐条验收标准的核验结论（无验收标准时为空数组）",
-						"items": map[string]any{
-							"type":     "object",
-							"required": []string{"id", "ai_status", "evidence"},
-							"properties": map[string]any{
-								"id":        map[string]any{"type": "string", "description": "验收标准 id"},
-								"title":     map[string]any{"type": "string", "description": "验收标准描述"},
-								"ai_status": map[string]any{"type": "string", "description": "passed | failed | needs_review"},
-								"evidence":  map[string]any{"type": "string", "description": "支撑该结论的客观事实依据"},
-							},
-						},
+						"description": "当 passed=false 时列出客观存在、必须退回编码修复的具体缺陷描述；全部通过时留空数组",
+						"items":       map[string]any{"type": "string"},
 					},
 					"ui_review": map[string]any{
 						"type":        "object",
@@ -267,7 +254,7 @@ func registerVerifySubmitTool(tools *harness.Registry, out *atomic.Pointer[verif
 				return harness.ToolResult{Output: "error: summary 不能为空", IsError: true}
 			}
 			out.Store(&parsed)
-			emit(harness.Event{Kind: "ok", Text: "独立验收智能体已提交结构化核验报告"})
+			emit(harness.Event{Kind: "ok", Text: "独立验收智能体已提交核验报告"})
 			return harness.ToolResult{
 				Output:     "ok: verification report accepted",
 				StopLoop:   true,
@@ -284,11 +271,11 @@ func buildVerifySystemPrompt(req VerifyRequest) string {
 
 【现实状态】
 - 你运行在与编码会话隔离的独立环境中，可读取项目工作区、执行验证命令并审阅客观门禁证据与渲染截图（如有）。
-- 你的核验结论将直接决定本轮产出是交付真实验收台，还是将客观缺陷退回编码智能体修复（标记为 failed 的验收标准或 severity="high" 的视觉缺陷会触发自动回炉修复）。
+- 你的核验结论将直接决定本轮产出是交付真实验收台，还是将客观缺陷退回编码智能体修复（passed=false 或 severity="high" 的视觉缺陷会触发自动回炉修复）。
 
 【期望目标】
-- 基于真实代码与客观运行证据，自主决定核验方式，对需求及每条验收标准给出准确、可追溯的结论（passed / failed / needs_review）；如附带渲染截图，同时对照项目规范评估界面表现。
-- 完成后调用 submit_verification_report 提交结构化核验报告。`)
+- 对照需求说明与验收标准提示，基于真实代码与客观运行证据自主决定核验方式，给出清晰、可追溯的整体核验结论；如附带渲染截图，同时对照项目规范评估界面表现。
+- 完成后调用 submit_verification_report 提交核验报告。`)
 	if req.SupportsVisualCheck && strings.TrimSpace(req.StyleSpecMD) != "" {
 		sb.WriteString("\n\n【项目设计规范】\n")
 		sb.WriteString(truncateVerifyRunes(req.StyleSpecMD, 2500))
@@ -301,12 +288,8 @@ func buildVerifyUserPrompt(req VerifyRequest, hasScreenshots bool) string {
 	fmt.Fprintf(&sb, "项目名称：%s（项目形态：%s）\n", req.ProjectName, req.ProjectType)
 	fmt.Fprintf(&sb, "需求标题：%s\n需求说明：\n%s\n\n", req.RequirementTitle, truncateVerifyRunes(req.RequirementDescription, 2000))
 
-	if len(req.CheckItems) > 0 {
-		sb.WriteString("【验收标准】\n")
-		for i, it := range req.CheckItems {
-			fmt.Fprintf(&sb, "%d. [id=%s] %s\n", i+1, it.ID, it.Title)
-		}
-		sb.WriteString("\n")
+	if ac := strings.TrimSpace(req.AcceptanceCriteria); ac != "" {
+		fmt.Fprintf(&sb, "【验收标准提示（核验参考）】\n%s\n\n", truncateVerifyRunes(ac, 2500))
 	}
 
 	if len(req.ChangedFiles) > 0 {
@@ -350,35 +333,21 @@ func populateVerifyResult(res *VerifyResult, req VerifyRequest, payload *verifyS
 		method = "mixed"
 	}
 
-	// 规范化逐条验收标准结果并检测是否存在 failed 项。
-	titleByID := make(map[string]string, len(req.CheckItems))
-	for _, ci := range req.CheckItems {
-		titleByID[ci.ID] = ci.Title
+	issues := make([]string, 0, len(payload.Issues))
+	for _, iss := range payload.Issues {
+		if t := strings.TrimSpace(iss); t != "" {
+			issues = append(issues, t)
+		}
 	}
-	var failedCriteria []VerifyCriteriaItem
-	items := make([]VerifyCriteriaItem, 0, len(payload.CriteriaItems))
-	for _, it := range payload.CriteriaItems {
-		st := strings.ToLower(strings.TrimSpace(it.AIStatus))
-		switch st {
-		case "passed", "failed", "needs_review":
-		default:
-			st = "needs_review"
-		}
-		it.AIStatus = st
-		if strings.TrimSpace(it.Title) == "" {
-			it.Title = titleByID[it.ID]
-		}
-		if st == "failed" {
-			res.HasFailedCriteria = true
-			failedCriteria = append(failedCriteria, it)
-		}
-		items = append(items, it)
+	if !payload.Passed || len(issues) > 0 {
+		res.HasFailedChecks = true
 	}
-	if len(items) > 0 || strings.TrimSpace(payload.Summary) != "" {
-		res.CriteriaReport = &VerifyCriteriaReport{
+	if strings.TrimSpace(payload.Summary) != "" || len(issues) > 0 {
+		res.Report = &VerifyReportSummary{
+			Passed:             payload.Passed && len(issues) == 0,
 			Summary:            strings.TrimSpace(payload.Summary),
 			VerificationMethod: method,
-			Items:              items,
+			Issues:             issues,
 		}
 	}
 
@@ -417,12 +386,16 @@ func populateVerifyResult(res *VerifyResult, req VerifyRequest, payload *verifyS
 		res.UIReview = &ur
 	}
 
-	if res.HasFailedCriteria || res.HasHighVisualIssue {
+	if res.HasFailedChecks || res.HasHighVisualIssue {
 		var fixSB strings.Builder
 		fixSB.WriteString("独立验收测试智能体在构建自检中发现以下必须修复的缺陷，请直接定位并修复代码后重新自测：\n")
 		idx := 1
-		for _, fc := range failedCriteria {
-			fmt.Fprintf(&fixSB, "%d. [验收标准未通过] %s\n   核验依据：%s\n", idx, fc.Title, fc.Evidence)
+		for _, iss := range issues {
+			fmt.Fprintf(&fixSB, "%d. [核验未通过] %s\n", idx, iss)
+			idx++
+		}
+		if len(issues) == 0 && res.HasFailedChecks && strings.TrimSpace(payload.Summary) != "" {
+			fmt.Fprintf(&fixSB, "%d. [核验未通过] %s\n", idx, strings.TrimSpace(payload.Summary))
 			idx++
 		}
 		for _, hi := range highVisualIssues {
@@ -433,26 +406,16 @@ func populateVerifyResult(res *VerifyResult, req VerifyRequest, payload *verifyS
 	}
 }
 
-// buildMockVerifyResult 在未配置真实模型时返回明确的「未核验」结论：禁止伪造通过状态或写入核验证据。
-func buildMockVerifyResult(req VerifyRequest, durMS int64) *VerifyResult {
-	res := &VerifyResult{DurationMS: durMS}
-	if len(req.CheckItems) > 0 {
-		items := make([]VerifyCriteriaItem, 0, len(req.CheckItems))
-		for _, it := range req.CheckItems {
-			items = append(items, VerifyCriteriaItem{
-				ID:       it.ID,
-				Title:    it.Title,
-				AIStatus: "needs_review",
-				Evidence: "当前未配置真实 AI 模型渠道，独立验收智能体未执行核验，该条标准需要人工确认。",
-			})
-		}
-		res.CriteriaReport = &VerifyCriteriaReport{
-			Summary:            "当前处于演示模式，未调用真实模型执行独立验收；以下验收标准均未核验，等待人工确认。",
+// buildMockVerifyResult 在未配置真实模型时返回明确的「未核验」结论：禁止伪造通过状态。
+func buildMockVerifyResult(_ VerifyRequest, durMS int64) *VerifyResult {
+	return &VerifyResult{
+		DurationMS: durMS,
+		Report: &VerifyReportSummary{
+			Passed:             false,
+			Summary:            "当前未配置真实 AI 模型渠道，独立验收智能体未执行核验。",
 			VerificationMethod: "mock",
-			Items:              items,
-		}
+		},
 	}
-	return res
 }
 
 func decodeVerifyJSON(raw string, dst any) error {

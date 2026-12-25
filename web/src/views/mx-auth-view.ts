@@ -35,7 +35,6 @@ export class MxAuthView extends LitElement {
   @state() private loading = false;
   @state() private errorMsg = '';
   @state() private infoMsg = '';
-  @state() private inviteCode = '';
   /** 多组织账号登录时待选择的组织列表 */
   @state() private orgOptions: LoginOrgOption[] = [];
   /** 重置密码/激活页面：令牌、新密码与确认 */
@@ -51,10 +50,6 @@ export class MxAuthView extends LitElement {
   override connectedCallback(): void {
     super.connectedCallback();
     this.syncPageFromLocation();
-    const invite = new URLSearchParams(window.location.search).get('invite') ?? '';
-    if (invite.trim()) {
-      this.inviteCode = invite.trim();
-    }
     appState.addEventListener('change', this.onAppStateChange);
   }
 
@@ -521,26 +516,11 @@ export class MxAuthView extends LitElement {
     `,
   ];
 
-  /** 登录并接受邀请后的收尾：接受邀请并切换到邀请组织，然后加载权限与数据。 */
+  /** 登录收尾：重新加载 /auth/me 权限与基础数据后进入工作台。 */
   private async finishAuth(orgCtx: { display_name: string }): Promise<void> {
-    let joinedOrg = false;
-    if (this.inviteCode) {
-      try {
-        const inv = await api.acceptOrgInvitation(this.inviteCode);
-        joinedOrg = true;
-        if (inv.organization_id) {
-          await api.switchOrg(inv.organization_id);
-        }
-      } catch {
-        // 邀请码可能已过期或已加入，不阻断主流程
-      }
-    }
     // 登录响应不含 permissions 与策略版本，统一经 /auth/me 重新加载，供界面权限显隐使用。
     await appState.bootstrap();
-    appState.showToast(
-      joinedOrg ? `欢迎回来，${orgCtx.display_name}，已通过邀请加入组织` : `欢迎回来，${orgCtx.display_name}`,
-      'success'
-    );
+    appState.showToast(`欢迎回来，${orgCtx.display_name}`, 'success');
     appState.navigate('/dashboard');
   }
 
@@ -644,11 +624,6 @@ export class MxAuthView extends LitElement {
       <h2 class="auth-card-title">账号登录</h2>
       <p class="auth-card-sub">使用组织管理员为你开通的邮箱登录</p>
       ${this.renderAlerts()}
-      ${this.inviteCode
-        ? html`<div class="auth-alert info">
-            已识别邀请码 <strong>${this.inviteCode}</strong>，登录后将自动接受邀请并加入对应组织。
-          </div>`
-        : null}
       <form class="auth-form" @submit=${this.submit}>
         <div class="field">
           <label class="field-label" for="auth-email">邮箱地址</label>
@@ -858,7 +833,7 @@ export class MxAuthView extends LitElement {
           <section class="auth-hero">
             <div class="auth-kicker">MATRIX · DELIVERY PLATFORM</div>
             <h1>企业级 AI 软件<br />研发与验收平台</h1>
-            <p>从一句话想法到正式交付：AI 需求对齐、自动化自测、多形态真实验收与全托管发布，操作全程审计留痕。</p>
+            <p>从一句话想法到正式交付：需求分析、自动化测试、多形态人工验收与全托管发布，操作全程审计留痕。</p>
             <ul class="auth-points">
               ${AUTH_HIGHLIGHTS.map(
                 (item) => html`<li><span class="auth-mark">${mxIcon('check', 10)}</span>${item}</li>`

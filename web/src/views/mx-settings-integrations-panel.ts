@@ -6,7 +6,6 @@ import {
   type AuditLogItem,
   type MCPServer,
   type NotificationChannel,
-  type OrgInvitation,
 } from '../api/client';
 import { appState } from '../state/app-state';
 import {
@@ -20,23 +19,19 @@ import '../components/mx-empty-state';
 
 /**
  * 组织级设置扩展面板（对齐 Studio Light/Dark 设计系统）：
- * 支持外部通知渠道、团队邀请与审计日志、以及基于官方 MCP SDK 的外部数据源连接。
+ * 支持外部通知渠道、组织操作审计日志、以及基于官方 MCP SDK 的外部数据源连接。
  */
 @customElement('mx-settings-integrations-panel')
 export class MxSettingsIntegrationsPanel extends LitElement {
-  /** 当前展示的子模块：notifications | governance | mcp */
-  @property({ type: String }) mode: 'notifications' | 'governance' | 'mcp' = 'notifications';
+  /** 当前展示的子模块：notifications | audit | mcp */
+  @property({ type: String }) mode: 'notifications' | 'audit' | 'mcp' = 'notifications';
 
   @state() private channels: NotificationChannel[] = [];
   @state() private chType: NotificationChannel['channel_type'] = 'feishu';
   @state() private chName = '';
   @state() private chWebhook = '';
 
-  @state() private invitations: OrgInvitation[] = [];
   @state() private auditLogs: AuditLogItem[] = [];
-  @state() private inviteEmail = '';
-  @state() private inviteRole: 'admin' | 'member' = 'member';
-  @state() private acceptCode = '';
 
   @state() private mcpServers: MCPServer[] = [];
   @state() private mcpName = '';
@@ -107,29 +102,16 @@ export class MxSettingsIntegrationsPanel extends LitElement {
     try {
       if (this.mode === 'notifications') {
         this.channels = await api.listNotificationChannels().catch(() => []);
-      } else if (this.mode === 'governance') {
-        const canInvite = appState.can('member:invite');
+      } else if (this.mode === 'audit') {
         const canAudit = appState.can('audit:read');
-        const [invs, logs] = await Promise.all([
-          canInvite ? api.listOrgInvitations().catch(() => [] as OrgInvitation[]) : Promise.resolve([] as OrgInvitation[]),
-          canAudit ? api.listAuditLogs().catch(() => [] as AuditLogItem[]) : Promise.resolve([] as AuditLogItem[]),
-        ]);
-        this.invitations = invs;
-        this.auditLogs = logs;
+        this.auditLogs = canAudit
+          ? await api.listAuditLogs().catch(() => [] as AuditLogItem[])
+          : ([] as AuditLogItem[]);
       } else if (this.mode === 'mcp') {
         this.mcpServers = await api.listMCPServers().catch(() => []);
       }
     } catch {
       // 忽略权限差异导致的静默失败
-    }
-  }
-
-  private async copyText(text: string, label: string): Promise<void> {
-    try {
-      await navigator.clipboard.writeText(text);
-      appState.showToast(`已复制${label}`, 'success');
-    } catch {
-      appState.showToast('复制失败，请手动选中复制', 'warning');
     }
   }
 
@@ -163,45 +145,6 @@ export class MxSettingsIntegrationsPanel extends LitElement {
       appState.showToast('测试通知已发送成功', 'success');
     } catch (e) {
       appState.showToast(e instanceof ApiClientError ? e.message : '发送测试失败', 'danger');
-    }
-  }
-
-  private async handleInvite(): Promise<void> {
-    if (!appState.can('member:invite')) {
-      appState.showToast('当前角色无权邀请成员', 'warning');
-      return;
-    }
-    if (this.inviteRole === 'admin' && !appState.can('member:manage')) {
-      appState.showToast('只有所有者可以邀请管理员，管理员仅可邀请业务成员', 'warning');
-      this.inviteRole = 'member';
-      return;
-    }
-    if (!this.inviteEmail.trim()) return;
-    this.busy = true;
-    try {
-      const inv = await api.createOrgInvitation({ email: this.inviteEmail.trim(), role: this.inviteRole });
-      this.inviteEmail = '';
-      await this.copyText(inv.invite_code, `邀请码 ${inv.invite_code}`);
-      await this.loadData();
-    } catch (e) {
-      appState.showToast(e instanceof ApiClientError ? e.message : '邀请失败', 'danger');
-    } finally {
-      this.busy = false;
-    }
-  }
-
-  private async handleAcceptInvite(): Promise<void> {
-    if (!this.acceptCode.trim()) return;
-    this.busy = true;
-    try {
-      await api.acceptOrgInvitation(this.acceptCode.trim());
-      this.acceptCode = '';
-      appState.showToast('已成功加入组织，可在账号中心切换当前组织', 'success');
-      await this.loadData();
-    } catch (e) {
-      appState.showToast(e instanceof ApiClientError ? e.message : '接受邀请失败', 'danger');
-    } finally {
-      this.busy = false;
     }
   }
 
@@ -265,8 +208,6 @@ export class MxSettingsIntegrationsPanel extends LitElement {
 
   protected override render() {
     const canOrgManage = appState.can('org:manage');
-    const canInvite = appState.can('member:invite');
-    const canMemberManage = appState.can('member:manage');
     const canAudit = appState.can('audit:read');
     const canMCPStdio = appState.can('mcp:stdio');
     if (this.mode === 'notifications') {
@@ -375,122 +316,14 @@ export class MxSettingsIntegrationsPanel extends LitElement {
       `;
     }
 
-    if (this.mode === 'governance') {
+    if (this.mode === 'audit') {
       return html`
-        <div class="card section-card">
-          <h3 style="margin:0 0 14px;">成员邀请</h3>
-          ${canInvite
-            ? html`
-                <div class="grid">
-                  <input
-                    class="input"
-                    placeholder="受邀成员邮箱"
-                    .value=${this.inviteEmail}
-                    @input=${(e: Event) => {
-                      this.inviteEmail = (e.target as HTMLInputElement).value;
-                    }}
-                  />
-                  <select
-                    class="select"
-                    .value=${this.inviteRole}
-                    @change=${(e: Event) => {
-                      this.inviteRole = (e.target as HTMLSelectElement).value as 'admin' | 'member';
-                    }}
-                  >
-                    <option value="member">业务成员</option>
-                    ${canMemberManage
-                      ? html`<option value="admin">管理员</option>`
-                      : null}
-                  </select>
-                  <button class="btn btn-primary btn-sm" ?disabled=${this.busy} @click=${this.handleInvite}>
-                    生成邀请码并复制
-                  </button>
-                </div>
-              `
-            : html`
-                <div class="sub" style="margin-bottom:12px;">
-                  当前角色缺少 <code>member:invite</code> 权限，无法创建或查看组织邀请。${canMemberManage
-                    ? ''
-                    : '邀请管理员需所有者权限（member:manage）。'}
-                </div>
-              `}
-          <div style="display:flex; gap:8px; margin-bottom:14px;">
-            <input
-              class="input"
-              placeholder="输入他人分享的邀请码加入组织..."
-              .value=${this.acceptCode}
-              @input=${(e: Event) => {
-                this.acceptCode = (e.target as HTMLInputElement).value;
-              }}
-            />
-            <button class="btn btn-outline btn-sm" ?disabled=${this.busy} @click=${this.handleAcceptInvite}>
-              接受邀请
-            </button>
-          </div>
-          ${!canInvite
-            ? null
-            : this.invitations.length === 0
-            ? html`<mx-empty-state compact icon="layers" title="暂无待处理的成员邀请"></mx-empty-state>`
-            : this.invitations.map(
-                (inv) => html`
-                  <div class="item-row">
-                    <div>
-                      <strong>${inv.email}</strong>
-                      <span class="badge st-info" style="margin-left:6px;">${inv.role}</span>
-                      <span class="badge ${inv.status === 'pending' ? 'st-warn' : 'st-ok'}" style="margin-left:4px;">
-                        ${inv.status}
-                      </span>
-                      <div class="sub mono">邀请码：${inv.invite_code}</div>
-                    </div>
-                    <div style="display:flex; gap:6px;">
-                      ${inv.status === 'pending'
-                        ? html`
-                            <button
-                              class="btn btn-outline btn-sm"
-                              @click=${() => this.copyText(inv.invite_code, '邀请码')}
-                            >
-                              复制邀请码
-                            </button>
-                            <button
-                              class="btn btn-outline btn-sm"
-                              @click=${() =>
-                                this.copyText(
-                                  `${window.location.origin}/?invite=${encodeURIComponent(inv.invite_code)}`,
-                                  '邀请链接'
-                                )}
-                            >
-                              复制邀请链接
-                            </button>
-                            <button
-                              class="btn btn-ghost btn-sm"
-                              @click=${async () => {
-                                const ok = await appState.confirm({
-                                  title: `撤销给 ${inv.email} 的邀请？`,
-                                  message: '撤销后该邀请码将立即失效。',
-                                  confirmText: '确认撤销',
-                                  tone: 'danger',
-                                });
-                                if (!ok) return;
-                                await api.revokeOrgInvitation(inv.id);
-                                await this.loadData();
-                              }}
-                            >
-                              撤销
-                            </button>
-                          `
-                        : null}
-                    </div>
-                  </div>
-                `
-              )}
-        </div>
-
         <div class="card section-card">
           <h3 style="margin:0 0 12px;">操作审计日志</h3>
           ${!canAudit
             ? html`<div class="empty-box">当前角色缺少 audit:read 权限，无法查看组织操作审计日志。</div>`
             : this.auditLogs.length === 0
-            ? html`<mx-empty-state compact icon="layers" title="暂无操作审计记录"></mx-empty-state>`
+            ? html`<mx-empty-state compact icon="file-text" title="暂无操作审计记录"></mx-empty-state>`
             : this.auditLogs.slice(0, 20).map(
                 (log) => html`
                   <div class="item-row">

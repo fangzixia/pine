@@ -13,7 +13,6 @@ import (
 
 	"matrix/internal/agent"
 	"matrix/internal/auth"
-	"matrix/internal/billing"
 	"matrix/internal/config"
 	"matrix/internal/crypto"
 	"matrix/internal/db"
@@ -32,6 +31,7 @@ import (
 	"matrix/internal/storage"
 	"matrix/internal/store"
 	"matrix/internal/testgate"
+	"matrix/internal/tokens"
 	"matrix/internal/worker"
 	"matrix/web"
 )
@@ -91,7 +91,7 @@ func main() {
 		logger.Info("已同步系统管理员引导名单", "count", len(cfg.SystemAdminEmails))
 	}
 	// 不再在启动时自动创建硬编码默认管理员账号；首个账号请通过注册接口或运维脚本显式创建。
-	billSvc := billing.NewService(repo)
+	tokenSvc := tokens.NewService(repo)
 	px := preview.NewProxy(cipher, cfg.PreviewBaseDomain)
 	// 预览路由注入持久化仓储：重启或多副本下仍可按路由键恢复实时端点、静态预览与已发布托管应用。
 	px.SetRouteStore(repo)
@@ -117,34 +117,10 @@ func main() {
 			Provider:       ev.Provider,
 			Model:          ev.Model,
 			EngineCode:     ev.EngineCode,
-			IsBYOK:         ev.IsBYOK,
 			TokenInput:     ev.TokenInput,
 			TokenOutput:    ev.TokenOutput,
 			DurationMS:     ev.DurationMS,
 		})
-		// Plan + Usage 计量：平台内置引擎的每次调用按当时生效的价格版本逐条记账；
-		// BYOK 与 Mock 调用不计入客户用量。即使请求上下文已取消也需完成落账，避免漏计费。
-		if ev.EngineCode != "" && !ev.IsBYOK && (ev.TokenInput > 0 || ev.TokenOutput > 0) {
-			chargeCtx, cancelCharge := context.WithTimeout(context.WithoutCancel(obsCtx), 5*time.Second)
-			_, rerr := billSvc.RecordAIUsage(chargeCtx, billing.UsageInput{
-				OrganizationID: ev.Scope.OrganizationID,
-				ProjectID:      ev.Scope.ProjectID,
-				RequirementID:  ev.Scope.RequirementID,
-				JobID:          ev.Scope.JobID,
-				Phase:          ev.Scope.Phase,
-				Provider:       ev.Provider,
-				Model:          ev.Model,
-				EngineCode:     ev.EngineCode,
-				IsBYOK:         ev.IsBYOK,
-				TokenInput:     ev.TokenInput,
-				TokenOutput:    ev.TokenOutput,
-				OccurredAt:     ev.OccurredAt,
-			})
-			cancelCharge()
-			if rerr != nil {
-				logger.WarnContext(obsCtx, "记录 AI 用量计费失败", "error", rerr, "engine", ev.EngineCode, "org_id", ev.Scope.OrganizationID)
-			}
-		}
 		if ev.Scope.JobID != "" && ev.Scope.RequirementID != "" {
 			if totIn, totOut, err := repo.GetRequirementTokenTotal(obsCtx, ev.Scope.OrganizationID, ev.Scope.RequirementID); err == nil {
 				_, _ = repo.AppendJobLogWithMeta(obsCtx, ev.Scope.JobID, "usage",
@@ -168,7 +144,6 @@ func main() {
 		Gate:          testgate.NewGate(),
 		Git:           gitops.NewClient(),
 		Deployers:     deployReg,
-		Billing:       billSvc,
 		Preview:       px,
 		Logger:        logger,
 		Workers:       cfg.WorkerConcurrency,
@@ -176,7 +151,7 @@ func main() {
 	})
 	wk.Start(ctx)
 
-	srv := server.New(cfg, logger, repo, authSvc, billSvc, px, web.DistFS)
+	srv := server.New(cfg, logger, repo, authSvc, tokenSvc, px, web.DistFS)
 	srv.AttachRuntime(wk, gw, cipher)
 
 	httpSrv := &http.Server{

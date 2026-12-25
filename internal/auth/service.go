@@ -71,7 +71,7 @@ func (o *OrgContext) IsSystemAdmin() bool {
 
 // Store 定义认证与密钥库所需的消费侧持久化接口。
 type Store interface {
-	RegisterUserWithDefaultOrg(ctx context.Context, email, passwordHash, displayName, orgName, orgSlug string, initialCreditsMicros int64) (userID, orgID string, err error)
+	RegisterUserWithDefaultOrg(ctx context.Context, email, passwordHash, displayName, orgName, orgSlug string) (userID, orgID string, err error)
 	FindUserByEmail(ctx context.Context, email string) (userID, passwordHash, displayName string, err error)
 	CreateSession(ctx context.Context, userID, orgID string, tokenHash []byte, userAgent, ip string, expiresAt time.Time) (sessionID string, err error)
 	ResolveSession(ctx context.Context, tokenHash []byte) (*OrgContext, error)
@@ -219,7 +219,7 @@ func (s *Service) resetLoginFailures(email, ip string) {
 	s.loginMu.Unlock()
 }
 
-// Register 注册新用户并自动初始化默认个人组织与初始 Credits。
+// Register 注册新用户并自动初始化默认个人组织。
 func (s *Service) Register(ctx context.Context, email, password, displayName string) (*OrgContext, string, error) {
 	email = strings.ToLower(strings.TrimSpace(email))
 	if email == "" || !strings.Contains(email, "@") {
@@ -239,10 +239,7 @@ func (s *Service) Register(ctx context.Context, email, password, displayName str
 
 	orgName := displayName + " Workspace"
 	orgSlug := sanitizeSlug(displayName) + "-" + randomSuffix(4)
-	// 新组织赠送 10,000 Credits（1 Credit = 1,000,000 micros）。
-	const initialCreditsMicros int64 = 10_000 * 1_000_000
-
-	userID, orgID, err := s.store.RegisterUserWithDefaultOrg(ctx, email, hash, displayName, orgName, orgSlug, initialCreditsMicros)
+	userID, orgID, err := s.store.RegisterUserWithDefaultOrg(ctx, email, hash, displayName, orgName, orgSlug)
 	if err != nil {
 		return nil, "", err
 	}
@@ -312,7 +309,10 @@ func (s *Service) Login(ctx context.Context, email, password, orgID, userAgent, 
 	s.resetLoginFailures(email, ip)
 
 	orgs, err := s.store.ListUserOrgs(ctx, userID)
-	if err != nil || len(orgs) == 0 {
+	if err != nil {
+		return nil, "", nil, fmt.Errorf("查询用户所属组织失败: %w", err)
+	}
+	if len(orgs) == 0 {
 		return nil, "", nil, apperr.Forbidden("当前账号尚未加入任何组织，请联系组织管理员或平台管理员")
 	}
 	selectedOrgID := strings.TrimSpace(orgID)

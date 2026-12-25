@@ -311,6 +311,8 @@ export class MxJobsView extends LitElement {
 
   private kindMeta(kind: Job['kind']): { label: string; tile: string; icon: MxIconName } {
     switch (kind) {
+      case 'analyze':
+        return { label: 'AI 分析优化', tile: 'tile-indigo', icon: 'sparkles' };
       case 'develop':
         return { label: 'AI 开发', tile: 'tile-violet', icon: 'sparkles' };
       case 'test':

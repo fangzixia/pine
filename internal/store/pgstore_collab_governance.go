@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"net/http"
 	"strings"
 	"time"
 
@@ -87,39 +86,43 @@ func (p *PGStore) DeleteRequirementAttachment(ctx context.Context, orgID, attID 
 
 func (p *PGStore) UpdateRequirementMeta(ctx context.Context, orgID, reqID string, patch map[string]any) (domain.Requirement, error) {
 	if v, ok := patch["clarified_prd"].(string); ok {
-		_, _ = p.pool.Exec(ctx, `UPDATE requirements SET clarified_prd = $3, updated_at = NOW() WHERE organization_id = $1::uuid AND id = $2::uuid`, orgID, reqID, v)
+		if _, err := p.pool.Exec(ctx, `UPDATE requirements SET clarified_prd = $3, updated_at = NOW() WHERE organization_id = $1::uuid AND id = $2::uuid`, orgID, reqID, v); err != nil {
+			return domain.Requirement{}, fmt.Errorf("更新优化后需求说明失败: %w", err)
+		}
+	}
+	if v, ok := patch["acceptance_criteria"].(string); ok {
+		if _, err := p.pool.Exec(ctx, `UPDATE requirements SET acceptance_criteria = $3, updated_at = NOW() WHERE organization_id = $1::uuid AND id = $2::uuid`, orgID, reqID, v); err != nil {
+			return domain.Requirement{}, fmt.Errorf("更新验收标准提示失败: %w", err)
+		}
 	}
 	if v, ok := patch["business_summary"].(string); ok {
-		_, _ = p.pool.Exec(ctx, `UPDATE requirements SET business_summary = $3, updated_at = NOW() WHERE organization_id = $1::uuid AND id = $2::uuid`, orgID, reqID, v)
+		if _, err := p.pool.Exec(ctx, `UPDATE requirements SET business_summary = $3, updated_at = NOW() WHERE organization_id = $1::uuid AND id = $2::uuid`, orgID, reqID, v); err != nil {
+			return domain.Requirement{}, fmt.Errorf("更新需求业务摘要失败: %w", err)
+		}
 	}
 	if v, ok := patch["pr_number"].(int); ok {
-		_, _ = p.pool.Exec(ctx, `UPDATE requirements SET pr_number = $3, updated_at = NOW() WHERE organization_id = $1::uuid AND id = $2::uuid`, orgID, reqID, v)
+		if _, err := p.pool.Exec(ctx, `UPDATE requirements SET pr_number = $3, updated_at = NOW() WHERE organization_id = $1::uuid AND id = $2::uuid`, orgID, reqID, v); err != nil {
+			return domain.Requirement{}, fmt.Errorf("更新需求 PR 编号失败: %w", err)
+		}
 	}
 	if v, ok := patch["pr_url"].(string); ok {
-		_, _ = p.pool.Exec(ctx, `UPDATE requirements SET pr_url = $3, updated_at = NOW() WHERE organization_id = $1::uuid AND id = $2::uuid`, orgID, reqID, v)
+		if _, err := p.pool.Exec(ctx, `UPDATE requirements SET pr_url = $3, updated_at = NOW() WHERE organization_id = $1::uuid AND id = $2::uuid`, orgID, reqID, v); err != nil {
+			return domain.Requirement{}, fmt.Errorf("更新需求 PR 地址失败: %w", err)
+		}
 	}
 	if v, ok := patch["description"].(string); ok && strings.TrimSpace(v) != "" {
-		_, _ = p.pool.Exec(ctx, `UPDATE requirements SET description = $3, updated_at = NOW() WHERE organization_id = $1::uuid AND id = $2::uuid`, orgID, reqID, v)
+		if _, err := p.pool.Exec(ctx, `UPDATE requirements SET description = $3, updated_at = NOW() WHERE organization_id = $1::uuid AND id = $2::uuid`, orgID, reqID, v); err != nil {
+			return domain.Requirement{}, fmt.Errorf("更新需求描述失败: %w", err)
+		}
 	}
 	if v, ok := patch["release_tag"].(string); ok {
-		_, _ = p.pool.Exec(ctx, `UPDATE requirements SET release_tag = $3, updated_at = NOW() WHERE organization_id = $1::uuid AND id = $2::uuid`, orgID, reqID, v)
+		if _, err := p.pool.Exec(ctx, `UPDATE requirements SET release_tag = $3, updated_at = NOW() WHERE organization_id = $1::uuid AND id = $2::uuid`, orgID, reqID, v); err != nil {
+			return domain.Requirement{}, fmt.Errorf("更新发布版本标签失败: %w", err)
+		}
 	}
 	if v, ok := patch["merged_commit_sha"].(string); ok {
-		_, _ = p.pool.Exec(ctx, `UPDATE requirements SET merged_commit_sha = $3, updated_at = NOW() WHERE organization_id = $1::uuid AND id = $2::uuid`, orgID, reqID, v)
-	}
-	if criteria, ok := patch["criteria"].([]string); ok && len(criteria) > 0 {
-		var maxOrder int
-		_ = p.pool.QueryRow(ctx, `SELECT COALESCE(MAX(sort_order), 0) FROM acceptance_check_items WHERE requirement_id = $1::uuid`, reqID).Scan(&maxOrder)
-		for _, title := range criteria {
-			title = strings.TrimSpace(title)
-			if title == "" {
-				continue
-			}
-			maxOrder++
-			_, _ = p.pool.Exec(ctx, `
-				INSERT INTO acceptance_check_items (id, organization_id, requirement_id, sort_order, title, ai_status)
-				VALUES ($1::uuid, $2::uuid, $3::uuid, $4, $5, 'pending')
-			`, db.NewUUIDv7(), orgID, reqID, maxOrder, title)
+		if _, err := p.pool.Exec(ctx, `UPDATE requirements SET merged_commit_sha = $3, updated_at = NOW() WHERE organization_id = $1::uuid AND id = $2::uuid`, orgID, reqID, v); err != nil {
+			return domain.Requirement{}, fmt.Errorf("更新合并提交 SHA 失败: %w", err)
 		}
 	}
 	det, err := p.GetRequirementDetail(ctx, orgID, reqID)
@@ -539,101 +542,6 @@ func (p *PGStore) MarkProjectDomainVerified(ctx context.Context, orgID, domainID
 	}
 	if ct.RowsAffected() == 0 {
 		return apperr.NotFound("域名绑定不存在")
-	}
-	return nil
-}
-
-func (p *PGStore) CreateOrgInvitation(ctx context.Context, inv domain.OrgInvitation) (domain.OrgInvitation, error) {
-	if inv.ID == "" {
-		inv.ID = db.NewUUIDv7()
-	}
-	if inv.Status == "" {
-		inv.Status = "pending"
-	}
-	if inv.Role == "" {
-		inv.Role = "member"
-	}
-	if inv.CreatedAt.IsZero() {
-		inv.CreatedAt = time.Now()
-	}
-	if inv.ExpiresAt.IsZero() {
-		inv.ExpiresAt = time.Now().Add(7 * 24 * time.Hour)
-	}
-	_, err := p.pool.Exec(ctx, `
-		INSERT INTO org_invitations (id, organization_id, email, role, invite_code, status, invited_by, expires_at, created_at)
-		VALUES ($1::uuid, $2::uuid, $3, $4, $5, $6, $7, $8, $9)
-	`, inv.ID, inv.OrganizationID, inv.Email, inv.Role, inv.InviteCode, inv.Status, inv.InvitedBy, inv.ExpiresAt, inv.CreatedAt)
-	if err != nil {
-		return domain.OrgInvitation{}, fmt.Errorf("创建组织邀请失败: %w", err)
-	}
-	return inv, nil
-}
-
-func (p *PGStore) ListOrgInvitations(ctx context.Context, orgID string) ([]domain.OrgInvitation, error) {
-	rows, err := p.pool.Query(ctx, `
-		SELECT id::text, organization_id::text, email, role, invite_code, status, invited_by, expires_at, created_at
-		FROM org_invitations WHERE organization_id = $1::uuid ORDER BY created_at DESC
-	`, orgID)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	out := make([]domain.OrgInvitation, 0)
-	for rows.Next() {
-		var inv domain.OrgInvitation
-		if err := rows.Scan(&inv.ID, &inv.OrganizationID, &inv.Email, &inv.Role, &inv.InviteCode, &inv.Status, &inv.InvitedBy, &inv.ExpiresAt, &inv.CreatedAt); err != nil {
-			return nil, err
-		}
-		out = append(out, inv)
-	}
-	return out, rows.Err()
-}
-
-func (p *PGStore) AcceptOrgInvitation(ctx context.Context, inviteCode, userID string) (domain.OrgInvitation, error) {
-	var inv domain.OrgInvitation
-	err := p.pool.QueryRow(ctx, `
-		SELECT id::text, organization_id::text, email, role, invite_code, status, invited_by, expires_at, created_at
-		FROM org_invitations WHERE invite_code = $1
-	`, inviteCode).Scan(&inv.ID, &inv.OrganizationID, &inv.Email, &inv.Role, &inv.InviteCode, &inv.Status, &inv.InvitedBy, &inv.ExpiresAt, &inv.CreatedAt)
-	if err != nil {
-		if err == pgx.ErrNoRows {
-			return domain.OrgInvitation{}, apperr.NotFound("邀请码不存在")
-		}
-		return domain.OrgInvitation{}, err
-	}
-	if inv.Status != "pending" || time.Now().After(inv.ExpiresAt) {
-		return domain.OrgInvitation{}, apperr.BadRequest("INVITE_INVALID", "邀请码已失效或已被使用")
-	}
-	var userEmail string
-	if err := p.pool.QueryRow(ctx, `SELECT email FROM users WHERE id = $1::uuid AND deleted_at IS NULL`, userID).Scan(&userEmail); err != nil {
-		if err == pgx.ErrNoRows {
-			return domain.OrgInvitation{}, apperr.NotFound("用户不存在")
-		}
-		return domain.OrgInvitation{}, err
-	}
-	if strings.TrimSpace(inv.Email) != "" && !strings.EqualFold(strings.TrimSpace(inv.Email), strings.TrimSpace(userEmail)) {
-		return domain.OrgInvitation{}, apperr.New(http.StatusForbidden, "INVITE_EMAIL_MISMATCH", "该邀请发送给其他邮箱，请使用受邀邮箱对应的账号登录后接受")
-	}
-	_, err = p.pool.Exec(ctx, `
-		INSERT INTO organization_members (organization_id, user_id, role)
-		VALUES ($1::uuid, $2::uuid, $3)
-		ON CONFLICT (organization_id, user_id) DO NOTHING
-	`, inv.OrganizationID, userID, inv.Role)
-	if err != nil {
-		return domain.OrgInvitation{}, fmt.Errorf("加入组织失败: %w", err)
-	}
-	_, _ = p.pool.Exec(ctx, `UPDATE org_invitations SET status = 'accepted' WHERE id = $1::uuid`, inv.ID)
-	inv.Status = "accepted"
-	return inv, nil
-}
-
-func (p *PGStore) RevokeOrgInvitation(ctx context.Context, orgID, inviteID string) error {
-	ct, err := p.pool.Exec(ctx, `UPDATE org_invitations SET status = 'revoked' WHERE organization_id = $1::uuid AND id = $2::uuid`, orgID, inviteID)
-	if err != nil {
-		return err
-	}
-	if ct.RowsAffected() == 0 {
-		return apperr.NotFound("邀请记录不存在")
 	}
 	return nil
 }
