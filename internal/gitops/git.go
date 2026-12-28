@@ -112,7 +112,7 @@ func (c *Client) CommitAll(ctx context.Context, repoDir, message string) (string
 		return "", err
 	}
 	if strings.TrimSpace(status) != "" {
-		if _, err := c.runGit(ctx, repoDir, "", "-c", "user.name=Platform Bot", "-c", "user.email=bot@platform.local", "commit", "-m", message); err != nil {
+		if _, err := c.runGit(ctx, repoDir, "", "-c", "user.name=Pine Bot", "-c", "user.email=bot@pine.local", "commit", "-m", message); err != nil {
 			return "", err
 		}
 	}
@@ -152,7 +152,7 @@ func (c *Client) MergeAndTag(ctx context.Context, repoURL, defaultBranch, featur
 	if strings.TrimSpace(defaultBranch) == "" {
 		defaultBranch = "main"
 	}
-	tmpDir, err := os.MkdirTemp("", "matrix-merge-tag-*")
+	tmpDir, err := os.MkdirTemp("", "pine-merge-tag-*")
 	if err != nil {
 		return "", fmt.Errorf("创建临时合并目录失败: %w", err)
 	}
@@ -162,7 +162,7 @@ func (c *Client) MergeAndTag(ctx context.Context, repoURL, defaultBranch, featur
 		return "", fmt.Errorf("克隆主分支 %s 失败: %w", defaultBranch, err)
 	}
 	_, _ = c.runGit(ctx, tmpDir, "", "config", "user.name", "Release Bot")
-	_, _ = c.runGit(ctx, tmpDir, "", "config", "user.email", "release@matrix.local")
+	_, _ = c.runGit(ctx, tmpDir, "", "config", "user.email", "release@pine.local")
 
 	if fb := strings.TrimSpace(featureBranch); fb != "" && fb != defaultBranch {
 		if _, err := c.runGit(ctx, tmpDir, token, "fetch", "origin", fb); err != nil {

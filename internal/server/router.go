@@ -22,25 +22,25 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
-	"matrix/internal/apperr"
-	"matrix/internal/auth"
-	"matrix/internal/authz"
-	"matrix/internal/config"
-	"matrix/internal/crypto"
-	"matrix/internal/db"
-	"matrix/internal/deploy"
-	"matrix/internal/domain"
-	"matrix/internal/eventbus"
-	"matrix/internal/gitops"
-	"matrix/internal/llm"
-	"matrix/internal/mail"
-	"matrix/internal/notify"
-	"matrix/internal/onboarding"
-	"matrix/internal/preview"
-	"matrix/internal/storage"
-	"matrix/internal/store"
-	"matrix/internal/tokens"
-	"matrix/internal/worker"
+	"pine/internal/apperr"
+	"pine/internal/auth"
+	"pine/internal/authz"
+	"pine/internal/config"
+	"pine/internal/crypto"
+	"pine/internal/db"
+	"pine/internal/deploy"
+	"pine/internal/domain"
+	"pine/internal/eventbus"
+	"pine/internal/gitops"
+	"pine/internal/llm"
+	"pine/internal/mail"
+	"pine/internal/notify"
+	"pine/internal/onboarding"
+	"pine/internal/preview"
+	"pine/internal/storage"
+	"pine/internal/store"
+	"pine/internal/tokens"
+	"pine/internal/worker"
 )
 
 // Server 封装 HTTP 路由与所有领域服务依赖。
@@ -700,7 +700,7 @@ func (s *Server) handleCreateProject(w http.ResponseWriter, r *http.Request, org
 		ManagedMode:     body.ManagedMode,
 		DetectedSummary: strings.TrimSpace(body.DetectedSummary),
 		DefaultBranch:   defaultBranch,
-		BranchPrefix:    "matrix/req-",
+		BranchPrefix:    "pine/req-",
 		AgentMode:       "builtin",
 	}, nil, nil, nil)
 	if err != nil {
@@ -1498,7 +1498,7 @@ func (s *Server) handleTriggerDeployment(w http.ResponseWriter, r *http.Request,
 }
 
 // allowedOrgSettingKeys 定义租户管理员可自行修改的组织设置白名单。
-// 沙箱隔离级别（sandbox_mode）等平台级安全配置只能由部署环境变量 MATRIX_SANDBOX_DRIVER 决定，
+// 沙箱隔离级别（sandbox_mode）等平台级安全配置只能由部署环境变量 PINE_SANDBOX_DRIVER 决定，
 // 不允许通过组织设置接口覆盖，避免租户将任务降级到宿主机本地沙箱执行。
 var allowedOrgSettingKeys = map[string]struct{}{
 	"ai_engine":        {},
@@ -1966,7 +1966,7 @@ func (s *Server) handlePreviewNotReady(w http.ResponseWriter, reqID string) {
 .card{background:#fff;border:1px solid #ececf0;border-radius:14px;padding:28px 32px;max-width:440px;text-align:center;box-shadow:0 4px 16px rgba(16,24,40,.06)}
 .brand{width:44px;height:44px;border-radius:12px;display:block;margin:0 auto 14px}
 h1{font-size:16px;margin:0 0 8px}p{font-size:13px;color:#71717a;margin:0;line-height:1.6}code{font-family:monospace;font-size:11px;color:#4f46e5}</style></head>
-<body><div class="card"><img class="brand" src="/matrix-icon.png" alt=""><h1>实时预览尚未就绪</h1><p>当前需求 <code>%s</code> 暂无运行中的预览服务或已推送的静态页面（<code>index.html</code>），请等待 AI 编码完成并推送分支后刷新。</p></div></body></html>`, html.EscapeString(reqID))
+<body><div class="card"><img class="brand" src="/pine-icon.png" alt=""><h1>实时预览尚未就绪</h1><p>当前需求 <code>%s</code> 暂无运行中的预览服务或已推送的静态页面（<code>index.html</code>），请等待 AI 编码完成并推送分支后刷新。</p></div></body></html>`, html.EscapeString(reqID))
 }
 
 func (s *Server) handleSPA(w http.ResponseWriter, r *http.Request) {

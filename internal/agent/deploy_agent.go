@@ -14,11 +14,11 @@ import (
 	"sync/atomic"
 	"time"
 
-	"matrix/internal/agent/harness"
-	"matrix/internal/deploy"
-	"matrix/internal/domain"
-	"matrix/internal/llm"
-	"matrix/internal/sandbox/local"
+	"pine/internal/agent/harness"
+	"pine/internal/deploy"
+	"pine/internal/domain"
+	"pine/internal/llm"
+	"pine/internal/sandbox/local"
 )
 
 // DeployAgentRequest 描述一次交由统一 Thin Harness 自主控制执行的部署请求。
@@ -99,7 +99,7 @@ func (d *DeployAgent) Execute(ctx context.Context, req DeployAgentRequest) (*Dep
 		defer sshRunner.Close()
 	}
 
-	remoteDir := fmt.Sprintf("/tmp/matrix-deploy-%s", sanitizeDeployName(req.ProjectSlug))
+	remoteDir := fmt.Sprintf("/tmp/pine-deploy-%s", sanitizeDeployName(req.ProjectSlug))
 
 	targetDesc := "本机环境 (docker_local)"
 	hostDisplay := "127.0.0.1"

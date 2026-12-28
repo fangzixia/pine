@@ -14,7 +14,7 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"matrix/internal/llm"
+	"pine/internal/llm"
 )
 
 const (

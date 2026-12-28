@@ -1,6 +1,6 @@
 {
-  "name": "AI 研发平台",
-  "short_name": "AI 研发平台",
+  "name": "Pine — AI 研发平台",
+  "short_name": "Pine",
   "description": "面向业务的 AI 应用构建与交付平台，从需求澄清到人工验收、一键上线全链路完成。",
   "icons": [
     { "src": "/favicon-192x192.png", "sizes": "192x192", "type": "image/png" },

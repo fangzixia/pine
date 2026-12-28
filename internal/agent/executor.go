@@ -10,12 +10,12 @@ import (
 	"sync/atomic"
 	"time"
 
-	"matrix/internal/agent/harness"
-	"matrix/internal/apperr"
-	"matrix/internal/domain"
-	"matrix/internal/llm"
-	"matrix/internal/mcp"
-	"matrix/internal/sandbox"
+	"pine/internal/agent/harness"
+	"pine/internal/apperr"
+	"pine/internal/domain"
+	"pine/internal/llm"
+	"pine/internal/mcp"
+	"pine/internal/sandbox"
 )
 
 // Event 表示 Agent 执行过程中的一条流式事件。

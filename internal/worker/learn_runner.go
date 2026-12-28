@@ -7,10 +7,10 @@ import (
 	"strings"
 	"time"
 
-	"matrix/internal/agent"
-	"matrix/internal/domain"
-	"matrix/internal/llm"
-	"matrix/internal/store"
+	"pine/internal/agent"
+	"pine/internal/domain"
+	"pine/internal/llm"
+	"pine/internal/store"
 )
 
 // EnqueueLearn 异步入队一次全自动后台记忆整理（Auto-Dream）任务，不阻塞需求主流程。

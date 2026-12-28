@@ -58,7 +58,7 @@ export interface RouteMatch {
   accountTab?: 'profile' | 'members';
 }
 
-const THEME_KEY = 'matrix_theme';
+const THEME_KEY = 'pine_theme';
 
 /**
  * 全局应用状态管理器：负责 URL 路由、主题、认证会话、Token 统计、项目缓存、Toast 与命令面板状态。

@@ -8,13 +8,13 @@ import (
 	"strings"
 
 	"github.com/gin-gonic/gin"
-	"matrix/internal/apperr"
-	"matrix/internal/auth"
-	"matrix/internal/authz"
-	"matrix/internal/db"
+	"pine/internal/apperr"
+	"pine/internal/auth"
+	"pine/internal/authz"
+	"pine/internal/db"
 )
 
-const ctxReqIDKey = "matrix.reqID"
+const ctxReqIDKey = "pine.reqID"
 
 var (
 	ginWildcardRe = regexp.MustCompile(`\{([A-Za-z0-9_]+)\.\.\.\}`)

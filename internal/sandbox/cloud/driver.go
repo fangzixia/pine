@@ -12,7 +12,7 @@ import (
 	"strings"
 	"time"
 
-	"matrix/internal/sandbox"
+	"pine/internal/sandbox"
 )
 
 // Driver 通过标准 REST API 调度远程云端沙箱集群。
@@ -22,11 +22,11 @@ type Driver struct {
 	httpClient *http.Client
 }
 
-// NewDriver 创建云端沙箱驱动，默认读取 MATRIX_CLOUD_SANDBOX_URL 与 MATRIX_CLOUD_SANDBOX_TOKEN。
+// NewDriver 创建云端沙箱驱动，默认读取 PINE_CLOUD_SANDBOX_URL 与 PINE_CLOUD_SANDBOX_TOKEN。
 func NewDriver() *Driver {
 	return &Driver{
-		baseURL:    strings.TrimRight(os.Getenv("MATRIX_CLOUD_SANDBOX_URL"), "/"),
-		token:      os.Getenv("MATRIX_CLOUD_SANDBOX_TOKEN"),
+		baseURL:    strings.TrimRight(os.Getenv("PINE_CLOUD_SANDBOX_URL"), "/"),
+		token:      os.Getenv("PINE_CLOUD_SANDBOX_TOKEN"),
 		httpClient: &http.Client{Timeout: 60 * time.Second},
 	}
 }
@@ -36,7 +36,7 @@ func (d *Driver) Name() string { return "cloud" }
 
 func (d *Driver) doJSON(ctx context.Context, method, path string, reqBody, out any) error {
 	if d.baseURL == "" {
-		return fmt.Errorf("未配置云端沙箱网关地址 MATRIX_CLOUD_SANDBOX_URL")
+		return fmt.Errorf("未配置云端沙箱网关地址 PINE_CLOUD_SANDBOX_URL")
 	}
 	var bodyReader *bytes.Reader
 	if reqBody != nil {

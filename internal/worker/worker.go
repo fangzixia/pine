@@ -23,23 +23,23 @@ import (
 	"sync"
 	"time"
 
-	"matrix/internal/agent"
-	"matrix/internal/agent/harness"
-	"matrix/internal/apperr"
-	"matrix/internal/crypto"
-	"matrix/internal/db"
-	"matrix/internal/deploy"
-	"matrix/internal/domain"
-	"matrix/internal/gitops"
-	"matrix/internal/llm"
-	"matrix/internal/mcp"
-	"matrix/internal/notify"
-	"matrix/internal/preview"
-	"matrix/internal/queue"
-	"matrix/internal/sandbox"
-	"matrix/internal/storage"
-	"matrix/internal/store"
-	"matrix/internal/testgate"
+	"pine/internal/agent"
+	"pine/internal/agent/harness"
+	"pine/internal/apperr"
+	"pine/internal/crypto"
+	"pine/internal/db"
+	"pine/internal/deploy"
+	"pine/internal/domain"
+	"pine/internal/gitops"
+	"pine/internal/llm"
+	"pine/internal/mcp"
+	"pine/internal/notify"
+	"pine/internal/preview"
+	"pine/internal/queue"
+	"pine/internal/sandbox"
+	"pine/internal/storage"
+	"pine/internal/store"
+	"pine/internal/testgate"
 )
 
 // maxAutoFixRounds 是自动化门禁失败或独立验收未通过后触发自动修复的统一轮次上限，
@@ -1924,8 +1924,8 @@ func (w *Worker) runDeploy(ctx context.Context, job domain.Job) {
 		if dirOK {
 			liveRoot := filepath.Dir(liveDir)
 			backupDir := filepath.Join(liveRoot, "."+slug+"-previous")
-			_, liveManifestErr := os.Stat(filepath.Join(liveDir, ".matrix-release.json"))
-			_, backupManifestErr := os.Stat(filepath.Join(backupDir, ".matrix-release.json"))
+			_, liveManifestErr := os.Stat(filepath.Join(liveDir, ".pine-release.json"))
+			_, backupManifestErr := os.Stat(filepath.Join(backupDir, ".pine-release.json"))
 			if liveManifestErr == nil && backupManifestErr == nil {
 				targetTag := versionTag
 				for _, prev := range projDet.Deployments {
@@ -1951,7 +1951,7 @@ func (w *Worker) runDeploy(ctx context.Context, job domain.Job) {
 				_ = os.Rename(tmpDir, backupDir)
 				manifest := fmt.Sprintf(`{"version_tag":%q,"commit_sha":%q,"requirement_id":%q,"rollback_of":%q,"deployed_at":%q}`,
 					targetTag, commitSHA, reqID, rollbackOf, time.Now().UTC().Format(time.RFC3339))
-				if werr := os.WriteFile(filepath.Join(liveDir, ".matrix-release.json"), []byte(manifest), 0o644); werr != nil {
+				if werr := os.WriteFile(filepath.Join(liveDir, ".pine-release.json"), []byte(manifest), 0o644); werr != nil {
 					logFn("err", "写入回滚发布清单失败: "+werr.Error())
 				}
 				livePath := "/apps/" + slug + "/"
@@ -2106,7 +2106,7 @@ func (w *Worker) runDeploy(ctx context.Context, job domain.Job) {
 		// 写入版本清单，便于验收版本与上线版本一致性核对。
 		manifest := fmt.Sprintf(`{"version_tag":%q,"commit_sha":%q,"requirement_id":%q,"deployed_at":%q}`,
 			versionTag, commitSHA, reqID, time.Now().UTC().Format(time.RFC3339))
-		if werr := os.WriteFile(filepath.Join(stagingDir, ".matrix-release.json"), []byte(manifest), 0o644); werr != nil {
+		if werr := os.WriteFile(filepath.Join(stagingDir, ".pine-release.json"), []byte(manifest), 0o644); werr != nil {
 			_ = os.RemoveAll(stagingDir)
 			failDeploy("写入发布清单失败: " + werr.Error())
 			return
@@ -2759,23 +2759,23 @@ func inferStackFromChanges(changes []domain.FileChange) ([]string, string) {
 	var img string
 	if hasGo {
 		stack = append(stack, "Go 1.27")
-		img = "matrix-sbx/go:1.27"
+		img = "pine-sbx/go:1.27"
 	}
 	if hasTS {
 		stack = append(stack, "TypeScript")
 		if img == "" {
-			img = "matrix-sbx/node:22"
+			img = "pine-sbx/node:22"
 		}
 	} else if hasJS {
 		stack = append(stack, "JavaScript")
 		if img == "" {
-			img = "matrix-sbx/node:22"
+			img = "pine-sbx/node:22"
 		}
 	}
 	if hasPy {
 		stack = append(stack, "Python")
 		if img == "" {
-			img = "matrix-sbx/python:3.12"
+			img = "pine-sbx/python:3.12"
 		}
 	}
 	if hasHTML {

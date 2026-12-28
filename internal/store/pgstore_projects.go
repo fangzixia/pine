@@ -9,9 +9,9 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
-	"matrix/internal/apperr"
-	"matrix/internal/db"
-	"matrix/internal/domain"
+	"pine/internal/apperr"
+	"pine/internal/db"
+	"pine/internal/domain"
 )
 
 func (p *PGStore) ListProjects(ctx context.Context, orgID string) ([]domain.Project, error) {
@@ -201,7 +201,7 @@ func (p *PGStore) CreateProject(ctx context.Context, proj domain.Project, envs [
 		proj.DefaultBranch = "main"
 	}
 	if proj.BranchPrefix == "" {
-		proj.BranchPrefix = "matrix/req-"
+		proj.BranchPrefix = "pine/req-"
 	}
 	if proj.RepoAuthType == "" {
 		proj.RepoAuthType = "none"
@@ -485,7 +485,7 @@ func (p *PGStore) CreateRequirement(ctx context.Context, r domain.Requirement, a
 	}
 	r.ID = db.NewUUIDv7()
 	r.SeqNumber = maxSeq + 1
-	r.BranchName = fmt.Sprintf("matrix/req-%d", r.SeqNumber)
+	r.BranchName = fmt.Sprintf("pine/req-%d", r.SeqNumber)
 	r.Status = domain.StatusDraft
 	if startNow {
 		r.Status = domain.StatusPlanning

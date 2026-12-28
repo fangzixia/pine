@@ -12,10 +12,10 @@ import (
 	"slices"
 	"strings"
 
-	"matrix/internal/domain"
-	"matrix/internal/gitops"
-	"matrix/internal/llm"
-	"matrix/internal/storage"
+	"pine/internal/domain"
+	"pine/internal/gitops"
+	"pine/internal/llm"
+	"pine/internal/storage"
 )
 
 // DetectResult 表示对外部 Git 仓库自动扫描与 AI 分析后得到的技术栈与运行配置。
@@ -42,7 +42,7 @@ func InitManagedRepository(ctx context.Context, orgID, baseDir, slug, name, desc
 	}
 	baseDir = strings.TrimSpace(baseDir)
 	if baseDir == "" {
-		// 默认落盘到持久化数据根目录（MATRIX_DATA_DIR），不再使用操作系统临时目录。
+		// 默认落盘到持久化数据根目录（PINE_DATA_DIR），不再使用操作系统临时目录。
 		baseDir = storage.RepositoriesDir()
 	}
 	repoDir, err := storage.RepositoryDirIn(baseDir, orgID, slug)
@@ -117,7 +117,7 @@ func InitManagedRepository(ctx context.Context, orgID, baseDir, slug, name, desc
 		if err := runGit("add", "-A"); err != nil {
 			return "", err
 		}
-		if err := runGit("-c", "user.name=Platform Bot", "-c", "user.email=bot@platform.local", "commit", "-m", "chore: init managed project"); err != nil {
+		if err := runGit("-c", "user.name=Pine Bot", "-c", "user.email=bot@pine.local", "commit", "-m", "chore: init managed project"); err != nil {
 			return "", err
 		}
 	}
@@ -134,7 +134,7 @@ func DetectExternalRepository(ctx context.Context, gitClient *gitops.Client, gw 
 	if gitClient == nil {
 		gitClient = gitops.NewClient()
 	}
-	tmpDir, err := os.MkdirTemp("", "matrix-detect-*")
+	tmpDir, err := os.MkdirTemp("", "pine-detect-*")
 	if err != nil {
 		return nil, fmt.Errorf("创建临时探测目录失败: %w", err)
 	}
@@ -407,7 +407,7 @@ func TestHealthEndpoint(t *testing.T) {
 
 func buildStarterDesktopPackage(name string) string {
 	return fmt.Sprintf(`{
-  "name": "matrix-desktop-app",
+  "name": "pine-desktop-app",
   "version": "0.1.0",
   "description": %q,
   "main": "main.js",

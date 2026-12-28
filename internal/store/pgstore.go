@@ -10,12 +10,12 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
-	"matrix/internal/apperr"
-	"matrix/internal/auth"
-	"matrix/internal/crypto"
-	"matrix/internal/db"
-	"matrix/internal/domain"
-	"matrix/internal/eventbus"
+	"pine/internal/apperr"
+	"pine/internal/auth"
+	"pine/internal/crypto"
+	"pine/internal/db"
+	"pine/internal/domain"
+	"pine/internal/eventbus"
 )
 
 // PGStore 基于 PostgreSQL pgxpool 实现全量多租户核心持久化仓储。

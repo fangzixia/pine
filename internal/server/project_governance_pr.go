@@ -15,15 +15,15 @@ import (
 	"strings"
 	"time"
 
-	"matrix/internal/apperr"
-	"matrix/internal/auth"
-	"matrix/internal/authz"
-	"matrix/internal/domain"
-	"matrix/internal/gitops"
-	"matrix/internal/llm"
-	"matrix/internal/mcp"
-	"matrix/internal/sandbox/docker"
-	"matrix/internal/storage"
+	"pine/internal/apperr"
+	"pine/internal/auth"
+	"pine/internal/authz"
+	"pine/internal/domain"
+	"pine/internal/gitops"
+	"pine/internal/llm"
+	"pine/internal/mcp"
+	"pine/internal/sandbox/docker"
+	"pine/internal/storage"
 )
 
 func (s *Server) registerProjectGovernanceAndPRRoutes() {
@@ -149,7 +149,7 @@ func (s *Server) handleCreateProjectDomain(w http.ResponseWriter, r *http.Reques
 	}
 	tokenRaw := make([]byte, 12)
 	_, _ = rand.Read(tokenRaw)
-	verifyToken := fmt.Sprintf("matrix-verify=%x", tokenRaw)
+	verifyToken := fmt.Sprintf("pine-verify=%x", tokenRaw)
 	dom, err := s.repo.CreateProjectDomain(r.Context(), domain.ProjectDomain{
 		OrganizationID:    org.OrganizationID,
 		ProjectID:         projID,
@@ -166,16 +166,16 @@ func (s *Server) handleCreateProjectDomain(w http.ResponseWriter, r *http.Reques
 	caddySnippet := fmt.Sprintf("%s {\n    reverse_proxy %s\n}\n", dom.Hostname, dom.TargetUpstream)
 	// 未完成归属验证前不推送边缘路由，避免任意用户把他人域名或内网上游接入平台。
 	s.recordAudit(r.Context(), org, "domain.create", "project_domain", dom.ID, "绑定自定义域名 "+dom.Hostname, map[string]any{"caddy_synced": false, "pending_verification": true})
-	cnameTarget := strings.TrimSpace(os.Getenv("MATRIX_DOMAIN_CNAME_TARGET"))
+	cnameTarget := strings.TrimSpace(os.Getenv("PINE_DOMAIN_CNAME_TARGET"))
 	if cnameTarget == "" {
-		cnameTarget = "cname.matrix-platform.example"
+		cnameTarget = "cname.pine-platform.example"
 	}
 	writeJSON(w, http.StatusCreated, map[string]any{
 		"domain":        dom,
 		"caddy_snippet": caddySnippet,
 		"caddy_synced":  false,
 		"dns_instructions": map[string]any{
-			"verify_txt_name":  "_matrix-verify." + dom.Hostname,
+			"verify_txt_name":  "_pine-verify." + dom.Hostname,
 			"verify_txt_value": dom.VerificationToken,
 			"cname_name":       dom.Hostname,
 			"cname_target":     cnameTarget,
@@ -204,7 +204,7 @@ func (s *Server) handleVerifyProjectDomain(w http.ResponseWriter, r *http.Reques
 	if target == nil {
 		return apperr.NotFound("域名绑定不存在")
 	}
-	lookupName := "_matrix-verify." + target.Hostname
+	lookupName := "_pine-verify." + target.Hostname
 	lookupCtx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
 	defer cancel()
 	txts, lerr := net.DefaultResolver.LookupTXT(lookupCtx, lookupName)
@@ -242,11 +242,11 @@ func (s *Server) handleVerifyProjectDomain(w http.ResponseWriter, r *http.Reques
 
 // removeRouteFromCaddyAdmin 删除自定义域名时同步撤销 Caddy Admin API 中按 @id 注册的反向代理路由，避免残留路由继续引流。
 func removeRouteFromCaddyAdmin(ctx context.Context, hostname string) bool {
-	adminURL := strings.TrimRight(strings.TrimSpace(os.Getenv("MATRIX_CADDY_ADMIN_URL")), "/")
+	adminURL := strings.TrimRight(strings.TrimSpace(os.Getenv("PINE_CADDY_ADMIN_URL")), "/")
 	if adminURL == "" {
 		return false
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, adminURL+"/id/mx-domain-"+hostname, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, adminURL+"/id/pine-domain-"+hostname, nil)
 	if err != nil {
 		return false
 	}
@@ -258,14 +258,14 @@ func removeRouteFromCaddyAdmin(ctx context.Context, hostname string) bool {
 	return resp.StatusCode < 300
 }
 
-// syncRouteToCaddyAdmin 若配置了 MATRIX_CADDY_ADMIN_URL（如 http://127.0.0.1:2019），自动通过 Caddy Admin API 热更新反代与自动 HTTPS 路由。
+// syncRouteToCaddyAdmin 若配置了 PINE_CADDY_ADMIN_URL（如 http://127.0.0.1:2019），自动通过 Caddy Admin API 热更新反代与自动 HTTPS 路由。
 func syncRouteToCaddyAdmin(ctx context.Context, hostname, upstream string) bool {
-	adminURL := strings.TrimRight(strings.TrimSpace(os.Getenv("MATRIX_CADDY_ADMIN_URL")), "/")
+	adminURL := strings.TrimRight(strings.TrimSpace(os.Getenv("PINE_CADDY_ADMIN_URL")), "/")
 	if adminURL == "" {
 		return false
 	}
 	route := map[string]any{
-		"@id":   "mx-domain-" + hostname,
+		"@id":   "pine-domain-" + hostname,
 		"match": []map[string]any{{"host": []string{hostname}}},
 		"handle": []map[string]any{
 			{
@@ -319,7 +319,7 @@ func (s *Server) handleGetRuntimeLogs(w http.ResponseWriter, r *http.Request, or
 	if err != nil {
 		return err
 	}
-	containerName := fmt.Sprintf("mx-%s-production", strings.ToLower(strings.TrimSpace(det.Project.Slug)))
+	containerName := fmt.Sprintf("pine-%s-production", strings.ToLower(strings.TrimSpace(det.Project.Slug)))
 	var logsText string
 	source := "docker_sdk"
 	if out, err := docker.TailContainerLogs(r.Context(), containerName, "120"); err == nil {
@@ -656,7 +656,7 @@ func (s *Server) handleExportProjectZip(w http.ResponseWriter, r *http.Request, 
 	var cleanupDir string
 	if srcDir == "" {
 		if primary, ok := det.Project.PrimaryRepository(); ok && isRemoteRepoURL(primary.RepoURL) {
-			tmpDir, terr := os.MkdirTemp("", "matrix-export-*")
+			tmpDir, terr := os.MkdirTemp("", "pine-export-*")
 			if terr != nil {
 				return terr
 			}

@@ -13,11 +13,11 @@ import (
 	"strings"
 	"time"
 
-	"matrix/internal/agent"
-	"matrix/internal/db"
-	"matrix/internal/domain"
-	"matrix/internal/llm"
-	"matrix/internal/sandbox"
+	"pine/internal/agent"
+	"pine/internal/db"
+	"pine/internal/domain"
+	"pine/internal/llm"
+	"pine/internal/sandbox"
 )
 
 // ensureRequirementSandbox 优先探活并复用同一需求的已有沙箱（保留依赖缓存与 Git 状态）；不存在时才新建。
@@ -132,7 +132,7 @@ func needsRuntimeProbe(proj *domain.Project) bool {
 func probeRuntimeFromRepo(ctx context.Context, gitClient interface {
 	Clone(ctx context.Context, repoURL, branch, destDir, token string) error
 }, repoURL, branch, token string) (string, []string) {
-	tmpDir, err := os.MkdirTemp("", "matrix-runtime-probe-*")
+	tmpDir, err := os.MkdirTemp("", "pine-runtime-probe-*")
 	if err != nil {
 		return "", nil
 	}
@@ -177,29 +177,29 @@ func detectRuntimeFromDir(dir string) (string, []string) {
 		ver := detectJavaVersionFromPom(string(raw))
 		switch ver {
 		case "8":
-			return "matrix-sbx/maven:8", []string{"Java 8", "Maven"}
+			return "pine-sbx/maven:8", []string{"Java 8", "Maven"}
 		case "11":
-			return "matrix-sbx/maven:11", []string{"Java 11", "Maven"}
+			return "pine-sbx/maven:11", []string{"Java 11", "Maven"}
 		case "21":
-			return "matrix-sbx/maven:21", []string{"Java 21", "Maven"}
+			return "pine-sbx/maven:21", []string{"Java 21", "Maven"}
 		default:
-			return "matrix-sbx/maven:17", []string{"Java 17", "Maven"}
+			return "pine-sbx/maven:17", []string{"Java 17", "Maven"}
 		}
 	}
 	if findFile("build.gradle") != "" || findFile("build.gradle.kts") != "" {
-		return "matrix-sbx/gradle:8", []string{"Java", "Gradle"}
+		return "pine-sbx/gradle:8", []string{"Java", "Gradle"}
 	}
 	if findFile("go.mod") != "" {
-		return "matrix-sbx/go:1.27", []string{"Go"}
+		return "pine-sbx/go:1.27", []string{"Go"}
 	}
 	if findFile("package.json") != "" {
-		return "matrix-sbx/node:22", []string{"Node.js"}
+		return "pine-sbx/node:22", []string{"Node.js"}
 	}
 	if findFile("pyproject.toml") != "" || findFile("requirements.txt") != "" {
-		return "matrix-sbx/python:3.12", []string{"Python"}
+		return "pine-sbx/python:3.12", []string{"Python"}
 	}
 	if findFile("Cargo.toml") != "" {
-		return "matrix-sbx/rust:1.85", []string{"Rust"}
+		return "pine-sbx/rust:1.85", []string{"Rust"}
 	}
 	return "", nil
 }
@@ -248,31 +248,31 @@ func hasTechToken(text string, targets ...string) bool {
 // 避免在裸容器里临时下载安装 git/curl/rg/jq/JDK/Node/Python 拖慢 AI 执行速度；同时保留用户自定义非默认镜像。
 func resolveSmartRuntimeImage(proj *domain.Project) string {
 	if proj == nil {
-		return "matrix-sbx/base"
+		return "pine-sbx/base"
 	}
 	explicit := strings.TrimSpace(proj.RuntimeImage)
 	// 将历史自动探测写入的官方基础镜像统一映射到预装 rg/fd/git/jq 的派生沙箱镜像，自定义镜像保持原样。
 	switch explicit {
 	case "node:22-bookworm-slim", "node:22-bookworm", "node:22-alpine":
-		return "matrix-sbx/node:22"
+		return "pine-sbx/node:22"
 	case "python:3.12-slim", "python:3.12-bookworm":
-		return "matrix-sbx/python:3.12"
+		return "pine-sbx/python:3.12"
 	case "golang:1.27-alpine":
-		return "matrix-sbx/go:1.27"
+		return "pine-sbx/go:1.27"
 	case "maven:3.9-eclipse-temurin-8":
-		return "matrix-sbx/maven:8"
+		return "pine-sbx/maven:8"
 	case "maven:3.9-eclipse-temurin-11":
-		return "matrix-sbx/maven:11"
+		return "pine-sbx/maven:11"
 	case "maven:3.9-eclipse-temurin-17":
-		return "matrix-sbx/maven:17"
+		return "pine-sbx/maven:17"
 	case "maven:3.9-eclipse-temurin-21":
-		return "matrix-sbx/maven:21"
+		return "pine-sbx/maven:21"
 	case "gradle:8-jdk17":
-		return "matrix-sbx/gradle:8"
+		return "pine-sbx/gradle:8"
 	case "rust:1.85-bookworm":
-		return "matrix-sbx/rust:1.85"
+		return "pine-sbx/rust:1.85"
 	case "debian:bookworm-slim":
-		return "matrix-sbx/base"
+		return "pine-sbx/base"
 	}
 	if explicit != "" && explicit != "golang:1.27-bookworm" {
 		return explicit
@@ -280,30 +280,30 @@ func resolveSmartRuntimeImage(proj *domain.Project) string {
 	joined := strings.ToLower(strings.Join(proj.TechStack, " ") + " " + proj.BuildCmd + " " + proj.TestCmd + " " + proj.InstallCmd)
 	switch {
 	case hasTechToken(joined, "gradle", "gradlew"):
-		return "matrix-sbx/gradle:8"
+		return "pine-sbx/gradle:8"
 	case hasTechToken(joined, "java", "jdk", "jdk8", "jdk11", "jdk17", "jdk21", "spring", "springboot", "mvn", "maven"):
 		if strings.Contains(joined, "java 8") || hasTechToken(joined, "jdk8") || strings.Contains(joined, "jdk 8") || strings.Contains(joined, "1.8") {
-			return "matrix-sbx/maven:8"
+			return "pine-sbx/maven:8"
 		}
 		if strings.Contains(joined, "java 11") || hasTechToken(joined, "jdk11") || strings.Contains(joined, "jdk 11") {
-			return "matrix-sbx/maven:11"
+			return "pine-sbx/maven:11"
 		}
 		if strings.Contains(joined, "java 21") || hasTechToken(joined, "jdk21") || strings.Contains(joined, "jdk 21") {
-			return "matrix-sbx/maven:21"
+			return "pine-sbx/maven:21"
 		}
-		return "matrix-sbx/maven:17"
+		return "pine-sbx/maven:17"
 	case hasTechToken(joined, "go", "golang"):
-		return "matrix-sbx/go:1.27"
+		return "pine-sbx/go:1.27"
 	case hasTechToken(joined, "python", "python3", "pytest", "pip", "pip3", "fastapi", "django", "flask"):
-		return "matrix-sbx/python:3.12"
+		return "pine-sbx/python:3.12"
 	case hasTechToken(joined, "node", "nodejs", "npm", "pnpm", "yarn", "vite", "react", "vue", "next", "nextjs", "typescript", "javascript"):
-		return "matrix-sbx/node:22"
+		return "pine-sbx/node:22"
 	case hasTechToken(joined, "rust", "cargo"):
-		return "matrix-sbx/rust:1.85"
+		return "pine-sbx/rust:1.85"
 	case explicit != "":
 		return explicit
 	default:
-		return "matrix-sbx/base"
+		return "pine-sbx/base"
 	}
 }
 
@@ -350,7 +350,7 @@ find . -mindepth 1 -maxdepth 1 -exec rm -rf -- {} + 2>/dev/null || true
 git init -b %s >/dev/null 2>&1 || git init >/dev/null 2>&1
 git checkout -b %s >/dev/null 2>&1 || true
 git config user.name "AI Agent"
-git config user.email "ai-agent@platform.local"`,
+git config user.email "ai-agent@pine.local"`,
 			shellQuote(mp), shellQuote(mp), shellQuote(defaultBranch), shellQuote(branchName))
 		res, err := sbx.Exec(ctx, sandboxID, sandbox.ExecCmd{Command: initCmd, Timeout: 30 * time.Second}, nil)
 		if err != nil || res == nil || res.ExitCode != 0 {
@@ -361,7 +361,7 @@ git config user.email "ai-agent@platform.local"`,
 		return true
 	}
 
-	tmpDir, err := os.MkdirTemp("", "mx-bundle-sync-*")
+	tmpDir, err := os.MkdirTemp("", "pine-bundle-sync-*")
 	if err != nil {
 		logFn("err", fmt.Sprintf("创建托管仓库同步临时目录失败: %v", err))
 		return false
@@ -377,7 +377,7 @@ git config user.email "ai-agent@platform.local"`,
 		logFn("err", fmt.Sprintf("读取托管仓库同步包失败: %v", rerr))
 		return false
 	}
-	const bundleRel = ".mx-sync.bundle"
+	const bundleRel = ".pine-sync.bundle"
 	if werr := sbx.WriteFile(ctx, sandboxID, bundleRel, bundleBytes); werr != nil {
 		logFn("err", fmt.Sprintf("向 Docker 沙箱传输托管仓库 [%s/] 失败: %v", mp, werr))
 		return false
@@ -394,7 +394,7 @@ if ! git clone --branch %s /workspace/%s . >/dev/null 2>&1; then
 fi
 rm -f /workspace/%s
 git config user.name "AI Agent"
-git config user.email "ai-agent@platform.local"`,
+git config user.email "ai-agent@pine.local"`,
 		shellQuote(mp), shellQuote(mp),
 		shellQuote(branchName), bundleRel,
 		bundleRel,
@@ -427,7 +427,7 @@ func commitAndPushLocalManagedRepoFromDocker(
 	sandboxID, mp, repoPath, branchName, commitMsg string,
 	logFn func(kind, text string),
 ) string {
-	const pushBundleRel = ".mx-push.bundle"
+	const pushBundleRel = ".pine-push.bundle"
 	// AI 编码代理可能已在沙箱内自行提交（工作区干净但 HEAD 领先于平台托管分支），
 	// 因此不能仅以 git diff --cached 是否为空决定是否回推：无论是否有待提交变更，
 	// 都以沙箱当前 HEAD 打包同步，由控制面比对分支 HEAD 后决定是否落库。
@@ -467,7 +467,7 @@ echo "SHA=$sha"`,
 		logFn("err", fmt.Sprintf("托管仓库 [%s/] 已提交 %s，但从沙箱读取回推包失败: %v", mp, sha, rerr))
 		return sha
 	}
-	tmpDir, terr := os.MkdirTemp("", "mx-bundle-push-*")
+	tmpDir, terr := os.MkdirTemp("", "pine-bundle-push-*")
 	if terr != nil {
 		logFn("err", fmt.Sprintf("创建托管仓库回推临时目录失败: %v", terr))
 		return sha
@@ -559,7 +559,7 @@ else
   echo "SYNC_OK"
 fi
 git config user.name "AI Agent"
-git config user.email "ai-agent@platform.local"
+git config user.email "ai-agent@pine.local"
 exit 0`,
 		shellQuote(mp), shellQuote(mp),
 		shellQuote(authURL),

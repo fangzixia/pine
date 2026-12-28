@@ -7,8 +7,8 @@ import (
 	"strings"
 
 	"github.com/jackc/pgx/v5"
-	"matrix/internal/apperr"
-	"matrix/internal/domain"
+	"pine/internal/apperr"
+	"pine/internal/domain"
 )
 
 func normalizePreviewRoute(orgID, key, kind, target string) (string, string, string, string, error) {

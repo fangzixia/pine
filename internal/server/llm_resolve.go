@@ -3,12 +3,12 @@ package server
 import (
 	"context"
 
-	"matrix/internal/llm"
+	"pine/internal/llm"
 )
 
 // resolveOrgLLMRequest 解析指定组织可用的大模型调用配置（优先平台内置引擎，回退组织 BYOK 渠道）。
 func (s *Server) resolveOrgLLMRequest(ctx context.Context, orgID string) llm.ChatRequest {
-	req := llm.ChatRequest{ProviderType: "mock", Model: "matrix-default"}
+	req := llm.ChatRequest{ProviderType: "mock", Model: "pine-default"}
 	if engines, err := s.repo.ListAIEngines(ctx); err == nil {
 		if engine, apiKey, ok := llm.SelectPlatformEngine(engines, "standard"); ok {
 			return llm.ChatRequest{

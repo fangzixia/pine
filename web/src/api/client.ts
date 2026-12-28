@@ -1015,8 +1015,8 @@ export function setUnauthorizedHandler(fn: () => void): void {
 function applyCSRFHeader(headers: Headers, method: string | undefined): void {
   const upper = (method ?? 'GET').toUpperCase();
   if (upper === 'GET' || upper === 'HEAD' || upper === 'OPTIONS') return;
-  const match = document.cookie.split('; ').find((item) => item.startsWith('matrix_csrf='));
-  const token = match ? decodeURIComponent(match.slice('matrix_csrf='.length)) : '';
+  const match = document.cookie.split('; ').find((item) => item.startsWith('pine_csrf='));
+  const token = match ? decodeURIComponent(match.slice('pine_csrf='.length)) : '';
   if (token && !headers.has('X-CSRF-Token')) {
     headers.set('X-CSRF-Token', token);
   }

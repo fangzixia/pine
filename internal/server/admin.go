@@ -10,10 +10,10 @@ import (
 	"unicode/utf8"
 
 	"github.com/google/uuid"
-	"matrix/internal/apperr"
-	"matrix/internal/auth"
-	"matrix/internal/authz"
-	"matrix/internal/domain"
+	"pine/internal/apperr"
+	"pine/internal/auth"
+	"pine/internal/authz"
+	"pine/internal/domain"
 )
 
 // orgSlugPattern 约束平台管理员手工创建/修改组织时使用的 slug：2-40 位字母数字或连字符，首尾必须为字母或数字。

@@ -13,10 +13,10 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
-	"matrix/internal/apperr"
-	"matrix/internal/auth"
-	"matrix/internal/db"
-	"matrix/internal/domain"
+	"pine/internal/apperr"
+	"pine/internal/auth"
+	"pine/internal/db"
+	"pine/internal/domain"
 )
 
 // ResolvePlatformSession 仅按会话与用户解析平台管理员上下文，不要求组织成员关系。

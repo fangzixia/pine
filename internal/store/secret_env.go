@@ -4,8 +4,8 @@ import (
 	"encoding/base64"
 	"strings"
 
-	"matrix/internal/crypto"
-	"matrix/internal/domain"
+	"pine/internal/crypto"
+	"pine/internal/domain"
 )
 
 // encryptedEnvPrefix 标记项目环境变量中已用 AES-256-GCM 加密的敏感值，避免明文落库。

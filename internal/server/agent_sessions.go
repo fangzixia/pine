@@ -6,10 +6,10 @@ import (
 	"net/http"
 	"strings"
 
-	"matrix/internal/apperr"
-	"matrix/internal/auth"
-	"matrix/internal/authz"
-	"matrix/internal/domain"
+	"pine/internal/apperr"
+	"pine/internal/auth"
+	"pine/internal/authz"
+	"pine/internal/domain"
 )
 
 func (s *Server) handleGetAgentSessionByScope(w http.ResponseWriter, r *http.Request, org *auth.OrgContext, reqID string) error {

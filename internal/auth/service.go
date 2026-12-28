@@ -15,23 +15,23 @@ import (
 	"time"
 
 	"golang.org/x/crypto/argon2"
-	"matrix/internal/apperr"
-	"matrix/internal/crypto"
-	"matrix/internal/domain"
+	"pine/internal/apperr"
+	"pine/internal/crypto"
+	"pine/internal/domain"
 )
 
 // SessionCookieName 定义控制台认证会话 Cookie 名称。
-const SessionCookieName = "matrix_session"
+const SessionCookieName = "pine_session"
 
 // CSRFCookieName 定义客户端读取并回传的 CSRF 双提交 Cookie 名称（非 HttpOnly）。
-const CSRFCookieName = "matrix_csrf"
+const CSRFCookieName = "pine_csrf"
 
 // CSRFHeaderName 定义写请求必须携带的 CSRF 请求头。
 const CSRFHeaderName = "X-CSRF-Token"
 
 // CSRFForSession 由会话令牌确定性派生 CSRF 令牌：攻击者无法读取同源会话 Cookie，也就无法伪造该头。
 func CSRFForSession(rawToken string) string {
-	sum := sha256.Sum256([]byte("matrix-csrf:" + rawToken))
+	sum := sha256.Sum256([]byte("pine-csrf:" + rawToken))
 	return hex.EncodeToString(sum[:])
 }
 

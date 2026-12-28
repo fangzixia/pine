@@ -1,7 +1,7 @@
 // Package storage 统一管理平台业务持久化数据根目录及其子目录布局（托管仓库、已发布应用、验收产物、沙箱工作区），
 // 消除生产业务数据落入操作系统临时目录的问题，并保证按组织隔离与路径穿越防护。
-// 根目录优先读取环境变量 MATRIX_DATA_DIR；未设置时 Unix 使用 /var/lib/matrix，
-// Windows 使用 %ProgramData%\Matrix，若默认位置不可创建或不可写则回退到用户主目录下的 .matrix。
+// 根目录优先读取环境变量 PINE_DATA_DIR；未设置时 Unix 使用 /var/lib/pine，
+// Windows 使用 %ProgramData%\Pine，若默认位置不可创建或不可写则回退到用户主目录下的 .pine。
 package storage
 
 import (
@@ -16,9 +16,9 @@ import (
 
 const (
 	// EnvDataDir 是显式指定持久化数据根目录的环境变量名。
-	EnvDataDir = "MATRIX_DATA_DIR"
+	EnvDataDir = "PINE_DATA_DIR"
 	// defaultUnixRoot 是 Unix 系统上未显式配置时的稳定持久化根目录。
-	defaultUnixRoot = "/var/lib/matrix"
+	defaultUnixRoot = "/var/lib/pine"
 
 	dirRepositories = "repositories"
 	dirLiveApps     = "live-apps"
@@ -35,8 +35,8 @@ var (
 	objectIDRe   = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$`)
 )
 
-// Root 返回持久化数据根目录绝对路径：优先 MATRIX_DATA_DIR，其次平台稳定默认目录，
-// 默认目录不可创建或不可写时回退到用户主目录下的 .matrix。
+// Root 返回持久化数据根目录绝对路径：优先 PINE_DATA_DIR，其次平台稳定默认目录，
+// 默认目录不可创建或不可写时回退到用户主目录下的 .pine。
 // ctx 按 I/O 函数约定置于首参：文件系统探测不支持上下文取消，仅在上下文已取消时跳过平台目录探测直接回退。
 func Root(ctx context.Context) string {
 	if ctx == nil {
@@ -57,7 +57,7 @@ func Root(ctx context.Context) string {
 func defaultRoot() string {
 	if runtime.GOOS == "windows" {
 		if programData := strings.TrimSpace(os.Getenv("ProgramData")); programData != "" {
-			candidate := filepath.Join(programData, "Matrix")
+			candidate := filepath.Join(programData, "Pine")
 			if dirUsable(candidate) {
 				return candidate
 			}
@@ -72,13 +72,13 @@ func defaultRoot() string {
 
 func homeFallback() string {
 	if home, err := os.UserHomeDir(); err == nil && strings.TrimSpace(home) != "" {
-		return filepath.Join(home, ".matrix")
+		return filepath.Join(home, ".pine")
 	}
 	// 极端情况下（无法解析用户主目录）退化为当前工作目录下的相对目录，仍不落入系统临时目录。
-	if abs, err := filepath.Abs(".matrix"); err == nil {
+	if abs, err := filepath.Abs(".pine"); err == nil {
 		return abs
 	}
-	return ".matrix"
+	return ".pine"
 }
 
 // rootDir 供子目录路径派生函数使用：这些函数只做同步路径拼接（根目录已在启动时由 Ensure 校验），
@@ -96,7 +96,7 @@ func dirUsable(dir string) bool {
 	} else if err := os.MkdirAll(dir, 0o750); err != nil {
 		return false
 	}
-	probe, err := os.CreateTemp(dir, ".matrix-write-probe-*")
+	probe, err := os.CreateTemp(dir, ".pine-write-probe-*")
 	if err != nil {
 		return false
 	}
@@ -153,7 +153,7 @@ func Ensure(ctx context.Context) error {
 			return fmt.Errorf("创建持久化数据目录 %s 失败: %w", dir, err)
 		}
 	}
-	probe, err := os.CreateTemp(root, ".matrix-write-probe-*")
+	probe, err := os.CreateTemp(root, ".pine-write-probe-*")
 	if err != nil {
 		return fmt.Errorf("持久化数据目录 %s 不可写: %w", root, err)
 	}

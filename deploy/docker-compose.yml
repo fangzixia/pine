@@ -2,20 +2,20 @@ services:
   postgres:
     image: postgres:17-alpine
     environment:
-      POSTGRES_USER: matrix
-      POSTGRES_PASSWORD: matrix_dev_password
-      POSTGRES_DB: matrix
+      POSTGRES_USER: pine
+      POSTGRES_PASSWORD: pine_dev_password
+      POSTGRES_DB: pine
     ports:
       - "127.0.0.1:5432:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U matrix"]
+      test: ["CMD-SHELL", "pg_isready -U pine"]
       interval: 5s
       timeout: 3s
       retries: 10
 
-  matrix:
+  pine:
     build:
       context: ..
       dockerfile: deploy/Dockerfile
@@ -24,32 +24,32 @@ services:
         condition: service_healthy
     environment:
       TZ: "Asia/Shanghai"
-      MATRIX_LISTEN_ADDR: ":8080"
-      MATRIX_DATABASE_URL: "postgres://matrix:matrix_dev_password@postgres:5432/matrix?sslmode=disable"
-      MATRIX_ENV: "production"
-      MATRIX_SANDBOX_DRIVER: "docker"
-      # 业务持久化数据根目录（托管仓库、已发布静态应用、验收产物、沙箱工作区），由 matrixdata 卷持久化。
-      MATRIX_DATA_DIR: "/var/lib/matrix"
+      PINE_LISTEN_ADDR: ":8080"
+      PINE_DATABASE_URL: "postgres://pine:pine_dev_password@postgres:5432/pine?sslmode=disable"
+      PINE_ENV: "production"
+      PINE_SANDBOX_DRIVER: "docker"
+      # 业务持久化数据根目录（托管仓库、已发布静态应用、验收产物、沙箱工作区），由 pinedata 卷持久化。
+      PINE_DATA_DIR: "/var/lib/pine"
       # 主密钥必须由部署环境注入，禁止在编排文件中硬编码。
-      MATRIX_MASTER_KEY: "${MATRIX_MASTER_KEY:?请设置 MATRIX_MASTER_KEY（64 位十六进制，32 字节）}"
-      MATRIX_PREVIEW_BASE_DOMAIN: "lvh.me"
-      # 可选：引导系统管理员邮箱（逗号分隔），也可在启动后用 `matrix admin grant` 授予。
-      MATRIX_SYSTEM_ADMIN_EMAILS: "${MATRIX_SYSTEM_ADMIN_EMAILS:-}"
-      # 激活 / 重置密码邮件中链接的前端地址（如 https://matrix.example.com）。
-      MATRIX_PUBLIC_BASE_URL: "${MATRIX_PUBLIC_BASE_URL:-http://localhost:8080}"
+      PINE_MASTER_KEY: "${PINE_MASTER_KEY:?请设置 PINE_MASTER_KEY（64 位十六进制，32 字节）}"
+      PINE_PREVIEW_BASE_DOMAIN: "lvh.me"
+      # 可选：引导系统管理员邮箱（逗号分隔），也可在启动后用 `pine admin grant` 授予。
+      PINE_SYSTEM_ADMIN_EMAILS: "${PINE_SYSTEM_ADMIN_EMAILS:-}"
+      # 激活 / 重置密码邮件中链接的前端地址（如 https://pine.example.com）。
+      PINE_PUBLIC_BASE_URL: "${PINE_PUBLIC_BASE_URL:-http://localhost:8080}"
       # 可选：SMTP 发信配置；未配置时邮件内容（含一次性链接）仅写入容器日志，由管理员转交。
-      MATRIX_SMTP_HOST: "${MATRIX_SMTP_HOST:-}"
-      MATRIX_SMTP_PORT: "${MATRIX_SMTP_PORT:-587}"
-      MATRIX_SMTP_USERNAME: "${MATRIX_SMTP_USERNAME:-}"
-      MATRIX_SMTP_PASSWORD: "${MATRIX_SMTP_PASSWORD:-}"
-      MATRIX_SMTP_FROM: "${MATRIX_SMTP_FROM:-}"
+      PINE_SMTP_HOST: "${PINE_SMTP_HOST:-}"
+      PINE_SMTP_PORT: "${PINE_SMTP_PORT:-587}"
+      PINE_SMTP_USERNAME: "${PINE_SMTP_USERNAME:-}"
+      PINE_SMTP_PASSWORD: "${PINE_SMTP_PASSWORD:-}"
+      PINE_SMTP_FROM: "${PINE_SMTP_FROM:-}"
     ports:
       - "8080:8080"
     volumes:
-      - matrixdata:/var/lib/matrix
+      - pinedata:/var/lib/pine
       # 沙箱容器通过宿主机 Docker 守护进程创建（docker 驱动），缺少该挂载时部署与沙箱均不可用。
       - /var/run/docker.sock:/var/run/docker.sock
 
 volumes:
   pgdata:
-  matrixdata:
+  pinedata:

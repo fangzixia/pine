@@ -92,10 +92,10 @@ func (d *DockerSSHProvider) Name() string { return d.mode }
 // Deploy 执行容器化镜像构建/拉取（或历史版本镜像直启回滚）、旧容器替换与健康探活。
 func (d *DockerSSHProvider) Deploy(ctx context.Context, req Request) (*Result, error) {
 	start := time.Now()
-	containerName := fmt.Sprintf("mx-%s-%s", sanitizeToken(req.ProjectSlug), sanitizeToken(req.Environment))
+	containerName := fmt.Sprintf("pine-%s-%s", sanitizeToken(req.ProjectSlug), sanitizeToken(req.Environment))
 	image := req.Image
 	if image == "" {
-		image = fmt.Sprintf("matrix/%s:%s", sanitizeToken(req.ProjectSlug), sanitizeToken(req.VersionTag))
+		image = fmt.Sprintf("pine/%s:%s", sanitizeToken(req.ProjectSlug), sanitizeToken(req.VersionTag))
 	}
 	port := req.AppPort
 	if port <= 0 {
@@ -158,7 +158,7 @@ func (d *DockerSSHProvider) deployViaSSH(ctx context.Context, start time.Time, r
 			}
 		}
 
-		remoteDir := fmt.Sprintf("/tmp/matrix-deploy-%s", sanitizeToken(req.ProjectSlug))
+		remoteDir := fmt.Sprintf("/tmp/pine-deploy-%s", sanitizeToken(req.ProjectSlug))
 		if upOut, uerr := runner.UploadDir(ctx, req.ContextDir, remoteDir); uerr != nil {
 			return &Result{Status: "failed", Message: upOut, DurationMS: time.Since(start).Milliseconds()}, fmt.Errorf("SSH 上传构建目录失败: %w", uerr)
 		}
@@ -202,7 +202,7 @@ func TestSSH(ctx context.Context, host, port, user, credential string) (dockerVe
 
 	probeCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
 	defer cancel()
-	out, rerr := runner.Run(probeCtx, "echo MATRIX_SSH_OK && (docker --version 2>/dev/null || echo NO_DOCKER)")
+	out, rerr := runner.Run(probeCtx, "echo PINE_SSH_OK && (docker --version 2>/dev/null || echo NO_DOCKER)")
 	if rerr != nil {
 		msg := strings.TrimSpace(out)
 		if msg == "" {
@@ -275,11 +275,11 @@ func NewSSHRunner(host, port, user, credential string) (*SSHRunner, error) {
 		}
 	}
 
-	// 强制校验远程主机身份：必须配置 MATRIX_SSH_KNOWN_HOSTS 指向 known_hosts 文件，
+	// 强制校验远程主机身份：必须配置 PINE_SSH_KNOWN_HOSTS 指向 known_hosts 文件，
 	// 未配置或文件不可读时直接拒绝建连，绝不退回 InsecureIgnoreHostKey 导致中间人攻击风险。
-	khPath := strings.TrimSpace(os.Getenv("MATRIX_SSH_KNOWN_HOSTS"))
+	khPath := strings.TrimSpace(os.Getenv("PINE_SSH_KNOWN_HOSTS"))
 	if khPath == "" {
-		return nil, fmt.Errorf("未配置 MATRIX_SSH_KNOWN_HOSTS（known_hosts 文件），无法校验远程主机身份，已拒绝建立 SSH 连接")
+		return nil, fmt.Errorf("未配置 PINE_SSH_KNOWN_HOSTS（known_hosts 文件），无法校验远程主机身份，已拒绝建立 SSH 连接")
 	}
 	hostKeyCallback, kerr := knownhosts.New(khPath)
 	if kerr != nil {

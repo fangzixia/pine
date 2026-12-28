@@ -10,13 +10,13 @@ import (
 	"strings"
 	"time"
 
-	"matrix/internal/apperr"
-	"matrix/internal/auth"
-	"matrix/internal/authz"
-	"matrix/internal/domain"
-	"matrix/internal/gitops"
-	"matrix/internal/llm"
-	"matrix/internal/style"
+	"pine/internal/apperr"
+	"pine/internal/auth"
+	"pine/internal/authz"
+	"pine/internal/domain"
+	"pine/internal/gitops"
+	"pine/internal/llm"
+	"pine/internal/style"
 )
 
 func (s *Server) registerStyleRoutes() {
@@ -212,7 +212,7 @@ func (s *Server) handleExtractProjectStyle(w http.ResponseWriter, r *http.Reques
 
 	token := s.resolveProjectGitToken(r.Context(), org.OrganizationID, projID)
 
-	tmpDir, err := os.MkdirTemp("", "matrix-style-scan-*")
+	tmpDir, err := os.MkdirTemp("", "pine-style-scan-*")
 	if err != nil {
 		return fmt.Errorf("创建临时扫描目录失败: %w", err)
 	}

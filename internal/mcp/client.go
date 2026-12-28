@@ -13,11 +13,11 @@ import (
 	"time"
 
 	sdkmcp "github.com/modelcontextprotocol/go-sdk/mcp"
-	"matrix/internal/agent/harness"
-	"matrix/internal/domain"
-	"matrix/internal/llm"
-	"matrix/internal/netguard"
-	"matrix/internal/sysenv"
+	"pine/internal/agent/harness"
+	"pine/internal/domain"
+	"pine/internal/llm"
+	"pine/internal/netguard"
+	"pine/internal/sysenv"
 )
 
 // Credentials 表示经 AES-256-GCM 密钥库解密后的 MCP 运行期敏感凭据（绝不落明文或回显前端）。
@@ -48,7 +48,7 @@ type Client struct {
 func NewClient() *Client {
 	return &Client{
 		impl: &sdkmcp.Implementation{
-			Name:    "matrix-control-plane",
+			Name:    "pine-control-plane",
 			Version: "1.0.0",
 		},
 	}
@@ -127,7 +127,7 @@ func buildTransport(srv domain.MCPServer, creds Credentials) (sdkmcp.Transport, 
 			return nil, fmt.Errorf("Stdio 模式缺少可执行命令 command")
 		}
 		cmd := exec.Command(cmdName, srv.Args...)
-		// stdio 模式在控制面宿主机直接启动子进程，必须剥离 MATRIX_*/密钥/数据库连接等敏感环境变量，
+		// stdio 模式在控制面宿主机直接启动子进程，必须剥离 PINE_*/密钥/数据库连接等敏感环境变量，
 		// 仅保留基础运行环境与用户在 MCP 凭证中显式配置的变量。
 		env := sysenv.SanitizedEnviron()
 		for k, v := range creds.Env {

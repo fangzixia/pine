@@ -12,7 +12,7 @@ import (
 	"strings"
 	"sync"
 
-	"matrix/internal/config"
+	"pine/internal/config"
 )
 
 // Message 表示一封纯文本事务邮件。
@@ -143,7 +143,7 @@ func New(cfg config.Config, logger *slog.Logger) Sender {
 		logger = slog.Default()
 	}
 	if strings.TrimSpace(cfg.SMTPHost) == "" {
-		logger.Warn("未配置 MATRIX_SMTP_HOST，账号激活与密码重置链接将仅输出到服务端日志；生产环境请配置 SMTP")
+		logger.Warn("未配置 PINE_SMTP_HOST，账号激活与密码重置链接将仅输出到服务端日志；生产环境请配置 SMTP")
 		return NewLogSender(logger)
 	}
 	port := cfg.SMTPPort

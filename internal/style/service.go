@@ -6,8 +6,8 @@ import (
 	"fmt"
 	"strings"
 
-	"matrix/internal/domain"
-	"matrix/internal/llm"
+	"pine/internal/domain"
+	"pine/internal/llm"
 )
 
 // CompileResult 表示 AI 编译项目「产品风格」后的输出。

@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"strings"
 
-	"matrix/internal/llm"
+	"pine/internal/llm"
 )
 
 const (

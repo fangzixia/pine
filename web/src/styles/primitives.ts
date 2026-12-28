@@ -3,7 +3,7 @@ import { css } from 'lit';
 /**
  * 共享基础样式：1:1 对齐 design/assets/base.css 排版、流光边框、光标、点阵与布局工具类。
  */
-export const mxBaseStyles = css`
+export const pineBaseStyles = css`
   *,
   *::before,
   *::after {
@@ -11,7 +11,7 @@ export const mxBaseStyles = css`
   }
 
   .mono {
-    font-family: var(--mx-font-mono);
+    font-family: var(--pine-font-mono);
   }
 
   .tnum {
@@ -32,11 +32,11 @@ export const mxBaseStyles = css`
   }
 
   .muted {
-    color: var(--mx-text-muted);
+    color: var(--pine-text-muted);
   }
 
   .secondary {
-    color: var(--mx-text-secondary);
+    color: var(--pine-text-secondary);
   }
 
   .page-header {
@@ -45,7 +45,7 @@ export const mxBaseStyles = css`
     justify-content: space-between;
     gap: 16px;
     padding-bottom: 14px;
-    border-bottom: 1px solid var(--mx-border);
+    border-bottom: 1px solid var(--pine-border);
     margin-bottom: 18px;
     flex-wrap: wrap;
   }
@@ -55,21 +55,21 @@ export const mxBaseStyles = css`
     font-size: 22px;
     font-weight: 600;
     letter-spacing: -0.025em;
-    color: var(--mx-text);
+    color: var(--pine-text);
     line-height: 1.25;
   }
 
   .page-subtitle {
     margin: 4px 0 0;
     font-size: 13.5px;
-    color: var(--mx-text-muted);
+    color: var(--pine-text-muted);
   }
 
   .section-title {
     margin: 0;
     font-size: 14.5px;
     font-weight: 600;
-    color: var(--mx-text);
+    color: var(--pine-text);
     display: flex;
     align-items: center;
     gap: 8px;
@@ -127,9 +127,9 @@ export const mxBaseStyles = css`
     pointer-events: none;
     z-index: 0;
     background:
-      radial-gradient(52% 115% at 10% 0%, var(--mx-hero-glow-1), transparent 62%),
-      radial-gradient(42% 95% at 86% 0%, var(--mx-hero-glow-2), transparent 58%),
-      radial-gradient(36% 85% at 52% 0%, var(--mx-hero-glow-3), transparent 56%);
+      radial-gradient(52% 115% at 10% 0%, var(--pine-hero-glow-1), transparent 62%),
+      radial-gradient(42% 95% at 86% 0%, var(--pine-hero-glow-2), transparent 58%),
+      radial-gradient(36% 85% at 52% 0%, var(--pine-hero-glow-3), transparent 56%);
   }
 
   /* 流光进度条 */
@@ -137,7 +137,7 @@ export const mxBaseStyles = css`
     width: 96px;
     height: 6px;
     border-radius: 999px;
-    background: var(--mx-surface-muted);
+    background: var(--pine-surface-muted);
     overflow: hidden;
     display: inline-block;
     vertical-align: middle;
@@ -148,7 +148,7 @@ export const mxBaseStyles = css`
     display: block;
     height: 100%;
     border-radius: 999px;
-    background: linear-gradient(90deg, var(--mx-primary-bright), var(--mx-ai-vivid));
+    background: linear-gradient(90deg, var(--pine-primary-bright), var(--pine-ai-vivid));
     position: relative;
     overflow: hidden;
   }
@@ -159,10 +159,10 @@ export const mxBaseStyles = css`
     inset: 0;
     width: 45%;
     background: linear-gradient(90deg, transparent, rgba(255, 255, 255, 0.42), transparent);
-    animation: mxProgShimmer 1.8s ease-in-out infinite;
+    animation: pineProgShimmer 1.8s ease-in-out infinite;
   }
 
-  @keyframes mxProgShimmer {
+  @keyframes pineProgShimmer {
     0% {
       transform: translateX(-100%);
     }
@@ -185,21 +185,21 @@ export const mxBaseStyles = css`
     border-radius: inherit;
     background: conic-gradient(
       from var(--flow-angle),
-      var(--mx-primary-border) 0%,
-      var(--mx-primary) 12%,
-      var(--mx-ai) 22%,
-      var(--mx-gold) 30%,
-      var(--mx-primary-border) 38%,
-      var(--mx-primary-border) 100%
+      var(--pine-primary-border) 0%,
+      var(--pine-primary) 12%,
+      var(--pine-ai) 22%,
+      var(--pine-gold) 30%,
+      var(--pine-primary-border) 38%,
+      var(--pine-primary-border) 100%
     );
     -webkit-mask: linear-gradient(black 0 0) content-box, linear-gradient(black 0 0);
     -webkit-mask-composite: xor;
     mask-composite: exclude;
-    animation: mxFlow 3.2s linear infinite;
+    animation: pineFlow 3.2s linear infinite;
     pointer-events: none;
   }
 
-  @keyframes mxFlow {
+  @keyframes pineFlow {
     to {
       --flow-angle: 360deg;
     }
@@ -214,7 +214,7 @@ export const mxBaseStyles = css`
     margin-left: 3px;
     vertical-align: -1px;
     background: currentColor;
-    animation: mxBlink 1s steps(1) infinite;
+    animation: pineBlink 1s steps(1) infinite;
   }
 
   /* 单行实时动态消息容器：固定单行截断不撑开卡片高度，且独立光标不被 overflow 裁切 */
@@ -240,10 +240,10 @@ export const mxBaseStyles = css`
     width: 6px;
     height: 12px;
     background: currentColor;
-    animation: mxBlink 1s steps(1) infinite;
+    animation: pineBlink 1s steps(1) infinite;
   }
 
-  @keyframes mxBlink {
+  @keyframes pineBlink {
     50% {
       opacity: 0;
     }
@@ -267,10 +267,10 @@ export const mxBaseStyles = css`
     border-radius: 9999px;
     background: currentColor;
     opacity: 0.35;
-    animation: mxDotPulse 1.6s ease-out infinite;
+    animation: pineDotPulse 1.6s ease-out infinite;
   }
 
-  @keyframes mxDotPulse {
+  @keyframes pineDotPulse {
     0% {
       transform: scale(0.6);
       opacity: 0.5;
@@ -339,18 +339,18 @@ export const mxBaseStyles = css`
   }
 
   .skeleton {
-    border-radius: var(--mx-radius-md);
+    border-radius: var(--pine-radius-md);
     background: linear-gradient(
       90deg,
-      var(--mx-surface-muted) 25%,
-      var(--mx-border-subtle) 50%,
-      var(--mx-surface-muted) 75%
+      var(--pine-surface-muted) 25%,
+      var(--pine-border-subtle) 50%,
+      var(--pine-surface-muted) 75%
     );
     background-size: 200% 100%;
-    animation: mxShimmer 1.4s ease-in-out infinite;
+    animation: pineShimmer 1.4s ease-in-out infinite;
   }
 
-  @keyframes mxShimmer {
+  @keyframes pineShimmer {
     0% {
       background-position: 200% 0;
     }
@@ -363,13 +363,13 @@ export const mxBaseStyles = css`
 /**
  * 卡片、彩色图标底块（.tile）、中性品牌底块（.brand-tile）与项目渐变头像（.avatar）。
  */
-export const mxCardStyles = css`
+export const pineCardStyles = css`
   .card {
     position: relative;
-    background: var(--mx-surface);
-    border: 1px solid var(--mx-border);
-    border-radius: var(--mx-radius-lg);
-    box-shadow: var(--mx-shadow-card);
+    background: var(--pine-surface);
+    border: 1px solid var(--pine-border);
+    border-radius: var(--pine-radius-lg);
+    box-shadow: var(--pine-shadow-card);
   }
 
   .card-hover {
@@ -379,8 +379,8 @@ export const mxCardStyles = css`
 
   .card-hover:hover {
     transform: translateY(-2px);
-    box-shadow: var(--mx-shadow-hover);
-    border-color: var(--mx-primary-border);
+    box-shadow: var(--pine-shadow-hover);
+    border-color: var(--pine-primary-border);
   }
 
   .card-pad {
@@ -394,7 +394,7 @@ export const mxCardStyles = css`
     justify-content: space-between;
     gap: 12px;
     padding: 14px 20px;
-    border-bottom: 1px solid var(--mx-border-subtle);
+    border-bottom: 1px solid var(--pine-border-subtle);
   }
 
   .card-pad > .section-head {
@@ -407,7 +407,7 @@ export const mxCardStyles = css`
     margin: 0;
     font-size: 15px;
     font-weight: 600;
-    color: var(--mx-text);
+    color: var(--pine-text);
     line-height: 1.35;
   }
 
@@ -422,7 +422,7 @@ export const mxCardStyles = css`
     width: 36px;
     height: 36px;
     border-radius: 10px;
-    border: 1px solid var(--mx-border);
+    border: 1px solid var(--pine-border);
     flex-shrink: 0;
   }
 
@@ -439,46 +439,46 @@ export const mxCardStyles = css`
   }
 
   .tile-indigo {
-    background: var(--mx-primary-soft);
-    color: var(--mx-primary);
-    border-color: var(--mx-primary-border);
+    background: var(--pine-primary-soft);
+    color: var(--pine-primary);
+    border-color: var(--pine-primary-border);
   }
 
   .tile-violet {
-    background: var(--mx-ai-soft);
-    color: var(--mx-ai);
-    border-color: var(--mx-ai-border);
+    background: var(--pine-ai-soft);
+    color: var(--pine-ai);
+    border-color: var(--pine-ai-border);
   }
 
   .tile-amber {
-    background: var(--mx-warning-soft);
-    color: var(--mx-warning);
-    border-color: var(--mx-warning-border);
+    background: var(--pine-warning-soft);
+    color: var(--pine-warning);
+    border-color: var(--pine-warning-border);
   }
 
   .tile-emerald {
-    background: var(--mx-success-soft);
-    color: var(--mx-success);
-    border-color: var(--mx-success-border);
+    background: var(--pine-success-soft);
+    color: var(--pine-success);
+    border-color: var(--pine-success-border);
   }
 
   .tile-sky {
-    background: var(--mx-info-soft);
-    color: var(--mx-info);
-    border-color: var(--mx-info-border);
+    background: var(--pine-info-soft);
+    color: var(--pine-info);
+    border-color: var(--pine-info-border);
   }
 
   .tile-rose {
-    background: var(--mx-danger-soft);
-    color: var(--mx-danger);
-    border-color: var(--mx-danger-border);
+    background: var(--pine-danger-soft);
+    color: var(--pine-danger);
+    border-color: var(--pine-danger-border);
   }
 
   .tile-zinc,
   .tile-slate {
-    background: var(--mx-surface-muted);
-    color: var(--mx-text-secondary);
-    border-color: var(--mx-border);
+    background: var(--pine-surface-muted);
+    color: var(--pine-text-secondary);
+    border-color: var(--pine-border);
   }
 
   /* 中性品牌图标底块 40x40 */
@@ -488,17 +488,17 @@ export const mxCardStyles = css`
     width: 40px;
     height: 40px;
     border-radius: 10px;
-    border: 1px solid var(--mx-border);
-    background: linear-gradient(180deg, var(--mx-surface), var(--mx-bg));
-    box-shadow: var(--mx-shadow-control);
+    border: 1px solid var(--pine-border);
+    background: linear-gradient(180deg, var(--pine-surface), var(--pine-bg));
+    box-shadow: var(--pine-shadow-control);
     flex-shrink: 0;
   }
 
   /* 可选卡片（2px 边框 + 品牌柔光） */
   .select-card {
     position: relative;
-    background: var(--mx-surface);
-    border: 1px solid var(--mx-border);
+    background: var(--pine-surface);
+    border: 1px solid var(--pine-border);
     border-radius: 12px;
     padding: 16px;
     cursor: pointer;
@@ -506,13 +506,13 @@ export const mxCardStyles = css`
   }
 
   .select-card:hover {
-    border-color: var(--mx-primary-border);
+    border-color: var(--pine-primary-border);
     transform: translateY(-1px);
   }
 
   .select-card.selected {
-    border: 2px solid var(--mx-primary);
-    box-shadow: 0 0 0 4px var(--mx-primary-soft);
+    border: 2px solid var(--pine-primary);
+    box-shadow: 0 0 0 4px var(--pine-primary-soft);
   }
 
   .select-card .check-mark {
@@ -522,8 +522,8 @@ export const mxCardStyles = css`
     width: 20px;
     height: 20px;
     border-radius: 9999px;
-    background: var(--mx-primary);
-    color: var(--mx-on-primary);
+    background: var(--pine-primary);
+    color: var(--pine-on-primary);
     display: grid;
     place-items: center;
   }
@@ -532,33 +532,33 @@ export const mxCardStyles = css`
   .avatar {
     display: grid;
     place-items: center;
-    color: var(--mx-on-primary);
+    color: var(--pine-on-primary);
     font-weight: 600;
     flex-shrink: 0;
-    box-shadow: var(--mx-shadow-avatar);
+    box-shadow: var(--pine-shadow-avatar);
   }
 
   .av-indigo {
-    background: linear-gradient(135deg, var(--mx-primary), var(--mx-primary-solid-hover));
+    background: linear-gradient(135deg, var(--pine-primary), var(--pine-primary-solid-hover));
   }
   .av-emerald {
-    background: linear-gradient(135deg, var(--mx-success), var(--mx-ai));
+    background: linear-gradient(135deg, var(--pine-success), var(--pine-ai));
   }
   .av-amber {
-    background: linear-gradient(135deg, var(--mx-gold), var(--mx-warning));
+    background: linear-gradient(135deg, var(--pine-gold), var(--pine-warning));
   }
   .av-zinc {
-    background: linear-gradient(135deg, var(--mx-text-secondary), var(--mx-text));
+    background: linear-gradient(135deg, var(--pine-text-secondary), var(--pine-text));
   }
   .av-sky {
-    background: linear-gradient(135deg, var(--mx-info), var(--mx-primary));
+    background: linear-gradient(135deg, var(--pine-info), var(--pine-primary));
   }
 `;
 
 /**
  * 按钮、分段控件（.seg）与下划线标签页（.tabs / .tab）样式。
  */
-export const mxButtonStyles = css`
+export const pineButtonStyles = css`
   .btn {
     display: inline-flex;
     align-items: center;
@@ -566,7 +566,7 @@ export const mxButtonStyles = css`
     gap: 6px;
     height: 34px;
     padding: 0 14px;
-    font-family: var(--mx-font-sans);
+    font-family: var(--pine-font-sans);
     font-size: 13px;
     font-weight: 500;
     border-radius: 8px;
@@ -595,21 +595,21 @@ export const mxButtonStyles = css`
   }
 
   .btn-primary {
-    color: var(--mx-on-primary);
-    background: var(--mx-primary-solid);
-    border-color: var(--mx-primary-solid);
-    box-shadow: var(--mx-shadow-btn-primary);
+    color: var(--pine-on-primary);
+    background: var(--pine-primary-solid);
+    border-color: var(--pine-primary-solid);
+    box-shadow: var(--pine-shadow-btn-primary);
   }
 
   .btn-primary:hover:not(:disabled) {
-    background: var(--mx-primary-solid-hover);
-    border-color: var(--mx-primary-solid-hover);
+    background: var(--pine-primary-solid-hover);
+    border-color: var(--pine-primary-solid-hover);
   }
 
   .btn-ai {
-    color: var(--mx-on-primary);
-    background: linear-gradient(135deg, var(--mx-primary-solid), var(--mx-ai));
-    box-shadow: var(--mx-shadow-btn-ai);
+    color: var(--pine-on-primary);
+    background: linear-gradient(135deg, var(--pine-primary-solid), var(--pine-ai));
+    box-shadow: var(--pine-shadow-btn-ai);
   }
 
   .btn-ai:hover:not(:disabled) {
@@ -618,38 +618,38 @@ export const mxButtonStyles = css`
 
   .btn-outline,
   .btn-secondary {
-    background: var(--mx-surface);
-    color: var(--mx-text);
-    border-color: var(--mx-border-strong);
-    box-shadow: var(--mx-shadow-xs);
+    background: var(--pine-surface);
+    color: var(--pine-text);
+    border-color: var(--pine-border-strong);
+    box-shadow: var(--pine-shadow-xs);
   }
 
   .btn-outline:hover:not(:disabled),
   .btn-secondary:hover:not(:disabled) {
-    background: var(--mx-surface-subtle);
-    border-color: var(--mx-primary-border);
+    background: var(--pine-surface-subtle);
+    border-color: var(--pine-primary-border);
   }
 
   .btn-ghost {
     background: transparent;
-    color: var(--mx-text-secondary);
+    color: var(--pine-text-secondary);
   }
 
   .btn-ghost:hover:not(:disabled) {
-    background: var(--mx-surface-muted);
-    color: var(--mx-text);
+    background: var(--pine-surface-muted);
+    color: var(--pine-text);
   }
 
   .btn-danger {
-    background: var(--mx-surface);
-    color: var(--mx-danger);
-    border-color: var(--mx-danger-border);
-    box-shadow: var(--mx-shadow-xs);
+    background: var(--pine-surface);
+    color: var(--pine-danger);
+    border-color: var(--pine-danger-border);
+    box-shadow: var(--pine-shadow-xs);
   }
 
   .btn-danger:hover:not(:disabled) {
-    background: var(--mx-danger-soft);
-    border-color: var(--mx-danger);
+    background: var(--pine-danger-soft);
+    border-color: var(--pine-danger);
   }
 
   /* 分段控件 .seg / .seg-tabs */
@@ -659,8 +659,8 @@ export const mxButtonStyles = css`
     align-items: center;
     padding: 3px;
     border-radius: 8px;
-    background: var(--mx-surface-muted);
-    border: 1px solid var(--mx-border-subtle);
+    background: var(--pine-surface-muted);
+    border: 1px solid var(--pine-border-subtle);
     gap: 2px;
     flex-wrap: wrap;
   }
@@ -675,10 +675,10 @@ export const mxButtonStyles = css`
     border: none;
     border-radius: 6px;
     background: transparent;
-    font-family: var(--mx-font-sans);
+    font-family: var(--pine-font-sans);
     font-size: 12.5px;
     font-weight: 500;
-    color: var(--mx-text-muted);
+    color: var(--pine-text-muted);
     cursor: pointer;
     transition: all 120ms ease;
     white-space: nowrap;
@@ -686,22 +686,22 @@ export const mxButtonStyles = css`
 
   .seg > button:hover,
   .seg-tab:hover {
-    color: var(--mx-text);
+    color: var(--pine-text);
   }
 
   .seg > button.on,
   .seg > button.active,
   .seg-tab.active {
-    background: var(--mx-surface);
-    color: var(--mx-text);
-    box-shadow: var(--mx-shadow-seg-active);
+    background: var(--pine-surface);
+    color: var(--pine-text);
+    box-shadow: var(--pine-shadow-seg-active);
   }
 
   /* 下划线标签页 .tabs */
   .tabs {
     display: flex;
     gap: 24px;
-    border-bottom: 1px solid var(--mx-border);
+    border-bottom: 1px solid var(--pine-border);
   }
 
   .tab {
@@ -713,8 +713,8 @@ export const mxButtonStyles = css`
     border: none;
     border-bottom: 2px solid transparent;
     background: transparent;
-    color: var(--mx-text-muted);
-    font-family: var(--mx-font-sans);
+    color: var(--pine-text-muted);
+    font-family: var(--pine-font-sans);
     font-size: 13px;
     font-weight: 500;
     cursor: pointer;
@@ -722,29 +722,29 @@ export const mxButtonStyles = css`
   }
 
   .tab:hover {
-    color: var(--mx-text);
+    color: var(--pine-text);
   }
 
   .tab.on,
   .tab.active {
-    color: var(--mx-primary);
+    color: var(--pine-primary);
     font-weight: 600;
-    border-color: var(--mx-primary);
+    border-color: var(--pine-primary);
   }
 
   .tab .count {
     border-radius: 9999px;
-    background: var(--mx-surface-muted);
+    background: var(--pine-surface-muted);
     padding: 1px 7px;
     font-size: 11px;
-    color: var(--mx-text-muted);
+    color: var(--pine-text-muted);
   }
 `;
 
 /**
  * 徽章、环比 .delta、优先级 .tag、开关 .switch 与复选框 .cb 样式。
  */
-export const mxBadgeStyles = css`
+export const pineBadgeStyles = css`
   .badge {
     display: inline-flex;
     align-items: center;
@@ -763,67 +763,67 @@ export const mxBadgeStyles = css`
   .badge-neutral,
   .st-neutral,
   .st-muted {
-    background: var(--mx-surface-muted);
-    color: var(--mx-text-secondary);
-    border-color: var(--mx-border);
+    background: var(--pine-surface-muted);
+    color: var(--pine-text-secondary);
+    border-color: var(--pine-border);
   }
 
   .badge-developing,
   .badge-ai,
   .st-ai {
-    background: var(--mx-ai-soft);
-    color: var(--mx-ai);
-    border-color: var(--mx-ai-border);
+    background: var(--pine-ai-soft);
+    color: var(--pine-ai);
+    border-color: var(--pine-ai-border);
   }
 
   .st-gold {
-    background: var(--mx-gold-soft);
-    color: var(--mx-gold);
-    border-color: var(--mx-gold-border);
+    background: var(--pine-gold-soft);
+    color: var(--pine-gold);
+    border-color: var(--pine-gold-border);
   }
 
   .badge-testing,
   .badge-info,
   .st-info {
-    background: var(--mx-info-soft);
-    color: var(--mx-info);
-    border-color: var(--mx-info-border);
+    background: var(--pine-info-soft);
+    color: var(--pine-info);
+    border-color: var(--pine-info-border);
   }
 
   .badge-reviewing,
   .badge-warning,
   .st-warn {
-    background: var(--mx-warning-soft);
-    color: var(--mx-warning);
-    border-color: var(--mx-warning-border);
+    background: var(--pine-warning-soft);
+    color: var(--pine-warning);
+    border-color: var(--pine-warning-border);
   }
 
   .badge-accepted {
-    background: var(--mx-primary-soft);
-    color: var(--mx-primary);
-    border-color: var(--mx-primary-border);
+    background: var(--pine-primary-soft);
+    color: var(--pine-primary);
+    border-color: var(--pine-primary-border);
   }
 
   .badge-deployed,
   .badge-success,
   .st-ok {
-    background: var(--mx-success-soft);
-    color: var(--mx-success);
-    border-color: var(--mx-success-border);
+    background: var(--pine-success-soft);
+    color: var(--pine-success);
+    border-color: var(--pine-success-border);
   }
 
   .badge-failed,
   .badge-danger,
   .st-err {
-    background: var(--mx-danger-soft);
-    color: var(--mx-danger);
-    border-color: var(--mx-danger-border);
+    background: var(--pine-danger-soft);
+    color: var(--pine-danger);
+    border-color: var(--pine-danger-border);
   }
 
   .badge-primary {
-    background: var(--mx-primary-soft);
-    color: var(--mx-primary);
-    border-color: var(--mx-primary-border);
+    background: var(--pine-primary-soft);
+    color: var(--pine-primary);
+    border-color: var(--pine-primary-border);
   }
 
   .delta {
@@ -838,13 +838,13 @@ export const mxBadgeStyles = css`
   }
 
   .delta-up {
-    background: var(--mx-success-soft);
-    color: var(--mx-success);
+    background: var(--pine-success-soft);
+    color: var(--pine-success);
   }
 
   .delta-flat {
-    background: var(--mx-surface-muted);
-    color: var(--mx-text-secondary);
+    background: var(--pine-surface-muted);
+    color: var(--pine-text-secondary);
   }
 
   .tag {
@@ -853,8 +853,8 @@ export const mxBadgeStyles = css`
     height: 20px;
     padding: 0 7px;
     border-radius: 6px;
-    background: var(--mx-surface-muted);
-    color: var(--mx-text-secondary);
+    background: var(--pine-surface-muted);
+    color: var(--pine-text-secondary);
     font-size: 12px;
     font-weight: 500;
     white-space: nowrap;
@@ -866,7 +866,7 @@ export const mxBadgeStyles = css`
     width: 34px;
     height: 20px;
     border-radius: 9999px;
-    background: var(--mx-border-strong);
+    background: var(--pine-border-strong);
     flex-shrink: 0;
     cursor: pointer;
     border: none;
@@ -882,13 +882,13 @@ export const mxBadgeStyles = css`
     width: 16px;
     height: 16px;
     border-radius: 9999px;
-    background: var(--mx-on-primary);
-    box-shadow: var(--mx-shadow-switch);
+    background: var(--pine-on-primary);
+    box-shadow: var(--pine-shadow-switch);
     transition: transform 150ms;
   }
 
   .switch.on {
-    background: var(--mx-primary);
+    background: var(--pine-primary);
   }
 
   .switch.on::after {
@@ -901,18 +901,18 @@ export const mxBadgeStyles = css`
     width: 16px;
     height: 16px;
     border-radius: 4px;
-    border: 1px solid var(--mx-border-strong);
-    background: var(--mx-surface);
+    border: 1px solid var(--pine-border-strong);
+    background: var(--pine-surface);
     flex-shrink: 0;
-    color: var(--mx-on-primary);
+    color: var(--pine-on-primary);
     cursor: pointer;
     padding: 0;
   }
 
   .cb.checked {
-    background: var(--mx-primary);
-    border-color: var(--mx-primary);
-    color: var(--mx-on-primary);
+    background: var(--pine-primary);
+    border-color: var(--pine-primary);
+    color: var(--pine-on-primary);
     font-size: 11px;
     font-weight: 700;
   }
@@ -921,7 +921,7 @@ export const mxBadgeStyles = css`
 /**
  * 表单控件、表格与底部吸顶保存栏样式。
  */
-export const mxFormStyles = css`
+export const pineFormStyles = css`
   .field {
     display: flex;
     flex-direction: column;
@@ -933,7 +933,7 @@ export const mxFormStyles = css`
   .label {
     font-size: 13px;
     font-weight: 500;
-    color: var(--mx-text);
+    color: var(--pine-text);
     display: flex;
     align-items: center;
     justify-content: space-between;
@@ -942,21 +942,21 @@ export const mxFormStyles = css`
   .hint {
     margin: 4px 0 0;
     font-size: 12px;
-    color: var(--mx-text-muted);
+    color: var(--pine-text-muted);
   }
 
   .input,
   .select,
   .textarea {
     width: 100%;
-    background: var(--mx-surface);
-    color: var(--mx-text);
-    border: 1px solid var(--mx-border);
+    background: var(--pine-surface);
+    color: var(--pine-text);
+    border: 1px solid var(--pine-border);
     border-radius: 8px;
-    font-family: var(--mx-font-sans);
+    font-family: var(--pine-font-sans);
     font-size: 13px;
     padding: 8px 11px;
-    box-shadow: var(--mx-shadow-xs);
+    box-shadow: var(--pine-shadow-xs);
     transition: border-color 150ms ease-out, box-shadow 150ms ease-out;
   }
 
@@ -975,8 +975,8 @@ export const mxFormStyles = css`
   .select:focus,
   .textarea:focus {
     outline: none;
-    border-color: var(--mx-primary);
-    box-shadow: 0 0 0 3px var(--mx-focus-ring);
+    border-color: var(--pine-primary);
+    box-shadow: 0 0 0 3px var(--pine-focus-ring);
   }
 
   .table-wrap {
@@ -984,42 +984,42 @@ export const mxFormStyles = css`
     overflow-x: auto;
   }
 
-  table.mx-table {
+  table.pine-table {
     width: 100%;
     border-collapse: collapse;
     font-size: 13.5px;
   }
 
-  table.mx-table th {
+  table.pine-table th {
     text-align: left;
     font-size: 12px;
     font-weight: 500;
-    color: var(--mx-text-muted);
+    color: var(--pine-text-muted);
     padding: 10px 16px;
-    border-bottom: 1px solid var(--mx-border-subtle);
-    background: var(--mx-table-head-bg);
+    border-bottom: 1px solid var(--pine-border-subtle);
+    background: var(--pine-table-head-bg);
   }
 
-  table.mx-table td {
+  table.pine-table td {
     padding: 12px 16px;
-    border-bottom: 1px solid var(--mx-border-subtle);
-    color: var(--mx-text);
+    border-bottom: 1px solid var(--pine-border-subtle);
+    color: var(--pine-text);
     vertical-align: middle;
   }
 
-  table.mx-table tr:last-child td {
+  table.pine-table tr:last-child td {
     border-bottom: none;
   }
 
-  table.mx-table tbody tr:hover td {
-    background: var(--mx-surface-subtle);
+  table.pine-table tbody tr:hover td {
+    background: var(--pine-surface-subtle);
   }
 
   .code-block {
-    background: var(--mx-surface-subtle);
-    border: 1px solid var(--mx-border);
+    background: var(--pine-surface-subtle);
+    border: 1px solid var(--pine-border);
     border-radius: 8px;
-    font-family: var(--mx-font-mono);
+    font-family: var(--pine-font-mono);
     font-size: 12px;
     line-height: 20px;
     padding: 14px;
@@ -1032,10 +1032,10 @@ export const mxFormStyles = css`
     left: calc(50% + 120px);
     transform: translateX(-50%);
     z-index: 40;
-    background: var(--mx-sticky-bar-bg);
+    background: var(--pine-sticky-bar-bg);
     backdrop-filter: blur(10px);
-    border: 1px solid var(--mx-border);
-    box-shadow: var(--mx-shadow-lg);
+    border: 1px solid var(--pine-border);
+    box-shadow: var(--pine-shadow-lg);
     border-radius: 12px;
     padding: 8px 10px 8px 16px;
     display: flex;
@@ -1047,15 +1047,15 @@ export const mxFormStyles = css`
 /**
  * 终端与 AI 执行日志暗色面板样式。
  */
-export const mxLogStyles = css`
+export const pineLogStyles = css`
   .log {
-    background: var(--mx-terminal-bg);
-    color: var(--mx-terminal-text);
-    font-family: var(--mx-font-mono);
+    background: var(--pine-terminal-bg);
+    color: var(--pine-terminal-text);
+    font-family: var(--pine-font-mono);
     font-size: 12.2px;
     line-height: 1.7;
     padding: 14px 16px;
-    border-radius: var(--mx-radius-md);
+    border-radius: var(--pine-radius-md);
     overflow-y: auto;
   }
   .log-line {
@@ -1065,23 +1065,23 @@ export const mxLogStyles = css`
     word-break: break-word;
   }
   .log-ts {
-    color: var(--mx-terminal-dim);
+    color: var(--pine-terminal-dim);
     flex-shrink: 0;
     user-select: none;
   }
   .log-dim {
-    color: var(--mx-terminal-muted);
+    color: var(--pine-terminal-muted);
   }
   .log-ok {
-    color: var(--mx-terminal-ok);
+    color: var(--pine-terminal-ok);
   }
   .log-err {
-    color: var(--mx-terminal-err);
+    color: var(--pine-terminal-err);
   }
   .log-tool {
-    color: var(--mx-terminal-tool);
+    color: var(--pine-terminal-tool);
   }
   .log-cmd {
-    color: var(--mx-terminal-info);
+    color: var(--pine-terminal-info);
   }
 `;

@@ -6,8 +6,8 @@ import (
 	"strings"
 	"sync/atomic"
 
-	"matrix/internal/domain"
-	"matrix/internal/llm"
+	"pine/internal/domain"
+	"pine/internal/llm"
 )
 
 const maxSubagentDepth = 2

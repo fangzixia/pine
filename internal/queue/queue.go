@@ -10,7 +10,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
-	"matrix/internal/db"
+	"pine/internal/db"
 )
 
 // JobRecord 表示数据库中的一条队列任务记录。
@@ -63,7 +63,7 @@ func (q *PGQueue) Enqueue(ctx context.Context, job JobRecord) (string, error) {
 		return "", fmt.Errorf("入队任务失败: %w", err)
 	}
 
-	if _, err := q.pool.Exec(ctx, `SELECT pg_notify('matrix_jobs', $1)`, job.QueueName); err != nil {
+	if _, err := q.pool.Exec(ctx, `SELECT pg_notify('pine_jobs', $1)`, job.QueueName); err != nil {
 		q.logger.WarnContext(ctx, "发送任务队列通知失败", "error", err)
 	}
 	return job.ID, nil

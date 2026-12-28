@@ -16,15 +16,15 @@ COPY go.mod go.sum* ./
 RUN go mod download
 COPY . .
 COPY --from=web-builder /app/web/dist ./web/dist
-RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/matrix ./cmd/matrix
+RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/pine ./cmd/pine
 
 # Stage 3: 最小运行时镜像（含无头 Chromium 与中文字体，支撑 chromedp 真实页面渲染与截图）
 FROM alpine:3.21
 RUN apk add --no-cache ca-certificates git tzdata openssh-client docker-cli chromium nss freetype harfbuzz font-noto-cjk
 WORKDIR /app
-COPY --from=go-builder /out/matrix /usr/local/bin/matrix
+COPY --from=go-builder /out/pine /usr/local/bin/pine
 COPY deploy/sandbox/Dockerfile /app/deploy/sandbox/Dockerfile
 EXPOSE 8080
-ENV MATRIX_LISTEN_ADDR=:8080
+ENV PINE_LISTEN_ADDR=:8080
 ENV CHROME_BIN=/usr/bin/chromium-browser
-ENTRYPOINT ["matrix"]
+ENTRYPOINT ["pine"]

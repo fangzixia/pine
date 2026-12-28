@@ -23,7 +23,7 @@ import (
 	"github.com/docker/docker/api/types/network"
 	"github.com/docker/docker/client"
 	"github.com/docker/docker/pkg/stdcopy"
-	"matrix/internal/sandbox"
+	"pine/internal/sandbox"
 )
 
 // Driver 封装基于官方 Docker Engine SDK 的隔离容器沙箱实现。
@@ -149,7 +149,7 @@ func (d *Driver) pullImage(ctx context.Context, cli *client.Client, img string, 
 	return nil
 }
 
-// ensureImage 检查本地是否已有目标镜像：若属于平台托管薄派生镜像（matrix-sbx/*），自动一次性构建并缓存；
+// ensureImage 检查本地是否已有目标镜像：若属于平台托管薄派生镜像（pine-sbx/*），自动一次性构建并缓存；
 // 不再回退到缺少 rg/fd/git 等预装工具链的裸基础镜像，构建失败时直接返回明确错误。
 func (d *Driver) ensureImage(ctx context.Context, cli *client.Client, img string, onProgress func(kind, text string)) (string, error) {
 	if _, err := cli.ImageInspect(ctx, img); err == nil {
@@ -174,8 +174,8 @@ func (d *Driver) Create(ctx context.Context, spec sandbox.CreateSpec) (*sandbox.
 		return nil, err
 	}
 	shortID := spec.SandboxID[:min(12, len(spec.SandboxID))]
-	netName := "mx-net-" + shortID
-	containerName := "mx-sbx-" + shortID
+	netName := "pine-net-" + shortID
+	containerName := "pine-sbx-" + shortID
 
 	if _, err := cli.NetworkCreate(ctx, netName, network.CreateOptions{Driver: "bridge"}); err != nil {
 		return nil, fmt.Errorf("创建 Docker 隔离网络失败: %w", err)
@@ -213,9 +213,9 @@ func (d *Driver) Create(ctx context.Context, spec sandbox.CreateSpec) (*sandbox.
 		}
 		switch strings.ToLower(res.Engine) {
 		case "postgres", "postgresql":
-			scName := "mx-pg-" + shortID
+			scName := "pine-pg-" + shortID
 			if err := startSidecar(scName, "postgres:17-alpine",
-				[]string{"POSTGRES_USER=matrix", "POSTGRES_PASSWORD=matrix", "POSTGRES_DB=app"}, nil); err != nil {
+				[]string{"POSTGRES_USER=pine", "POSTGRES_PASSWORD=pine", "POSTGRES_DB=app"}, nil); err != nil {
 				_ = d.Destroy(ctx, spec.SandboxID)
 				return nil, fmt.Errorf("启动 PostgreSQL Sidecar 失败: %w", err)
 			}
@@ -223,10 +223,10 @@ func (d *Driver) Create(ctx context.Context, spec sandbox.CreateSpec) (*sandbox.
 			if key == "" {
 				key = "DATABASE_URL"
 			}
-			envMap[key] = fmt.Sprintf("postgres://matrix:matrix@%s:5432/app?sslmode=disable", scName)
+			envMap[key] = fmt.Sprintf("postgres://pine:pine@%s:5432/app?sslmode=disable", scName)
 
 		case "redis":
-			scName := "mx-redis-" + shortID
+			scName := "pine-redis-" + shortID
 			if err := startSidecar(scName, "redis:7-alpine", nil, nil); err != nil {
 				_ = d.Destroy(ctx, spec.SandboxID)
 				return nil, fmt.Errorf("启动 Redis Sidecar 失败: %w", err)
@@ -238,7 +238,7 @@ func (d *Driver) Create(ctx context.Context, spec sandbox.CreateSpec) (*sandbox.
 			envMap[key] = fmt.Sprintf("redis://%s:6379/0", scName)
 
 		case "minio", "s3":
-			scName := "mx-minio-" + shortID
+			scName := "pine-minio-" + shortID
 			if err := startSidecar(scName, "minio/minio:latest",
 				[]string{"MINIO_ROOT_USER=minioadmin", "MINIO_ROOT_PASSWORD=minioadmin"}, []string{"server", "/data"}); err != nil {
 				_ = d.Destroy(ctx, spec.SandboxID)
@@ -254,7 +254,7 @@ func (d *Driver) Create(ctx context.Context, spec sandbox.CreateSpec) (*sandbox.
 
 	image := strings.TrimSpace(spec.RuntimeImage)
 	if image == "" {
-		image = "matrix-sbx/base"
+		image = "pine-sbx/base"
 	}
 	resolvedImage, err := d.ensureImage(ctx, cli, image, spec.OnProgress)
 	if err != nil {
@@ -267,7 +267,7 @@ func (d *Driver) Create(ctx context.Context, spec sandbox.CreateSpec) (*sandbox.
 		envSlice = append(envSlice, k+"="+v)
 	}
 
-	// 构建缓存卷按租户隔离，避免多租户共享 mx-cache-* 卷导致依赖缓存投毒或串扰；
+	// 构建缓存卷按租户隔离，避免多租户共享 pine-cache-* 卷导致依赖缓存投毒或串扰；
 	// 同时设置 CPU 与进程数上限，防止单个沙箱耗尽宿主机资源。
 	cacheSuffix := "shared"
 	if tenant := strings.TrimSpace(spec.OrganizationID); tenant != "" {
@@ -286,13 +286,13 @@ func (d *Driver) Create(ctx context.Context, spec sandbox.CreateSpec) (*sandbox.
 		},
 		&container.HostConfig{
 			Mounts: []mount.Mount{
-				{Type: mount.TypeVolume, Source: "mx-cache-m2-" + cacheSuffix, Target: "/root/.m2"},
-				{Type: mount.TypeVolume, Source: "mx-cache-npm-" + cacheSuffix, Target: "/root/.npm"},
-				{Type: mount.TypeVolume, Source: "mx-cache-gomod-" + cacheSuffix, Target: "/go/pkg/mod"},
-				{Type: mount.TypeVolume, Source: "mx-cache-pip-" + cacheSuffix, Target: "/root/.cache/pip"},
-				{Type: mount.TypeVolume, Source: "mx-cache-playwright-" + cacheSuffix, Target: "/opt/ms-playwright"},
-				{Type: mount.TypeVolume, Source: "mx-cache-puppeteer-" + cacheSuffix, Target: "/opt/puppeteer"},
-				{Type: mount.TypeVolume, Source: "mx-cache-apt-" + cacheSuffix, Target: "/var/cache/apt/archives"},
+				{Type: mount.TypeVolume, Source: "pine-cache-m2-" + cacheSuffix, Target: "/root/.m2"},
+				{Type: mount.TypeVolume, Source: "pine-cache-npm-" + cacheSuffix, Target: "/root/.npm"},
+				{Type: mount.TypeVolume, Source: "pine-cache-gomod-" + cacheSuffix, Target: "/go/pkg/mod"},
+				{Type: mount.TypeVolume, Source: "pine-cache-pip-" + cacheSuffix, Target: "/root/.cache/pip"},
+				{Type: mount.TypeVolume, Source: "pine-cache-playwright-" + cacheSuffix, Target: "/opt/ms-playwright"},
+				{Type: mount.TypeVolume, Source: "pine-cache-puppeteer-" + cacheSuffix, Target: "/opt/puppeteer"},
+				{Type: mount.TypeVolume, Source: "pine-cache-apt-" + cacheSuffix, Target: "/var/cache/apt/archives"},
 			},
 			Resources: container.Resources{
 				Memory:    3 * 1024 * 1024 * 1024, // 单沙箱 3GB 内存上限，保障 Maven/Vite/Go 编译流畅
@@ -335,7 +335,7 @@ func (d *Driver) Exists(ctx context.Context, id string) (bool, error) {
 	if err != nil {
 		return false, nil
 	}
-	containerName := "mx-sbx-" + id[:min(12, len(id))]
+	containerName := "pine-sbx-" + id[:min(12, len(id))]
 	info, err := cli.ContainerInspect(ctx, containerName)
 	if err != nil || info.State == nil {
 		return false, nil
@@ -349,7 +349,7 @@ func (d *Driver) Exec(ctx context.Context, id string, cmdSpec sandbox.ExecCmd, o
 	if err != nil {
 		return nil, err
 	}
-	containerName := "mx-sbx-" + id[:min(12, len(id))]
+	containerName := "pine-sbx-" + id[:min(12, len(id))]
 	start := time.Now()
 
 	// 尊重调用方传入的超时设置，为超时命令创建独立 ctx，避免长命令无限占用执行槽。
@@ -439,7 +439,7 @@ func (d *Driver) WriteFile(ctx context.Context, id, relPath string, data []byte)
 	if err != nil {
 		return err
 	}
-	containerName := "mx-sbx-" + id[:min(12, len(id))]
+	containerName := "pine-sbx-" + id[:min(12, len(id))]
 	dir := path.Dir(safe)
 	if dir != "" && dir != "." {
 		_, _ = d.Exec(ctx, id, sandbox.ExecCmd{Command: "mkdir -p " + dir}, nil)
@@ -500,14 +500,14 @@ func (d *Driver) StartApp(ctx context.Context, id string, spec sandbox.StartAppS
 		return "", err
 	}
 	shortID := id[:min(12, len(id))]
-	containerName := "mx-sbx-" + shortID
-	netName := "mx-net-" + shortID
+	containerName := "pine-sbx-" + shortID
+	netName := "pine-net-" + shortID
 	port := spec.AppPort
 	if port <= 0 {
 		port = 8080
 	}
 	// 把应用端口与启动环境变量注入进程，保证应用监听在平台约定端口上。
-	envSlice := []string{fmt.Sprintf("PORT=%d", port), fmt.Sprintf("MATRIX_APP_PORT=%d", port)}
+	envSlice := []string{fmt.Sprintf("PORT=%d", port), fmt.Sprintf("PINE_APP_PORT=%d", port)}
 	for k, v := range spec.Env {
 		if strings.TrimSpace(k) != "" {
 			envSlice = append(envSlice, k+"="+v)
@@ -577,8 +577,8 @@ func (d *Driver) ResolveEndpoint(ctx context.Context, id string, port int) (stri
 		port = 8080
 	}
 	shortID := id[:min(12, len(id))]
-	containerName := "mx-sbx-" + shortID
-	netName := "mx-net-" + shortID
+	containerName := "pine-sbx-" + shortID
+	netName := "pine-net-" + shortID
 	if selfID := d.selfContainerID(ctx, cli); selfID != "" {
 		_ = cli.NetworkConnect(ctx, netName, selfID, nil)
 	}
@@ -611,8 +611,8 @@ func (d *Driver) Destroy(ctx context.Context, id string) error {
 		return nil
 	}
 	shortID := id[:min(12, len(id))]
-	netName := "mx-net-" + shortID
-	for _, prefix := range []string{"mx-sbx-", "mx-pg-", "mx-redis-", "mx-minio-"} {
+	netName := "pine-net-" + shortID
+	for _, prefix := range []string{"pine-sbx-", "pine-pg-", "pine-redis-", "pine-minio-"} {
 		_ = cli.ContainerRemove(ctx, prefix+shortID, container.RemoveOptions{Force: true, RemoveVolumes: true})
 	}
 	if selfID := d.selfContainerID(ctx, cli); selfID != "" {

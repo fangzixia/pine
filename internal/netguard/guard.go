@@ -1,5 +1,5 @@
 // Package netguard 为平台出站请求提供 SSRF 防护：禁止访问回环、内网、链路本地（云元数据）与非公网地址，
-// 仅在显式开发模式或设置 MATRIX_ALLOW_PRIVATE_OUTBOUND=1 时放行私网/回环目标（用于本地联调与测试）。
+// 仅在显式开发模式或设置 PINE_ALLOW_PRIVATE_OUTBOUND=1 时放行私网/回环目标（用于本地联调与测试）。
 package netguard
 
 import (
@@ -22,7 +22,7 @@ func SetProduction(isProd bool) {
 
 // AllowPrivate 返回当前是否允许访问私网/回环地址。
 func AllowPrivate() bool {
-	if strings.TrimSpace(os.Getenv("MATRIX_ALLOW_PRIVATE_OUTBOUND")) == "1" {
+	if strings.TrimSpace(os.Getenv("PINE_ALLOW_PRIVATE_OUTBOUND")) == "1" {
 		return true
 	}
 	return !production.Load()

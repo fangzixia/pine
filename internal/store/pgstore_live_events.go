@@ -4,8 +4,8 @@ import (
 	"context"
 	"time"
 
-	"matrix/internal/domain"
-	"matrix/internal/eventbus"
+	"pine/internal/domain"
+	"pine/internal/eventbus"
 )
 
 type jobScope struct {

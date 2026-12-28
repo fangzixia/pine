@@ -1,6 +1,6 @@
-# Matrix 工程与设计系统规范（Engineering & Design System Standards）
+# Pine 工程与设计系统规范（Engineering & Design System Standards）
 
-本文档是 Matrix 项目的权威工程与设计规范，适用于所有人工开发者与 AI 编码代理。
+本文档是 Pine 项目的权威工程与设计规范，适用于所有人工开发者与 AI 编码代理。
 
 ## 1. Go 1.27 后端规范
 
@@ -16,7 +16,7 @@
   - **接收者与控制流**：同一类型的全部方法必须使用一致且简短（1–2 字母）的接收者名，禁用 `this`/`self`；`if` 分支以 `return`/`break`/`continue` 结尾时必须省略多余的 `else`。
   - **空白标识符与错误处理**：禁止在提交代码中残留 `var _ = pkg.Sym` 等临时屏蔽未用导入的占位符（编译期接口实现断言 `var _ Interface = (*Impl)(nil)` 除外）；库代码禁止调用 `panic`；错误信息不以句号/感叹号结尾。
 - **包组织（Feature-sliced 领域分包）**：
-  - `cmd/matrix`：仅负责配置加载、依赖装配、HTTP 启动与信号优雅退出，不写业务逻辑。
+  - `cmd/pine`：仅负责配置加载、依赖装配、HTTP 启动与信号优雅退出，不写业务逻辑。
   - `internal/<domain>/`：按业务域分包（`auth`、`tokens`、`domain`、`gitops`、`sandbox`、`preview`、`llm`、`agent`、`testgate`、`pipeline`、`deploy`、`queue`），接口定义在消费侧且保持小巧。
   - `internal/server/`：集中处理路由、参数解析校验、统一响应/错误编码与 SSE 推送。
   - 严禁包级可变全局变量与隐式 `init()` 副作用。
@@ -39,12 +39,12 @@
 
 ## 3. UI 视觉与交互规范
 
-- **品牌与图标资产**：平台品牌图标统一来自 `web/public/`（`favicon.ico`、各尺寸 `favicon-*.png`、`apple-touch-icon.png`、`maskable-512x512.png` 与 `matrix-icon.png`），`index.html` 绑定 favicon、Apple Touch Icon 与 `site.webmanifest`；应用内品牌标识统一通过 `mxIcon('logo', size)` 渲染 `/matrix-icon.png`，禁止另画或硬编码旧版 Logo；主题色 `theme-color` 为品牌深海蓝 `#0d2237`。
+- **品牌与图标资产**：平台品牌图标统一来自 `web/public/`（`favicon.ico`、各尺寸 `favicon-*.png`、`apple-touch-icon.png`、`maskable-512x512.png` 与 `pine-icon.png`），`index.html` 绑定 favicon、Apple Touch Icon 与 `site.webmanifest`；应用内品牌标识统一通过 `pineIcon('logo', size)` 渲染 `/pine-icon.png`，禁止另画或硬编码旧版 Logo；主题色 `theme-color` 为品牌深海蓝 `#0d2237`。
 - **视觉基准**：严格以根目录 `design-system.md` 与 `web/src/styles/tokens.css`（Studio Light / Dark 双主题）为唯一权威基准：
-  - 品牌主色为深海蓝（`--mx-primary`，`#1f5a8a`），品牌点缀为暖金（`--mx-gold`），松青用于 AI 运行态（`--mx-ai`，`#1a6b60`），状态语义使用 `--mx-success` / `--mx-warning` / `--mx-info` / `--mx-danger`；与 `design-system.md` 和 `tokens.css` 保持单一权威一致。
+  - 品牌主色为深海蓝（`--pine-primary`，`#1f5a8a`），品牌点缀为暖金（`--pine-gold`），松青用于 AI 运行态（`--pine-ai`，`#1a6b60`），状态语义使用 `--pine-success` / `--pine-warning` / `--pine-info` / `--pine-danger`；与 `design-system.md` 和 `tokens.css` 保持单一权威一致。
   - 严禁硬编码散落色值；严禁在页面上出现无意义的说明性信息（如解释产品理念、教用户怎么操作、重复标题含义的副标题或宽慰式长提示），界面必须通过结构、控件标签与真实数据自解释。
-  - 高对比深色 `LogViewer`（`--mx-terminal-bg`）在亮/暗主题下均保持深色；`mx-self-test-card`、`mx-status-stepper` 与 `mx-device-preview` 全站复用。
-  - 全局 `tabular-nums`，命令/路径/版本/耗时使用 `--mx-font-mono`。
+  - 高对比深色 `LogViewer`（`--pine-terminal-bg`）在亮/暗主题下均保持深色；`pine-self-test-card`、`pine-status-stepper` 与 `pine-device-preview` 全站复用。
+  - 全局 `tabular-nums`，命令/路径/版本/耗时使用 `--pine-font-mono`。
 - **交互规范**：
   - URL 驱动页面 Tab、筛选条件与视图模式；`Ctrl/Cmd + K` 命令面板支持跨项目直达。
   - 首屏骨架屏防跳动、空列表 `EmptyState` 引导、提交按钮 Loading 防重；SSE 日志流默认自动贴底，手动上滑暂停并浮出「回到底部」。
@@ -55,7 +55,7 @@
 ## 4. Lit 3 + TypeScript 前端规范
 
 - `tsconfig.json` 开启 `strict: true` 与 `noUncheckedIndexedAccess: true`，禁止使用 `any`。
-- 所有自定义组件统一 `mx-` 前缀与 Shadow DOM `static styles`，颜色/间距/阴影/字体变量统一引用 `--mx-*`。
+- 所有自定义组件统一 `pine-` 前缀与 Shadow DOM `static styles`，颜色/间距/阴影/字体变量统一引用 `--pine-*`。
 - `web/src/components/` 纯展示组件仅通过属性与 `CustomEvent` 通信，不直接调用 `api/`；`web/src/views/` 负责衔接状态与接口。
 
 ## 5. PostgreSQL 数据库规范

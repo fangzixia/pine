@@ -7,10 +7,10 @@ import (
 	"net/url"
 	"strings"
 
-	"matrix/internal/apperr"
-	"matrix/internal/auth"
-	"matrix/internal/crypto"
-	"matrix/internal/mail"
+	"pine/internal/apperr"
+	"pine/internal/auth"
+	"pine/internal/crypto"
+	"pine/internal/mail"
 )
 
 // accountLink 生成激活/重置密码的前端链接（指向统一的重置密码页）。

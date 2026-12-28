@@ -5,9 +5,9 @@ import (
 	"context"
 	"time"
 
-	"matrix/internal/auth"
-	"matrix/internal/domain"
-	"matrix/internal/tokens"
+	"pine/internal/auth"
+	"pine/internal/domain"
+	"pine/internal/tokens"
 )
 
 // DashboardTrendPoint 表示工作台按天聚合的交付与验收趋势点。

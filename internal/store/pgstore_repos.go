@@ -6,9 +6,9 @@ import (
 	"strings"
 	"time"
 
-	"matrix/internal/apperr"
-	"matrix/internal/db"
-	"matrix/internal/domain"
+	"pine/internal/apperr"
+	"pine/internal/db"
+	"pine/internal/domain"
 )
 
 func (p *PGStore) listRepositoriesByOrg(ctx context.Context, orgID string) (map[string][]domain.ProjectRepository, error) {

@@ -9,11 +9,11 @@ import (
 	"sync"
 	"time"
 
-	"matrix/internal/agent/harness"
-	"matrix/internal/domain"
-	"matrix/internal/llm"
-	"matrix/internal/sandbox"
-	"matrix/internal/testgate"
+	"pine/internal/agent/harness"
+	"pine/internal/domain"
+	"pine/internal/llm"
+	"pine/internal/sandbox"
+	"pine/internal/testgate"
 )
 
 const (

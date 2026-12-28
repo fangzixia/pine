@@ -20,16 +20,16 @@ import (
 // managedSandboxBaseImages 定义平台内置薄派生沙箱镜像到官方上游基础镜像的映射。
 // 首次使用时若本地尚未构建，由官方 Docker Engine SDK 自动构建并常驻本地镜像缓存，后续秒级复用。
 var managedSandboxBaseImages = map[string]string{
-	"matrix-sbx/node:22":     "node:22-bookworm-slim",
-	"matrix-sbx/go:1.27":     "golang:1.27-bookworm",
-	"matrix-sbx/python:3.12": "python:3.12-slim",
-	"matrix-sbx/maven:8":     "maven:3.9-eclipse-temurin-8",
-	"matrix-sbx/maven:11":    "maven:3.9-eclipse-temurin-11",
-	"matrix-sbx/maven:17":    "maven:3.9-eclipse-temurin-17",
-	"matrix-sbx/maven:21":    "maven:3.9-eclipse-temurin-21",
-	"matrix-sbx/gradle:8":    "gradle:8-jdk17",
-	"matrix-sbx/rust:1.85":   "rust:1.85-bookworm",
-	"matrix-sbx/base":        "debian:bookworm-slim",
+	"pine-sbx/node:22":     "node:22-bookworm-slim",
+	"pine-sbx/go:1.27":     "golang:1.27-bookworm",
+	"pine-sbx/python:3.12": "python:3.12-slim",
+	"pine-sbx/maven:8":     "maven:3.9-eclipse-temurin-8",
+	"pine-sbx/maven:11":    "maven:3.9-eclipse-temurin-11",
+	"pine-sbx/maven:17":    "maven:3.9-eclipse-temurin-17",
+	"pine-sbx/maven:21":    "maven:3.9-eclipse-temurin-21",
+	"pine-sbx/gradle:8":    "gradle:8-jdk17",
+	"pine-sbx/rust:1.85":   "rust:1.85-bookworm",
+	"pine-sbx/base":        "debian:bookworm-slim",
 }
 
 const fallbackSandboxDockerfile = `ARG BASE_IMAGE=node:22-bookworm-slim
@@ -40,18 +40,18 @@ RUN set -eu; \
     PKGS="git ca-certificates curl jq ripgrep fd-find python3 procps iproute2 netcat-openbsd lsof unzip zip diffutils"; \
     APT_OPTS="-o Acquire::Retries=2 -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15"; \
     install_pkgs() { \
-        echo "[matrix-sbx] 正在更新软件源索引..."; \
+        echo "[pine-sbx] 正在更新软件源索引..."; \
         apt-get $APT_OPTS update -qq; \
-        echo "[matrix-sbx] 正在安装编程工具链（git/curl/jq/ripgrep/fd/python3 等）..."; \
+        echo "[pine-sbx] 正在安装编程工具链（git/curl/jq/ripgrep/fd/python3 等）..."; \
         apt-get $APT_OPTS install -y -qq --no-install-recommends $PKGS; \
     }; \
-    backup_dir="/tmp/matrix-apt-backup"; \
+    backup_dir="/tmp/pine-apt-backup"; \
     mkdir -p "$backup_dir"; \
     if [ -f /etc/apt/sources.list ]; then cp -a /etc/apt/sources.list "$backup_dir/sources.list"; fi; \
     if [ -d /etc/apt/sources.list.d ]; then cp -a /etc/apt/sources.list.d "$backup_dir/sources.list.d"; fi; \
     used_mirror=0; \
     if [ -n "${APT_MIRROR:-}" ] && [ "${APT_MIRROR}" != "official" ]; then \
-        echo "[matrix-sbx] 已启用加速软件源（${APT_MIRROR}）"; \
+        echo "[pine-sbx] 已启用加速软件源（${APT_MIRROR}）"; \
         for f in /etc/apt/sources.list /etc/apt/sources.list.d/*.sources /etc/apt/sources.list.d/*.list; do \
             if [ -f "$f" ]; then \
                 sed -i -E "s#https?://(deb\.debian\.org|security\.debian\.org|archive\.ubuntu\.com|security\.ubuntu\.com)#http://${APT_MIRROR}#g" "$f"; \
@@ -61,7 +61,7 @@ RUN set -eu; \
     fi; \
     if ! install_pkgs; then \
         if [ "$used_mirror" = "1" ]; then \
-            echo "[matrix-sbx] 加速软件源不可用，正在自动回退官方软件源重试..."; \
+            echo "[pine-sbx] 加速软件源不可用，正在自动回退官方软件源重试..."; \
             if [ -f "$backup_dir/sources.list" ]; then cp -a "$backup_dir/sources.list" /etc/apt/sources.list; fi; \
             if [ -d "$backup_dir/sources.list.d" ]; then \
                 rm -rf /etc/apt/sources.list.d; \
@@ -75,7 +75,7 @@ RUN set -eu; \
     rm -rf "$backup_dir" /var/lib/apt/lists/*; \
     if [ -x /usr/bin/fdfind ] && [ ! -e /usr/local/bin/fd ]; then ln -s /usr/bin/fdfind /usr/local/bin/fd; fi; \
     if command -v corepack >/dev/null 2>&1; then corepack enable || true; fi; \
-    echo "[matrix-sbx] 编程工具链安装完成"
+    echo "[pine-sbx] 编程工具链安装完成"
 WORKDIR /workspace
 `
 
@@ -136,7 +136,7 @@ func (d *Driver) buildManagedSandboxImage(ctx context.Context, cli *client.Clien
 	defer cancel()
 	baseVal := baseImage
 	buildArgs := map[string]*string{"BASE_IMAGE": &baseVal}
-	if mirror := strings.TrimSpace(os.Getenv("MATRIX_SANDBOX_APT_MIRROR")); mirror != "" {
+	if mirror := strings.TrimSpace(os.Getenv("PINE_SANDBOX_APT_MIRROR")); mirror != "" {
 		m := mirror
 		buildArgs["APT_MIRROR"] = &m
 	}
@@ -223,7 +223,7 @@ func (d *Driver) buildManagedSandboxImage(ctx context.Context, cli *client.Clien
 					continue
 				}
 				// 仅匹配脚本真实输出行（避免误匹配 Docker 打印的 "Step X/Y : RUN ..." 整条命令文本）。
-				if after, ok := strings.CutPrefix(trimmed, "[matrix-sbx]"); ok {
+				if after, ok := strings.CutPrefix(trimmed, "[pine-sbx]"); ok {
 					note := strings.TrimSpace(after)
 					if note != "" {
 						progressMu.Lock()

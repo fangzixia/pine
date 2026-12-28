@@ -9,7 +9,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
-	"matrix/internal/domain"
+	"pine/internal/domain"
 )
 
 // GetProjectStyle 查询指定项目的产品风格与编译后的设计规范（未配置时返回 nil）。

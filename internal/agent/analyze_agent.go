@@ -10,10 +10,10 @@ import (
 	"sync/atomic"
 	"time"
 
-	"matrix/internal/agent/harness"
-	"matrix/internal/domain"
-	"matrix/internal/llm"
-	"matrix/internal/sandbox"
+	"pine/internal/agent/harness"
+	"pine/internal/domain"
+	"pine/internal/llm"
+	"pine/internal/sandbox"
 )
 
 // AnalyzeRequest 描述一次面向真实代码库的深度只读「AI 分析优化」请求。

@@ -12,7 +12,7 @@ import (
 	"strings"
 	"time"
 
-	"matrix/internal/sandbox"
+	"pine/internal/sandbox"
 )
 
 // CLISampleRun 记录 CLI 工具单次真实试跑的命令、退出码与输出，供验收台向用户展示。

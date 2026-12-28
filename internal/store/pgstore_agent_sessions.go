@@ -8,9 +8,9 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
-	"matrix/internal/apperr"
-	"matrix/internal/db"
-	"matrix/internal/domain"
+	"pine/internal/apperr"
+	"pine/internal/db"
+	"pine/internal/domain"
 )
 
 // AppendJobLogWithMeta 写入带结构化元数据的任务增量日志。

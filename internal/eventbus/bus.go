@@ -8,7 +8,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"matrix/internal/domain"
+	"pine/internal/domain"
 )
 
 // EventType 定义事件总线支持的实时领域事件类型。

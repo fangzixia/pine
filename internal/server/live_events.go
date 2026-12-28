@@ -8,9 +8,9 @@ import (
 	"strings"
 	"time"
 
-	"matrix/internal/apperr"
-	"matrix/internal/auth"
-	"matrix/internal/eventbus"
+	"pine/internal/apperr"
+	"pine/internal/auth"
+	"pine/internal/eventbus"
 )
 
 type liveActivityEnvelope struct {

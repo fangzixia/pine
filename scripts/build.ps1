@@ -1,4 +1,4 @@
-﻿# 构建前后端一体化产物（先编译 Lit 3 前端再嵌入 Go 1.27 二进制）
+# 构建前后端一体化产物（先编译 Lit 3 前端再嵌入 Go 1.27 二进制）
 $ErrorActionPreference = "Stop"
 
 Write-Host "==> 构建 Lit 3 前端 (web/dist)..." -ForegroundColor Cyan
@@ -7,8 +7,8 @@ if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 New-Item -ItemType Directory -Force -Path "bin" | Out-Null
 
-Write-Host "==> 编译主控制面 (bin/matrix.exe)..." -ForegroundColor Cyan
-go build -o bin/matrix.exe ./cmd/matrix
+Write-Host "==> 编译主控制面 (bin/pine.exe)..." -ForegroundColor Cyan
+go build -o bin/pine.exe ./cmd/pine
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 Write-Host "==> 构建完成！" -ForegroundColor Green

@@ -16,10 +16,10 @@ import (
 	"sync"
 	"time"
 
-	"matrix/internal/apperr"
-	"matrix/internal/crypto"
-	"matrix/internal/domain"
-	"matrix/internal/storage"
+	"pine/internal/apperr"
+	"pine/internal/crypto"
+	"pine/internal/domain"
+	"pine/internal/storage"
 )
 
 const (
@@ -51,11 +51,11 @@ func HostedLiveDir(orgID, slug string) (string, bool) {
 	return storage.LiveAppDir(orgID, slug)
 }
 
-// visualInspectorScript 注入到 ?mx_inspect=1 预览页面中的轻量 DOM 点选标注脚本（悬停高亮 + 点击 postMessage 回传）。
-const visualInspectorScript = `<script data-matrix-inspector="1">
+// visualInspectorScript 注入到 ?pine_inspect=1 预览页面中的轻量 DOM 点选标注脚本（悬停高亮 + 点击 postMessage 回传）。
+const visualInspectorScript = `<script data-pine-inspector="1">
 (function(){
-  if (window.__mxInspectorLoaded) return;
-  window.__mxInspectorLoaded = true;
+  if (window.__pineInspectorLoaded) return;
+  window.__pineInspectorLoaded = true;
   var box = document.createElement('div');
   box.style.cssText = 'position:fixed;pointer-events:none;z-index:2147483647;border:2px solid #1f5a8a;background:rgba(31,90,138,0.08);border-radius:4px;display:none;transition:all 60ms ease;';
   document.documentElement.appendChild(box);
@@ -91,7 +91,7 @@ const visualInspectorScript = `<script data-matrix-inspector="1">
     var r = t && t.getBoundingClientRect ? t.getBoundingClientRect() : {left:0,top:0};
     var label = (t && (t.innerText || t.getAttribute('aria-label') || t.tagName) || '元素').trim().slice(0, 48);
     window.parent.postMessage({
-      type: 'mx-inspect-select',
+      type: 'pine-inspect-select',
       selector: cssPath(t),
       element_label: label,
       page_url: window.location.pathname,
@@ -139,7 +139,7 @@ func (w *htmlInjectWriter) flush() {
 	_, _ = w.ResponseWriter.Write(body)
 }
 
-const previewCookieName = "_matrix_preview_session"
+const previewCookieName = "_pine_preview_session"
 
 // Proxy 管理泛域名预览路由表、路径级静态目录直出与 HMAC 鉴权反代。
 type Proxy struct {
@@ -427,7 +427,7 @@ func (p *Proxy) ServeByKey(w http.ResponseWriter, r *http.Request, key, subPath 
 	if !ok {
 		return false
 	}
-	inspect := r.URL.Query().Get("mx_inspect") == "1"
+	inspect := r.URL.Query().Get("pine_inspect") == "1"
 	if !strings.HasPrefix(subPath, "/") {
 		subPath = "/" + subPath
 	}
@@ -510,8 +510,8 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 首次通过 URL 参数 _matrix_pt 携带短时签名令牌时，验证通过后种下子域隔离 Cookie 并剥离参数重定向。
-	if pt := r.URL.Query().Get("_matrix_pt"); pt != "" {
+	// 首次通过 URL 参数 _pine_pt 携带短时签名令牌时，验证通过后种下子域隔离 Cookie 并剥离参数重定向。
+	if pt := r.URL.Query().Get("_pine_pt"); pt != "" {
 		if _, err := p.cipher.VerifyPreviewToken(pt, sandboxID); err != nil {
 			http.Error(w, "预览令牌无效或已过期", http.StatusUnauthorized)
 			return
@@ -525,7 +525,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			MaxAge:   int((30 * time.Minute).Seconds()),
 		})
 		q := r.URL.Query()
-		q.Del("_matrix_pt")
+		q.Del("_pine_pt")
 		cleanURL := r.URL.Path
 		if enc := q.Encode(); enc != "" {
 			cleanURL += "?" + enc

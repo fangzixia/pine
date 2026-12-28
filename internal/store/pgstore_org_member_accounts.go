@@ -8,10 +8,10 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
-	"matrix/internal/apperr"
-	"matrix/internal/auth"
-	"matrix/internal/db"
-	"matrix/internal/domain"
+	"pine/internal/apperr"
+	"pine/internal/auth"
+	"pine/internal/db"
+	"pine/internal/domain"
 )
 
 // CreateOrgMemberAccount 由组织所有者/管理员按邮箱为本组织新增成员：

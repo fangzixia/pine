@@ -6,9 +6,9 @@ import (
 	"strings"
 	"unicode/utf8"
 
-	"matrix/internal/apperr"
-	"matrix/internal/auth"
-	"matrix/internal/domain"
+	"pine/internal/apperr"
+	"pine/internal/auth"
+	"pine/internal/domain"
 )
 
 // handleCreateOrgMemberAccount 由组织所有者或管理员（需 member:account 权限）按邮箱为本组织新增成员，

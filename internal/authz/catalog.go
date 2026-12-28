@@ -3,7 +3,7 @@
 package authz
 
 import (
-	"matrix/internal/domain"
+	"pine/internal/domain"
 )
 
 // Permission 表示一个权限点编码，格式为 module:action（例如 project:manage）。

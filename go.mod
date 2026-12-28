@@ -1,4 +1,4 @@
-module matrix
+module pine
 
 go 1.27
 

@@ -15,7 +15,7 @@ import (
 	"strings"
 	"time"
 
-	"matrix/internal/sandbox"
+	"pine/internal/sandbox"
 )
 
 // detectedCommands 汇总零配置自动探测得到的依赖安装、构建、测试命令与项目类型提示。
@@ -804,7 +804,7 @@ echo ""
 		return detectedCommands{}
 	}
 
-	tmpDir, err := os.MkdirTemp("", "mx-detect-*")
+	tmpDir, err := os.MkdirTemp("", "pine-detect-*")
 	if err != nil {
 		return detectedCommands{}
 	}

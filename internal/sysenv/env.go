@@ -9,7 +9,7 @@ import (
 
 // sensitiveEnvPrefixes 列出绝不能透传给子进程的环境变量前缀。
 var sensitiveEnvPrefixes = []string{
-	"MATRIX_",
+	"PINE_",
 	"PG",
 	"DATABASE_URL",
 	"SQL_",

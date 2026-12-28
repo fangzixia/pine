@@ -12,7 +12,7 @@ import (
 	"time"
 
 	openai "github.com/sashabaranov/go-openai"
-	"matrix/internal/netguard"
+	"pine/internal/netguard"
 )
 
 // ToolDef 描述提供给大模型调用的函数工具定义。

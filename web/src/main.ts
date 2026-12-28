@@ -1,28 +1,28 @@
 import { LitElement, html } from 'lit';
 import { customElement, state } from 'lit/decorators.js';
 import { appState } from './state/app-state';
-import './components/mx-app-shell';
-import './views/mx-auth-view';
-import './views/mx-dashboard-view';
-import './views/mx-projects-view';
-import './views/mx-new-project-view';
-import './views/mx-overview-view';
-import './views/mx-requirements-view';
-import './views/mx-requirement-detail-view';
-import './views/mx-resources-view';
-import './views/mx-deployments-view';
-import './views/mx-jobs-view';
-import './views/mx-stats-view';
-import './views/mx-settings-view';
-import './views/mx-admin-view';
-import './views/mx-account-view';
-import './views/mx-dev-components-view';
+import './components/pine-app-shell';
+import './views/pine-auth-view';
+import './views/pine-dashboard-view';
+import './views/pine-projects-view';
+import './views/pine-new-project-view';
+import './views/pine-overview-view';
+import './views/pine-requirements-view';
+import './views/pine-requirement-detail-view';
+import './views/pine-resources-view';
+import './views/pine-deployments-view';
+import './views/pine-jobs-view';
+import './views/pine-stats-view';
+import './views/pine-settings-view';
+import './views/pine-admin-view';
+import './views/pine-account-view';
+import './views/pine-dev-components-view';
 
 /**
  * 前端根组件：负责全局快捷键监听、状态订阅与视图路由分发。
  */
-@customElement('mx-app')
-export class MxApp extends LitElement {
+@customElement('pine-app')
+export class PineApp extends LitElement {
   @state() private renderTick = 0;
 
   private readonly onStateChange = (): void => {
@@ -80,7 +80,7 @@ export class MxApp extends LitElement {
       case 'dev-components':
         return 'UI 组件规范';
       default:
-        return 'AI 研发平台';
+        return 'Pine';
     }
   }
 
@@ -88,56 +88,56 @@ export class MxApp extends LitElement {
     const r = appState.route;
     switch (r.view) {
       case 'dashboard':
-        return html`<mx-dashboard-view></mx-dashboard-view>`;
+        return html`<pine-dashboard-view></pine-dashboard-view>`;
       case 'projects':
-        return html`<mx-projects-view></mx-projects-view>`;
+        return html`<pine-projects-view></pine-projects-view>`;
       case 'new-project':
-        return html`<mx-new-project-view></mx-new-project-view>`;
+        return html`<pine-new-project-view></pine-new-project-view>`;
       case 'jobs':
-        return html`<mx-jobs-view></mx-jobs-view>`;
+        return html`<pine-jobs-view></pine-jobs-view>`;
       case 'stats':
-        return html`<mx-stats-view></mx-stats-view>`;
+        return html`<pine-stats-view></pine-stats-view>`;
       case 'settings':
-        return html`<mx-settings-view></mx-settings-view>`;
+        return html`<pine-settings-view></pine-settings-view>`;
       case 'admin':
-        return html`<mx-admin-view .adminTab=${r.adminTab ?? 'overview'}></mx-admin-view>`;
+        return html`<pine-admin-view .adminTab=${r.adminTab ?? 'overview'}></pine-admin-view>`;
       case 'account':
-        return html`<mx-account-view .accountTab=${r.accountTab ?? 'profile'}></mx-account-view>`;
+        return html`<pine-account-view .accountTab=${r.accountTab ?? 'profile'}></pine-account-view>`;
       case 'project-overview':
-        return html`<mx-overview-view .projectId=${r.projectId ?? ''}></mx-overview-view>`;
+        return html`<pine-overview-view .projectId=${r.projectId ?? ''}></pine-overview-view>`;
       case 'project-requirements':
-        return html`<mx-requirements-view
+        return html`<pine-requirements-view
           .projectId=${r.projectId ?? ''}
           .openNew=${r.openNew ?? false}
-        ></mx-requirements-view>`;
+        ></pine-requirements-view>`;
       case 'project-requirement-detail':
-        return html`<mx-requirement-detail-view
+        return html`<pine-requirement-detail-view
           .projectId=${r.projectId ?? ''}
           .requirementId=${r.requirementId ?? ''}
-        ></mx-requirement-detail-view>`;
+        ></pine-requirement-detail-view>`;
       case 'project-resources':
-        return html`<mx-resources-view .projectId=${r.projectId ?? ''}></mx-resources-view>`;
+        return html`<pine-resources-view .projectId=${r.projectId ?? ''}></pine-resources-view>`;
       case 'project-deployments':
-        return html`<mx-deployments-view .projectId=${r.projectId ?? ''}></mx-deployments-view>`;
+        return html`<pine-deployments-view .projectId=${r.projectId ?? ''}></pine-deployments-view>`;
       case 'dev-components':
-        return html`<mx-dev-components-view></mx-dev-components-view>`;
+        return html`<pine-dev-components-view></pine-dev-components-view>`;
       default:
-        return html`<mx-dashboard-view></mx-dashboard-view>`;
+        return html`<pine-dashboard-view></pine-dashboard-view>`;
     }
   }
 
   override render() {
     void this.renderTick;
     if (appState.route.view === 'auth') {
-      return html`<mx-auth-view></mx-auth-view>`;
+      return html`<pine-auth-view></pine-auth-view>`;
     }
     return html`
-      <mx-app-shell
+      <pine-app-shell
         .pageTitle=${this.pageTitle()}
         .projectId=${appState.route.projectId ?? ''}
       >
         ${this.renderView()}
-      </mx-app-shell>
+      </pine-app-shell>
     `;
   }
 }

@@ -16,7 +16,7 @@ import (
 	"github.com/chromedp/cdproto/network"
 	"github.com/chromedp/cdproto/runtime"
 	"github.com/chromedp/chromedp"
-	"matrix/internal/domain"
+	"pine/internal/domain"
 )
 
 // VisualVerifyResult 保存无头浏览器运行时校验的检查项、截图产物与本地文件路径。

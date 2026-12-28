@@ -7,9 +7,9 @@ import (
 	"slices"
 	"strings"
 
-	"matrix/internal/agent/harness"
-	"matrix/internal/domain"
-	"matrix/internal/llm"
+	"pine/internal/agent/harness"
+	"pine/internal/domain"
+	"pine/internal/llm"
 )
 
 const (

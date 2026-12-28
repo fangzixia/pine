@@ -10,8 +10,8 @@ import (
 
 	"github.com/casbin/casbin/v2"
 	"github.com/casbin/casbin/v2/model"
-	"matrix/internal/apperr"
-	"matrix/internal/domain"
+	"pine/internal/apperr"
+	"pine/internal/domain"
 )
 
 // Repository 定义权限策略持久化契约（由 store.Repository 实现，PG 与 Mem 双实现）。

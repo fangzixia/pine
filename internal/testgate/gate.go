@@ -10,8 +10,8 @@ import (
 	"strings"
 	"time"
 
-	"matrix/internal/domain"
-	"matrix/internal/sandbox"
+	"pine/internal/domain"
+	"pine/internal/sandbox"
 )
 
 // GateSpec 描述自动化自测门禁所需的沙箱、工作目录、可选命令与代码变更清单。

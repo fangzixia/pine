@@ -7,8 +7,8 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
-	"matrix/internal/db"
-	"matrix/internal/domain"
+	"pine/internal/db"
+	"pine/internal/domain"
 )
 
 // ListAgentMemories 按租户与层级（project / org）列出全部 AI 自主长期记忆，按命中数与最近更新时间排序。
