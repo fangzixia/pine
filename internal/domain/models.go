@@ -76,19 +76,20 @@ type OrgLLMProvider struct {
 
 // AIUsageEvent 记录单次 AI 调用的统一 Token 遥测明细（归属组织/项目/需求/阶段）。
 type AIUsageEvent struct {
-	ID             string    `json:"id"`
-	OrganizationID string    `json:"organization_id"`
-	ProjectID      string    `json:"project_id,omitempty"`
-	RequirementID  string    `json:"requirement_id,omitempty"`
-	JobID          string    `json:"job_id,omitempty"`
-	Phase          string    `json:"phase"`
-	Provider       string    `json:"provider"`
-	Model          string    `json:"model"`
-	EngineCode     string    `json:"engine_code,omitempty"`
-	TokenInput     int64     `json:"token_input"`
-	TokenOutput    int64     `json:"token_output"`
-	DurationMS     int64     `json:"duration_ms"`
-	CreatedAt      time.Time `json:"created_at"`
+	ID                string    `json:"id"`
+	OrganizationID    string    `json:"organization_id"`
+	ProjectID         string    `json:"project_id,omitempty"`
+	RequirementID     string    `json:"requirement_id,omitempty"`
+	JobID             string    `json:"job_id,omitempty"`
+	Phase             string    `json:"phase"`
+	Provider          string    `json:"provider"`
+	Model             string    `json:"model"`
+	EngineCode        string    `json:"engine_code,omitempty"`
+	TokenInput        int64     `json:"token_input"`
+	CachedInputTokens int64     `json:"cached_input_tokens"`
+	TokenOutput       int64     `json:"token_output"`
+	DurationMS        int64     `json:"duration_ms"`
+	CreatedAt         time.Time `json:"created_at"`
 }
 
 // ProjectRepository 表示受管项目下绑定的单个 Git 仓库及其沙箱挂载子目录。
@@ -283,6 +284,7 @@ type Requirement struct {
 	ClarifiedPRD       string            `json:"clarified_prd,omitempty"`
 	AcceptanceCriteria string            `json:"acceptance_criteria,omitempty"`
 	BusinessSummary    string            `json:"business_summary,omitempty"`
+	CodebaseHandoff    string            `json:"-"` // 内部技术交接摘要（仅由 analyze 传给 develop，不对业务用户暴露）
 	ActiveSessionID    string            `json:"active_session_id,omitempty"`
 	CurrentRound       int               `json:"current_round"`
 	AgentModeOverride  string            `json:"agent_mode_override,omitempty"`
@@ -295,6 +297,7 @@ type Requirement struct {
 	TokenTotal         int64             `json:"token_total"`
 	AcceptedAt         *time.Time        `json:"accepted_at,omitempty"`
 	DeployedAt         *time.Time        `json:"deployed_at,omitempty"`
+	LatestActivity     *LiveActivity     `json:"latest_activity,omitempty"`
 	CreatedAt          time.Time         `json:"created_at"`
 	UpdatedAt          time.Time         `json:"updated_at"`
 }
@@ -428,6 +431,7 @@ type Job struct {
 	LastError      string         `json:"last_error,omitempty"`
 	StartedAt      *time.Time     `json:"started_at,omitempty"`
 	FinishedAt     *time.Time     `json:"finished_at,omitempty"`
+	LatestActivity *LiveActivity  `json:"latest_activity,omitempty"`
 	CreatedAt      time.Time      `json:"created_at"`
 }
 

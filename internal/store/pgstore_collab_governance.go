@@ -100,6 +100,11 @@ func (p *PGStore) UpdateRequirementMeta(ctx context.Context, orgID, reqID string
 			return domain.Requirement{}, fmt.Errorf("更新需求业务摘要失败: %w", err)
 		}
 	}
+	if v, ok := patch["codebase_handoff"].(string); ok {
+		if _, err := p.pool.Exec(ctx, `UPDATE requirements SET codebase_handoff = $3, updated_at = NOW() WHERE organization_id = $1::uuid AND id = $2::uuid`, orgID, reqID, v); err != nil {
+			return domain.Requirement{}, fmt.Errorf("更新内部代码交接摘要失败: %w", err)
+		}
+	}
 	if v, ok := patch["pr_number"].(int); ok {
 		if _, err := p.pool.Exec(ctx, `UPDATE requirements SET pr_number = $3, updated_at = NOW() WHERE organization_id = $1::uuid AND id = $2::uuid`, orgID, reqID, v); err != nil {
 			return domain.Requirement{}, fmt.Errorf("更新需求 PR 编号失败: %w", err)
@@ -303,6 +308,7 @@ func (p *PGStore) CreateNotification(ctx context.Context, n domain.Notification)
 	if err != nil {
 		return domain.Notification{}, fmt.Errorf("写入站内通知失败: %w", err)
 	}
+	p.publishNotification(n)
 	return n, nil
 }
 
@@ -399,79 +405,6 @@ func (p *PGStore) DeleteNotificationChannel(ctx context.Context, orgID, channelI
 	}
 	if ct.RowsAffected() == 0 {
 		return apperr.NotFound("通知渠道不存在")
-	}
-	return nil
-}
-
-func (p *PGStore) ListProjectMemories(ctx context.Context, orgID, projectID string) ([]domain.ProjectMemory, error) {
-	rows, err := p.pool.Query(ctx, `
-		SELECT id::text, organization_id::text, project_id::text, category, title, content, pinned, created_at, updated_at
-		FROM project_memories WHERE organization_id = $1::uuid AND project_id = $2::uuid
-		ORDER BY pinned DESC, updated_at DESC
-	`, orgID, projectID)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	out := make([]domain.ProjectMemory, 0)
-	for rows.Next() {
-		var m domain.ProjectMemory
-		if err := rows.Scan(&m.ID, &m.OrganizationID, &m.ProjectID, &m.Category, &m.Title, &m.Content, &m.Pinned, &m.CreatedAt, &m.UpdatedAt); err != nil {
-			return nil, err
-		}
-		out = append(out, m)
-	}
-	return out, rows.Err()
-}
-
-func (p *PGStore) CreateProjectMemory(ctx context.Context, mem domain.ProjectMemory) (domain.ProjectMemory, error) {
-	now := time.Now()
-	if mem.ID == "" {
-		mem.ID = db.NewUUIDv7()
-	}
-	if mem.Category == "" {
-		mem.Category = "business_rule"
-	}
-	mem.CreatedAt = now
-	mem.UpdatedAt = now
-	_, err := p.pool.Exec(ctx, `
-		INSERT INTO project_memories (id, organization_id, project_id, category, title, content, pinned, created_at, updated_at)
-		VALUES ($1::uuid, $2::uuid, $3::uuid, $4, $5, $6, $7, $8, $9)
-	`, mem.ID, mem.OrganizationID, mem.ProjectID, mem.Category, mem.Title, mem.Content, mem.Pinned, mem.CreatedAt, mem.UpdatedAt)
-	if err != nil {
-		return domain.ProjectMemory{}, fmt.Errorf("创建项目记忆失败: %w", err)
-	}
-	return mem, nil
-}
-
-func (p *PGStore) UpdateProjectMemory(ctx context.Context, orgID, memID, title, content, category string, pinned bool) (domain.ProjectMemory, error) {
-	var m domain.ProjectMemory
-	err := p.pool.QueryRow(ctx, `
-		UPDATE project_memories
-		SET title = COALESCE(NULLIF($3, ''), title),
-		    content = COALESCE(NULLIF($4, ''), content),
-		    category = COALESCE(NULLIF($5, ''), category),
-		    pinned = $6,
-		    updated_at = NOW()
-		WHERE organization_id = $1::uuid AND id = $2::uuid
-		RETURNING id::text, organization_id::text, project_id::text, category, title, content, pinned, created_at, updated_at
-	`, orgID, memID, title, content, category, pinned).Scan(&m.ID, &m.OrganizationID, &m.ProjectID, &m.Category, &m.Title, &m.Content, &m.Pinned, &m.CreatedAt, &m.UpdatedAt)
-	if err != nil {
-		if err == pgx.ErrNoRows {
-			return domain.ProjectMemory{}, apperr.NotFound("记忆条目不存在")
-		}
-		return domain.ProjectMemory{}, err
-	}
-	return m, nil
-}
-
-func (p *PGStore) DeleteProjectMemory(ctx context.Context, orgID, memID string) error {
-	ct, err := p.pool.Exec(ctx, `DELETE FROM project_memories WHERE id = $1::uuid AND organization_id = $2::uuid`, memID, orgID)
-	if err != nil {
-		return err
-	}
-	if ct.RowsAffected() == 0 {
-		return apperr.NotFound("记忆条目不存在")
 	}
 	return nil
 }

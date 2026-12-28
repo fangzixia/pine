@@ -182,7 +182,6 @@ func (p *PGStore) GetProjectDetail(ctx context.Context, orgID, projectID string)
 
 	det.Requirements, _ = p.ListRequirements(ctx, orgID, projectID)
 	det.Deployments, _ = p.ListDeployments(ctx, orgID, projectID)
-	det.Memories, _ = p.ListProjectMemories(ctx, orgID, projectID)
 	det.Domains, _ = p.ListProjectDomains(ctx, orgID, projectID)
 	det.Style, _ = p.GetProjectStyle(ctx, orgID, projectID)
 	return det, nil
@@ -435,7 +434,7 @@ func (p *PGStore) UpdateDeployTarget(ctx context.Context, orgID, projectID, prov
 func (p *PGStore) ListRequirements(ctx context.Context, orgID, projectID string) ([]domain.Requirement, error) {
 	q := `
 		SELECT id::text, organization_id::text, project_id::text, COALESCE(created_by::text, ''), seq_number, title, description, status,
-		       branch_name, base_commit_sha, COALESCE(pr_number, 0), pr_url, plan_markdown, COALESCE(clarified_prd, ''), COALESCE(acceptance_criteria, ''), COALESCE(business_summary, ''), current_round,
+		       branch_name, base_commit_sha, COALESCE(pr_number, 0), pr_url, plan_markdown, COALESCE(clarified_prd, ''), COALESCE(acceptance_criteria, ''), COALESCE(business_summary, ''), COALESCE(codebase_handoff, ''), current_round,
 		       COALESCE(agent_mode_override, ''), COALESCE(active_sandbox_id::text, ''), latest_commit_sha,
 		       accepted_at, deployed_at, created_at, updated_at
 		FROM requirements WHERE organization_id = $1::uuid AND deleted_at IS NULL`
@@ -455,14 +454,18 @@ func (p *PGStore) ListRequirements(ctx context.Context, orgID, projectID string)
 		var r domain.Requirement
 		if err := rows.Scan(
 			&r.ID, &r.OrganizationID, &r.ProjectID, &r.CreatedBy, &r.SeqNumber, &r.Title, &r.Description, &r.Status,
-			&r.BranchName, &r.BaseCommitSHA, &r.PRNumber, &r.PRURL, &r.PlanMarkdown, &r.ClarifiedPRD, &r.AcceptanceCriteria, &r.BusinessSummary, &r.CurrentRound,
+			&r.BranchName, &r.BaseCommitSHA, &r.PRNumber, &r.PRURL, &r.PlanMarkdown, &r.ClarifiedPRD, &r.AcceptanceCriteria, &r.BusinessSummary, &r.CodebaseHandoff, &r.CurrentRound,
 			&r.AgentModeOverride, &r.ActiveSandboxID, &r.LatestCommitSHA, &r.AcceptedAt, &r.DeployedAt, &r.CreatedAt, &r.UpdatedAt,
 		); err != nil {
 			return nil, err
 		}
 		out = append(out, r)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	p.attachLatestActivities(ctx, orgID, out, nil)
+	return out, nil
 }
 
 func (p *PGStore) CreateRequirement(ctx context.Context, r domain.Requirement, attachments []domain.RequirementAttachment, startNow bool) (domain.Requirement, string, error) {
@@ -517,31 +520,48 @@ func (p *PGStore) CreateRequirement(ctx context.Context, r domain.Requirement, a
 	}
 
 	var jobID string
+	var jobTitle string
 	if startNow {
 		jobID = db.NewUUIDv7()
+		jobTitle = fmt.Sprintf("AI 需求分析与优化 · #%d %s", r.SeqNumber, r.Title)
 		payloadBytes, _ := json.Marshal(map[string]any{"round": 1})
 		if _, err := tx.Exec(ctx, `
 			INSERT INTO jobs (id, organization_id, project_id, requirement_id, kind, title, payload, status)
 			VALUES ($1, $2::uuid, $3::uuid, $4::uuid, 'analyze', $5, $6, 'queued')
-		`, jobID, r.OrganizationID, r.ProjectID, r.ID, fmt.Sprintf("AI 需求分析与优化 · #%d %s", r.SeqNumber, r.Title), payloadBytes); err != nil {
+		`, jobID, r.OrganizationID, r.ProjectID, r.ID, jobTitle, payloadBytes); err != nil {
 			return domain.Requirement{}, "", err
 		}
 	}
-	return r, jobID, tx.Commit(ctx)
+	if err := tx.Commit(ctx); err != nil {
+		return domain.Requirement{}, "", err
+	}
+	p.publishRequirementState(r.OrganizationID, r.ProjectID, r.ID, r.Status, r.CurrentRound, r.UpdatedAt)
+	if jobID != "" {
+		p.publishJobState(domain.Job{
+			ID:             jobID,
+			OrganizationID: r.OrganizationID,
+			ProjectID:      r.ProjectID,
+			RequirementID:  r.ID,
+			Kind:           "analyze",
+			Title:          jobTitle,
+			Status:         "queued",
+		})
+	}
+	return r, jobID, nil
 }
 
 func (p *PGStore) GetRequirementDetail(ctx context.Context, orgID, reqID string) (*RequirementDetail, error) {
 	var r domain.Requirement
 	err := p.pool.QueryRow(ctx, `
 		SELECT id::text, organization_id::text, project_id::text, COALESCE(created_by::text, ''), seq_number, title, description, status,
-		       branch_name, base_commit_sha, COALESCE(pr_number, 0), pr_url, plan_markdown, COALESCE(clarified_prd, ''), COALESCE(acceptance_criteria, ''), COALESCE(business_summary, ''), current_round,
+		       branch_name, base_commit_sha, COALESCE(pr_number, 0), pr_url, plan_markdown, COALESCE(clarified_prd, ''), COALESCE(acceptance_criteria, ''), COALESCE(business_summary, ''), COALESCE(codebase_handoff, ''), current_round,
 		       COALESCE(agent_mode_override, ''), COALESCE(active_sandbox_id::text, ''), latest_commit_sha,
 		       COALESCE(release_tag, ''), COALESCE(merged_commit_sha, ''),
 		       accepted_at, deployed_at, created_at, updated_at
 		FROM requirements WHERE id = $1::uuid AND organization_id = $2::uuid AND deleted_at IS NULL
 	`, reqID, orgID).Scan(
 		&r.ID, &r.OrganizationID, &r.ProjectID, &r.CreatedBy, &r.SeqNumber, &r.Title, &r.Description, &r.Status,
-		&r.BranchName, &r.BaseCommitSHA, &r.PRNumber, &r.PRURL, &r.PlanMarkdown, &r.ClarifiedPRD, &r.AcceptanceCriteria, &r.BusinessSummary, &r.CurrentRound,
+		&r.BranchName, &r.BaseCommitSHA, &r.PRNumber, &r.PRURL, &r.PlanMarkdown, &r.ClarifiedPRD, &r.AcceptanceCriteria, &r.BusinessSummary, &r.CodebaseHandoff, &r.CurrentRound,
 		&r.AgentModeOverride, &r.ActiveSandboxID, &r.LatestCommitSHA, &r.ReleaseTag, &r.MergedCommitSHA,
 		&r.AcceptedAt, &r.DeployedAt, &r.CreatedAt, &r.UpdatedAt,
 	)
@@ -637,13 +657,13 @@ func (p *PGStore) GetRequirementDetail(ctx context.Context, orgID, reqID string)
 	}
 
 	_ = p.pool.QueryRow(ctx, `
-		SELECT id::text FROM jobs WHERE requirement_id = $1::uuid AND organization_id = $2::uuid AND status IN ('queued','running') ORDER BY created_at DESC LIMIT 1
+		SELECT id::text FROM jobs WHERE requirement_id = $1::uuid AND organization_id = $2::uuid AND kind <> 'learn' AND status IN ('queued','running') ORDER BY created_at DESC LIMIT 1
 	`, reqID, orgID).Scan(&det.ActiveJobID)
 
 	_ = p.pool.QueryRow(ctx, `
 		SELECT id::text, kind, status, COALESCE(last_error, '')
 		FROM jobs
-		WHERE requirement_id = $1::uuid AND organization_id = $2::uuid
+		WHERE requirement_id = $1::uuid AND organization_id = $2::uuid AND kind <> 'learn'
 		ORDER BY created_at DESC LIMIT 1
 	`, reqID, orgID).Scan(&det.LatestJobID, &det.LatestJobKind, &det.LatestJobStatus, &det.LatestJobError)
 
@@ -825,6 +845,12 @@ func (p *PGStore) TransitionRequirement(ctx context.Context, orgID, reqID string
 	if err != nil {
 		return domain.Requirement{}, "", err
 	}
+	p.publishRequirementState(orgID, det.Requirement.ProjectID, det.Requirement.ID, det.Requirement.Status, det.Requirement.CurrentRound, det.Requirement.UpdatedAt)
+	if jobID != "" {
+		if createdJob, jerr := p.GetJobByID(ctx, jobID); jerr == nil {
+			p.publishJobState(createdJob)
+		}
+	}
 	return det.Requirement, jobID, nil
 }
 
@@ -891,8 +917,21 @@ func (p *PGStore) GetJobWithLogs(ctx context.Context, orgID, jobID string, since
 }
 
 func (p *PGStore) CancelJob(ctx context.Context, orgID, jobID string) error {
-	_, err := p.pool.Exec(ctx, `UPDATE jobs SET status = 'canceled', finished_at = NOW(), updated_at = NOW() WHERE id = $1::uuid AND organization_id = $2::uuid`, jobID, orgID)
-	return err
+	var j domain.Job
+	err := p.pool.QueryRow(ctx, `
+		UPDATE jobs SET status = 'canceled', finished_at = NOW(), updated_at = NOW()
+		WHERE id = $1::uuid AND organization_id = $2::uuid
+		RETURNING id::text, organization_id::text, COALESCE(project_id::text, ''), COALESCE(requirement_id::text, ''),
+		          kind, title, status, progress, last_error
+	`, jobID, orgID).Scan(&j.ID, &j.OrganizationID, &j.ProjectID, &j.RequirementID, &j.Kind, &j.Title, &j.Status, &j.Progress, &j.LastError)
+	if err != nil {
+		if err == pgx.ErrNoRows {
+			return nil
+		}
+		return err
+	}
+	p.publishJobState(j)
+	return nil
 }
 
 func (p *PGStore) CreateJob(ctx context.Context, j domain.Job) (domain.Job, error) {
@@ -908,6 +947,9 @@ func (p *PGStore) CreateJob(ctx context.Context, j domain.Job) (domain.Job, erro
 		INSERT INTO jobs (id, organization_id, project_id, requirement_id, kind, title, payload, status, progress)
 		VALUES ($1, $2::uuid, NULLIF($3, '')::uuid, NULLIF($4, '')::uuid, $5, $6, $7, $8, $9)
 	`, j.ID, j.OrganizationID, j.ProjectID, j.RequirementID, j.Kind, j.Title, payloadBytes, j.Status, j.Progress)
+	if err == nil {
+		p.publishJobState(j)
+	}
 	return j, err
 }
 
@@ -917,18 +959,31 @@ func (p *PGStore) AppendJobLog(ctx context.Context, jobID, kind, text string) (d
 		INSERT INTO job_logs (job_id, kind, text) VALUES ($1::uuid, $2, $3)
 		RETURNING id, job_id::text, ts, kind, text
 	`, jobID, kind, text).Scan(&lg.ID, &lg.JobID, &lg.TS, &lg.Kind, &lg.Text)
+	if err == nil {
+		p.publishJobLog(ctx, lg)
+	}
 	return lg, err
 }
 
 func (p *PGStore) UpdateJobState(ctx context.Context, jobID, status string, progress int, errMsg string) error {
-	_, err := p.pool.Exec(ctx, `
+	var j domain.Job
+	err := p.pool.QueryRow(ctx, `
 		UPDATE jobs SET status = $2, progress = $3, last_error = $4,
 		       started_at = CASE WHEN $2 = 'running' AND started_at IS NULL THEN NOW() ELSE started_at END,
 		       finished_at = CASE WHEN $2 IN ('succeeded','failed','canceled') THEN NOW() ELSE finished_at END,
 		       updated_at = NOW()
 		WHERE id = $1::uuid
-	`, jobID, status, progress, errMsg)
-	return err
+		RETURNING id::text, organization_id::text, COALESCE(project_id::text, ''), COALESCE(requirement_id::text, ''),
+		          kind, title, status, progress, last_error
+	`, jobID, status, progress, errMsg).Scan(&j.ID, &j.OrganizationID, &j.ProjectID, &j.RequirementID, &j.Kind, &j.Title, &j.Status, &j.Progress, &j.LastError)
+	if err != nil {
+		if err == pgx.ErrNoRows {
+			return nil
+		}
+		return err
+	}
+	p.publishJobState(j)
+	return nil
 }
 
 func (p *PGStore) CreateRun(ctx context.Context, run domain.RequirementRun) (domain.RequirementRun, error) {
@@ -940,11 +995,42 @@ func (p *PGStore) CreateRun(ctx context.Context, run domain.RequirementRun) (dom
 	if run.StartedAt == nil {
 		run.StartedAt = &now
 	}
+	// 开启新一轮运行前，自动收口同一需求同阶段因进程崩溃或租约回收遗留的僵尸 running 记录。
+	if run.Status == "running" {
+		_, _ = p.pool.Exec(ctx, `
+			UPDATE requirement_runs
+			SET status = 'failed',
+			    error_message = CASE WHEN error_message = '' THEN '历史运行因任务中断或重试被自动收口' ELSE error_message END,
+			    finished_at = NOW()
+			WHERE organization_id = $1::uuid
+			  AND requirement_id = $2::uuid
+			  AND phase = $3
+			  AND status = 'running'
+		`, run.OrganizationID, run.RequirementID, run.Phase)
+	}
 	_, err := p.pool.Exec(ctx, `
 		INSERT INTO requirement_runs (id, organization_id, requirement_id, sandbox_id, round_no, phase, instruction, current_action, agent_mode, llm_provider, llm_model, status, started_at)
 		VALUES ($1, $2::uuid, $3::uuid, NULLIF($4, '')::uuid, $5, $6, $7, $8, COALESCE(NULLIF($9,''),'builtin'), $10, $11, $12, $13)
 	`, run.ID, run.OrganizationID, run.RequirementID, run.SandboxID, run.RoundNo, run.Phase, run.Instruction, run.CurrentAction, run.AgentMode, run.LLMProvider, run.LLMModel, run.Status, run.StartedAt)
 	return run, err
+}
+
+// CloseStaleRuns 收口指定需求与阶段残留的 running 状态记录，防止异常失败时留下僵尸运行记录。
+func (p *PGStore) CloseStaleRuns(ctx context.Context, orgID, requirementID, phase, reason string) error {
+	if strings.TrimSpace(reason) == "" {
+		reason = "任务异常终止，自动收口历史运行记录"
+	}
+	_, err := p.pool.Exec(ctx, `
+		UPDATE requirement_runs
+		SET status = 'failed',
+		    error_message = CASE WHEN error_message = '' THEN $4 ELSE error_message END,
+		    finished_at = NOW()
+		WHERE organization_id = $1::uuid
+		  AND requirement_id = $2::uuid
+		  AND ($3 = '' OR phase = $3)
+		  AND status = 'running'
+	`, orgID, requirementID, phase, reason)
+	return err
 }
 
 func (p *PGStore) FinishRun(ctx context.Context, runID, status, summary, errMsg, commitSHA string, toolCalls, additions, deletions int, tokIn, tokOut int64) error {
@@ -1004,15 +1090,26 @@ func (p *PGStore) SaveAcceptanceReport(ctx context.Context, rep domain.Acceptanc
 }
 
 func (p *PGStore) UpdateRequirementRuntime(ctx context.Context, orgID, reqID string, status domain.RequirementStatus, commitSHA, sandboxID string) error {
-	_, err := p.pool.Exec(ctx, `
+	var projectID, newStatus string
+	var currentRound int
+	var updatedAt time.Time
+	err := p.pool.QueryRow(ctx, `
 		UPDATE requirements SET
 		       status = COALESCE(NULLIF($3, ''), status),
 		       latest_commit_sha = COALESCE(NULLIF($4, ''), latest_commit_sha),
 		       active_sandbox_id = COALESCE(NULLIF($5, '')::uuid, active_sandbox_id),
 		       updated_at = NOW()
 		WHERE id = $1::uuid AND organization_id = $2::uuid
-	`, reqID, orgID, string(status), commitSHA, sandboxID)
-	return err
+		RETURNING project_id::text, status, current_round, updated_at
+	`, reqID, orgID, string(status), commitSHA, sandboxID).Scan(&projectID, &newStatus, &currentRound, &updatedAt)
+	if err != nil {
+		if err == pgx.ErrNoRows {
+			return nil
+		}
+		return err
+	}
+	p.publishRequirementState(orgID, projectID, reqID, domain.RequirementStatus(newStatus), currentRound, updatedAt)
+	return nil
 }
 
 func (p *PGStore) ListDeployments(ctx context.Context, orgID, projectID string) ([]domain.Deployment, error) {

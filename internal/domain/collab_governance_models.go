@@ -76,17 +76,24 @@ type NotificationChannel struct {
 	CreatedAt          time.Time  `json:"created_at"`
 }
 
-// ProjectMemory 表示项目级长期记忆与设计规范资产条目。
-type ProjectMemory struct {
-	ID             string    `json:"id"`
-	OrganizationID string    `json:"organization_id"`
-	ProjectID      string    `json:"project_id"`
-	Category       string    `json:"category"` // design_system | business_rule | architecture | decision
-	Title          string    `json:"title"`
-	Content        string    `json:"content"`
-	Pinned         bool      `json:"pinned"`
-	CreatedAt      time.Time `json:"created_at"`
-	UpdatedAt      time.Time `json:"updated_at"`
+// AgentMemory 表示 AI 自主维护的双层长期记忆主题（项目级与组织级）。
+// 常驻上下文仅暴露紧凑的 topic_key/title/summary 索引，详细 content_markdown 由智能体按需读取。
+type AgentMemory struct {
+	ID                  string     `json:"id"`
+	OrganizationID      string     `json:"organization_id"`
+	ScopeType           string     `json:"scope_type"` // project | org
+	ProjectID           string     `json:"project_id,omitempty"`
+	TopicKey            string     `json:"topic_key"`
+	Title               string     `json:"title"`
+	Summary             string     `json:"summary"`
+	ContentMarkdown     string     `json:"content_markdown"`
+	ScopePhases         []string   `json:"scope_phases,omitempty"`
+	Confidence          float64    `json:"confidence"`
+	HitCount            int        `json:"hit_count"`
+	LastUsedAt          *time.Time `json:"last_used_at,omitempty"`
+	SourceRequirementID string     `json:"source_requirement_id,omitempty"`
+	CreatedAt           time.Time  `json:"created_at"`
+	UpdatedAt           time.Time  `json:"updated_at"`
 }
 
 // ProjectDomain 表示项目绑定的子域名或自定义域名及自动 HTTPS 状态。

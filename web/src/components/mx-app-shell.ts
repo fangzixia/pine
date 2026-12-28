@@ -53,7 +53,6 @@ export class MxAppShell extends LitElement {
   @state() private sidebarCollapsed = localStorage.getItem(SIDEBAR_STORAGE_KEY) === '1';
   @state() private userMenuOpen = false;
   @state() private notifOpen = false;
-  private notifTimer: number | null = null;
 
   private readonly onStateChange = (): void => {
     this.requestUpdate();
@@ -664,9 +663,6 @@ export class MxAppShell extends LitElement {
     window.addEventListener('keydown', this.onWindowDismiss);
     void this.ensureShellData();
     void this.refreshNotifications();
-    this.notifTimer = window.setInterval(() => {
-      void this.refreshNotifications();
-    }, 30000);
   }
 
   override disconnectedCallback(): void {
@@ -674,10 +670,6 @@ export class MxAppShell extends LitElement {
     appState.removeEventListener('change', this.onStateChange);
     window.removeEventListener('click', this.onWindowDismiss);
     window.removeEventListener('keydown', this.onWindowDismiss);
-    if (this.notifTimer !== null) {
-      window.clearInterval(this.notifTimer);
-      this.notifTimer = null;
-    }
   }
 
   private async ensureShellData(): Promise<void> {

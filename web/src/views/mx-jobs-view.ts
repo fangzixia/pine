@@ -321,6 +321,8 @@ export class MxJobsView extends LitElement {
         return { label: '预览环境', tile: 'tile-sky', icon: 'eye' };
       case 'deploy':
         return { label: '构建部署', tile: 'tile-emerald', icon: 'rocket' };
+      case 'learn':
+        return { label: '后台经验整理', tile: 'tile-indigo', icon: 'sparkles' };
       default:
         return { label: '镜像构建', tile: 'tile-indigo', icon: 'box' };
     }

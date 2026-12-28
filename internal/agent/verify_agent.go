@@ -31,9 +31,15 @@ type VerifyRequest struct {
 	ChangedFiles           []string
 	GateEvidence           string
 	ScreenshotPaths        []string
+	PreviewServiceURL      string
 	SupportsVisualCheck    bool
 	Sandbox                sandbox.Provider
 	SandboxID              string
+	OrganizationID         string
+	ProjectID              string
+	RequirementID          string
+	MemoryIndex            string
+	MemoryStore            MemoryStore
 	LLMRequest             llm.ChatRequest
 	Timeout                time.Duration
 	OnEvent                func(Event)
@@ -91,11 +97,23 @@ func (v *VerifyAgent) Execute(ctx context.Context, req VerifyRequest) (*VerifyRe
 	if req.Sandbox != nil && strings.TrimSpace(req.SandboxID) != "" {
 		// 角色职责隔离：移除文件写入工具，保留代码读取与命令执行能力供智能体自主验证。
 		baseTools := buildCodingToolRegistry(req.Sandbox, req.SandboxID, newCodingToolState())
-		tools = baseTools.CloneExcluding("edit_file", "write_file")
+		tools = baseTools.CloneExcluding("edit_file", "write_file", "apply_patch")
+		if strings.EqualFold(strings.TrimSpace(req.ProjectType), "web") {
+			registerVisualScreenshotTool(tools, req.Sandbox, req.SandboxID, req.PreviewServiceURL)
+		}
 	}
 
 	var submitted atomic.Pointer[verifySubmissionPayload]
 	registerVerifySubmitTool(tools, &submitted)
+	if req.MemoryStore != nil {
+		RegisterMemoryTools(tools, req.MemoryStore, MemoryToolOptions{
+			OrganizationID: req.OrganizationID,
+			ProjectID:      req.ProjectID,
+			RequirementID:  req.RequirementID,
+			ReadOnly:       false,
+			AllowOrgWrite:  false,
+		})
+	}
 
 	sysPrompt := buildVerifySystemPrompt(req)
 	images := loadVerifyScreenshots(req.ScreenshotPaths, 2)
@@ -270,7 +288,8 @@ func buildVerifySystemPrompt(req VerifyRequest) string {
 	sb.WriteString(`你是独立于编码实现的质量验收智能体，职责是对项目产出进行客观核验，不负责修改业务代码。
 
 【现实状态】
-- 你运行在与编码会话隔离的独立环境中，可读取项目工作区、执行验证命令并审阅客观门禁证据与渲染截图（如有）。
+- 你运行在与编码会话隔离的独立环境中，可读取项目工作区、执行验证命令并审阅客观门禁证据与渲染截图（如有）；Docker 沙箱已预装 git、curl、jq、rg（ripgrep）、fd、python3、ps/pkill、ss/nc/lsof、unzip/zip 等基础工具链。
+- 运行器原生支持在单轮内并发执行多个独立的只读工具调用（如同时调用多个 read_file / find_files / grep_search / memory_read），可减少多轮往返。
 - 你的核验结论将直接决定本轮产出是交付真实验收台，还是将客观缺陷退回编码智能体修复（passed=false 或 severity="high" 的视觉缺陷会触发自动回炉修复）。
 
 【期望目标】
@@ -279,6 +298,10 @@ func buildVerifySystemPrompt(req VerifyRequest) string {
 	if req.SupportsVisualCheck && strings.TrimSpace(req.StyleSpecMD) != "" {
 		sb.WriteString("\n\n【项目设计规范】\n")
 		sb.WriteString(truncateVerifyRunes(req.StyleSpecMD, 2500))
+	}
+	if req.MemoryStore != nil || strings.TrimSpace(req.MemoryIndex) != "" {
+		sb.WriteString("\n")
+		sb.WriteString(FormatMemoryPromptSection(req.MemoryIndex, false))
 	}
 	return sb.String()
 }

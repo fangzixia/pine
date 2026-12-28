@@ -62,7 +62,6 @@ type ProjectDetail struct {
 	Activities    []domain.ProjectActivity     `json:"activities"`
 	Requirements  []domain.Requirement         `json:"requirements"`
 	Deployments   []domain.Deployment          `json:"deployments"`
-	Memories      []domain.ProjectMemory       `json:"memories"`
 	Domains       []domain.ProjectDomain       `json:"domains"`
 	Style         *domain.ProjectStyle         `json:"style,omitempty"`
 }
@@ -110,6 +109,7 @@ type Repository interface {
 
 	CreateRun(ctx context.Context, run domain.RequirementRun) (domain.RequirementRun, error)
 	FinishRun(ctx context.Context, runID, status, summary, errMsg, commitSHA string, toolCalls, additions, deletions int, tokIn, tokOut int64) error
+	CloseStaleRuns(ctx context.Context, orgID, requirementID, phase, reason string) error
 	SaveFileChanges(ctx context.Context, orgID, reqID, runID string, changes []domain.FileChange) error
 	SaveTestRun(ctx context.Context, tr domain.TestRun) (domain.TestRun, error)
 	SaveAcceptanceReport(ctx context.Context, report domain.AcceptanceReport) (domain.AcceptanceReport, error)
@@ -150,10 +150,12 @@ type Repository interface {
 	DeleteNotificationChannel(ctx context.Context, orgID, channelID string) error
 	UpdateNotificationChannelDelivery(ctx context.Context, orgID, channelID, status, errMsg string) error
 
-	ListProjectMemories(ctx context.Context, orgID, projectID string) ([]domain.ProjectMemory, error)
-	CreateProjectMemory(ctx context.Context, mem domain.ProjectMemory) (domain.ProjectMemory, error)
-	UpdateProjectMemory(ctx context.Context, orgID, memID, title, content, category string, pinned bool) (domain.ProjectMemory, error)
-	DeleteProjectMemory(ctx context.Context, orgID, memID string) error
+	ListAgentMemories(ctx context.Context, orgID, scopeType, projectID string) ([]domain.AgentMemory, error)
+	GetAgentMemoryByTopic(ctx context.Context, orgID, scopeType, projectID, topicKey string) (*domain.AgentMemory, error)
+	UpsertAgentMemory(ctx context.Context, mem domain.AgentMemory) (domain.AgentMemory, error)
+	DeleteAgentMemoryByTopic(ctx context.Context, orgID, scopeType, projectID, topicKey string) (bool, error)
+	TouchAgentMemoryHit(ctx context.Context, orgID, memID string) error
+	PruneAgentMemories(ctx context.Context, orgID, scopeType, projectID string, maxTopics int) (int64, error)
 
 	ListProjectDomains(ctx context.Context, orgID, projectID string) ([]domain.ProjectDomain, error)
 	CreateProjectDomain(ctx context.Context, d domain.ProjectDomain) (domain.ProjectDomain, error)
@@ -179,7 +181,7 @@ type Repository interface {
 
 	GetProjectStyle(ctx context.Context, orgID, projectID string) (*domain.ProjectStyle, error)
 	UpsertProjectStyle(ctx context.Context, style domain.ProjectStyle) (domain.ProjectStyle, error)
-	// RecordAcceptanceDecision 将本轮验收报告的结论（accepted / rejected）与评语落库，报告无记录时忽略。
+	// RecordAcceptanceDecision 将本轮验收报告的结论（approved / rejected）与评语落库，报告无记录时忽略。
 	RecordAcceptanceDecision(ctx context.Context, orgID, reqID, decision, note string, reviewedAt time.Time) error
 
 	RecordAIUsage(ctx context.Context, ev domain.AIUsageEvent) error

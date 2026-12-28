@@ -30,6 +30,7 @@ import (
 	"matrix/internal/db"
 	"matrix/internal/deploy"
 	"matrix/internal/domain"
+	"matrix/internal/eventbus"
 	"matrix/internal/gitops"
 	"matrix/internal/llm"
 	"matrix/internal/mail"
@@ -54,6 +55,7 @@ type Server struct {
 	cipher   *crypto.Cipher
 	worker   *worker.Worker
 	notifier *notify.Service
+	bus      *eventbus.Bus
 	spaFS    fs.FS
 	engine   *gin.Engine
 	authz    *authz.Service
@@ -121,6 +123,11 @@ func (s *Server) AttachRuntime(w *worker.Worker, gw *llm.Gateway, c *crypto.Ciph
 	s.cipher = c
 }
 
+// SetEventBus 注入实时领域事件总线，供组织级概览流与单任务详情流统一订阅。
+func (s *Server) SetEventBus(bus *eventbus.Bus) {
+	s.bus = bus
+}
+
 // Handler 返回支持泛域名预览隔离与主控制面路由的根处理器。
 func (s *Server) Handler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -146,8 +153,9 @@ func (s *Server) registerRoutes() {
 	s.authOnly("POST /api/v1/auth/password/change", s.handleChangePassword)
 	s.authOnly("PATCH /api/v1/auth/profile", s.handleUpdateProfile)
 
-	// 工作台
+	// 工作台与实时领域事件订阅流
 	s.api("GET /api/v1/dashboard", authz.PermProjectRead, s.handleDashboard)
+	s.api("GET /api/v1/events/live", authz.PermProjectRead, s.handleLiveEventsSSE)
 
 	// 项目与资源
 	s.api("GET /api/v1/projects", authz.PermProjectRead, s.handleListProjects)
@@ -1198,10 +1206,13 @@ func (s *Server) handleTransitionRequirement(w http.ResponseWriter, r *http.Requ
 		return err
 	}
 
-	// 退回修改进入新一轮 AI 分析优化时：记录本轮验收报告结论为 rejected，确保修改原因可追溯。
+	// 退回修改进入新一轮 AI 分析优化时：记录本轮验收报告结论为 rejected，并触发后台自主记忆整理沉淀用户纠偏。
 	if body.TargetStatus == domain.StatusPlanning && curDet.Requirement.Status == domain.StatusReviewing {
 		if derr := s.repo.RecordAcceptanceDecision(r.Context(), org.OrganizationID, updated.ID, "rejected", body.Note, time.Now()); derr != nil {
 			s.logger.WarnContext(r.Context(), "记录验收驳回结论失败", "requirement_id", updated.ID, "error", derr)
+		}
+		if s.worker != nil {
+			s.worker.EnqueueLearn(r.Context(), org.OrganizationID, updated.ProjectID, updated.ID, "review_rejected", body.Note)
 		}
 	}
 	// 取消或停止进行中的分析/开发任务时，一并通知运行中 AgentSession 停止并取消在途 Job。
@@ -1264,7 +1275,7 @@ func (s *Server) handleTransitionRequirement(w http.ResponseWriter, r *http.Requ
 		if acceptNote == "" {
 			acceptNote = "验收通过"
 		}
-		if derr := s.repo.RecordAcceptanceDecision(r.Context(), org.OrganizationID, updated.ID, "accepted", acceptNote, time.Now()); derr != nil {
+		if derr := s.repo.RecordAcceptanceDecision(r.Context(), org.OrganizationID, updated.ID, "approved", acceptNote, time.Now()); derr != nil {
 			s.logger.WarnContext(r.Context(), "记录验收通过结论失败", "requirement_id", updated.ID, "error", derr)
 		}
 		s.recordAudit(r.Context(), org, "requirement.accept_release", "requirement", updated.ID,
@@ -1378,49 +1389,6 @@ func (s *Server) handleCancelJob(w http.ResponseWriter, r *http.Request, org *au
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{"canceled": true}, reqID)
 	return nil
-}
-
-func (s *Server) handleJobSSE(w http.ResponseWriter, r *http.Request, org *auth.OrgContext, _ string) error {
-	flusher, ok := w.(http.Flusher)
-	if !ok {
-		return apperr.BadRequest("SSE_UNSUPPORTED", "当前连接不支持流式响应")
-	}
-	w.Header().Set("Content-Type", "text/event-stream")
-	w.Header().Set("Cache-Control", "no-cache")
-	w.Header().Set("Connection", "keep-alive")
-
-	jobID := r.PathValue("id")
-	var cursor int64
-	if raw := r.URL.Query().Get("since"); raw != "" {
-		cursor, _ = strconv.ParseInt(raw, 10, 64)
-	}
-
-	ticker := time.NewTicker(400 * time.Millisecond)
-	defer ticker.Stop()
-
-	for {
-		job, logs, err := s.repo.GetJobWithLogs(r.Context(), org.OrganizationID, jobID, cursor)
-		if err != nil {
-			return nil
-		}
-		for _, l := range logs {
-			b, _ := json.Marshal(l)
-			fmt.Fprintf(w, "id: %d\nevent: log\ndata: %s\n\n", l.ID, b)
-			cursor = l.ID
-		}
-		flusher.Flush()
-		if job.Status != "running" && job.Status != "queued" {
-			b, _ := json.Marshal(job)
-			fmt.Fprintf(w, "event: done\ndata: %s\n\n", b)
-			flusher.Flush()
-			return nil
-		}
-		select {
-		case <-r.Context().Done():
-			return nil
-		case <-ticker.C:
-		}
-	}
 }
 
 func (s *Server) handleListDeployments(w http.ResponseWriter, r *http.Request, org *auth.OrgContext, reqID string) error {

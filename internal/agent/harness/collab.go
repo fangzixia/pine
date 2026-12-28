@@ -14,13 +14,14 @@ const maxSubagentDepth = 2
 
 // CollabOptions 配置 4 个内核级协作原语（update_plan / ask_user / request_plan_review / spawn_subagent）的回调与上下文。
 type CollabOptions struct {
-	Runner          *Runner
-	ParentAgentID   string
-	CurrentDepth    int
-	BaseLLMRequest  llm.ChatRequest
-	BaseSystemHint  string
-	OnTodosUpdate   func([]domain.AgentTodo)
-	OnSubagentUsage func(tokIn, tokOut int64)
+	Runner             *Runner
+	ParentAgentID      string
+	CurrentDepth       int
+	BaseLLMRequest     llm.ChatRequest
+	ReadOnlyLLMRequest *llm.ChatRequest // 可选：只读探索子 Agent 路由至更轻量的 standard 档模型
+	BaseSystemHint     string
+	OnTodosUpdate      func([]domain.AgentTodo)
+	OnSubagentUsage    func(tokIn, tokOut int64)
 }
 
 // RegisterCollabTools 将 4 个内核级协作原语注册到任意任务 Profile 的工具表中。
@@ -261,11 +262,15 @@ func RegisterCollabTools(reg *Registry, opts CollabOptions) {
 					childSys += "\n\n" + opts.BaseSystemHint
 				}
 
+				childLLM := opts.BaseLLMRequest
+				if readOnly && opts.ReadOnlyLLMRequest != nil && opts.ReadOnlyLLMRequest.Model != "" {
+					childLLM = *opts.ReadOnlyLLMRequest
+				}
 				subRes, err := opts.Runner.Run(ctx, RunRequest{
 					AgentID:       subID,
 					ParentAgentID: parentID,
 					Depth:         opts.CurrentDepth + 1,
-					LLMRequest:    opts.BaseLLMRequest,
+					LLMRequest:    childLLM,
 					SystemPrompt:  childSys,
 					Messages:      []llm.Message{{Role: "user", Content: task}},
 					Tools:         childTools,

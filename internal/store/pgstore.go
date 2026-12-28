@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
+	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -14,12 +15,16 @@ import (
 	"matrix/internal/crypto"
 	"matrix/internal/db"
 	"matrix/internal/domain"
+	"matrix/internal/eventbus"
 )
 
 // PGStore 基于 PostgreSQL pgxpool 实现全量多租户核心持久化仓储。
 type PGStore struct {
-	pool   *pgxpool.Pool
-	cipher *crypto.Cipher
+	pool       *pgxpool.Pool
+	cipher     *crypto.Cipher
+	bus        *eventbus.Bus
+	jobScopeMu sync.RWMutex
+	jobScopes  map[string]jobScope
 }
 
 // NewPGStore 创建 PostgreSQL 仓储实例。
@@ -298,7 +303,7 @@ func (p *PGStore) GetDashboard(ctx context.Context, orgID string) (DashboardSumm
 	_ = p.pool.QueryRow(ctx, `
 		SELECT COUNT(*) FROM requirements r
 		JOIN projects p ON p.id = r.project_id AND p.deleted_at IS NULL
-		WHERE r.organization_id = $1::uuid AND r.deleted_at IS NULL AND r.status IN ('developing','testing','failed','deploying')
+		WHERE r.organization_id = $1::uuid AND r.deleted_at IS NULL AND r.status IN ('planning','developing','testing','failed','deploying')
 	`, orgID).Scan(&sum.ActiveReqCount)
 	_ = p.pool.QueryRow(ctx, `
 		SELECT COUNT(*) FROM requirements r
@@ -315,7 +320,7 @@ func (p *PGStore) GetDashboard(ctx context.Context, orgID string) (DashboardSumm
 	for _, r := range reqs {
 		if r.Status == domain.StatusReviewing {
 			sum.PendingReviewItems = append(sum.PendingReviewItems, r)
-		} else if r.Status == domain.StatusDeveloping || r.Status == domain.StatusTesting || r.Status == domain.StatusFailed || r.Status == domain.StatusDeploying {
+		} else if r.Status == domain.StatusPlanning || r.Status == domain.StatusDeveloping || r.Status == domain.StatusTesting || r.Status == domain.StatusFailed || r.Status == domain.StatusDeploying {
 			sum.InProgressItems = append(sum.InProgressItems, r)
 		}
 	}
@@ -347,6 +352,7 @@ func (p *PGStore) GetDashboard(ctx context.Context, orgID string) (DashboardSumm
 			sum.ActiveJobs = append(sum.ActiveJobs, j)
 		}
 	}
+	p.attachLatestActivities(ctx, orgID, nil, sum.ActiveJobs)
 	return sum, nil
 }
 

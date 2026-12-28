@@ -1,11 +1,9 @@
 package agent
 
 import (
-	"bytes"
 	"context"
+	"encoding/base64"
 	"fmt"
-	"path"
-	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -15,17 +13,17 @@ import (
 	"matrix/internal/domain"
 	"matrix/internal/llm"
 	"matrix/internal/sandbox"
+	"matrix/internal/testgate"
 )
 
 const (
-	defaultReadMaxLines   = 400
+	defaultReadMaxLines   = 800
 	defaultFindMaxResults = 200
 	defaultGrepMaxResults = 80
-	maxGrepFileSizeBytes  = 512 * 1024
 	defaultCmdTimeoutSec  = 300
 	maxCmdTimeoutSec      = 600
 	cmdOutputHeadLines    = 30
-	cmdOutputTailLines    = 120
+	cmdOutputTailLines    = 90
 )
 
 // codingToolState 记录编码会话中跨工具共享的变更追踪状态（线程安全）。
@@ -72,7 +70,7 @@ func buildCodingToolRegistry(sbx sandbox.Provider, sandboxID string, state *codi
 		ReadOnly: true,
 		Def: llm.ToolDef{
 			Name:        "read_file",
-			Description: "读取沙箱内指定文件的内容（带行号）。大文件可通过 start_line 和 end_line 分段读取，默认单次最多返回 400 行。",
+			Description: "读取沙箱内指定文件的内容（带行号）。大文件可通过 start_line 和 end_line 分段读取，默认单次最多返回 800 行。",
 			Parameters: map[string]any{
 				"type":     "object",
 				"required": []string{"path"},
@@ -189,8 +187,12 @@ func buildCodingToolRegistry(sbx sandbox.Provider, sandboxID string, state *codi
 				Kind: "edit",
 				Text: fmt.Sprintf("%s (+%d -%d)", relPath, adds, dels),
 			})
+			outMsg := fmt.Sprintf("ok: 已对 %s 应用 %d 处精确编辑 (+%d -%d)", relPath, len(edits), adds, dels)
+			if diag := runPostEditDiagnostics(ctx, sbx, sandboxID, relPath, updated); diag != "" {
+				outMsg += "\n" + diag
+			}
 			return harness.ToolResult{
-				Output: fmt.Sprintf("ok: 已对 %s 应用 %d 处精确编辑 (+%d -%d)", relPath, len(edits), adds, dels),
+				Output: outMsg,
 			}
 		},
 	})
@@ -244,18 +246,22 @@ func buildCodingToolRegistry(sbx sandbox.Provider, sandboxID string, state *codi
 				Kind: kind,
 				Text: fmt.Sprintf("%s (+%d -%d)", relPath, adds, dels),
 			})
+			outMsg := fmt.Sprintf("ok: wrote %d bytes to %s (+%d -%d)", len(content), relPath, adds, dels)
+			if diag := runPostEditDiagnostics(ctx, sbx, sandboxID, relPath, content); diag != "" {
+				outMsg += "\n" + diag
+			}
 			return harness.ToolResult{
-				Output: fmt.Sprintf("ok: wrote %d bytes to %s (+%d -%d)", len(content), relPath, adds, dels),
+				Output: outMsg,
 			}
 		},
 	})
 
-	// 4. find_files：跨平台文件查找。
+	// 4. find_files：直接调用沙箱内预装的 fd 单次高速查找文件。
 	reg.Register(harness.Tool{
 		ReadOnly: true,
 		Def: llm.ToolDef{
 			Name:        "find_files",
-			Description: "在沙箱工作区按目录、glob 模式与深度查找文件（自动忽略 .git/node_modules/dist 等产物目录）。",
+			Description: "在沙箱工作区按目录、glob 模式与深度查找文件（基于预装 fd，自动忽略 .git/node_modules/dist 等产物目录）。",
 			Parameters: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -278,45 +284,9 @@ func buildCodingToolRegistry(sbx sandbox.Provider, sandboxID string, state *codi
 				maxRes = defaultFindMaxResults
 			}
 
-			entries, err := sbx.ListFiles(ctx, sandboxID, dir)
+			matched, truncated, err := execSandboxFind(ctx, sbx, sandboxID, dir, pattern, maxDepth, maxRes)
 			if err != nil {
-				return harness.ToolResult{Output: "error: 列目录失败: " + err.Error(), IsError: true}
-			}
-
-			basePrefix := ""
-			if dir != "." && dir != "" {
-				basePrefix = strings.Trim(strings.ReplaceAll(dir, "\\", "/"), "/") + "/"
-			}
-
-			matched := make([]string, 0, min(len(entries), maxRes))
-			truncated := false
-			for _, e := range entries {
-				norm := strings.TrimPrefix(strings.ReplaceAll(e.Path, "\\", "/"), "./")
-				if shouldIgnorePath(norm) {
-					continue
-				}
-				rel := norm
-				if basePrefix != "" {
-					if !strings.HasPrefix(norm, basePrefix) {
-						continue
-					}
-					rel = strings.TrimPrefix(norm, basePrefix)
-				}
-				if maxDepth > 0 && strings.Count(rel, "/")+1 > maxDepth {
-					continue
-				}
-				if pattern != "" && !matchGlob(norm, pattern) {
-					continue
-				}
-				if len(matched) >= maxRes {
-					truncated = true
-					break
-				}
-				if e.IsDir {
-					matched = append(matched, norm+"/")
-				} else {
-					matched = append(matched, norm)
-				}
+				return harness.ToolResult{Output: "error: " + err.Error(), IsError: true}
 			}
 
 			emit(harness.Event{
@@ -324,7 +294,7 @@ func buildCodingToolRegistry(sbx sandbox.Provider, sandboxID string, state *codi
 				Text: fmt.Sprintf("查找文件 %s（pattern=%q，命中 %d 项）", dir, pattern, len(matched)),
 			})
 			if len(matched) == 0 {
-				return harness.ToolResult{Output: "未找到匹配的文件。"}
+				return harness.ToolResult{Output: fmt.Sprintf("在 %s 下未找到匹配文件。", dir)}
 			}
 			var sb strings.Builder
 			sb.WriteString(strings.Join(matched, "\n"))
@@ -335,21 +305,22 @@ func buildCodingToolRegistry(sbx sandbox.Provider, sandboxID string, state *codi
 		},
 	})
 
-	// 5. grep_search：跨平台代码内容检索。
+	// 5. grep_search：直接调用沙箱内预装的 ripgrep (rg) 单次高速检索代码内容。
 	reg.Register(harness.Tool{
 		ReadOnly: true,
 		Def: llm.ToolDef{
 			Name:        "grep_search",
-			Description: "在沙箱工作区代码中按关键字或正则表达式搜索内容，返回匹配的文件路径、行号与代码行。",
+			Description: "在沙箱工作区代码中按关键字或正则表达式搜索内容（基于预装 rg），返回匹配的文件路径、行号、可选上下文行与代码行。",
 			Parameters: map[string]any{
 				"type":     "object",
 				"required": []string{"query"},
 				"properties": map[string]any{
-					"query":       map[string]any{"type": "string", "description": "要搜索的字符串或正则表达式"},
-					"dir":         map[string]any{"type": "string", "description": "搜索目录，默认 '.'"},
-					"glob":        map[string]any{"type": "string", "description": "可选文件过滤模式，如 '*.go'、'*.ts'"},
-					"is_regex":    map[string]any{"type": "boolean", "description": "是否按正则匹配，默认 false（字面量大小写敏感）"},
-					"max_results": map[string]any{"type": "integer", "description": "最大返回匹配行数，默认 80"},
+					"query":         map[string]any{"type": "string", "description": "要搜索的字符串或正则表达式"},
+					"dir":           map[string]any{"type": "string", "description": "搜索目录，默认 '.'"},
+					"glob":          map[string]any{"type": "string", "description": "可选文件过滤模式，如 '*.go'、'*.ts'"},
+					"is_regex":      map[string]any{"type": "boolean", "description": "是否按正则匹配，默认 false（字面量大小写敏感）"},
+					"context_lines": map[string]any{"type": "integer", "description": "可选匹配行前后上下文行数（0-5，默认 0）"},
+					"max_results":   map[string]any{"type": "integer", "description": "最大返回匹配行数，默认 80"},
 				},
 			},
 		},
@@ -364,70 +335,15 @@ func buildCodingToolRegistry(sbx sandbox.Provider, sandboxID string, state *codi
 			}
 			globPat := strings.TrimSpace(strArg(args, "glob"))
 			isRegex, _ := args["is_regex"].(bool)
+			ctxLines := intArg(args, "context_lines", 0)
 			maxRes := intArg(args, "max_results", defaultGrepMaxResults)
 			if maxRes <= 0 {
 				maxRes = defaultGrepMaxResults
 			}
 
-			var re *regexp.Regexp
-			if isRegex {
-				var err error
-				re, err = regexp.Compile(query)
-				if err != nil {
-					return harness.ToolResult{Output: "error: 无效的正则表达式: " + err.Error(), IsError: true}
-				}
-			}
-
-			entries, err := sbx.ListFiles(ctx, sandboxID, dir)
+			hits, truncated, err := execSandboxGrep(ctx, sbx, sandboxID, query, dir, globPat, isRegex, ctxLines, maxRes)
 			if err != nil {
-				return harness.ToolResult{Output: "error: 扫描搜索目录失败: " + err.Error(), IsError: true}
-			}
-
-			var hits []string
-			truncated := false
-			for _, e := range entries {
-				if ctx.Err() != nil {
-					break
-				}
-				if e.IsDir || e.Size > maxGrepFileSizeBytes {
-					continue
-				}
-				norm := strings.TrimPrefix(strings.ReplaceAll(e.Path, "\\", "/"), "./")
-				if shouldIgnorePath(norm) {
-					continue
-				}
-				if globPat != "" && !matchGlob(norm, globPat) {
-					continue
-				}
-				raw, rerr := sbx.ReadFile(ctx, sandboxID, norm)
-				if rerr != nil || len(raw) > maxGrepFileSizeBytes || isBinaryBytes(raw) {
-					continue
-				}
-				lineNo := 0
-				for line := range strings.SplitSeq(string(raw), "\n") {
-					lineNo++
-					matched := false
-					if isRegex {
-						matched = re.MatchString(line)
-					} else {
-						matched = strings.Contains(line, query)
-					}
-					if !matched {
-						continue
-					}
-					trimmed := strings.TrimRight(line, "\r")
-					if len(trimmed) > 300 {
-						trimmed = trimmed[:300] + "..."
-					}
-					hits = append(hits, fmt.Sprintf("%s:%d: %s", norm, lineNo, trimmed))
-					if len(hits) >= maxRes {
-						truncated = true
-						break
-					}
-				}
-				if truncated {
-					break
-				}
+				return harness.ToolResult{Output: "error: " + err.Error(), IsError: true}
 			}
 
 			emit(harness.Event{
@@ -515,7 +431,7 @@ func buildCodingToolRegistry(sbx sandbox.Provider, sandboxID string, state *codi
 			}
 
 			rawOut := strings.TrimSpace(strings.TrimSpace(res.Stdout) + "\n" + strings.TrimSpace(res.Stderr))
-			clipped := harness.TruncateLinesHeadTail(rawOut, cmdOutputHeadLines, cmdOutputTailLines)
+			clipped := smartClipCommandOutput(rawOut, res.ExitCode)
 			if res.ExitCode == 0 {
 				emitSafe(harness.Event{
 					Kind: "ok",
@@ -535,6 +451,9 @@ func buildCodingToolRegistry(sbx sandbox.Provider, sandboxID string, state *codi
 			}
 		},
 	})
+
+	// 7. apply_patch：跨多文件原子精确补丁工具。
+	registerApplyPatchTool(reg, sbx, sandboxID, state)
 
 	return reg
 }
@@ -642,44 +561,6 @@ func splitLinesForDiff(s string) []string {
 	return slices.Collect(strings.SplitSeq(s, "\n"))
 }
 
-func shouldIgnorePath(normPath string) bool {
-	for p := range strings.SplitSeq(normPath, "/") {
-		switch p {
-		case ".git", "node_modules", "dist", "bin", ".next", "vendor", "__pycache__", ".venv":
-			return true
-		}
-	}
-	return false
-}
-
-func matchGlob(normPath, pattern string) bool {
-	pattern = strings.ReplaceAll(pattern, "\\", "/")
-	if ok, _ := path.Match(pattern, path.Base(normPath)); ok {
-		return true
-	}
-	if ok, _ := path.Match(pattern, normPath); ok {
-		return true
-	}
-	// 支持常见 "**/*.ext" 简写。
-	if sub, ok := strings.CutPrefix(pattern, "**/"); ok {
-		if ok, _ := path.Match(sub, path.Base(normPath)); ok {
-			return true
-		}
-		if ok, _ := path.Match(sub, normPath); ok {
-			return true
-		}
-	}
-	return false
-}
-
-func isBinaryBytes(data []byte) bool {
-	sample := data
-	if len(sample) > 8000 {
-		sample = sample[:8000]
-	}
-	return bytes.IndexByte(sample, 0) >= 0
-}
-
 func strArg(args map[string]any, key string) string {
 	v, _ := args[key].(string)
 	return v
@@ -696,4 +577,102 @@ func intArg(args map[string]any, key string, def int) int {
 	default:
 		return def
 	}
+}
+
+// registerVisualScreenshotTool 为 Web 项目的编码与独立验收阶段注册基于控制面 chromedp 的真实无头截图工具。
+// 仅访问当前隔离沙箱内的运行服务端口，严禁访问外部任意主机；截图通过多模态图片载荷返回给模型（纯文本模型自动降级）。
+func registerVisualScreenshotTool(reg *harness.Registry, sbx sandbox.Provider, sandboxID, defaultBaseURL string) {
+	if reg == nil || sbx == nil || strings.TrimSpace(sandboxID) == "" {
+		return
+	}
+	reg.Register(harness.Tool{
+		ReadOnly: true,
+		Def: llm.ToolDef{
+			Name:        "capture_screenshot",
+			Description: "使用真实无头 Chromium 打开隔离沙箱内已启动的 Web 服务页面并截取 PNG 画面，同时返回视口尺寸、DOM 文本量与浏览器控制台/网络报错。仅接受相对路径（如 / 或 /index.html）与沙箱监听端口。",
+			Parameters: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"path":    map[string]any{"type": "string", "description": "页面相对路径，默认 /"},
+					"port":    map[string]any{"type": "integer", "description": "沙箱内应用监听端口（省略时优先使用已就绪预览服务地址，否则默认 8080）"},
+					"width":   map[string]any{"type": "integer", "description": "视口宽度像素（320-1920，默认 1280）"},
+					"height":  map[string]any{"type": "integer", "description": "视口高度像素（320-1600，默认 800）"},
+					"wait_ms": map[string]any{"type": "integer", "description": "页面就绪后额外等待毫秒数（100-5000，默认 600，可用于观察动画/异步渲染）"},
+				},
+			},
+		},
+		Execute: func(ctx context.Context, args map[string]any, emit func(harness.Event)) harness.ToolResult {
+			relPath := strings.TrimSpace(strArg(args, "path"))
+			if relPath == "" {
+				relPath = "/"
+			}
+			if strings.Contains(relPath, "://") || strings.HasPrefix(relPath, "//") {
+				return harness.ToolResult{Output: "path 参数仅允许沙箱站内相对路径（如 / 或 /index.html），不允许外部 URL", IsError: true}
+			}
+			if !strings.HasPrefix(relPath, "/") {
+				relPath = "/" + relPath
+			}
+			port := intArg(args, "port", 0)
+			width := max(320, min(1920, intArg(args, "width", 1280)))
+			height := max(320, min(1600, intArg(args, "height", 800)))
+			waitMS := max(100, min(5000, intArg(args, "wait_ms", 600)))
+
+			baseURL := strings.TrimRight(strings.TrimSpace(defaultBaseURL), "/")
+			if port > 0 || !strings.HasPrefix(strings.ToLower(baseURL), "http") {
+				if port <= 0 {
+					port = 8080
+				}
+				if res, ok := sbx.(sandbox.EndpointResolver); ok {
+					u, err := res.ResolveEndpoint(ctx, sandboxID, port)
+					if err != nil {
+						return harness.ToolResult{Output: "解析沙箱访问地址失败: " + err.Error(), IsError: true}
+					}
+					baseURL = strings.TrimRight(u, "/")
+				} else {
+					baseURL = fmt.Sprintf("http://127.0.0.1:%d", port)
+				}
+			}
+
+			targetURL := baseURL + relPath
+			emit(harness.Event{Kind: "read", ToolName: "capture_screenshot", Text: fmt.Sprintf("无头浏览器渲染截图 %s（%d×%d）", relPath, width, height)})
+			capRes, err := testgate.CapturePageScreenshot(ctx, targetURL, width, height, waitMS)
+			if err != nil {
+				emit(harness.Event{Kind: "err", ToolName: "capture_screenshot", Text: "页面截图失败: " + err.Error()})
+				return harness.ToolResult{Output: fmt.Sprintf("访问 %s 截图失败（请确认沙箱内服务已监听对应端口且绑定 0.0.0.0）: %v", relPath, err), IsError: true}
+			}
+
+			var sb strings.Builder
+			fmt.Fprintf(&sb, "已采集页面真实渲染截图：%s（视口 %d×%d，PNG %d 字节）\n", relPath, capRes.Width, capRes.Height, len(capRes.PNG))
+			fmt.Fprintf(&sb, "页面指标：可见文本 %d 字符 · 交互元素 %d 个 · 可视画布/图形元素 %d 个 · 滚动宽度 %dpx / 视口宽度 %dpx\n",
+				capRes.TextLen, capRes.Interactive, capRes.VisualMedia, capRes.ScrollWidth, capRes.InnerWidth)
+			if len(capRes.JSErrors) > 0 {
+				fmt.Fprintf(&sb, "JS 未捕获异常（%d）：%s\n", len(capRes.JSErrors), strings.Join(capRes.JSErrors, " | "))
+			}
+			if len(capRes.ConsoleErrors) > 0 {
+				fmt.Fprintf(&sb, "Console Error（%d）：%s\n", len(capRes.ConsoleErrors), strings.Join(capRes.ConsoleErrors, " | "))
+			}
+			if len(capRes.HTTPErrors) > 0 {
+				fmt.Fprintf(&sb, "HTTP 资源异常（%d）：%s\n", len(capRes.HTTPErrors), strings.Join(capRes.HTTPErrors, " | "))
+			}
+			if len(capRes.NetErrors) > 0 {
+				fmt.Fprintf(&sb, "网络加载失败（%d）：%s\n", len(capRes.NetErrors), strings.Join(capRes.NetErrors, " | "))
+			}
+			if len(capRes.JSErrors) == 0 && len(capRes.ConsoleErrors) == 0 && len(capRes.HTTPErrors) == 0 && len(capRes.NetErrors) == 0 {
+				sb.WriteString("运行期异常：无（JS/Console/HTTP/网络均正常）\n")
+			}
+
+			var imgs []llm.ImagePart
+			if len(capRes.PNG) > 0 {
+				imgs = append(imgs, llm.ImagePart{
+					MimeType:   "image/png",
+					DataBase64: base64.StdEncoding.EncodeToString(capRes.PNG),
+				})
+			}
+			emit(harness.Event{Kind: "ok", ToolName: "capture_screenshot", Text: fmt.Sprintf("已完成页面截图（%d×%d，异常 %d 项）", capRes.Width, capRes.Height, len(capRes.JSErrors)+len(capRes.ConsoleErrors)+len(capRes.HTTPErrors)+len(capRes.NetErrors))})
+			return harness.ToolResult{
+				Output: sb.String(),
+				Images: imgs,
+			}
+		},
+	})
 }

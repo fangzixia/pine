@@ -3,9 +3,12 @@ import { customElement, property, state } from 'lit/decorators.js';
 import {
   api,
   ApiClientError,
+  type LiveActivityEvent,
+  type LiveRequirementStateEvent,
   type Requirement,
 } from '../api/client';
 import { appState, formatRelativeTime, requirementStatusMeta } from '../state/app-state';
+import { liveEvents } from '../state/live-events';
 import {
   mxBadgeStyles,
   mxBaseStyles,
@@ -82,6 +85,39 @@ export class MxRequirementsView extends LitElement {
   @state() private startNow = true;
   @state() private creating = false;
   @state() private draftAttachments: AIComposerAttachment[] = [];
+  @state() private liveVersion = 0;
+
+  private reloadTimer: number | null = null;
+
+  private readonly onLiveActivity = (evt: Event): void => {
+    const detail = (evt as CustomEvent<LiveActivityEvent>).detail;
+    if (!detail || (detail.project_id && detail.project_id !== this.projectId)) return;
+    this.liveVersion += 1;
+  };
+
+  private readonly onLiveRequirementState = (evt: Event): void => {
+    const detail = (evt as CustomEvent<LiveRequirementStateEvent>).detail;
+    if (!detail || detail.project_id !== this.projectId) return;
+    const idx = this.items.findIndex((r) => r.id === detail.id);
+    if (idx >= 0) {
+      const target = this.items[idx];
+      if (!target) return;
+      const next = [...this.items];
+      next[idx] = {
+        ...target,
+        status: detail.status,
+        current_round: detail.current_round,
+        updated_at: detail.updated_at,
+      };
+      this.items = next;
+      return;
+    }
+    this.scheduleSilentReload();
+  };
+
+  private readonly onLiveReconnected = (): void => {
+    this.scheduleSilentReload();
+  };
 
   static override styles = [
     mxBaseStyles,
@@ -206,18 +242,19 @@ export class MxRequirementsView extends LitElement {
         color: var(--mx-text-muted);
         margin-top: 8px;
       }
-      .k-prog {
-        height: 4px;
-        border-radius: 999px;
-        background: var(--mx-line);
-        overflow: hidden;
-        margin-top: 6px;
+      .k-live-row {
+        display: flex;
+        align-items: center;
+        gap: 4px;
+        min-width: 0;
+        min-height: 17px;
+        font-size: 11.5px;
+        color: var(--mx-ai);
       }
-      .k-prog-fill {
-        height: 100%;
-        width: 68%;
-        background: linear-gradient(90deg, var(--mx-primary), var(--mx-ai));
-        border-radius: 999px;
+      .k-live-icon {
+        flex-shrink: 0;
+        display: inline-flex;
+        align-items: center;
       }
       .k-mini-preview {
         padding: 7px 9px;
@@ -302,6 +339,24 @@ export class MxRequirementsView extends LitElement {
     `,
   ];
 
+  override connectedCallback(): void {
+    super.connectedCallback();
+    liveEvents.addEventListener('activity', this.onLiveActivity);
+    liveEvents.addEventListener('requirement-state', this.onLiveRequirementState);
+    liveEvents.addEventListener('reconnected', this.onLiveReconnected);
+  }
+
+  override disconnectedCallback(): void {
+    super.disconnectedCallback();
+    liveEvents.removeEventListener('activity', this.onLiveActivity);
+    liveEvents.removeEventListener('requirement-state', this.onLiveRequirementState);
+    liveEvents.removeEventListener('reconnected', this.onLiveReconnected);
+    if (this.reloadTimer !== null) {
+      window.clearTimeout(this.reloadTimer);
+      this.reloadTimer = null;
+    }
+  }
+
   override updated(changed: Map<string, unknown>): void {
     if (changed.has('projectId') && this.projectId) {
       void this.load();
@@ -313,12 +368,32 @@ export class MxRequirementsView extends LitElement {
     }
   }
 
-  private async load(): Promise<void> {
-    try {
-      this.items = (await api.listRequirements(this.projectId)) ?? [];
-    } catch {
-      appState.showToast('加载需求列表失败', 'danger');
+  private scheduleSilentReload(): void {
+    if (!this.projectId) return;
+    if (this.reloadTimer !== null) {
+      window.clearTimeout(this.reloadTimer);
     }
+    this.reloadTimer = window.setTimeout(() => {
+      this.reloadTimer = null;
+      void this.load(true);
+    }, 300);
+  }
+
+  private async load(silent = false): Promise<void> {
+    try {
+      const list = (await api.listRequirements(this.projectId)) ?? [];
+      this.items = list;
+      liveEvents.seedFromRequirements(list);
+    } catch {
+      if (!silent) {
+        appState.showToast('加载需求列表失败', 'danger');
+      }
+    }
+  }
+
+  private liveMessage(req: Requirement, fallback: string): string {
+    void this.liveVersion;
+    return liveEvents.getRequirementActivity(req.id)?.text ?? req.latest_activity?.text ?? fallback;
   }
 
   private async quickDeploy(e: Event, req: Requirement): Promise<void> {
@@ -485,10 +560,23 @@ export class MxRequirementsView extends LitElement {
                     ${colItems.length === 0
                       ? html`<mx-empty-state compact icon="layers" title="暂无需求"></mx-empty-state>`
                       : colItems.map((r) => {
-                          const isDev = r.status === 'developing';
+                          const isAiRunning =
+                            r.status === 'planning' ||
+                            r.status === 'developing' ||
+                            r.status === 'testing' ||
+                            r.status === 'deploying';
+                          const fallbackLive =
+                            r.status === 'planning'
+                              ? 'AI 分析中'
+                              : r.status === 'developing'
+                                ? '构建中'
+                                : r.status === 'testing'
+                                  ? '自动门禁检查中'
+                                  : '部署发布中';
+                          const liveText = isAiRunning ? this.liveMessage(r, fallbackLive) : '';
                           return html`
                             <div
-                              class="k-card ${isDev ? 'ai-flow' : ''}"
+                              class="k-card ${isAiRunning ? 'ai-flow' : ''}"
                               role="link"
                               tabindex="0"
                               aria-label=${`查看需求：${r.title}`}
@@ -505,10 +593,14 @@ export class MxRequirementsView extends LitElement {
                               </div>
                               <div class="k-title">${r.title}</div>
 
-                              ${r.status === 'planning'
+                              ${isAiRunning
                                 ? html`
-                                    <div style="font-size:11.5px;color:var(--mx-ai);display:flex;align-items:center;gap:4px;">
-                                      ${mxIcon('sparkles', 12)} AI 分析中<span class="caret"></span>
+                                    <div class="k-live-row" title=${liveText}>
+                                      <span class="k-live-icon">${mxIcon('sparkles', 12)}</span>
+                                      <span class="live-msg-line">
+                                        <span class="live-msg-text">${liveText}</span>
+                                        <span class="live-caret" aria-hidden="true"></span>
+                                      </span>
                                     </div>
                                   `
                                 : null}
@@ -520,18 +612,6 @@ export class MxRequirementsView extends LitElement {
                                       <span style="color:var(--mx-primary);font-weight:600;white-space:nowrap;">确认 →</span>
                                     </div>
                                   `
-                                : null}
-
-                              ${isDev
-                                ? html`
-                                    <div style="font-size:11.5px;color:var(--mx-ai);display:flex;align-items:center;gap:4px;">
-                                      ${mxIcon('sparkles', 12)} 构建中<span class="caret"></span>
-                                    </div>
-                                  `
-                                : null}
-
-                              ${r.status === 'testing'
-                                ? html`<div class="k-prog"><div class="k-prog-fill"></div></div>`
                                 : null}
 
                               ${r.status === 'reviewing'
@@ -591,6 +671,12 @@ export class MxRequirementsView extends LitElement {
                         `
                       : filtered.map((r) => {
                           const meta = requirementStatusMeta(r.status);
+                          const isAiRunning =
+                            r.status === 'planning' ||
+                            r.status === 'developing' ||
+                            r.status === 'testing' ||
+                            r.status === 'deploying';
+                          const liveText = isAiRunning ? this.liveMessage(r, meta.label) : '';
                           return html`
                             <tr
                               tabindex="0"
@@ -607,9 +693,20 @@ export class MxRequirementsView extends LitElement {
                               <td class="mono muted">#${r.seq_number}</td>
                               <td>
                                 <div style="font-weight:600;">${r.title}</div>
-                                <div class="muted truncate" style="font-size:12px;max-width:460px;">
-                                  ${r.description}
-                                </div>
+                                ${isAiRunning
+                                  ? html`
+                                      <div class="k-live-row mono" style="max-width:460px;margin-top:2px;" title=${liveText}>
+                                        <span class="live-msg-line">
+                                          <span class="live-msg-text">${liveText}</span>
+                                          <span class="live-caret" aria-hidden="true"></span>
+                                        </span>
+                                      </div>
+                                    `
+                                  : html`
+                                      <div class="muted truncate" style="font-size:12px;max-width:460px;">
+                                        ${r.description}
+                                      </div>
+                                    `}
                               </td>
                               <td>
                                 <span class="badge ${this.statusBadgeClass(meta.tone)}">

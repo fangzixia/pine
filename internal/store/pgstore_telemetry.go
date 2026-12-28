@@ -35,13 +35,13 @@ func (p *PGStore) RecordAIUsage(ctx context.Context, ev domain.AIUsageEvent) err
 	_, err := p.pool.Exec(ctx, `
 		INSERT INTO ai_usage_events (
 			id, organization_id, project_id, requirement_id, job_id,
-			phase, provider, model, token_input, token_output, duration_ms
+			phase, provider, model, token_input, cached_input_tokens, token_output, duration_ms
 		) VALUES (
 			$1::uuid, $2::uuid, $3::uuid, $4::uuid, $5::uuid,
-			$6, $7, $8, $9, $10, $11
+			$6, $7, $8, $9, $10, $11, $12
 		)
 	`, ev.ID, ev.OrganizationID, projPtr, reqPtr, jobPtr,
-		ev.Phase, ev.Provider, ev.Model, ev.TokenInput, ev.TokenOutput, ev.DurationMS)
+		ev.Phase, ev.Provider, ev.Model, ev.TokenInput, ev.CachedInputTokens, ev.TokenOutput, ev.DurationMS)
 	if err != nil {
 		return fmt.Errorf("记录 AI 用量事件失败: %w", err)
 	}

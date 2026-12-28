@@ -1,4 +1,4 @@
-.PHONY: build lint check run
+.PHONY: build lint check run sandbox-images
 
 build:
 	npm --prefix web run build
@@ -11,3 +11,10 @@ lint:
 	npm --prefix web run typecheck
 
 check: lint build
+
+sandbox-images:
+	docker build -f deploy/sandbox/Dockerfile --build-arg BASE_IMAGE=node:22-bookworm-slim -t matrix-sbx/node:22 .
+	docker build -f deploy/sandbox/Dockerfile --build-arg BASE_IMAGE=golang:1.27-bookworm -t matrix-sbx/go:1.27 .
+	docker build -f deploy/sandbox/Dockerfile --build-arg BASE_IMAGE=python:3.12-slim -t matrix-sbx/python:3.12 .
+	docker build -f deploy/sandbox/Dockerfile --build-arg BASE_IMAGE=maven:3.9-eclipse-temurin-17 -t matrix-sbx/maven:17 .
+	docker build -f deploy/sandbox/Dockerfile --build-arg BASE_IMAGE=debian:bookworm-slim -t matrix-sbx/base .

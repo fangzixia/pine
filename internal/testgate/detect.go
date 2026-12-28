@@ -1,21 +1,32 @@
 package testgate
 
 import (
+	"archive/tar"
+	"bytes"
+	"compress/gzip"
+	"context"
+	"encoding/base64"
 	"encoding/json"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
+	"time"
+
+	"matrix/internal/sandbox"
 )
 
 // detectedCommands 汇总零配置自动探测得到的依赖安装、构建、测试命令与项目类型提示。
 type detectedCommands struct {
-	installCmd string
-	buildCmd   string
-	testCmd    string
-	staticHTML string
-	stackHint  string
+	installCmd        string
+	buildCmd          string
+	testCmd           string
+	staticHTML        string
+	staticHTMLChecked bool // 标记远程沙箱探测时已校验过静态入口页面非空
+	staticHTMLValid   bool
+	stackHint         string
 }
 
 // projectCandidate 表示待探测的工作区目录及其相对工作区根的 POSIX 路径。
@@ -747,4 +758,133 @@ func detectStaticHTML(cands []projectCandidate) string {
 		}
 	}
 	return ""
+}
+
+// detectSandboxWorkspaceCommands 在 Docker 等远程沙箱内执行单次轻量扫描，将工作区前两层目录的工程清单打包到临时目录，
+// 复用 detectWorkspaceCommands 的全部多栈探测规则，解决控制面无法直接读取沙箱容器内 /workspace 的问题。
+func detectSandboxWorkspaceCommands(ctx context.Context, sbx sandbox.Provider, sandboxID string) detectedCommands {
+	if sbx == nil || strings.TrimSpace(sandboxID) == "" {
+		return detectedCommands{}
+	}
+	const script = `set -e
+LIST=$(mktemp)
+trap 'rm -f "$LIST"' EXIT
+find . -maxdepth 4 \
+  \( -path '*/.git' -o -path '*/.git/*' -o -path '*/node_modules/*' -o -path '*/vendor/*' -o -path '*/target/*' -o -path '*/__pycache__/*' -o -path '*/venv/*' -o -path '*/coverage/*' \) -prune -o \
+  -type f -size -262144c \( \
+    -name 'package.json' -o -name 'pnpm-lock.yaml' -o -name 'yarn.lock' -o -name 'bun.lock' -o -name 'bun.lockb' -o \
+    -name 'package-lock.json' -o -name 'npm-shrinkwrap.json' -o \
+    -name 'vitest.config.*' -o -name 'jest.config.*' -o \
+    -name 'go.mod' -o \
+    -name 'pyproject.toml' -o -name 'requirements.txt' -o -name 'setup.py' -o -name 'setup.cfg' -o \
+    -name 'pytest.ini' -o -name 'tox.ini' -o -name 'Pipfile' -o -name 'conftest.py' -o -name 'uv.lock' -o -name 'poetry.lock' -o \
+    -name 'test_*.py' -o -name '*_test.py' -o \
+    -name 'Cargo.toml' -o -name 'pom.xml' -o -name 'build.gradle' -o -name 'build.gradle.kts' -o -name 'gradlew' -o -name 'gradlew.bat' -o \
+    -name '*.csproj' -o -name '*.sln' -o \
+    -name 'composer.json' -o -name 'phpunit.xml' -o -name 'phpunit.xml.dist' -o \
+    -name 'Gemfile' -o -name 'Rakefile' -o \
+    -name 'Makefile' -o -name 'makefile' -o -name 'GNUmakefile' -o \
+    -name 'index.html' \
+  \) -print | sed 's|^\./||' | head -n 400 > "$LIST"
+echo "===DIRS==="
+find . -maxdepth 3 -type d \( -name 'node_modules' -o -name 'vendor' -o -name 'tests' -o -name 'test' -o -name 'spec' \) 2>/dev/null | sed 's|^\./||' | head -n 200
+echo "===TAR==="
+if [ -s "$LIST" ]; then
+  tar -czf - -T "$LIST" 2>/dev/null | base64 | tr -d '\n'
+fi
+echo ""
+`
+	execCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	res, err := sbx.Exec(execCtx, sandboxID, sandbox.ExecCmd{
+		Command: script,
+		Timeout: 15 * time.Second,
+	}, nil)
+	if err != nil || res == nil || res.ExitCode != 0 {
+		return detectedCommands{}
+	}
+
+	tmpDir, err := os.MkdirTemp("", "mx-detect-*")
+	if err != nil {
+		return detectedCommands{}
+	}
+	defer func() { _ = os.RemoveAll(tmpDir) }()
+
+	// 解析目录标记与 base64 tar.gz 载荷。
+	stdout := res.Stdout
+	dirsPart, tarPart, hasTar := strings.Cut(stdout, "===TAR===")
+	if _, afterDirs, ok := strings.Cut(dirsPart, "===DIRS==="); ok {
+		for line := range strings.SplitSeq(afterDirs, "\n") {
+			rel, serr := sandbox.SafeRelPath(strings.TrimSpace(line))
+			if serr != nil || rel == "" || rel == "." {
+				continue
+			}
+			_ = os.MkdirAll(filepath.Join(tmpDir, filepath.FromSlash(rel)), 0o755)
+		}
+	}
+
+	if hasTar {
+		b64 := strings.TrimSpace(tarPart)
+		if b64 != "" {
+			rawTarGz, derr := base64.StdEncoding.DecodeString(b64)
+			if derr == nil && len(rawTarGz) > 0 {
+				_ = extractTarGzSafe(rawTarGz, tmpDir)
+			}
+		}
+	}
+
+	detected := detectWorkspaceCommands(tmpDir)
+	if detected.staticHTML != "" {
+		raw, rerr := os.ReadFile(detected.staticHTML)
+		detected.staticHTMLChecked = true
+		detected.staticHTMLValid = rerr == nil && len(strings.TrimSpace(string(raw))) > 0
+		if rel, rerr := filepath.Rel(tmpDir, detected.staticHTML); rerr == nil {
+			detected.staticHTML = filepath.ToSlash(rel)
+		}
+	}
+	return detected
+}
+
+// extractTarGzSafe 将沙箱打包的清单 tar.gz 安全解压至临时探测目录，严防路径穿越、符号链接与超大文件。
+func extractTarGzSafe(gzBytes []byte, destDir string) error {
+	gr, err := gzip.NewReader(bytes.NewReader(gzBytes))
+	if err != nil {
+		return err
+	}
+	defer func() { _ = gr.Close() }()
+
+	tr := tar.NewReader(gr)
+	const maxFileBytes = 512 * 1024
+	const maxFiles = 400
+	count := 0
+	for {
+		hdr, err := tr.Next()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return err
+		}
+		if hdr.Typeflag != tar.TypeReg {
+			continue
+		}
+		count++
+		if count > maxFiles || hdr.Size > maxFileBytes {
+			continue
+		}
+		rel, serr := sandbox.SafeRelPath(strings.TrimPrefix(hdr.Name, "./"))
+		if serr != nil || rel == "" || rel == "." {
+			continue
+		}
+		target := filepath.Join(destDir, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+			continue
+		}
+		data, rerr := io.ReadAll(io.LimitReader(tr, maxFileBytes+1))
+		if rerr != nil || len(data) > maxFileBytes {
+			continue
+		}
+		_ = os.WriteFile(target, data, 0o600)
+	}
+	return nil
 }

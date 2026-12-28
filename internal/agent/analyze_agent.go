@@ -25,7 +25,11 @@ type AnalyzeRequest struct {
 	Repositories             []domain.ProjectRepository
 	StyleSummary             string
 	StyleSpecMD              string
-	PinnedMemories           []domain.ProjectMemory
+	OrganizationID           string
+	ProjectID                string
+	RequirementID            string
+	MemoryIndex              string
+	MemoryStore              MemoryStore
 	RequirementTitle         string
 	RequirementDescription   string
 	ExistingClarifiedPRD     string
@@ -46,6 +50,7 @@ type AnalyzeResult struct {
 	Summary            string                    // 一句话业务分析与优化摘要（写入 business_summary）
 	RefinedPRD         string                    // 结合真实代码库整理的业务需求说明 Markdown（写入 clarified_prd）
 	AcceptanceCriteria string                    // 面向后续编码与验收任务的纯文本/Markdown 验收提示（不做结构化状态拆解）
+	CodebaseHandoff    string                    // 面向后续编码智能体的内部代码交接摘要（不展示给业务用户，写入 codebase_handoff）
 	Ready              bool                      // 是否无影响交付的关键业务歧义
 	Questions          []domain.AnalysisQuestion // ready=false 时的业务澄清选择题（1~3 条）
 	Turns              int
@@ -85,11 +90,19 @@ func (a *AnalyzeAgent) Execute(ctx context.Context, req AnalyzeRequest) (*Analyz
 	if req.Sandbox != nil && strings.TrimSpace(req.SandboxID) != "" {
 		// 角色职责隔离：只授予只读代码探索工具，严禁编辑文件或执行会产生副作用的命令。
 		baseTools := buildCodingToolRegistry(req.Sandbox, req.SandboxID, newCodingToolState())
-		tools = baseTools.CloneExcluding("edit_file", "write_file", "run_command")
+		tools = baseTools.CloneExcluding("edit_file", "write_file", "apply_patch", "run_command")
 	}
 
 	var submitted atomic.Pointer[analyzeSubmissionPayload]
 	registerAnalyzeSubmitTool(tools, &submitted)
+	if req.MemoryStore != nil {
+		RegisterMemoryTools(tools, req.MemoryStore, MemoryToolOptions{
+			OrganizationID: req.OrganizationID,
+			ProjectID:      req.ProjectID,
+			RequirementID:  req.RequirementID,
+			ReadOnly:       true,
+		})
+	}
 
 	sysPrompt := buildAnalyzeSystemPrompt(req)
 	images := collectAttachmentImages(req.Attachments, 4)
@@ -170,6 +183,7 @@ func (a *AnalyzeAgent) Execute(ctx context.Context, req AnalyzeRequest) (*Analyz
 	res.Summary = strings.TrimSpace(payload.Summary)
 	res.RefinedPRD = strings.TrimSpace(payload.RefinedPRD)
 	res.AcceptanceCriteria = strings.TrimSpace(payload.AcceptanceCriteria)
+	res.CodebaseHandoff = truncateAnalyzeRunes(strings.TrimSpace(payload.CodebaseHandoff), 2500)
 	res.Questions = normalizeAnalysisQuestions(payload.Questions)
 	res.Ready = payload.Ready && len(res.Questions) == 0
 	return res, nil
@@ -179,6 +193,7 @@ type analyzeSubmissionPayload struct {
 	Summary            string                    `json:"summary"`
 	RefinedPRD         string                    `json:"refined_prd"`
 	AcceptanceCriteria string                    `json:"acceptance_criteria"`
+	CodebaseHandoff    string                    `json:"codebase_handoff,omitempty"`
 	Ready              bool                      `json:"ready"`
 	Questions          []domain.AnalysisQuestion `json:"questions,omitempty"`
 }
@@ -204,6 +219,10 @@ func registerAnalyzeSubmitTool(tools *harness.Registry, out *atomic.Pointer[anal
 					"acceptance_criteria": map[string]any{
 						"type":        "string",
 						"description": "精炼的核心验收要点（Markdown 列表）：聚焦用户可直观感知且可客观核验的关键结果，用直白的产品语言表达，避免冗长罗列或纯技术实现细节",
+					},
+					"codebase_handoff": map[string]any{
+						"type":        "string",
+						"description": "面向后续编码智能体的内部技术交接摘要（不展示给产品用户，控制在 800 字以内）：列出本次需求涉及的真实文件路径、关键函数/符号与大致行号、已确认的测试/构建入口与需注意的约束，减少编码阶段重复探索",
 					},
 					"ready": map[string]any{
 						"type":        "boolean",
@@ -276,8 +295,9 @@ func buildAnalyzeSystemPrompt(req AnalyzeRequest) string {
 
 【现实状态】
 - 你运行在只读的项目代码工作区中，可以自主检索和阅读真实代码库以摸清产品现有能力、交互与约束，避免提出脱离现状或重复确认的内容，但不能修改任何文件。
+- 运行器原生支持在单轮内并发执行多个独立的只读工具调用（如同时调用多个 read_file / find_files / grep_search / memory_read），可减少多轮往返。
 - 你产出的优化后需求说明（refined_prd）与只读验收标准（acceptance_criteria）将直接展示给产品用户审阅确认；内容过长或充斥技术术语会导致用户失去阅读耐心。
-- 后续 AI 编码与独立验收智能体同样拥有完整的代码库只读/读写权限，会自主决定具体技术方案与代码改动，因此需求说明无需承载技术实现细节。
+- 后续 AI 编码与独立验收智能体同样拥有完整的代码库只读/读写权限，会自主决定具体技术方案与代码改动；你在探索代码库时已定位到的文件路径、关键符号行号与测试入口等纯技术定位信息，请放入内部字段 codebase_handoff 交接给编码智能体，无需写入面向用户的需求说明。
 - 验收标准为只读清单，用户不会直接编辑验收标准，而是通过调整需求描述或回复澄清问题触发你重新分析并同步更新验收标准。
 
 【期望目标】
@@ -298,11 +318,8 @@ func buildAnalyzeSystemPrompt(req AnalyzeRequest) string {
 	if s := strings.TrimSpace(req.StyleSpecMD); s != "" {
 		sb.WriteString("\n【项目约束与设计规范】\n" + truncateAnalyzeRunes(s, 2500) + "\n")
 	}
-	if len(req.PinnedMemories) > 0 {
-		sb.WriteString("\n【项目长期记忆与规范】\n")
-		for _, m := range req.PinnedMemories {
-			fmt.Fprintf(&sb, "- [%s] %s：%s\n", m.Category, m.Title, truncateAnalyzeRunes(m.Content, 400))
-		}
+	if req.MemoryStore != nil || strings.TrimSpace(req.MemoryIndex) != "" {
+		sb.WriteString(FormatMemoryPromptSection(req.MemoryIndex, true))
 	}
 	return sb.String()
 }

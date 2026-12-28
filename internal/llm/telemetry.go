@@ -17,14 +17,15 @@ type UsageScope struct {
 
 // UsageEvent 表示单次大模型调用结束后由 Gateway 统一产出的遥测事件。
 type UsageEvent struct {
-	Scope       UsageScope
-	Provider    string
-	Model       string
-	EngineCode  string
-	TokenInput  int64
-	TokenOutput int64
-	DurationMS  int64
-	OccurredAt  time.Time
+	Scope             UsageScope
+	Provider          string
+	Model             string
+	EngineCode        string
+	TokenInput        int64
+	CachedInputTokens int64
+	TokenOutput       int64
+	DurationMS        int64
+	OccurredAt        time.Time
 }
 
 // UsageObserver 定义 AI 执行器/网关的统一用量观察者回调函数。

@@ -644,8 +644,9 @@ func (w *Worker) processByID(ctx context.Context, jobID string) {
 	case "canceled", "succeeded", "failed", "dead":
 		return
 	}
-	if job.Status != "running" {
-		_ = w.deps.Repo.UpdateJobState(ctx, jobID, "running", 10, "")
+	// 无论由 PGQueue.ClaimNext 抢占还是直接唤起，均在开始执行时统一推进进度并发布 running 状态事件。
+	if job.Status != "running" || job.Progress < 10 {
+		_ = w.deps.Repo.UpdateJobState(ctx, jobID, "running", max(job.Progress, 10), "")
 	}
 
 	// 任务执行期间为需求沙箱续期心跳，避免长耗时任务被空闲 GC 回收。
@@ -664,6 +665,8 @@ func (w *Worker) processByID(ctx context.Context, jobID string) {
 		w.runTest(ctx, job)
 	case "deploy":
 		w.runDeploy(ctx, job)
+	case "learn":
+		w.runLearn(ctx, job)
 	default:
 		_ = w.deps.Repo.UpdateJobState(ctx, jobID, "failed", 100, "未知任务类型: "+job.Kind)
 	}
@@ -718,6 +721,7 @@ func (w *Worker) runDevelop(ctx context.Context, job domain.Job) {
 	inst, _, err := w.ensureRequirementSandbox(ctx, sbx, job, &projDet.Project, projDet.Resources, envMap, reqDet.Requirement, logFn)
 	if err != nil {
 		logFn("err", "创建或复用隔离沙箱失败: "+err.Error())
+		_ = w.deps.Repo.CloseStaleRuns(ctx, job.OrganizationID, job.RequirementID, "develop", "创建或复用隔离沙箱失败: "+err.Error())
 		_ = w.deps.Repo.UpdateJobState(ctx, job.ID, "failed", 100, err.Error())
 		_ = w.deps.Repo.UpdateRequirementRuntime(ctx, job.OrganizationID, job.RequirementID, domain.StatusFailed, "", "")
 		return
@@ -738,6 +742,7 @@ func (w *Worker) runDevelop(ctx context.Context, job domain.Job) {
 		repoReady = w.syncWorkspaceRepositories(ctx, sbx, inst, projDet.Project, reqDet.Requirement.BranchName, gitToken, logFn)
 		if !repoReady {
 			logFn("err", "✗ 项目仓库同步到隔离沙箱失败，已中止本轮编码：请检查仓库地址、访问令牌读写权限与沙箱网络连通性后重试")
+			_ = w.deps.Repo.CloseStaleRuns(ctx, job.OrganizationID, job.RequirementID, "develop", "项目仓库同步到隔离沙箱失败")
 			_ = w.deps.Repo.UpdateJobState(ctx, job.ID, "failed", 100, "项目仓库同步到隔离沙箱失败，请检查仓库地址、访问令牌权限与沙箱网络")
 			_ = w.deps.Repo.UpdateRequirementRuntime(ctx, job.OrganizationID, job.RequirementID, domain.StatusFailed, "", inst.ID)
 			return
@@ -746,6 +751,11 @@ func (w *Worker) runDevelop(ctx context.Context, job domain.Job) {
 
 	if llmReq.EngineCode != "" {
 		logFn("info", fmt.Sprintf("已选用平台内置引擎 %s（模型 %s），本次执行 Token 用量将计入统计", llmReq.EngineCode, llmReq.Model))
+	}
+
+	baseSHAs := make(map[string]string)
+	if repoReady {
+		baseSHAs = captureRepoBaseSHAs(ctx, sbx, inst.ID, projDet.Project.Repositories)
 	}
 
 	runRec, _ := w.deps.Repo.CreateRun(ctx, domain.RequirementRun{
@@ -780,17 +790,6 @@ func (w *Worker) runDevelop(ctx context.Context, job domain.Job) {
 	// 方案 D：零成本预扫描工作区核心目录树并注入首轮上下文，省去模型前 3~5 轮盲目探索。
 	if treeIdx := buildWorkspaceTreeIndex(ctx, sbx, inst.ID, inst.WorkDir); treeIdx != "" {
 		guidelines = strings.TrimSpace(guidelines + "\n\n【项目工作区文件目录索引（已预扫描，可直接按路径精准定位）】\n" + treeIdx)
-	}
-	if len(projDet.Memories) > 0 {
-		var memSB strings.Builder
-		for _, m := range projDet.Memories {
-			if m.Pinned {
-				fmt.Fprintf(&memSB, "- [%s] %s：%s\n", m.Category, m.Title, m.Content)
-			}
-		}
-		if memSB.Len() > 0 {
-			guidelines = strings.TrimSpace(guidelines + "\n\n【项目长期记忆与设计规范】\n" + memSB.String())
-		}
 	}
 	if strings.TrimSpace(reqDet.Requirement.ClarifiedPRD) != "" {
 		guidelines = strings.TrimSpace(guidelines + "\n\n【已确认的需求说明】\n" + strings.TrimSpace(reqDet.Requirement.ClarifiedPRD))
@@ -836,6 +835,11 @@ func (w *Worker) runDevelop(ctx context.Context, job domain.Job) {
 
 	baseSessIn := sess.TotalInputTokens
 	baseSessOut := sess.TotalOutputTokens
+	devMemIndex := agent.BuildMemoryIndex(ctx, w.deps.Repo, job.OrganizationID, job.ProjectID, "develop")
+	var readOnlyLLM *llm.ChatRequest
+	if stdLLM := w.resolveLLMRequestTier(ctx, job.OrganizationID, projDet.Project, "standard"); stdLLM.ProviderType != "" && stdLLM.ProviderType != "mock" {
+		readOnlyLLM = &stdLLM
+	}
 	res, execErr := w.deps.Executor.Execute(runCtx, sbx, agent.ExecuteRequest{
 		SandboxID:          inst.ID,
 		AgentMode:          projDet.Project.AgentMode,
@@ -846,6 +850,7 @@ func (w *Worker) runDevelop(ctx context.Context, job domain.Job) {
 		Instruction:        instruction,
 		CodingGuidelines:   guidelines,
 		AcceptanceCriteria: reqDet.Requirement.AcceptanceCriteria,
+		CodebaseHandoff:    reqDet.Requirement.CodebaseHandoff,
 		Repositories:       projDet.Project.Repositories,
 		TechStack:          projDet.Project.TechStack,
 		InstallCmd:         projDet.Project.InstallCmd,
@@ -853,6 +858,11 @@ func (w *Worker) runDevelop(ctx context.Context, job domain.Job) {
 		TestCmd:            projDet.Project.TestCmd,
 		SandboxDriver:      inst.Driver,
 		ResumeMessages:     resumeMsgs,
+		OrganizationID:     job.OrganizationID,
+		ProjectID:          job.ProjectID,
+		RequirementID:      job.RequirementID,
+		MemoryIndex:        devMemIndex,
+		MemoryStore:        w.deps.Repo,
 		SteerProvider: func() []string {
 			return w.controls.DrainSteers(sess.ID)
 		},
@@ -860,7 +870,7 @@ func (w *Worker) runDevelop(ctx context.Context, job domain.Job) {
 			sess.Todos = todos
 			_, _ = w.deps.Repo.UpsertAgentSession(ctx, sess)
 		},
-		OnTurnComplete: func(_ int, msgs []llm.Message, totalIn, totalOut, lastIn int64) {
+		OnTurnComplete: func(_ int, _ int, msgs []llm.Message, totalIn, totalOut, lastIn int64) {
 			if raw, merr := json.Marshal(msgs); merr == nil {
 				sess.MessagesJSON = raw
 			}
@@ -871,15 +881,18 @@ func (w *Worker) runDevelop(ctx context.Context, job domain.Job) {
 			sess.LastInputTokens = lastIn
 			_, _ = w.deps.Repo.UpsertAgentSession(ctx, sess)
 		},
-		LLMRequest: llmReq,
-		MCPServers: mcpServers,
-		MCPCreds:   mcpCreds,
+		LLMRequest:         llmReq,
+		ReadOnlyLLMRequest: readOnlyLLM,
+		MCPServers:         mcpServers,
+		MCPCreds:           mcpCreds,
 		OnEvent: func(ev agent.Event) {
 			_, _ = w.deps.Repo.AppendJobLogWithMeta(ctx, job.ID, ev.Kind, ev.Text, eventToLogMeta(sess.ID, ev))
 		},
 	})
 	if execErr != nil {
 		sess.Status = "failed"
+		var failToolCalls, failAdds, failDels int
+		var failTokIn, failTokOut int64
 		if res != nil {
 			if res.StopReason == "canceled" {
 				sess.Status = "stopped"
@@ -890,11 +903,19 @@ func (w *Worker) runDevelop(ctx context.Context, job domain.Job) {
 			sess.TotalInputTokens = res.TokenInput
 			sess.TotalOutputTokens = res.TokenOutput
 			sess.LastInputTokens = res.LastInputTokens
+			failToolCalls = res.ToolCalls
+			failAdds = res.Additions
+			failDels = res.Deletions
+			failTokIn = res.TokenInput
+			failTokOut = res.TokenOutput
 		}
 		_, _ = w.deps.Repo.UpsertAgentSession(ctx, sess)
-		_ = w.deps.Repo.FinishRun(ctx, runRec.ID, "failed", "", execErr.Error(), "", 0, 0, 0, 0, 0)
+		_ = w.deps.Repo.FinishRun(ctx, runRec.ID, "failed", "", execErr.Error(), "", failToolCalls, failAdds, failDels, failTokIn, failTokOut)
 		_ = w.deps.Repo.UpdateJobState(ctx, job.ID, "failed", 100, execErr.Error())
 		_ = w.deps.Repo.UpdateRequirementRuntime(ctx, job.OrganizationID, job.RequirementID, domain.StatusFailed, "", inst.ID)
+		if res == nil || res.StopReason != "canceled" {
+			w.EnqueueLearn(ctx, job.OrganizationID, job.ProjectID, job.RequirementID, "develop_failed", "")
+		}
 		return
 	}
 
@@ -933,20 +954,33 @@ func (w *Worker) runDevelop(ctx context.Context, job domain.Job) {
 	sess.PendingInteraction = nil
 	_, _ = w.deps.Repo.UpsertAgentSession(ctx, sess)
 
-	if len(res.FileChanges) > 0 {
-		_ = w.deps.Repo.SaveFileChanges(ctx, job.OrganizationID, job.RequirementID, runRec.ID, res.FileChanges)
-	}
 	commitSHA := "dev-" + db.NewUUIDv7()[:7]
-	if len(res.FileChanges) > 0 && repoReady {
+	if repoReady {
 		commitMsg := fmt.Sprintf("feat: #%d %s", reqDet.Requirement.SeqNumber, reqDet.Requirement.Title)
 		if sha := w.commitAndPushWorkspaceRepositories(ctx, sbx, inst, projDet.Project, reqDet.Requirement.BranchName, commitMsg, gitToken, res.FileChanges, logFn); sha != "" {
 			commitSHA = sha
 		}
 	}
 
+	// 优先基于沙箱真实 Git 差异（baseSHA..HEAD）重建最终变更清单与净增删行数，
+	// 消除多次 edit_file 覆盖统计与已删临时文件残留进 file_changes 的失真问题。
+	finalChanges := res.FileChanges
+	finalAdds, finalDels := res.Additions, res.Deletions
+	if repoReady {
+		if gitChanges, gAdds, gDels, ok := collectRealGitFileChanges(ctx, sbx, inst.ID, projDet.Project.Repositories, baseSHAs); ok {
+			finalChanges = gitChanges
+			finalAdds = gAdds
+			finalDels = gDels
+		}
+	}
+
+	if len(finalChanges) > 0 {
+		_ = w.deps.Repo.SaveFileChanges(ctx, job.OrganizationID, job.RequirementID, runRec.ID, finalChanges)
+	}
+
 	// 若项目尚未识别技术栈，根据 AI 新生成的文件自动反写项目技术栈与运行时信息。
-	if len(projDet.Project.TechStack) == 0 && len(res.FileChanges) > 0 {
-		if stack, img := inferStackFromChanges(res.FileChanges); len(stack) > 0 {
+	if len(projDet.Project.TechStack) == 0 && len(finalChanges) > 0 {
+		if stack, img := inferStackFromChanges(finalChanges); len(stack) > 0 {
 			patch := map[string]any{"tech_stack": stack}
 			if projDet.Project.RuntimeImage == "" && img != "" {
 				patch["runtime_image"] = img
@@ -956,7 +990,7 @@ func (w *Worker) runDevelop(ctx context.Context, job domain.Job) {
 		}
 	}
 
-	_ = w.deps.Repo.FinishRun(ctx, runRec.ID, "succeeded", res.Summary, "", commitSHA, res.ToolCalls, res.Additions, res.Deletions, res.TokenInput, res.TokenOutput)
+	_ = w.deps.Repo.FinishRun(ctx, runRec.ID, "succeeded", res.Summary, "", commitSHA, res.ToolCalls, finalAdds, finalDels, res.TokenInput, res.TokenOutput)
 	_ = w.deps.Repo.UpdateRequirementRuntime(ctx, job.OrganizationID, job.RequirementID, domain.StatusTesting, commitSHA, inst.ID)
 	_ = w.deps.Repo.UpdateJobState(ctx, job.ID, "succeeded", 100, "")
 	logFn("ok", "开发阶段完成，已自动触发门禁测试流水线")
@@ -1174,12 +1208,7 @@ func (w *Worker) runAnalyze(ctx context.Context, job domain.Job) {
 		}
 		styleSpecMD = strings.Join(specParts, "\n\n")
 	}
-	var pinnedMemories []domain.ProjectMemory
-	for _, m := range projDet.Memories {
-		if m.Pinned {
-			pinnedMemories = append(pinnedMemories, m)
-		}
-	}
+	analyzeMemIndex := agent.BuildMemoryIndex(ctx, w.deps.Repo, job.OrganizationID, job.ProjectID, "analyze")
 	treeIdx := buildWorkspaceTreeIndex(analyzeRunCtx, sbx, inst.ID, inst.WorkDir)
 
 	baseIn, baseOut, _ := w.deps.Repo.GetRequirementTokenTotal(ctx, job.OrganizationID, job.RequirementID)
@@ -1192,7 +1221,11 @@ func (w *Worker) runAnalyze(ctx context.Context, job domain.Job) {
 		Repositories:             projDet.Project.Repositories,
 		StyleSummary:             styleSummary,
 		StyleSpecMD:              styleSpecMD,
-		PinnedMemories:           pinnedMemories,
+		OrganizationID:           job.OrganizationID,
+		ProjectID:                job.ProjectID,
+		RequirementID:            job.RequirementID,
+		MemoryIndex:              analyzeMemIndex,
+		MemoryStore:              w.deps.Repo,
 		RequirementTitle:         reqDet.Requirement.Title,
 		RequirementDescription:   reqDet.Requirement.Description,
 		ExistingClarifiedPRD:     reqDet.Requirement.ClarifiedPRD,
@@ -1255,11 +1288,12 @@ func (w *Worker) runAnalyze(ctx context.Context, job domain.Job) {
 		return
 	}
 
-	// 持久化本轮优化后的业务需求说明、验收标准提示文本与一句话摘要（不做结构化状态拆解）。
+	// 持久化本轮优化后的业务需求说明、验收标准提示文本、一句话摘要与内部代码交接摘要。
 	if _, uerr := w.deps.Repo.UpdateRequirementMeta(ctx, job.OrganizationID, job.RequirementID, map[string]any{
 		"clarified_prd":       res.RefinedPRD,
 		"acceptance_criteria": res.AcceptanceCriteria,
 		"business_summary":    res.Summary,
+		"codebase_handoff":    res.CodebaseHandoff,
 	}); uerr != nil {
 		failAnalyze(runRec.ID, inst.ID, "保存优化后的需求说明失败: "+uerr.Error())
 		return
@@ -1653,6 +1687,7 @@ func (w *Worker) runTest(ctx context.Context, job domain.Job) {
 				if strings.TrimSpace(reqDesc) == "" {
 					reqDesc = reqDet.Requirement.Description
 				}
+				verifyMemIndex := agent.BuildMemoryIndex(ctx, w.deps.Repo, job.OrganizationID, job.ProjectID, "verify")
 				var verr error
 				verifyRes, verr = agent.NewVerifyAgent(w.deps.Gateway).Execute(verifyCtx, agent.VerifyRequest{
 					ProjectName:            projDet.Project.Name,
@@ -1664,9 +1699,15 @@ func (w *Worker) runTest(ctx context.Context, job domain.Job) {
 					ChangedFiles:           changedPaths,
 					GateEvidence:           gateEvidence,
 					ScreenshotPaths:        screenshotPaths,
+					PreviewServiceURL:      previewServiceURL,
 					SupportsVisualCheck:    profile.SupportsVisualCheck && len(screenshotPaths) > 0,
 					Sandbox:                sbx,
 					SandboxID:              sbxID,
+					OrganizationID:         job.OrganizationID,
+					ProjectID:              job.ProjectID,
+					RequirementID:          job.RequirementID,
+					MemoryIndex:            verifyMemIndex,
+					MemoryStore:            w.deps.Repo,
 					LLMRequest:             llmReq,
 					Timeout:                3 * time.Minute,
 					OnEvent: func(ev agent.Event) {
@@ -1728,6 +1769,7 @@ func (w *Worker) runTest(ctx context.Context, job domain.Job) {
 					logFn("err", "✗ "+limitMsg)
 					_ = w.deps.Repo.UpdateRequirementRuntime(ctx, job.OrganizationID, job.RequirementID, domain.StatusFailed, commitSHA, sbxID)
 					_ = w.deps.Repo.UpdateJobState(ctx, job.ID, "failed", 100, limitMsg)
+					w.EnqueueLearn(ctx, job.OrganizationID, job.ProjectID, job.RequirementID, "verify_failed", "")
 					return
 				}
 				logFn("cmd", fmt.Sprintf("独立验收智能体发现待修复缺陷，已触发构建阶段自动回炉修复（第 %d 轮，自动修复上限 %d 轮）", nextRound, maxAutoFixRounds))
@@ -1756,6 +1798,7 @@ func (w *Worker) runTest(ctx context.Context, job domain.Job) {
 		}
 		_ = w.deps.Repo.UpdateRequirementRuntime(ctx, job.OrganizationID, job.RequirementID, domain.StatusReviewing, commitSHA, sbxID)
 		_ = w.deps.Repo.UpdateJobState(ctx, job.ID, "succeeded", 100, "")
+		w.EnqueueLearn(ctx, job.OrganizationID, job.ProjectID, job.RequirementID, "verify_completed", "")
 		if w.deps.Notifier != nil {
 			reviewBody := fmt.Sprintf("项目「%s」的需求「%s」已完成开发与验收标准核验，点击进入验收确认。", projDet.Project.Name, reqDet.Requirement.Title)
 			w.deps.Notifier.Send(ctx, job.OrganizationID, domain.NotifyEventReviewReady,
@@ -1796,6 +1839,7 @@ func (w *Worker) runTest(ctx context.Context, job domain.Job) {
 		}
 		_ = w.deps.Repo.UpdateRequirementRuntime(ctx, job.OrganizationID, job.RequirementID, domain.StatusFailed, commitSHA, sbxID)
 		_ = w.deps.Repo.UpdateJobState(ctx, job.ID, "failed", 100, report.ErrorOutput)
+		w.EnqueueLearn(ctx, job.OrganizationID, job.ProjectID, job.RequirementID, "verify_failed", "")
 	}
 }
 
@@ -2140,6 +2184,7 @@ func (w *Worker) runDeploy(ctx context.Context, job domain.Job) {
 
 		instruction, _ := job.Payload["instruction"].(string)
 
+		deployMemIndex := agent.BuildMemoryIndex(ctx, w.deps.Repo, job.OrganizationID, job.ProjectID, "deploy")
 		deployAgent := agent.NewDeployAgent(w.deps.Gateway)
 		aiRes, aiErr := deployAgent.Execute(runCtx, agent.DeployAgentRequest{
 			ProjectName:    projDet.Project.Name,
@@ -2155,6 +2200,10 @@ func (w *Worker) runDeploy(ctx context.Context, job domain.Job) {
 			SSHKey:         sshKey,
 			Instruction:    instruction,
 			ResumeMessages: resumeMsgs,
+			OrganizationID: job.OrganizationID,
+			ProjectID:      job.ProjectID,
+			MemoryIndex:    deployMemIndex,
+			MemoryStore:    w.deps.Repo,
 			SteerProvider: func() []string {
 				return w.controls.DrainSteers(depSess.ID)
 			},
@@ -2162,7 +2211,7 @@ func (w *Worker) runDeploy(ctx context.Context, job domain.Job) {
 				depSess.Todos = todos
 				_, _ = w.deps.Repo.UpsertAgentSession(ctx, depSess)
 			},
-			OnTurnComplete: func(_ int, msgs []llm.Message, totalIn, totalOut, lastIn int64) {
+			OnTurnComplete: func(_ int, _ int, msgs []llm.Message, totalIn, totalOut, lastIn int64) {
 				if raw, merr := json.Marshal(msgs); merr == nil {
 					depSess.MessagesJSON = raw
 				}
@@ -2509,73 +2558,127 @@ func (w *Worker) shouldAutoFix(ctx context.Context, orgID string) bool {
 	return true
 }
 
-// detectRuntimeStartSpec 根据沙箱工作区的真实依赖清单推断可执行的启动命令、端口与健康检查路径，
-// 供非静态应用（Next/Express/Go/Python 等）在验收期真正启动服务。无法识别时返回空命令，由静态挂载或人工验收兜底。
+// detectRuntimeStartSpec 根据项目显式配置与沙箱工作区（含多仓库 mount_path 子目录）的真实清单推断可执行的启动命令、端口与健康检查路径，
+// 供动态应用及 Docker 沙箱中的静态 Web 项目在验收期真正启动可达服务。
 func detectRuntimeStartSpec(ctx context.Context, sbx sandbox.Provider, sbxID string, projDet *store.ProjectDetail, profile domain.ProjectProfile) (startCmd string, appPort int, healthPath string) {
 	appPort = 8080
 	healthPath = "/"
 	if profile.Type == "backend" {
 		healthPath = "/api/health"
 	}
-	for _, env := range projDet.Environments {
-		if env.Port > 0 {
-			appPort = env.Port
-			break
+	if projDet != nil {
+		for _, env := range projDet.Environments {
+			if env.Port > 0 {
+				appPort = env.Port
+				break
+			}
 		}
 	}
-	if raw, err := sbx.ReadFile(ctx, sbxID, "package.json"); err == nil {
-		var pkg struct {
-			Scripts      map[string]string `json:"scripts"`
-			Dependencies map[string]string `json:"dependencies"`
+
+	// 依次检查工作区根与各仓库 mount_path（含单托管仓库目录）。
+	dirs := []string{""}
+	seen := map[string]bool{"": true}
+	addDir := func(d string) {
+		d = strings.Trim(strings.TrimPrefix(strings.ReplaceAll(strings.TrimSpace(d), "\\", "/"), "./"), "/")
+		if d == "." {
+			d = ""
 		}
-		if json.Unmarshal(raw, &pkg) == nil {
-			if _, ok := pkg.Scripts["start"]; ok {
-				startCmd = "npm run start"
-				if appPort == 8080 {
-					appPort = 3000
+		if !seen[d] {
+			seen[d] = true
+			dirs = append(dirs, d)
+		}
+	}
+	if projDet != nil {
+		for _, repo := range projDet.Project.Repositories {
+			mp := domain.NormalizeMountPath(repo.MountPath)
+			if mp == "" {
+				mp = domain.DeriveRepoMountPath(repo.RepoURL, repo.Name)
+			}
+			addDir(mp)
+		}
+		if slug := strings.TrimSpace(projDet.Project.Slug); slug != "" {
+			addDir(slug)
+		}
+	}
+	wrapDir := func(dir, cmd string) string {
+		if dir == "" {
+			return cmd
+		}
+		return "cd " + shellQuote(dir) + " && " + cmd
+	}
+	joinRel := func(dir, file string) string {
+		if dir == "" {
+			return file
+		}
+		return dir + "/" + file
+	}
+
+	for _, dir := range dirs {
+		if raw, err := sbx.ReadFile(ctx, sbxID, joinRel(dir, "package.json")); err == nil {
+			var pkg struct {
+				Scripts      map[string]string `json:"scripts"`
+				Dependencies map[string]string `json:"dependencies"`
+			}
+			if json.Unmarshal(raw, &pkg) == nil {
+				if _, ok := pkg.Scripts["start"]; ok {
+					return wrapDir(dir, "npm run start"), appPort, healthPath
 				}
-			} else if _, ok := pkg.Scripts["serve"]; ok {
-				startCmd = "npm run serve"
-				if appPort == 8080 {
-					appPort = 3000
+				if _, ok := pkg.Scripts["serve"]; ok {
+					return wrapDir(dir, "npm run serve"), appPort, healthPath
 				}
-			} else if _, ok := pkg.Scripts["dev"]; ok {
-				startCmd = fmt.Sprintf("npm run dev -- --host 0.0.0.0 --port %d", appPort)
-				if _, isVite := pkg.Dependencies["vite"]; isVite || strings.Contains(strings.ToLower(pkg.Scripts["dev"]), "vite") {
-					if appPort == 8080 {
-						appPort = 5173
-						startCmd = fmt.Sprintf("npm run dev -- --host 0.0.0.0 --port %d", appPort)
+				if _, ok := pkg.Scripts["dev"]; ok {
+					port := appPort
+					if _, isVite := pkg.Dependencies["vite"]; isVite || strings.Contains(strings.ToLower(pkg.Scripts["dev"]), "vite") {
+						if port == 8080 {
+							port = 5173
+						}
+					}
+					return wrapDir(dir, fmt.Sprintf("npm run dev -- --host 0.0.0.0 --port %d", port)), port, healthPath
+				}
+			}
+		}
+		if _, err := sbx.ReadFile(ctx, sbxID, joinRel(dir, "go.mod")); err == nil {
+			if _, err := sbx.ReadFile(ctx, sbxID, joinRel(dir, "main.go")); err == nil {
+				return wrapDir(dir, "go run ."), appPort, healthPath
+			}
+			if entries, lerr := sbx.ListFiles(ctx, sbxID, joinRel(dir, "cmd")); lerr == nil {
+				prefix := joinRel(dir, "cmd") + "/"
+				for _, e := range entries {
+					name := strings.TrimPrefix(strings.ReplaceAll(strings.TrimSpace(e.Path), "\\", "/"), "./")
+					if rest, ok := strings.CutPrefix(name, prefix); ok {
+						parts := strings.Split(rest, "/")
+						if len(parts) >= 1 && parts[0] != "" {
+							return wrapDir(dir, "go run ./cmd/"+parts[0]), appPort, healthPath
+						}
 					}
 				}
 			}
-			if startCmd != "" {
-				return startCmd, appPort, healthPath
+			return wrapDir(dir, "go run ./..."), appPort, healthPath
+		}
+		for _, candidate := range []string{"app.py", "main.py", "server.py"} {
+			if _, err := sbx.ReadFile(ctx, sbxID, joinRel(dir, candidate)); err == nil {
+				return wrapDir(dir, "python3 "+candidate), appPort, healthPath
 			}
 		}
 	}
-	if _, err := sbx.ReadFile(ctx, sbxID, "go.mod"); err == nil {
-		if _, err := sbx.ReadFile(ctx, sbxID, "main.go"); err == nil {
-			return "go run .", appPort, healthPath
-		}
-		if entries, lerr := sbx.ListFiles(ctx, sbxID, "cmd"); lerr == nil {
-			for _, e := range entries {
-				name := strings.TrimPrefix(strings.ReplaceAll(strings.TrimSpace(e.Path), "\\", "/"), "./")
-				if strings.HasPrefix(name, "cmd/") && strings.Count(name, "/") == 1 && !e.IsDir {
-					return "go run ./" + name, appPort, healthPath
+
+	// Docker 沙箱中的纯静态 Web 页面兜底：探测到 index.html 后在容器内起轻量子进程，供控制面预览与 chromedp 访问。
+	if profile.SupportsWebPreview {
+		for _, dir := range dirs {
+			for _, sub := range []string{"dist", "build", "public", ""} {
+				targetDir := dir
+				if sub != "" {
+					targetDir = joinRel(dir, sub)
 				}
-				if strings.HasPrefix(name, "cmd/") {
-					parts := strings.Split(name, "/")
-					if len(parts) >= 2 && parts[1] != "" {
-						return "go run ./cmd/" + parts[1], appPort, healthPath
-					}
+				if _, err := sbx.ReadFile(ctx, sbxID, joinRel(targetDir, "index.html")); err == nil {
+					staticCmd := fmt.Sprintf(
+						`if command -v python3 >/dev/null 2>&1; then exec python3 -m http.server %d --bind 0.0.0.0; `+
+							`elif command -v node >/dev/null 2>&1; then exec node -e "const http=require('http'),fs=require('fs'),path=require('path');const mime={'.html':'text/html;charset=utf-8','.js':'application/javascript;charset=utf-8','.css':'text/css;charset=utf-8','.json':'application/json','.svg':'image/svg+xml','.png':'image/png','.jpg':'image/jpeg','.ico':'image/x-icon'};http.createServer((req,res)=>{const u=(req.url||'/').split('?')[0];let p=path.resolve('.',u==='/'?'index.html':u.replace(/^\/+/, ''));if(!p.startsWith(process.cwd())){res.writeHead(403);return res.end();}fs.readFile(p,(e,d)=>{if(e){res.writeHead(404);return res.end('Not Found');}res.writeHead(200,{'Content-Type':mime[path.extname(p).toLowerCase()]||'application/octet-stream'});res.end(d);});}).listen(%d,'0.0.0.0');"; fi`,
+						appPort, appPort,
+					)
+					return wrapDir(targetDir, staticCmd), appPort, "/"
 				}
 			}
-		}
-		return "go run ./...", appPort, healthPath
-	}
-	for _, candidate := range []string{"app.py", "main.py", "server.py"} {
-		if _, err := sbx.ReadFile(ctx, sbxID, candidate); err == nil {
-			return "python " + candidate, appPort, healthPath
 		}
 	}
 	return "", appPort, healthPath
@@ -2633,23 +2736,23 @@ func inferStackFromChanges(changes []domain.FileChange) ([]string, string) {
 	var img string
 	if hasGo {
 		stack = append(stack, "Go 1.27")
-		img = "golang:1.27-alpine"
+		img = "matrix-sbx/go:1.27"
 	}
 	if hasTS {
 		stack = append(stack, "TypeScript")
 		if img == "" {
-			img = "node:22-alpine"
+			img = "matrix-sbx/node:22"
 		}
 	} else if hasJS {
 		stack = append(stack, "JavaScript")
 		if img == "" {
-			img = "node:22-alpine"
+			img = "matrix-sbx/node:22"
 		}
 	}
 	if hasPy {
 		stack = append(stack, "Python")
 		if img == "" {
-			img = "python:3.12-slim"
+			img = "matrix-sbx/python:3.12"
 		}
 	}
 	if hasHTML {

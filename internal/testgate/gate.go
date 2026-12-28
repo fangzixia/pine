@@ -160,11 +160,17 @@ func (g *Gate) Run(ctx context.Context, sbx sandbox.Provider, spec GateSpec, onL
 	staticHTMLPath := ""
 	var detected detectedCommands
 
-	// 2. 零配置自动探测：静态扫描工作区，为缺失的命令与依赖安装步骤提供候选；显式配置的命令始终优先。
+	// 2. 零配置自动探测：优先扫描宿主机可直读目录；若为 Docker 等远程沙箱（宿主机路径不可读），则切至沙箱内单次轻量扫描。
 	if strings.TrimSpace(spec.WorkDir) != "" {
-		detected = detectWorkspaceCommands(spec.WorkDir)
+		if info, serr := os.Stat(spec.WorkDir); serr == nil && info.IsDir() {
+			detected = detectWorkspaceCommands(spec.WorkDir)
+		}
 	}
-	if buildCmd == "" && testCmd == "" && strings.TrimSpace(spec.WorkDir) != "" {
+	if detected.buildCmd == "" && detected.testCmd == "" && detected.installCmd == "" && detected.staticHTML == "" &&
+		sbx != nil && strings.TrimSpace(spec.SandboxID) != "" {
+		detected = detectSandboxWorkspaceCommands(ctx, sbx, spec.SandboxID)
+	}
+	if buildCmd == "" && testCmd == "" {
 		if detected.buildCmd != "" || detected.testCmd != "" {
 			buildCmd = detected.buildCmd
 			testCmd = detected.testCmd
@@ -186,10 +192,15 @@ func (g *Gate) Run(ctx context.Context, sbx sandbox.Provider, spec GateSpec, onL
 	// 纯静态 Web 项目结构完整性自检。
 	if buildCmd == "" && testCmd == "" && staticHTMLPath != "" {
 		started := time.Now()
-		raw, err := os.ReadFile(staticHTMLPath)
+		valid := false
+		if detected.staticHTMLChecked {
+			valid = detected.staticHTMLValid
+		} else {
+			raw, err := os.ReadFile(staticHTMLPath)
+			valid = err == nil && len(strings.TrimSpace(string(raw))) > 0
+		}
 		dur := time.Since(started).Milliseconds()
-		content := strings.TrimSpace(string(raw))
-		if err != nil || len(content) == 0 {
+		if !valid {
 			report.ErrorOutput = "静态入口页面 index.html 无法读取或为空"
 			report.addCheck(GateCheck{
 				ID:         "static_web",

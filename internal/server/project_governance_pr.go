@@ -27,12 +27,6 @@ import (
 )
 
 func (s *Server) registerProjectGovernanceAndPRRoutes() {
-	// P1.5 项目级长期记忆与设计规范资产
-	s.api("GET /api/v1/projects/{id}/memories", authz.PermProjectRead, s.handleListProjectMemories)
-	s.api("POST /api/v1/projects/{id}/memories", authz.PermProjectWrite, s.handleCreateProjectMemory)
-	s.api("PATCH /api/v1/projects/{id}/memories/{memId}", authz.PermProjectWrite, s.handleUpdateProjectMemory)
-	s.api("DELETE /api/v1/projects/{id}/memories/{memId}", authz.PermProjectWrite, s.handleDeleteProjectMemory)
-
 	// P1.6 生产托管：自定义域名、线上运行日志与 AI 一键诊断
 	s.api("GET /api/v1/projects/{id}/domains", authz.PermProjectRead, s.handleListProjectDomains)
 	s.api("POST /api/v1/projects/{id}/domains", authz.PermProjectManage, s.handleCreateProjectDomain)
@@ -118,76 +112,6 @@ func (s *Server) recordAudit(ctx context.Context, org *auth.OrgContext, action, 
 		Summary:        summary,
 		Metadata:       meta,
 	})
-}
-
-// --- P1.5 项目长期记忆与设计规范 ---
-
-func (s *Server) handleListProjectMemories(w http.ResponseWriter, r *http.Request, org *auth.OrgContext, reqID string) error {
-	items, err := s.repo.ListProjectMemories(r.Context(), org.OrganizationID, r.PathValue("id"))
-	if err != nil {
-		return err
-	}
-	writeJSON(w, http.StatusOK, items, reqID)
-	return nil
-}
-
-func (s *Server) handleCreateProjectMemory(w http.ResponseWriter, r *http.Request, org *auth.OrgContext, reqID string) error {
-	projID := r.PathValue("id")
-	var body struct {
-		Category string `json:"category"`
-		Title    string `json:"title"`
-		Content  string `json:"content"`
-		Pinned   *bool  `json:"pinned"`
-	}
-	if err := decodeJSON(r, &body); err != nil {
-		return err
-	}
-	if strings.TrimSpace(body.Title) == "" || strings.TrimSpace(body.Content) == "" {
-		return apperr.Validation("标题与规范内容不能为空", map[string]string{"title": "必填"})
-	}
-	pinned := true
-	if body.Pinned != nil {
-		pinned = *body.Pinned
-	}
-	mem, err := s.repo.CreateProjectMemory(r.Context(), domain.ProjectMemory{
-		OrganizationID: org.OrganizationID,
-		ProjectID:      projID,
-		Category:       strings.TrimSpace(body.Category),
-		Title:          strings.TrimSpace(body.Title),
-		Content:        strings.TrimSpace(body.Content),
-		Pinned:         pinned,
-	})
-	if err != nil {
-		return err
-	}
-	writeJSON(w, http.StatusCreated, mem, reqID)
-	return nil
-}
-
-func (s *Server) handleUpdateProjectMemory(w http.ResponseWriter, r *http.Request, org *auth.OrgContext, reqID string) error {
-	var body struct {
-		Title    string `json:"title"`
-		Content  string `json:"content"`
-		Category string `json:"category"`
-		Pinned   bool   `json:"pinned"`
-	}
-	if err := decodeJSON(r, &body); err != nil {
-		return err
-	}
-	mem, err := s.repo.UpdateProjectMemory(r.Context(), org.OrganizationID, r.PathValue("memId"), body.Title, body.Content, body.Category, body.Pinned)
-	if err != nil {
-		return err
-	}
-	writeJSON(w, http.StatusOK, mem, reqID)
-	return nil
-}
-
-func (s *Server) handleDeleteProjectMemory(w http.ResponseWriter, r *http.Request, org *auth.OrgContext, _ string) error {
-	if err := s.repo.DeleteProjectMemory(r.Context(), org.OrganizationID, r.PathValue("memId")); err != nil {
-		return err
-	}
-	w.WriteHeader(http.StatusNoContent)
-	return nil
 }
 
 // --- P1.6 生产域名、运行日志与 AI 诊断 ---

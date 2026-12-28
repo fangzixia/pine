@@ -9,9 +9,12 @@ import (
 )
 
 const (
-	defaultContextWindowTokens = 128000
-	compactionTriggerRatio     = 85 // 逼近物理窗口 85% 时兜底压缩
-	keepRecentMessagesMin      = 6
+	// 即便底层模型支持百万上下文，编程 Agent 的高质量与高性价比工作区间仍集中在 ~112K 以内：
+	// 0 → 112K 期间严格保持历史前缀字节级不可变，最大化命中各厂商 Prompt Caching；
+	// 达到 160K × 70%（约 112K tokens）时执行一次性检查点压缩，既规避长上下文注意力衰减，又避免跨入 200K 阶梯翻倍计价区间。
+	defaultContextWindowTokens = 160000
+	compactionTriggerRatio     = 70
+	keepRecentMessagesMin      = 8
 )
 
 // shouldCompact 判断当前上下文是否已逼近物理窗口上限（按上次真实 input_tokens 或字符启发式估算）。
@@ -97,7 +100,7 @@ func (r *Runner) compactMessages(
 	sumReq.Messages = []llm.Message{
 		{
 			Role:    "system",
-			Content: "你是上下文压缩助手。请将以下软件工程或部署执行历史压缩为精炼的结构化中文摘要，务必保留：1）已确认的代码/环境事实；2）已修改或创建的文件及关键变更；3）已执行的命令与测试结果；4）尚未解决的报错或下一步待办。严禁编造事实。",
+			Content: "你是上下文压缩助手。请将以下软件工程或部署执行历史压缩为精炼的结构化中文摘要，务必保留：1）已确认的代码/环境事实及关键文件路径与行号范围（减少后续重复读取）；2）已修改或创建的文件及关键变更；3）已执行的命令、报错根因与测试结果；4）尚未解决的问题或下一步目标。严禁编造事实。",
 		},
 		{
 			Role:    "user",

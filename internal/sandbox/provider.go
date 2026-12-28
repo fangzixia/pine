@@ -22,6 +22,8 @@ type CreateSpec struct {
 	RuntimeImage   string
 	Resources      []domain.ProjectResource
 	EnvVars        map[string]string
+	// OnProgress 用于在创建沙箱期间实时上报镜像拉取、派生镜像构建与 Sidecar 启动进度（可选）。
+	OnProgress func(kind, text string)
 }
 
 // Instance 表示已创建并可交互的沙箱实例元数据。
@@ -82,6 +84,11 @@ type Provider interface {
 // WorkDirLocator 为可选能力接口：由沙箱驱动返回已存在实例的工作目录，供复用实例时恢复工作区路径。
 type WorkDirLocator interface {
 	WorkDir(id string) (string, bool)
+}
+
+// EndpointResolver 为可选能力接口：将沙箱内监听端口解析为控制面可直接访问的 HTTP 基地址，供无头浏览器截图与预览代理使用。
+type EndpointResolver interface {
+	ResolveEndpoint(ctx context.Context, id string, port int) (string, error)
 }
 
 // Manager 封装沙箱驱动注册与统一生命周期调度。

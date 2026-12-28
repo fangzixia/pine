@@ -364,6 +364,45 @@ export interface ProjectActivity {
   created_at: string;
 }
 
+/** 需求或异步任务正在执行的最新一条可读动态消息 */
+export interface LiveActivity {
+  job_id?: string;
+  kind: string;
+  text: string;
+  ts: string;
+}
+
+/** 组织级实时流推送的单条执行活动事件 */
+export interface LiveActivityEvent {
+  project_id?: string;
+  requirement_id?: string;
+  job_id?: string;
+  kind: string;
+  text: string;
+  ts: string;
+}
+
+/** 组织级实时流推送的需求状态流转事件 */
+export interface LiveRequirementStateEvent {
+  id: string;
+  project_id: string;
+  status: RequirementStatus;
+  current_round: number;
+  updated_at: string;
+}
+
+/** 组织级实时流推送的任务状态变更事件 */
+export interface LiveJobStateEvent {
+  id: string;
+  project_id?: string;
+  requirement_id?: string;
+  kind: string;
+  title?: string;
+  status: string;
+  progress: number;
+  last_error?: string;
+}
+
 export interface Requirement {
   id: string;
   organization_id: string;
@@ -391,6 +430,7 @@ export interface Requirement {
   token_total?: number;
   accepted_at?: string;
   deployed_at?: string;
+  latest_activity?: LiveActivity;
   created_at: string;
   updated_at: string;
 }
@@ -424,6 +464,7 @@ export interface RequirementRun {
   error_message?: string;
   started_at?: string;
   finished_at?: string;
+  latest_activity?: LiveActivity;
   created_at: string;
 }
 
@@ -493,6 +534,7 @@ export interface Deployment {
   job_id?: string;
   started_at?: string;
   finished_at?: string;
+  latest_activity?: LiveActivity;
   created_at: string;
 }
 
@@ -501,7 +543,7 @@ export interface Job {
   organization_id: string;
   project_id?: string;
   requirement_id?: string;
-  kind: 'analyze' | 'develop' | 'test' | 'preview' | 'deploy' | 'build';
+  kind: 'analyze' | 'develop' | 'test' | 'preview' | 'deploy' | 'build' | 'learn';
   title: string;
   status: 'queued' | 'running' | 'succeeded' | 'failed' | 'canceled' | 'dead';
   progress: number;
@@ -509,6 +551,7 @@ export interface Job {
   last_error?: string;
   started_at?: string;
   finished_at?: string;
+  latest_activity?: LiveActivity;
   created_at: string;
 }
 
@@ -657,7 +700,6 @@ export interface ProjectDetail {
   activities: ProjectActivity[];
   requirements: Requirement[];
   deployments: Deployment[];
-  memories?: ProjectMemory[];
   domains?: ProjectDomain[];
   style?: ProjectStyle;
 }
@@ -741,18 +783,6 @@ export interface NotificationChannel {
   last_delivery_at?: string;
   last_delivery_error?: string;
   created_at: string;
-}
-
-export interface ProjectMemory {
-  id: string;
-  organization_id: string;
-  project_id: string;
-  category: 'design_system' | 'business_rule' | 'architecture' | 'decision';
-  title: string;
-  content: string;
-  pinned: boolean;
-  created_at: string;
-  updated_at: string;
 }
 
 export interface ProjectDomain {
@@ -1260,6 +1290,60 @@ export const api = {
     return () => es.close();
   },
 
+  /** 建立组织级（或单项目级）实时领域事件 SSE 订阅连接。 */
+  openLiveEvents: (
+    handlers: {
+      onOpen?: () => void;
+      onActivity?: (ev: LiveActivityEvent) => void;
+      onRequirementState?: (ev: LiveRequirementStateEvent) => void;
+      onJobState?: (ev: LiveJobStateEvent) => void;
+      onNotification?: (item: NotificationItem) => void;
+      onError?: () => void;
+    },
+    projectId?: string
+  ): (() => void) => {
+    const qs = projectId ? `?project_id=${encodeURIComponent(projectId)}` : '';
+    const es = new EventSource(`/api/v1/events/live${qs}`, {
+      withCredentials: true,
+    });
+    es.onopen = () => {
+      handlers.onOpen?.();
+    };
+    es.addEventListener('activity', (evt) => {
+      try {
+        handlers.onActivity?.(JSON.parse((evt as MessageEvent<string>).data) as LiveActivityEvent);
+      } catch {
+        // ignore malformed chunk
+      }
+    });
+    es.addEventListener('requirement_state', (evt) => {
+      try {
+        handlers.onRequirementState?.(JSON.parse((evt as MessageEvent<string>).data) as LiveRequirementStateEvent);
+      } catch {
+        // ignore malformed chunk
+      }
+    });
+    es.addEventListener('job_state', (evt) => {
+      try {
+        handlers.onJobState?.(JSON.parse((evt as MessageEvent<string>).data) as LiveJobStateEvent);
+      } catch {
+        // ignore malformed chunk
+      }
+    });
+    es.addEventListener('notification', (evt) => {
+      try {
+        handlers.onNotification?.(JSON.parse((evt as MessageEvent<string>).data) as NotificationItem);
+      } catch {
+        // ignore malformed chunk
+      }
+    });
+    es.onerror = () => {
+      es.close();
+      handlers.onError?.();
+    };
+    return () => es.close();
+  },
+
   triggerDeployment: (
     projectId: string,
     payload: {
@@ -1496,26 +1580,6 @@ export const api = {
   /** 删除外部通知渠道 */
   deleteNotificationChannel: (channelId: string) =>
     request<void>(`/api/v1/org/notification-channels/${encodeURIComponent(channelId)}`, { method: 'DELETE' }),
-
-  /** 获取项目长期记忆与设计规范列表 */
-  listProjectMemories: (projectId: string) =>
-    request<ProjectMemory[]>(`/api/v1/projects/${encodeURIComponent(projectId)}/memories`),
-
-  /** 新增项目长期记忆或设计规范 */
-  createProjectMemory: (
-    projectId: string,
-    payload: { category: ProjectMemory['category']; title: string; content: string; pinned?: boolean }
-  ) =>
-    request<ProjectMemory>(`/api/v1/projects/${encodeURIComponent(projectId)}/memories`, {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    }),
-
-  /** 删除项目长期记忆 */
-  deleteProjectMemory: (projectId: string, memId: string) =>
-    request<void>(`/api/v1/projects/${encodeURIComponent(projectId)}/memories/${encodeURIComponent(memId)}`, {
-      method: 'DELETE',
-    }),
 
   /** 获取项目自定义域名列表 */
   listProjectDomains: (projectId: string) =>

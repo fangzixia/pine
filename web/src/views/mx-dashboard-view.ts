@@ -1,7 +1,15 @@
 import { LitElement, css, html } from 'lit';
 import { customElement, state } from 'lit/decorators.js';
-import { api, projectTypeLabel, type DashboardSummary, type Project, type Requirement } from '../api/client';
+import {
+  api,
+  projectTypeLabel,
+  type DashboardSummary,
+  type Job,
+  type Project,
+  type Requirement,
+} from '../api/client';
 import { appState, formatRelativeTime, requirementStatusMeta } from '../state/app-state';
+import { liveEvents } from '../state/live-events';
 import { mxBadgeStyles, mxBaseStyles, mxButtonStyles, mxCardStyles } from '../styles/primitives';
 import { mxIcon } from '../components/mx-icons';
 import { projectAvatarClass } from '../components/mx-app-shell';
@@ -25,8 +33,18 @@ export class MxDashboardView extends LitElement {
   @state() private trendRange: TrendRange = 14;
   @state() private reqFilter: ReqFilter = 'all';
   @state() private tick = 0;
+  @state() private liveVersion = 0;
 
   private clockTimer: number | null = null;
+  private reloadTimer: number | null = null;
+
+  private readonly onLiveActivity = (): void => {
+    this.liveVersion += 1;
+  };
+
+  private readonly onLiveStateChange = (): void => {
+    this.scheduleSilentReload();
+  };
 
   static override styles = [
     mxBaseStyles,
@@ -303,6 +321,22 @@ export class MxDashboardView extends LitElement {
         font-size: 12px;
         color: var(--mx-ai);
         margin-bottom: 6px;
+        min-height: 18px;
+        display: flex;
+        align-items: center;
+        min-width: 0;
+      }
+
+      .req-prog-cell {
+        max-width: 240px;
+      }
+
+      .req-prog-live {
+        font-size: 12px;
+        color: var(--mx-ai);
+        display: flex;
+        align-items: center;
+        min-width: 0;
       }
 
       .ai-task-foot {
@@ -386,11 +420,19 @@ export class MxDashboardView extends LitElement {
   override connectedCallback(): void {
     super.connectedCallback();
     void this.load();
+    liveEvents.addEventListener('activity', this.onLiveActivity);
+    liveEvents.addEventListener('requirement-state', this.onLiveStateChange);
+    liveEvents.addEventListener('job-state', this.onLiveStateChange);
+    liveEvents.addEventListener('reconnected', this.onLiveStateChange);
     this.clockTimer = window.setInterval(() => {
       const d = this.data;
       const hasActive =
         Boolean(d?.active_jobs?.length) ||
-        Boolean(d?.in_progress_items?.some((r) => r.status === 'developing' || r.status === 'testing'));
+        Boolean(
+          d?.in_progress_items?.some(
+            (r) => r.status === 'planning' || r.status === 'developing' || r.status === 'testing' || r.status === 'deploying'
+          )
+        );
       if (hasActive) {
         this.tick += 1;
       }
@@ -399,24 +441,60 @@ export class MxDashboardView extends LitElement {
 
   override disconnectedCallback(): void {
     super.disconnectedCallback();
+    liveEvents.removeEventListener('activity', this.onLiveActivity);
+    liveEvents.removeEventListener('requirement-state', this.onLiveStateChange);
+    liveEvents.removeEventListener('job-state', this.onLiveStateChange);
+    liveEvents.removeEventListener('reconnected', this.onLiveStateChange);
     if (this.clockTimer !== null) {
       window.clearInterval(this.clockTimer);
       this.clockTimer = null;
     }
+    if (this.reloadTimer !== null) {
+      window.clearTimeout(this.reloadTimer);
+      this.reloadTimer = null;
+    }
   }
 
-  private async load(): Promise<void> {
-    this.loading = true;
+  private scheduleSilentReload(): void {
+    if (this.reloadTimer !== null) {
+      window.clearTimeout(this.reloadTimer);
+    }
+    this.reloadTimer = window.setTimeout(() => {
+      this.reloadTimer = null;
+      void this.load(true);
+    }, 350);
+  }
+
+  private async load(silent = false): Promise<void> {
+    if (!silent) {
+      this.loading = true;
+    }
     try {
       const [sum, projects] = await Promise.all([api.dashboard(), api.listProjects()]);
       this.data = sum;
       this.projects = projects ?? [];
       appState.setProjects(this.projects);
+      liveEvents.seedFromRequirements(sum.in_progress_items ?? []);
+      liveEvents.seedFromJobs(sum.active_jobs ?? []);
     } catch {
-      appState.showToast('加载工作台数据失败', 'danger');
+      if (!silent) {
+        appState.showToast('加载工作台数据失败', 'danger');
+      }
     } finally {
-      this.loading = false;
+      if (!silent) {
+        this.loading = false;
+      }
     }
+  }
+
+  private liveReqMessage(req: Requirement, fallback: string): string {
+    void this.liveVersion;
+    return liveEvents.getRequirementActivity(req.id)?.text ?? req.latest_activity?.text ?? fallback;
+  }
+
+  private liveJobMessage(job: Job): string {
+    void this.liveVersion;
+    return liveEvents.getJobActivity(job.id)?.text ?? job.latest_activity?.text ?? (job.title || job.status);
   }
 
   private greetingPrefix(): string {
@@ -514,13 +592,15 @@ export class MxDashboardView extends LitElement {
 
     const filteredInProgress = inProgress.filter((r) => {
       if (this.reqFilter === 'all') return true;
-      if (this.reqFilter === 'developing') return r.status === 'developing';
+      if (this.reqFilter === 'developing') return r.status === 'planning' || r.status === 'developing';
       if (this.reqFilter === 'testing') return r.status === 'testing' || r.status === 'deploying';
       if (this.reqFilter === 'failed') return r.status === 'failed';
       return true;
     });
 
-    const aiActiveReqs = inProgress.filter((r) => r.status === 'developing' || r.status === 'testing');
+    const aiActiveReqs = inProgress.filter(
+      (r) => r.status === 'planning' || r.status === 'developing' || r.status === 'testing' || r.status === 'deploying'
+    );
     const hasAiActivity = activeJobs.length > 0 || aiActiveReqs.length > 0;
 
     return html`
@@ -805,6 +885,7 @@ export class MxDashboardView extends LitElement {
                           ${aiActiveReqs.slice(0, 3).map((r) => {
                             const proj = this.projectById(r.project_id);
                             const meta = requirementStatusMeta(r.status);
+                            const liveText = this.liveReqMessage(r, meta.label);
                             return html`
                               <div
                                 class="ai-task"
@@ -816,7 +897,12 @@ export class MxDashboardView extends LitElement {
                                     ${this.formatElapsed(r.updated_at)}
                                   </span>
                                 </div>
-                                <div class="ai-task-cmd mono caret">${meta.label}中</div>
+                                <div class="ai-task-cmd mono" title=${liveText}>
+                                  <span class="live-msg-line">
+                                    <span class="live-msg-text">${liveText}</span>
+                                    <span class="live-caret" aria-hidden="true"></span>
+                                  </span>
+                                </div>
                                 <div class="ai-task-foot">
                                   <span>${proj?.name ?? '项目'}</span>
                                   <span>${proj ? projectTypeLabel(proj.project_type) : ''}</span>
@@ -825,19 +911,25 @@ export class MxDashboardView extends LitElement {
                             `;
                           })}
                           ${aiActiveReqs.length === 0
-                            ? activeJobs.slice(0, 3).map(
-                                (j) => html`
+                            ? activeJobs.slice(0, 3).map((j) => {
+                                const liveText = this.liveJobMessage(j);
+                                return html`
                                   <div class="ai-task" @click=${() => appState.navigate('/jobs')}>
                                     <div class="ai-task-head">
-                                      <strong style="font-size:13px;" class="truncate">${j.kind}</strong>
+                                      <strong style="font-size:13px;" class="truncate">${j.title || j.kind}</strong>
                                       <span class="mono tnum" style="font-size:11.5px;color:var(--mx-text-faint);">
                                         ${this.formatElapsed(j.created_at)}
                                       </span>
                                     </div>
-                                    <div class="ai-task-cmd mono caret">${j.status}</div>
+                                    <div class="ai-task-cmd mono" title=${liveText}>
+                                      <span class="live-msg-line">
+                                        <span class="live-msg-text">${liveText}</span>
+                                        <span class="live-caret" aria-hidden="true"></span>
+                                      </span>
+                                    </div>
                                   </div>
-                                `
-                              )
+                                `;
+                              })
                             : null}
                         </div>
                       `}
@@ -887,7 +979,12 @@ export class MxDashboardView extends LitElement {
                             ${filteredInProgress.slice(0, 6).map((r) => {
                               const proj = this.projectById(r.project_id);
                               const meta = requirementStatusMeta(r.status);
-                              const isRunning = r.status === 'developing' || r.status === 'testing';
+                              const isRunning =
+                                r.status === 'planning' ||
+                                r.status === 'developing' ||
+                                r.status === 'testing' ||
+                                r.status === 'deploying';
+                              const liveText = isRunning ? this.liveReqMessage(r, meta.label) : meta.label;
                               return html`
                                 <tr @click=${() => appState.navigate(`/projects/${r.project_id}/requirements/${r.id}`)}>
                                   <td><strong>${r.title}</strong></td>
@@ -897,12 +994,17 @@ export class MxDashboardView extends LitElement {
                                       <span class="dot ${isRunning ? 'pulse' : ''}"></span>${meta.label}
                                     </span>
                                   </td>
-                                  <td>
-                                    ${r.status === 'testing'
-                                      ? html`<span class="prog-track"><span class="prog-fill" style="width:68%;"></span></span>`
-                                      : r.status === 'developing'
-                                        ? html`<span class="mono caret" style="font-size:12px;color:var(--mx-ai);">AI 构建中</span>`
-                                        : html`<span class="muted" style="font-size:12px;">${meta.label}</span>`}
+                                  <td class="req-prog-cell">
+                                    ${isRunning
+                                      ? html`
+                                          <div class="req-prog-live mono" title=${liveText}>
+                                            <span class="live-msg-line">
+                                              <span class="live-msg-text">${liveText}</span>
+                                              <span class="live-caret" aria-hidden="true"></span>
+                                            </span>
+                                          </div>
+                                        `
+                                      : html`<span class="muted" style="font-size:12px;">${meta.label}</span>`}
                                   </td>
                                   <td class="muted tnum" style="text-align:right;font-size:12px;">
                                     ${formatRelativeTime(r.updated_at)}

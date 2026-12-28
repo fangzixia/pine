@@ -39,7 +39,11 @@ type DeployAgentRequest struct {
 	Timeout        time.Duration
 	SteerProvider  harness.SteerProvider
 	OnTodosUpdate  func([]domain.AgentTodo)
-	OnTurnComplete func(turn int, msgs []llm.Message, totalIn, totalOut, lastIn int64)
+	OnTurnComplete func(turn int, toolCalls int, msgs []llm.Message, totalIn, totalOut, lastIn int64)
+	OrganizationID string
+	ProjectID      string
+	MemoryIndex    string
+	MemoryStore    MemoryStore
 	LLMRequest     llm.ChatRequest
 	OnEvent        func(Event)
 }
@@ -117,6 +121,14 @@ func (d *DeployAgent) Execute(ctx context.Context, req DeployAgentRequest) (*Dep
 	// 注册 Deploy Profile 专属原语：upload_workspace / run_target_cmd / finish_deploy。
 	var finalOutcome atomic.Pointer[DeployAgentResult]
 	registerDeployTools(tools, req, sshRunner, remoteDir, &finalOutcome)
+	if req.MemoryStore != nil {
+		RegisterMemoryTools(tools, req.MemoryStore, MemoryToolOptions{
+			OrganizationID: req.OrganizationID,
+			ProjectID:      req.ProjectID,
+			ReadOnly:       false,
+			AllowOrgWrite:  false,
+		})
+	}
 
 	sysPrompt := buildDeploySystemPrompt(req, targetDesc, hostDisplay)
 	var subTokIn, subTokOut atomic.Int64
@@ -448,7 +460,7 @@ func buildDeploySystemPrompt(req DeployAgentRequest, targetDesc, hostDisplay str
 			fmt.Fprintf(&reposBlock, "  - %s/ -> %s\n", r.MountPath, r.RepoURL)
 		}
 	}
-	return fmt.Sprintf(`你是研发平台内的自治部署工程师，运行在统一 Thin Harness 上。你的目标是把已通过验收的项目可靠地部署到目标环境，并完成真实可访问性验证。
+	base := fmt.Sprintf(`你是研发平台内的自治部署工程师，运行在统一 Thin Harness 上。你的目标是把已通过验收的项目可靠地部署到目标环境，并完成真实可访问性验证。
 
 【客观信息】
 - 项目：%s（标识：%s，版本：%s）
@@ -462,6 +474,10 @@ func buildDeploySystemPrompt(req DeployAgentRequest, targetDesc, hostDisplay str
 		req.ProjectName, req.ProjectSlug, req.VersionTag,
 		targetDesc, reposBlock.String(), notesBlock, hostDisplay,
 	)
+	if req.MemoryStore != nil || strings.TrimSpace(req.MemoryIndex) != "" {
+		base += "\n" + FormatMemoryPromptSection(req.MemoryIndex, false)
+	}
+	return base
 }
 
 func isDestructiveRootCmd(command string) bool {

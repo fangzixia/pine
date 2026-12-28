@@ -26,10 +26,11 @@ type VisualVerifyResult struct {
 	ScreenshotPaths []string
 }
 
-// visualContentMetrics 表示页面可见内容规模与视口几何信息。
+// visualContentMetrics 表示页面可见内容规模、可视媒体元素与视口几何信息。
 type visualContentMetrics struct {
 	TextLen     int `json:"textLen"`
 	Interactive int `json:"interactive"`
+	VisualMedia int `json:"visualMedia"`
 	ScrollWidth int `json:"scrollWidth"`
 	InnerWidth  int `json:"innerWidth"`
 }
@@ -42,12 +43,18 @@ type visualEventSnapshot struct {
 	netErrors     []string
 }
 
-// visualMetricsJS 采集页面可见文本长度、交互元素数量与视口滚动宽度。
+// visualMetricsJS 采集页面可见文本长度、交互元素数量、可视画布/图形媒体元素与视口滚动宽度。
 const visualMetricsJS = `(() => {
   const bodyText = ((document.body && document.body.innerText) || '').trim();
+  const visualMedia = Array.from(document.querySelectorAll('canvas,svg,img,video')).filter((el) => {
+    const r = el.getBoundingClientRect();
+    const st = window.getComputedStyle(el);
+    return r.width >= 64 && r.height >= 64 && st.visibility !== 'hidden' && st.display !== 'none' && parseFloat(st.opacity || '1') > 0;
+  }).length;
   return {
     textLen: bodyText.length,
     interactive: document.querySelectorAll('button,a,input,form,select,textarea,[role="button"]').length,
+    visualMedia,
     scrollWidth: (document.documentElement && document.documentElement.scrollWidth) || 0,
     innerWidth: window.innerWidth || 0
   };
@@ -64,12 +71,12 @@ const scrollToBottomJS = `(() => {
 const scrollToTopJS = `(() => { window.scrollTo(0, 0); return true; })()`
 
 // evaluateVisualContent 判断页面是否存在有效可见内容：
-// 可见文本长度 >= 10 或存在按钮/链接/表单等交互元素才视为非空白；极短占位文本（如「加载中…」）会被判定为疑似空白/占位页。
+// 可见文本长度 >= 10、存在交互元素、或存在有效渲染尺寸的 Canvas/SVG/图片/视频元素，均视为有效非空白页面。
 func evaluateVisualContent(m visualContentMetrics) (bool, string) {
-	if m.TextLen >= 10 || m.Interactive > 0 {
+	if m.TextLen >= 10 || m.Interactive > 0 || m.VisualMedia > 0 {
 		return true, ""
 	}
-	return false, fmt.Sprintf("疑似空白/占位页（可见文本 %d 个字符，交互元素 %d 个）", m.TextLen, m.Interactive)
+	return false, fmt.Sprintf("疑似空白/占位页（可见文本 %d 个字符，交互元素 %d 个，可视画布/图形元素 %d 个）", m.TextLen, m.Interactive, m.VisualMedia)
 }
 
 // evaluateMobileOverflow 判断移动端视口是否出现明显横向溢出（滚动宽度超过视口宽度 2px 以上）。
@@ -247,6 +254,108 @@ func (d *visualDiagnostics) snapshot() visualEventSnapshot {
 	}
 }
 
+// execAllocatorOptions 返回适配容器与宿主机的 chromedp 启动参数（优先使用 CHROME_BIN，禁用 /dev/shm 限制）。
+func execAllocatorOptions() []chromedp.ExecAllocatorOption {
+	opts := append(chromedp.DefaultExecAllocatorOptions[:],
+		chromedp.Flag("headless", true),
+		chromedp.Flag("disable-gpu", true),
+		chromedp.Flag("no-sandbox", true),
+		chromedp.Flag("disable-dev-shm-usage", true),
+	)
+	for _, candidate := range []string{strings.TrimSpace(os.Getenv("CHROME_BIN")), "/usr/bin/chromium-browser", "/usr/bin/chromium"} {
+		if candidate != "" {
+			if info, err := os.Stat(candidate); err == nil && !info.IsDir() {
+				opts = append(opts, chromedp.ExecPath(candidate))
+				break
+			}
+		}
+	}
+	return opts
+}
+
+// PageCaptureResult 保存单次页面渲染截图与运行时诊断摘要，供 AI 编码与独立验收按需查看真实画面。
+type PageCaptureResult struct {
+	PNG           []byte
+	URL           string
+	Width         int
+	Height        int
+	TextLen       int
+	Interactive   int
+	VisualMedia   int
+	ScrollWidth   int
+	InnerWidth    int
+	JSErrors      []string
+	ConsoleErrors []string
+	HTTPErrors    []string
+	NetErrors     []string
+}
+
+// CapturePageScreenshot 使用 chromedp 打开目标页面并采集指定视口的真实 PNG 截图与控制台/网络异常。
+func CapturePageScreenshot(ctx context.Context, targetURL string, width, height, waitMS int) (*PageCaptureResult, error) {
+	urlToVisit := strings.TrimSpace(targetURL)
+	if urlToVisit == "" {
+		return nil, fmt.Errorf("未提供可访问的页面 URL")
+	}
+	if width <= 0 {
+		width = 1280
+	}
+	if height <= 0 {
+		height = 800
+	}
+	if waitMS <= 0 {
+		waitMS = 500
+	}
+	if waitMS > 5000 {
+		waitMS = 5000
+	}
+
+	runCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
+	defer cancel()
+
+	allocCtx, allocCancel := chromedp.NewExecAllocator(runCtx, execAllocatorOptions()...)
+	defer allocCancel()
+
+	browserCtx, browserCancel := chromedp.NewContext(allocCtx)
+	defer browserCancel()
+
+	diag := newVisualDiagnostics()
+	_ = chromedp.Listen(browserCtx, diag.handleEvent)
+
+	var metrics visualContentMetrics
+	var pngBuf []byte
+	err := chromedp.Do(browserCtx,
+		chromedp.EmulateViewport(int64(width), int64(height)),
+		chromedp.Navigate(urlToVisit),
+		chromedp.WaitReady("body"),
+		chromedp.Sleep(time.Duration(waitMS)*time.Millisecond),
+	)
+	if err == nil {
+		metrics, err = chromedp.Run(browserCtx, chromedp.Evaluate[visualContentMetrics](visualMetricsJS))
+	}
+	if err == nil {
+		pngBuf, err = chromedp.Run(browserCtx, chromedp.CaptureScreenshot())
+	}
+	if err != nil {
+		return nil, fmt.Errorf("无头浏览器渲染截图失败: %w", err)
+	}
+	snap := diag.snapshot()
+	return &PageCaptureResult{
+		PNG:           pngBuf,
+		URL:           urlToVisit,
+		Width:         width,
+		Height:        height,
+		TextLen:       metrics.TextLen,
+		Interactive:   metrics.Interactive,
+		VisualMedia:   metrics.VisualMedia,
+		ScrollWidth:   metrics.ScrollWidth,
+		InnerWidth:    metrics.InnerWidth,
+		JSErrors:      snap.jsErrors,
+		ConsoleErrors: snap.consoleErrors,
+		HTTPErrors:    snap.httpErrors,
+		NetErrors:     snap.netErrors,
+	}, nil
+}
+
 // RunVisualSmokeCheck 使用官方 chromedp 对静态站点目录或目标预览地址执行真实无头浏览器体检：
 //  1. 监听未捕获脚本异常、console.error、资源加载失败与 HTTP >= 400 响应；
 //  2. 页面就绪后滚动到底部触发懒加载再回到顶部，采集桌面端（1280×800）与移动端（390×844）两张真实截图；
@@ -280,12 +389,7 @@ func RunVisualSmokeCheck(ctx context.Context, targetURL, staticDir, artifactDir,
 	runCtx, cancel := context.WithTimeout(ctx, 35*time.Second)
 	defer cancel()
 
-	allocOpts := append(chromedp.DefaultExecAllocatorOptions[:],
-		chromedp.Flag("headless", true),
-		chromedp.Flag("disable-gpu", true),
-		chromedp.Flag("no-sandbox", true),
-	)
-	allocCtx, allocCancel := chromedp.NewExecAllocator(runCtx, allocOpts...)
+	allocCtx, allocCancel := chromedp.NewExecAllocator(runCtx, execAllocatorOptions()...)
 	defer allocCancel()
 
 	browserCtx, browserCancel := chromedp.NewContext(allocCtx)

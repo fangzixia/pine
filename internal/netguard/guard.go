@@ -116,6 +116,8 @@ func NewTransport(allowPrivate bool) *http.Transport {
 		tr = &http.Transport{}
 	}
 	dialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
+	tr.TLSHandshakeTimeout = 25 * time.Second
+	tr.ResponseHeaderTimeout = 90 * time.Second
 	tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
 		host, port, err := net.SplitHostPort(addr)
 		if err != nil {
@@ -131,13 +133,28 @@ func NewTransport(allowPrivate bool) *http.Transport {
 		if rerr != nil || len(addrs) == 0 {
 			return nil, fmt.Errorf("无法解析目标主机 %s: %v", host, rerr)
 		}
+		// 优先尝试 IPv4，避免容器环境缺少 IPv6 出口时串行拨号 AAAA 耗尽超时。
+		var ordered []net.IP
 		for _, a := range addrs {
-			if IsBlockedIP(a.IP, allowPrivate) {
-				continue
+			if !IsBlockedIP(a.IP, allowPrivate) && a.IP.To4() != nil {
+				ordered = append(ordered, a.IP)
 			}
-			if conn, derr := dialer.DialContext(ctx, network, net.JoinHostPort(a.IP.String(), port)); derr == nil {
+		}
+		for _, a := range addrs {
+			if !IsBlockedIP(a.IP, allowPrivate) && a.IP.To4() == nil {
+				ordered = append(ordered, a.IP)
+			}
+		}
+		var lastErr error
+		for _, targetIP := range ordered {
+			if conn, derr := dialer.DialContext(ctx, network, net.JoinHostPort(targetIP.String(), port)); derr == nil {
 				return conn, nil
+			} else {
+				lastErr = derr
 			}
+		}
+		if lastErr != nil {
+			return nil, fmt.Errorf("连接目标主机 %s 失败: %w", host, lastErr)
 		}
 		return nil, fmt.Errorf("目标主机 %s 解析结果均属于受限网络或不可达，已拒绝出站访问", host)
 	}

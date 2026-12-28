@@ -7,6 +7,7 @@ import {
   type OrgContext,
   type Project,
 } from '../api/client';
+import { liveEvents } from './live-events';
 
 export type ThemeMode = 'light' | 'dark';
 
@@ -65,7 +66,7 @@ const THEME_KEY = 'matrix_theme';
 class AppState extends EventTarget {
   theme: ThemeMode = 'light';
   route: RouteMatch = { view: 'dashboard' };
-  user: OrgContext | null = null;
+  private _user: OrgContext | null = null;
   tokenSummary: TokenSummary | null = null;
   projects: Project[] = [];
   notifications: NotificationItem[] = [];
@@ -85,6 +86,16 @@ class AppState extends EventTarget {
   readonly ready: Promise<void>;
   private resolveReady!: () => void;
 
+  /** 当前已认证用户与组织上下文；赋值时自动同步全局实时事件订阅连接。 */
+  get user(): OrgContext | null {
+    return this._user;
+  }
+
+  set user(value: OrgContext | null) {
+    this._user = value;
+    liveEvents.syncAuth(value);
+  }
+
   constructor() {
     super();
     this.ready = new Promise<void>((resolve) => {
@@ -97,6 +108,20 @@ class AppState extends EventTarget {
     window.addEventListener('popstate', () => {
       this.route = this.parsePath(window.location.pathname);
       this.emit('change');
+    });
+    liveEvents.addEventListener('notification', (evt) => {
+      const item = (evt as CustomEvent<NotificationItem>).detail;
+      if (!item || !item.id) return;
+      if (!this.notifications.some((n) => n.id === item.id)) {
+        this.notifications = [item, ...this.notifications].slice(0, 50);
+        if (!item.is_read) {
+          this.unreadNotifications += 1;
+        }
+        this.emit('change');
+      }
+    });
+    liveEvents.addEventListener('reconnected', () => {
+      void this.refreshNotifications();
     });
     setUnauthorizedHandler(() => {
       this.user = null;

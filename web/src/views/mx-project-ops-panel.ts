@@ -5,7 +5,6 @@ import {
   ApiClientError,
   type PreviewShareLink,
   type ProjectDomain,
-  type ProjectMemory,
 } from '../api/client';
 import { appState } from '../state/app-state';
 import {
@@ -20,8 +19,8 @@ import '../components/mx-empty-state';
 import './mx-project-style-panel';
 
 /**
- * 项目级托管与知识资产面板（对齐 Studio Light/Dark 设计系统）：
- * - overview 模式：项目长期记忆与设计规范、免登录外部分享链接、一键导出源码 ZIP；
+ * 项目级托管与资产面板（对齐 Studio Light/Dark 设计系统）：
+ * - overview 模式：项目约束与参考规范、免登录外部分享链接、一键导出源码 ZIP；
  * - deploy 模式：自定义域名与自动 HTTPS、线上容器日志与 AI 一键诊断修复。
  */
 @customElement('mx-project-ops-panel')
@@ -31,14 +30,9 @@ export class MxProjectOpsPanel extends LitElement {
   /** 展示场景：overview（项目概览资产）| deploy（部署运维托管） */
   @property({ type: String }) mode: 'overview' | 'deploy' = 'overview';
 
-  @state() private tab: 'style' | 'memory' | 'share' | 'domain' | 'diagnose' = 'style';
-  @state() private memories: ProjectMemory[] = [];
+  @state() private tab: 'style' | 'share' | 'domain' | 'diagnose' = 'style';
   @state() private domains: ProjectDomain[] = [];
   @state() private shareLinks: PreviewShareLink[] = [];
-
-  @state() private memCategory: ProjectMemory['category'] = 'design_system';
-  @state() private memTitle = '';
-  @state() private memContent = '';
 
   @state() private domainHost = '';
   @state() private caddySnippet = '';
@@ -71,12 +65,6 @@ export class MxProjectOpsPanel extends LitElement {
         display: flex;
         gap: 8px;
         flex-wrap: wrap;
-      }
-      .grid-form {
-        display: grid;
-        grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
-        gap: 10px;
-        margin-bottom: 10px;
       }
       .list {
         display: flex;
@@ -140,12 +128,10 @@ export class MxProjectOpsPanel extends LitElement {
   private async loadAll(): Promise<void> {
     if (!this.projectId) return;
     try {
-      const [mems, doms, links] = await Promise.all([
-        api.listProjectMemories(this.projectId),
+      const [doms, links] = await Promise.all([
         api.listProjectDomains(this.projectId),
         api.listPreviewShareLinks(this.projectId),
       ]);
-      this.memories = mems;
       this.domains = doms;
       this.shareLinks = links;
     } catch {
@@ -160,43 +146,6 @@ export class MxProjectOpsPanel extends LitElement {
     } catch {
       appState.showToast('复制失败，请手动选中复制', 'warning');
     }
-  }
-
-  private async handleAddMemory(): Promise<void> {
-    if (!this.memTitle.trim() || !this.memContent.trim()) {
-      appState.showToast('请填写标题与规范内容', 'warning');
-      return;
-    }
-    this.busy = true;
-    try {
-      await api.createProjectMemory(this.projectId, {
-        category: this.memCategory,
-        title: this.memTitle.trim(),
-        content: this.memContent.trim(),
-        pinned: true,
-      });
-      this.memTitle = '';
-      this.memContent = '';
-      appState.showToast('已沉淀为项目长期记忆，AI 后续开发将自动遵循', 'success');
-      await this.loadAll();
-    } catch (e) {
-      appState.showToast(e instanceof ApiClientError ? e.message : '保存失败', 'danger');
-    } finally {
-      this.busy = false;
-    }
-  }
-
-  private async handleDeleteMemory(m: ProjectMemory): Promise<void> {
-    const ok = await appState.confirm({
-      title: `删除项目记忆「${m.title}」？`,
-      message: '删除后 AI 在后续需求开发中将不再参考该条规范。',
-      confirmText: '确认删除',
-      tone: 'danger',
-    });
-    if (!ok) return;
-    await api.deleteProjectMemory(this.projectId, m.id);
-    appState.showToast('已删除记忆条目', 'success');
-    await this.loadAll();
   }
 
   private async handleAddDomain(): Promise<void> {
@@ -297,19 +246,6 @@ export class MxProjectOpsPanel extends LitElement {
     }
   }
 
-  private categoryLabel(cat: ProjectMemory['category']): string {
-    switch (cat) {
-      case 'design_system':
-        return '设计规范';
-      case 'business_rule':
-        return '业务规则';
-      case 'architecture':
-        return '架构约定';
-      default:
-        return '历史决策';
-    }
-  }
-
   protected override render() {
     if (!this.projectId) return html``;
     const isDeployMode = this.mode === 'deploy';
@@ -326,13 +262,6 @@ export class MxProjectOpsPanel extends LitElement {
                     @click=${() => (this.tab = 'style')}
                   >
                     ${mxIcon('sparkles', 13)} 项目约束与参考
-                  </button>
-                  <button
-                    type="button"
-                    class="${this.tab === 'memory' ? 'active' : ''}"
-                    @click=${() => (this.tab = 'memory')}
-                  >
-                    ${mxIcon('layers', 13)} 项目记忆 (${this.memories.length})
                   </button>
                   <button
                     type="button"
@@ -383,67 +312,6 @@ export class MxProjectOpsPanel extends LitElement {
 
         ${this.tab === 'style'
           ? html`<mx-project-style-panel .projectId=${this.projectId}></mx-project-style-panel>`
-          : null}
-
-        ${this.tab === 'memory'
-          ? html`
-              <div class="grid-form">
-                <select
-                  class="select"
-                  .value=${this.memCategory}
-                  @change=${(e: Event) => {
-                    this.memCategory = (e.target as HTMLSelectElement).value as ProjectMemory['category'];
-                  }}
-                >
-                  <option value="design_system">设计规范 / 品牌色</option>
-                  <option value="business_rule">业务规则</option>
-                  <option value="architecture">架构约定</option>
-                  <option value="decision">历史决策</option>
-                </select>
-                <input
-                  class="input"
-                  placeholder="标题，例如：主色调与按钮风格"
-                  .value=${this.memTitle}
-                  @input=${(e: Event) => {
-                    this.memTitle = (e.target as HTMLInputElement).value;
-                  }}
-                />
-              </div>
-              <textarea
-                class="input"
-                rows="2"
-                placeholder="规范内容"
-                .value=${this.memContent}
-                @input=${(e: Event) => {
-                  this.memContent = (e.target as HTMLTextAreaElement).value;
-                }}
-              ></textarea>
-              <div class="form-actions" style="margin: 10px 0 14px;">
-                <button class="btn btn-primary btn-sm" ?disabled=${this.busy} @click=${this.handleAddMemory}>
-                  沉淀为长期记忆
-                </button>
-              </div>
-              ${this.memories.length === 0
-                ? html`<mx-empty-state compact icon="layers" title="暂无项目记忆"></mx-empty-state>`
-                : html`
-                    <div class="list">
-                      ${this.memories.map(
-                        (m) => html`
-                          <div class="row">
-                            <div>
-                              <span class="badge st-ai">${this.categoryLabel(m.category)}</span>
-                              <strong style="margin-left: 6px; font-size: 13.5px;">${m.title}</strong>
-                              <div class="muted" style="font-size: 12.5px; margin-top: 4px; line-height: 1.5;">
-                                ${m.content}
-                              </div>
-                            </div>
-                            <button class="btn btn-ghost btn-sm" @click=${() => this.handleDeleteMemory(m)}>删除</button>
-                          </div>
-                        `
-                      )}
-                    </div>
-                  `}
-            `
           : null}
 
         ${this.tab === 'share'

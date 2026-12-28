@@ -18,6 +18,7 @@ import (
 	"matrix/internal/db"
 	"matrix/internal/deploy"
 	"matrix/internal/domain"
+	"matrix/internal/eventbus"
 	"matrix/internal/gitops"
 	"matrix/internal/llm"
 	"matrix/internal/netguard"
@@ -65,8 +66,10 @@ func main() {
 		logger.Error("执行数据库迁移失败", "error", err)
 		os.Exit(1)
 	}
+	bus := eventbus.New()
 	repo := store.NewPGStore(pool)
 	repo.SetCipher(cipher)
+	repo.SetEventBus(bus)
 	pgQueue := queue.NewPGQueue(pool, logger)
 	logger.Info("已连接 PostgreSQL 并完成迁移")
 
@@ -109,17 +112,18 @@ func main() {
 	// 注册全局 AI 用量遥测观察者：所有阶段的大模型调用自动按组织/项目/需求/阶段入库，并向关联 Job 实时推送 SSE 用量。
 	gw.SetUsageObserver(func(obsCtx context.Context, ev llm.UsageEvent) {
 		_ = repo.RecordAIUsage(obsCtx, domain.AIUsageEvent{
-			OrganizationID: ev.Scope.OrganizationID,
-			ProjectID:      ev.Scope.ProjectID,
-			RequirementID:  ev.Scope.RequirementID,
-			JobID:          ev.Scope.JobID,
-			Phase:          ev.Scope.Phase,
-			Provider:       ev.Provider,
-			Model:          ev.Model,
-			EngineCode:     ev.EngineCode,
-			TokenInput:     ev.TokenInput,
-			TokenOutput:    ev.TokenOutput,
-			DurationMS:     ev.DurationMS,
+			OrganizationID:    ev.Scope.OrganizationID,
+			ProjectID:         ev.Scope.ProjectID,
+			RequirementID:     ev.Scope.RequirementID,
+			JobID:             ev.Scope.JobID,
+			Phase:             ev.Scope.Phase,
+			Provider:          ev.Provider,
+			Model:             ev.Model,
+			EngineCode:        ev.EngineCode,
+			TokenInput:        ev.TokenInput,
+			CachedInputTokens: ev.CachedInputTokens,
+			TokenOutput:       ev.TokenOutput,
+			DurationMS:        ev.DurationMS,
 		})
 		if ev.Scope.JobID != "" && ev.Scope.RequirementID != "" {
 			if totIn, totOut, err := repo.GetRequirementTokenTotal(obsCtx, ev.Scope.OrganizationID, ev.Scope.RequirementID); err == nil {
@@ -152,6 +156,7 @@ func main() {
 	wk.Start(ctx)
 
 	srv := server.New(cfg, logger, repo, authSvc, tokenSvc, px, web.DistFS)
+	srv.SetEventBus(bus)
 	srv.AttachRuntime(wk, gw, cipher)
 
 	httpSrv := &http.Server{

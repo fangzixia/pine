@@ -27,8 +27,11 @@ func (p *PGStore) AppendJobLogWithMeta(ctx context.Context, jobID, kind, text st
 		INSERT INTO job_logs (job_id, kind, text, meta) VALUES ($1::uuid, $2, $3, $4::jsonb)
 		RETURNING id, job_id::text, ts, kind, text, meta
 	`, jobID, kind, text, metaBytes).Scan(&lg.ID, &lg.JobID, &lg.TS, &lg.Kind, &lg.Text, &metaOut)
-	if err == nil && len(metaOut) > 0 {
-		_ = json.Unmarshal(metaOut, &lg.Meta)
+	if err == nil {
+		if len(metaOut) > 0 {
+			_ = json.Unmarshal(metaOut, &lg.Meta)
+		}
+		p.publishJobLog(ctx, lg)
 	}
 	return lg, err
 }

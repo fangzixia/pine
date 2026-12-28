@@ -6,9 +6,11 @@ import (
 	"archive/tar"
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"maps"
+	"net"
 	"os"
 	"path"
 	"strings"
@@ -26,8 +28,9 @@ import (
 
 // Driver 封装基于官方 Docker Engine SDK 的隔离容器沙箱实现。
 type Driver struct {
-	mu  sync.Mutex
-	cli *client.Client
+	mu         sync.Mutex
+	cli        *client.Client
+	buildLocks map[string]*sync.Mutex
 }
 
 // NewDriver 创建 Docker 沙箱驱动（延迟初始化 Docker Socket 客户端，无本地 Docker Daemon 时不阻断控制面启动）。
@@ -78,22 +81,90 @@ func (d *Driver) getClient() (*client.Client, error) {
 	return d.cli, nil
 }
 
-// ensureImage 检查本地 Docker 是否已有目标镜像，缺失时通过官方 SDK 自动拉取，避免直接创建容器报 No such image。
-func (d *Driver) ensureImage(ctx context.Context, cli *client.Client, img string) error {
+// emitProgress 在调用方提供回调时上报非空进度日志，避免镜像拉取或派生构建阶段黑盒等待。
+func emitProgress(onProgress func(kind, text string), kind, text string) {
+	if onProgress == nil {
+		return
+	}
+	text = strings.TrimSpace(text)
+	if text == "" {
+		return
+	}
+	onProgress(kind, text)
+}
+
+// pullImage 检查本地 Docker 是否已有目标镜像，缺失时通过官方 SDK 自动拉取并按节流上报进度。
+func (d *Driver) pullImage(ctx context.Context, cli *client.Client, img string, onProgress func(kind, text string)) error {
 	if _, err := cli.ImageInspect(ctx, img); err == nil {
 		return nil
 	}
+	emitProgress(onProgress, "info", fmt.Sprintf("本地暂无镜像 %s，正在从镜像仓库拉取...", img))
+	started := time.Now()
 	pullCtx, cancel := context.WithTimeout(ctx, 5*time.Minute)
 	defer cancel()
 	rc, err := cli.ImagePull(pullCtx, img, imagetypes.PullOptions{})
 	if err != nil {
 		return fmt.Errorf("自动拉取镜像 %s 失败: %w", img, err)
 	}
-	defer rc.Close()
-	if _, err := io.Copy(io.Discard, rc); err != nil {
-		return fmt.Errorf("下载镜像 %s 数据流中断: %w", img, err)
+	defer func() { _ = rc.Close() }()
+
+	dec := json.NewDecoder(rc)
+	lastReport := started
+	lastStatus := ""
+	for {
+		var ev struct {
+			ID          string `json:"id"`
+			Status      string `json:"status"`
+			Error       string `json:"error"`
+			ErrorDetail struct {
+				Message string `json:"message"`
+			} `json:"errorDetail"`
+		}
+		if err := dec.Decode(&ev); err != nil {
+			if err == io.EOF {
+				break
+			}
+			return fmt.Errorf("下载镜像 %s 数据流中断: %w", img, err)
+		}
+		if detail := strings.TrimSpace(ev.ErrorDetail.Message); detail != "" {
+			return fmt.Errorf("拉取镜像 %s 失败: %s", img, detail)
+		}
+		if e := strings.TrimSpace(ev.Error); e != "" {
+			return fmt.Errorf("拉取镜像 %s 失败: %s", img, e)
+		}
+		if st := strings.TrimSpace(ev.Status); st != "" {
+			lastStatus = st
+		}
+		if time.Since(lastReport) >= 5*time.Second {
+			lastReport = time.Now()
+			elapsed := max(1, int(time.Since(started).Seconds()))
+			if lastStatus != "" {
+				emitProgress(onProgress, "dim", fmt.Sprintf("正在拉取镜像 %s（已耗时 %ds，当前：%s）...", img, elapsed, lastStatus))
+			} else {
+				emitProgress(onProgress, "dim", fmt.Sprintf("正在拉取镜像 %s（已耗时 %ds）...", img, elapsed))
+			}
+		}
 	}
+	emitProgress(onProgress, "ok", fmt.Sprintf("✓ 镜像 %s 拉取完成（耗时 %ds）", img, max(1, int(time.Since(started).Seconds()))))
 	return nil
+}
+
+// ensureImage 检查本地是否已有目标镜像：若属于平台托管薄派生镜像（matrix-sbx/*），自动一次性构建并缓存；
+// 不再回退到缺少 rg/fd/git 等预装工具链的裸基础镜像，构建失败时直接返回明确错误。
+func (d *Driver) ensureImage(ctx context.Context, cli *client.Client, img string, onProgress func(kind, text string)) (string, error) {
+	if _, err := cli.ImageInspect(ctx, img); err == nil {
+		return img, nil
+	}
+	if baseImg, ok := managedSandboxBaseImages[img]; ok {
+		if err := d.buildManagedSandboxImage(ctx, cli, img, baseImg, onProgress); err != nil {
+			return "", err
+		}
+		return img, nil
+	}
+	if err := d.pullImage(ctx, cli, img, onProgress); err != nil {
+		return "", err
+	}
+	return img, nil
 }
 
 // Create 创建专属隔离 Bridge 网络、按需拉起资源 Sidecar 并启动工作容器。
@@ -114,11 +185,13 @@ func (d *Driver) Create(ctx context.Context, spec sandbox.CreateSpec) (*sandbox.
 	maps.Copy(envMap, spec.EnvVars)
 
 	startSidecar := func(scName, img string, env []string, cmd []string) error {
-		if err := d.ensureImage(ctx, cli, img); err != nil {
+		emitProgress(spec.OnProgress, "info", fmt.Sprintf("正在准备依赖服务 Sidecar %s（镜像：%s）...", scName, img))
+		resolvedImg, err := d.ensureImage(ctx, cli, img, spec.OnProgress)
+		if err != nil {
 			return err
 		}
 		resp, cerr := cli.ContainerCreate(ctx,
-			&container.Config{Image: img, Env: env, Cmd: cmd},
+			&container.Config{Image: resolvedImg, Env: env, Cmd: cmd},
 			&container.HostConfig{AutoRemove: false},
 			&network.NetworkingConfig{EndpointsConfig: map[string]*network.EndpointSettings{netName: {}}},
 			nil, scName,
@@ -126,7 +199,11 @@ func (d *Driver) Create(ctx context.Context, spec sandbox.CreateSpec) (*sandbox.
 		if cerr != nil {
 			return cerr
 		}
-		return cli.ContainerStart(ctx, resp.ID, container.StartOptions{})
+		if err := cli.ContainerStart(ctx, resp.ID, container.StartOptions{}); err != nil {
+			return err
+		}
+		emitProgress(spec.OnProgress, "ok", fmt.Sprintf("✓ 依赖服务 Sidecar %s 已启动", scName))
+		return nil
 	}
 
 	// 根据项目资源声明拉起隔离 Sidecar 并注入连接环境变量。
@@ -177,12 +254,14 @@ func (d *Driver) Create(ctx context.Context, spec sandbox.CreateSpec) (*sandbox.
 
 	image := strings.TrimSpace(spec.RuntimeImage)
 	if image == "" {
-		image = "debian:bookworm-slim"
+		image = "matrix-sbx/base"
 	}
-	if err := d.ensureImage(ctx, cli, image); err != nil {
+	resolvedImage, err := d.ensureImage(ctx, cli, image, spec.OnProgress)
+	if err != nil {
 		_ = d.Destroy(ctx, spec.SandboxID)
 		return nil, fmt.Errorf("准备沙箱镜像失败: %w", err)
 	}
+	image = resolvedImage
 	envSlice := make([]string, 0, len(envMap))
 	for k, v := range envMap {
 		envSlice = append(envSlice, k+"="+v)
@@ -400,13 +479,29 @@ func (d *Driver) ListFiles(ctx context.Context, id, _ string) ([]sandbox.FileEnt
 	return out, nil
 }
 
+// selfContainerID 检测当前控制面进程是否运行于 Docker 容器中，若是则返回容器 ID，
+// 以便按需将控制面单向接入沙箱专属网络访问预览端口（沙箱之间始终彼此隔离）。
+func (d *Driver) selfContainerID(ctx context.Context, cli *client.Client) string {
+	host, err := os.Hostname()
+	if err != nil || strings.TrimSpace(host) == "" {
+		return ""
+	}
+	info, err := cli.ContainerInspect(ctx, strings.TrimSpace(host))
+	if err != nil || info.ID == "" {
+		return ""
+	}
+	return info.ID
+}
+
 // StartApp 在容器内后台启动预览服务并返回内部访问地址。
 func (d *Driver) StartApp(ctx context.Context, id string, spec sandbox.StartAppSpec) (string, error) {
 	cli, err := d.getClient()
 	if err != nil {
 		return "", err
 	}
-	containerName := "mx-sbx-" + id[:min(12, len(id))]
+	shortID := id[:min(12, len(id))]
+	containerName := "mx-sbx-" + shortID
+	netName := "mx-net-" + shortID
 	port := spec.AppPort
 	if port <= 0 {
 		port = 8080
@@ -430,17 +525,79 @@ func (d *Driver) StartApp(ctx context.Context, id string, spec sandbox.StartAppS
 	if err := cli.ContainerExecStart(ctx, execResp.ID, container.ExecStartOptions{Detach: true}); err != nil {
 		return "", err
 	}
-	// 返回容器在隔离网络中的可达 IP，确保控制面预览代理可直接访问（容器名仅容器内可解析）。
+	// 当控制面运行在独立 Docker 容器中时，仅将控制面接入当前沙箱的隔离网络，确保预览代理与无头体检可达；
+	// 不同沙箱之间依然处于各自专属网络，彼此完全隔离。
+	if selfID := d.selfContainerID(ctx, cli); selfID != "" {
+		_ = cli.NetworkConnect(ctx, netName, selfID, nil)
+	}
+	// 返回容器在隔离网络中的可达 IP，确保控制面预览代理与 chromedp 可直接访问。
 	inspect, ierr := cli.ContainerInspect(ctx, containerName)
 	endpointHost := containerName
 	if ierr == nil && inspect.NetworkSettings != nil {
-		if ip := strings.TrimSpace(inspect.NetworkSettings.IPAddress); ip != "" {
+		if netw, ok := inspect.NetworkSettings.Networks[netName]; ok && netw != nil && strings.TrimSpace(netw.IPAddress) != "" {
+			endpointHost = netw.IPAddress
+		} else if ip := strings.TrimSpace(inspect.NetworkSettings.IPAddress); ip != "" {
 			endpointHost = ip
+		} else {
+			for _, netw := range inspect.NetworkSettings.Networks {
+				if netw != nil && strings.TrimSpace(netw.IPAddress) != "" {
+					endpointHost = netw.IPAddress
+					break
+				}
+			}
 		}
-		for _, netw := range inspect.NetworkSettings.Networks {
-			if netw != nil && strings.TrimSpace(netw.IPAddress) != "" {
-				endpointHost = netw.IPAddress
-				break
+	}
+	// 等待目标端口进入监听状态（最多 20 秒），避免预览与无头体检在服务尚未绑定端口时抢跑失败。
+	targetAddr := net.JoinHostPort(endpointHost, fmt.Sprintf("%d", port))
+	deadline := time.Now().Add(20 * time.Second)
+	for time.Now().Before(deadline) {
+		if ctx.Err() != nil {
+			break
+		}
+		conn, derr := net.DialTimeout("tcp", targetAddr, 500*time.Millisecond)
+		if derr == nil {
+			_ = conn.Close()
+			break
+		}
+		select {
+		case <-ctx.Done():
+		case <-time.After(250 * time.Millisecond):
+		}
+	}
+	return fmt.Sprintf("http://%s:%d", endpointHost, port), nil
+}
+
+// ResolveEndpoint 返回控制面可直连的沙箱指定端口 HTTP 基地址，必要时将控制面容器接入当前沙箱专属网络。
+func (d *Driver) ResolveEndpoint(ctx context.Context, id string, port int) (string, error) {
+	cli, err := d.getClient()
+	if err != nil {
+		return "", err
+	}
+	if port <= 0 {
+		port = 8080
+	}
+	shortID := id[:min(12, len(id))]
+	containerName := "mx-sbx-" + shortID
+	netName := "mx-net-" + shortID
+	if selfID := d.selfContainerID(ctx, cli); selfID != "" {
+		_ = cli.NetworkConnect(ctx, netName, selfID, nil)
+	}
+	inspect, err := cli.ContainerInspect(ctx, containerName)
+	if err != nil {
+		return "", fmt.Errorf("检查沙箱容器网络失败: %w", err)
+	}
+	endpointHost := containerName
+	if inspect.NetworkSettings != nil {
+		if netw, ok := inspect.NetworkSettings.Networks[netName]; ok && netw != nil && strings.TrimSpace(netw.IPAddress) != "" {
+			endpointHost = netw.IPAddress
+		} else if ip := strings.TrimSpace(inspect.NetworkSettings.IPAddress); ip != "" {
+			endpointHost = ip
+		} else {
+			for _, netw := range inspect.NetworkSettings.Networks {
+				if netw != nil && strings.TrimSpace(netw.IPAddress) != "" {
+					endpointHost = netw.IPAddress
+					break
+				}
 			}
 		}
 	}
@@ -454,10 +611,14 @@ func (d *Driver) Destroy(ctx context.Context, id string) error {
 		return nil
 	}
 	shortID := id[:min(12, len(id))]
+	netName := "mx-net-" + shortID
 	for _, prefix := range []string{"mx-sbx-", "mx-pg-", "mx-redis-", "mx-minio-"} {
 		_ = cli.ContainerRemove(ctx, prefix+shortID, container.RemoveOptions{Force: true, RemoveVolumes: true})
 	}
-	_ = cli.NetworkRemove(ctx, "mx-net-"+shortID)
+	if selfID := d.selfContainerID(ctx, cli); selfID != "" {
+		_ = cli.NetworkDisconnect(ctx, netName, selfID, true)
+	}
+	_ = cli.NetworkRemove(ctx, netName)
 	return nil
 }
 

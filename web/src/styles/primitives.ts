@@ -217,6 +217,32 @@ export const mxBaseStyles = css`
     animation: mxBlink 1s steps(1) infinite;
   }
 
+  /* 单行实时动态消息容器：固定单行截断不撑开卡片高度，且独立光标不被 overflow 裁切 */
+  .live-msg-line {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    max-width: 100%;
+    min-width: 0;
+    line-height: 1.45;
+  }
+
+  .live-msg-text {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .live-caret {
+    display: inline-block;
+    flex-shrink: 0;
+    width: 6px;
+    height: 12px;
+    background: currentColor;
+    animation: mxBlink 1s steps(1) infinite;
+  }
+
   @keyframes mxBlink {
     50% {
       opacity: 0;

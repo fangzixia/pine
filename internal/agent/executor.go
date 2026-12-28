@@ -39,6 +39,7 @@ type ExecuteRequest struct {
 	Instruction        string
 	CodingGuidelines   string
 	AcceptanceCriteria string
+	CodebaseHandoff    string // 分析阶段产出的内部技术交接摘要（文件路径、符号行号与测试入口）
 	Repositories       []domain.ProjectRepository
 	TechStack          []string
 	InstallCmd         string
@@ -49,8 +50,14 @@ type ExecuteRequest struct {
 	ResumeMessages     []llm.Message // 若从历史 AgentSession 恢复，传入完整检查点消息
 	SteerProvider      harness.SteerProvider
 	OnTodosUpdate      func([]domain.AgentTodo)
-	OnTurnComplete     func(turn int, msgs []llm.Message, totalIn, totalOut, lastIn int64)
+	OnTurnComplete     func(turn int, toolCalls int, msgs []llm.Message, totalIn, totalOut, lastIn int64)
 	LLMRequest         llm.ChatRequest
+	ReadOnlyLLMRequest *llm.ChatRequest // 只读探索子代理（read_only=true）优先使用的轻量化模型配置
+	OrganizationID     string
+	ProjectID          string
+	RequirementID      string
+	MemoryIndex        string
+	MemoryStore        MemoryStore
 	MCPServers         []domain.MCPServer
 	MCPCreds           map[string]mcp.Credentials
 	OnEvent            func(Event)
@@ -102,6 +109,18 @@ func (d *DualExecutor) Execute(ctx context.Context, sbx sandbox.Provider, req Ex
 
 	state := newCodingToolState()
 	tools := buildCodingToolRegistry(sbx, req.SandboxID, state)
+	if strings.EqualFold(strings.TrimSpace(req.ProjectType), "web") {
+		registerVisualScreenshotTool(tools, sbx, req.SandboxID, "")
+	}
+	if req.MemoryStore != nil {
+		RegisterMemoryTools(tools, req.MemoryStore, MemoryToolOptions{
+			OrganizationID: req.OrganizationID,
+			ProjectID:      req.ProjectID,
+			RequirementID:  req.RequirementID,
+			ReadOnly:       false,
+			AllowOrgWrite:  false,
+		})
+	}
 	if len(req.MCPServers) > 0 {
 		pool := mcp.NewClient().OpenPool(ctx, req.MCPServers, req.MCPCreds)
 		defer pool.Close()
@@ -111,12 +130,13 @@ func (d *DualExecutor) Execute(ctx context.Context, sbx sandbox.Provider, req Ex
 	sysPrompt := buildCodingSystemPrompt(req)
 	var subTokIn, subTokOut atomic.Int64
 	harness.RegisterCollabTools(tools, harness.CollabOptions{
-		Runner:         d.runner,
-		ParentAgentID:  "main",
-		CurrentDepth:   0,
-		BaseLLMRequest: req.LLMRequest,
-		BaseSystemHint: buildCodingEnvSummary(req),
-		OnTodosUpdate:  req.OnTodosUpdate,
+		Runner:             d.runner,
+		ParentAgentID:      "main",
+		CurrentDepth:       0,
+		BaseLLMRequest:     req.LLMRequest,
+		ReadOnlyLLMRequest: req.ReadOnlyLLMRequest,
+		BaseSystemHint:     buildCodingEnvSummary(req),
+		OnTodosUpdate:      req.OnTodosUpdate,
 		OnSubagentUsage: func(inTok, outTok int64) {
 			subTokIn.Add(inTok)
 			subTokOut.Add(outTok)
@@ -135,7 +155,6 @@ func (d *DualExecutor) Execute(ctx context.Context, sbx sandbox.Provider, req Ex
 		}, req.LLMRequest.Messages...)
 	}
 
-	var toolCallsCount atomic.Int64
 	runRes, err := d.runner.Run(ctx, harness.RunRequest{
 		AgentID:       "main",
 		LLMRequest:    req.LLMRequest,
@@ -144,9 +163,9 @@ func (d *DualExecutor) Execute(ctx context.Context, sbx sandbox.Provider, req Ex
 		Tools:         tools,
 		Timeout:       req.Timeout,
 		SteerProvider: req.SteerProvider,
-		OnTurnComplete: func(turn int, msgs []llm.Message, totalIn, totalOut, lastIn int64) {
+		OnTurnComplete: func(turn int, toolCalls int, msgs []llm.Message, totalIn, totalOut, lastIn int64) {
 			if req.OnTurnComplete != nil {
-				req.OnTurnComplete(turn, msgs, totalIn, totalOut, lastIn)
+				req.OnTurnComplete(turn, toolCalls, msgs, totalIn, totalOut, lastIn)
 			}
 			if req.OnEvent != nil {
 				snap := state.snapshot()
@@ -157,10 +176,10 @@ func (d *DualExecutor) Execute(ctx context.Context, sbx sandbox.Provider, req Ex
 				}
 				req.OnEvent(Event{
 					Kind: "stats",
-					Text: fmt.Sprintf("实时统计：第 %d 轮推理 · %d 次工具调用 · +%d / -%d 行", turn, toolCallsCount.Load(), curAdds, curDels),
+					Text: fmt.Sprintf("实时统计：第 %d 轮推理 · %d 次工具调用 · +%d / -%d 行", turn, toolCalls, curAdds, curDels),
 					Meta: map[string]any{
 						"turns":         turn,
-						"tool_calls":    toolCallsCount.Load(),
+						"tool_calls":    toolCalls,
 						"additions":     curAdds,
 						"deletions":     curDels,
 						"files_changed": len(snap),
@@ -169,9 +188,6 @@ func (d *DualExecutor) Execute(ctx context.Context, sbx sandbox.Provider, req Ex
 			}
 		},
 		OnEvent: func(ev harness.Event) {
-			if ev.ToolName != "" {
-				toolCallsCount.Add(1)
-			}
 			if req.OnEvent != nil {
 				req.OnEvent(Event{
 					Kind:          ev.Kind,
@@ -237,12 +253,13 @@ func buildCodingEnvSummary(req ExecuteRequest) string {
 	var sb strings.Builder
 	sb.WriteString("【运行环境与项目命令元数据】\n")
 	if req.SandboxDriver == "docker" {
-		sb.WriteString("- 沙箱环境：Linux Docker 容器（Shell: sh）\n")
+		sb.WriteString("- 沙箱环境：Linux Docker 隔离容器（Shell: sh）；预装通用编程工具链：git、curl、jq、rg（ripgrep）、fd、python3、ps/pkill、ss/nc/lsof、tar/unzip/zip、diff；已预配置国内依赖镜像加速（npm_config_registry / YARN_REGISTRY / GOPROXY / PIP_INDEX_URL / UV_DEFAULT_INDEX）与持久化依赖缓存卷。\n")
 	} else if runtime.GOOS == "windows" {
 		sb.WriteString("- 沙箱环境：Windows 本地隔离沙箱（Shell: PowerShell，注意避免 bash 专有语法如 &&）\n")
 	} else {
 		sb.WriteString("- 沙箱环境：POSIX 隔离沙箱（Shell: sh）\n")
 	}
+	sb.WriteString("- 并发与高效工具能力：运行器原生支持单轮并发执行多个独立只读调用（read_file / find_files / grep_search / memory_read）以及互不重叠路径的并行文件写入（edit_file / write_file）；跨多文件联动改动可使用 apply_patch 一次原子提交；edit_file / write_file / apply_patch 写入后会自动附带轻量语法诊断。\n")
 	if len(req.TechStack) > 0 {
 		sb.WriteString("- 技术栈：" + strings.Join(req.TechStack, ", ") + "\n")
 	}
@@ -299,6 +316,14 @@ func buildCodingSystemPrompt(req ExecuteRequest) string {
 		sb.WriteString("\n【项目约束与参考规范】\n")
 		sb.WriteString(g)
 		sb.WriteString("\n")
+	}
+	if ho := strings.TrimSpace(req.CodebaseHandoff); ho != "" {
+		sb.WriteString("\n【分析阶段代码交接摘要（内部技术定位参考，可直接验证并使用）】\n")
+		sb.WriteString(truncateAnalyzeRunes(ho, 2500))
+		sb.WriteString("\n")
+	}
+	if req.MemoryStore != nil || strings.TrimSpace(req.MemoryIndex) != "" {
+		sb.WriteString(FormatMemoryPromptSection(req.MemoryIndex, false))
 	}
 	return sb.String()
 }

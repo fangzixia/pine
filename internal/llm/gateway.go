@@ -56,14 +56,15 @@ type ChatRequest struct {
 	MaxTokens    int
 }
 
-// ChatResponse 返回模型输出文本、思考摘要、工具调用与 Token 用量。
+// ChatResponse 返回模型输出文本、思考摘要、工具调用与 Token 用量（含 Prompt Cache 命中统计）。
 type ChatResponse struct {
-	Content      string     `json:"content"`
-	Reasoning    string     `json:"reasoning,omitempty"`
-	ToolCalls    []ToolCall `json:"tool_calls,omitempty"`
-	TokenInput   int64      `json:"token_input"`
-	TokenOutput  int64      `json:"token_output"`
-	FinishReason string     `json:"finish_reason"`
+	Content           string     `json:"content"`
+	Reasoning         string     `json:"reasoning,omitempty"`
+	ToolCalls         []ToolCall `json:"tool_calls,omitempty"`
+	TokenInput        int64      `json:"token_input"`
+	CachedInputTokens int64      `json:"cached_input_tokens,omitempty"`
+	TokenOutput       int64      `json:"token_output"`
+	FinishReason      string     `json:"finish_reason"`
 }
 
 // Gateway 封装多厂商 LLM 协议适配、路由、统一 Token 遥测与瞬时错误退避重试。
@@ -91,14 +92,15 @@ func (g *Gateway) emitUsage(ctx context.Context, req ChatRequest, resp *ChatResp
 		return
 	}
 	g.usageObserver(ctx, UsageEvent{
-		Scope:       scope,
-		Provider:    req.ProviderType,
-		Model:       req.Model,
-		EngineCode:  req.EngineCode,
-		TokenInput:  resp.TokenInput,
-		TokenOutput: resp.TokenOutput,
-		DurationMS:  time.Since(start).Milliseconds(),
-		OccurredAt:  time.Now().UTC(),
+		Scope:             scope,
+		Provider:          req.ProviderType,
+		Model:             req.Model,
+		EngineCode:        req.EngineCode,
+		TokenInput:        resp.TokenInput,
+		CachedInputTokens: resp.CachedInputTokens,
+		TokenOutput:       resp.TokenOutput,
+		DurationMS:        time.Since(start).Milliseconds(),
+		OccurredAt:        time.Now().UTC(),
 	})
 }
 
@@ -239,6 +241,18 @@ func (g *Gateway) ChatStream(ctx context.Context, req ChatRequest, onDelta func(
 	switch strings.ToLower(req.ProviderType) {
 	case "openai_compat", "openai":
 		resp, err := g.chatOpenAICompatStream(ctx, req, onDelta)
+		if err == nil {
+			g.emitUsage(ctx, req, resp, start)
+		}
+		return resp, err
+	case "anthropic":
+		resp, err := g.chatAnthropicStream(ctx, req, onDelta)
+		if err == nil {
+			g.emitUsage(ctx, req, resp, start)
+		}
+		return resp, err
+	case "gemini":
+		resp, err := g.chatGeminiStream(ctx, req, onDelta)
 		if err == nil {
 			g.emitUsage(ctx, req, resp, start)
 		}
@@ -440,7 +454,7 @@ func (g *Gateway) chatOpenAICompatStreamOnce(ctx context.Context, req ChatReques
 	pending := make(map[string]*pendingCall)
 	var callOrder []string
 	var contentBuf, reasonBuf strings.Builder
-	var tokIn, tokOut int64
+	var tokIn, cachedIn, tokOut int64
 	finish := "stop"
 
 	for {
@@ -513,6 +527,9 @@ func (g *Gateway) chatOpenAICompatStreamOnce(ctx context.Context, req ChatReques
 				if ev.Response.Usage != nil {
 					tokIn = int64(ev.Response.Usage.InputTokens)
 					tokOut = int64(ev.Response.Usage.OutputTokens)
+					if ev.Response.Usage.InputTokensDetails != nil {
+						cachedIn = int64(ev.Response.Usage.InputTokensDetails.CachedTokens)
+					}
 				}
 				if st := string(ev.Response.Status); st != "" && st != "completed" {
 					finish = st
@@ -571,12 +588,13 @@ func (g *Gateway) chatOpenAICompatStreamOnce(ctx context.Context, req ChatReques
 	}
 
 	return &ChatResponse{
-		Content:      contentBuf.String(),
-		Reasoning:    reasonBuf.String(),
-		ToolCalls:    toolCalls,
-		TokenInput:   tokIn,
-		TokenOutput:  tokOut,
-		FinishReason: finish,
+		Content:           contentBuf.String(),
+		Reasoning:         reasonBuf.String(),
+		ToolCalls:         toolCalls,
+		TokenInput:        tokIn,
+		CachedInputTokens: cachedIn,
+		TokenOutput:       tokOut,
+		FinishReason:      finish,
 	}, false, nil
 }
 
@@ -650,10 +668,13 @@ func (g *Gateway) chatOpenAICompat(ctx context.Context, req ChatRequest) (*ChatR
 		}
 	}
 
-	var tokIn, tokOut int64
+	var tokIn, cachedIn, tokOut int64
 	if resp.Usage != nil {
 		tokIn = int64(resp.Usage.InputTokens)
 		tokOut = int64(resp.Usage.OutputTokens)
+		if resp.Usage.InputTokensDetails != nil {
+			cachedIn = int64(resp.Usage.InputTokensDetails.CachedTokens)
+		}
 	}
 	finish := string(resp.Status)
 	if finish == "" || finish == "completed" {
@@ -661,11 +682,12 @@ func (g *Gateway) chatOpenAICompat(ctx context.Context, req ChatRequest) (*ChatR
 	}
 
 	return &ChatResponse{
-		Content:      resp.GetOutputText(),
-		Reasoning:    strings.Join(reasoningParts, "\n"),
-		ToolCalls:    toolCalls,
-		TokenInput:   tokIn,
-		TokenOutput:  tokOut,
-		FinishReason: finish,
+		Content:           resp.GetOutputText(),
+		Reasoning:         strings.Join(reasoningParts, "\n"),
+		ToolCalls:         toolCalls,
+		TokenInput:        tokIn,
+		CachedInputTokens: cachedIn,
+		TokenOutput:       tokOut,
+		FinishReason:      finish,
 	}, nil
 }

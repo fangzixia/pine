@@ -62,6 +62,9 @@ func (w *Worker) ensureRequirementSandbox(
 	// 若项目尚未记录有效技术栈/镜像（或仍为历史默认占位），在拉起容器前先轻量探测主仓库特征文件，避免用错运行镜像。
 	if needsRuntimeProbe(projDet) && w.deps.Git != nil {
 		if primary, ok := projDet.PrimaryRepository(); ok && strings.TrimSpace(primary.RepoURL) != "" {
+			if logFn != nil {
+				logFn("info", "正在轻量探测主仓库技术栈以匹配沙箱运行镜像...")
+			}
 			gitToken := w.resolveProjectGitToken(ctx, job.OrganizationID, job.ProjectID)
 			branch := strings.TrimSpace(projDet.DefaultBranch)
 			if branch == "" {
@@ -80,12 +83,17 @@ func (w *Worker) ensureRequirementSandbox(
 					patch["tech_stack"] = stack
 				}
 				_, _ = w.deps.Repo.UpdateProject(ctx, job.OrganizationID, job.ProjectID, patch)
-				logFn("ok", fmt.Sprintf("✓ 自动识别仓库技术栈（%s），匹配运行镜像：%s", strings.Join(stack, ", "), img))
+				if logFn != nil {
+					logFn("ok", fmt.Sprintf("✓ 自动识别仓库技术栈（%s），匹配运行镜像：%s", strings.Join(stack, ", "), img))
+				}
 			}
 		}
 	}
 
 	runtimeImg := resolveSmartRuntimeImage(projDet)
+	if logFn != nil {
+		logFn("info", fmt.Sprintf("正在准备 %s 隔离沙箱（目标镜像：%s）...", sbx.Name(), runtimeImg))
+	}
 	sandboxID := db.NewUUIDv7()
 	inst, err := sbx.Create(ctx, sandbox.CreateSpec{
 		SandboxID:      sandboxID,
@@ -97,11 +105,14 @@ func (w *Worker) ensureRequirementSandbox(
 		RuntimeImage:   runtimeImg,
 		Resources:      resources,
 		EnvVars:        envMap,
+		OnProgress:     logFn,
 	})
 	if err != nil {
 		return nil, false, err
 	}
-	logFn("ok", fmt.Sprintf("已拉起 %s 隔离沙箱 %s（镜像：%s）", sbx.Name(), inst.ID[:min(8, len(inst.ID))], runtimeImg))
+	if logFn != nil {
+		logFn("ok", fmt.Sprintf("已拉起 %s 隔离沙箱 %s（镜像：%s）", sbx.Name(), inst.ID[:min(8, len(inst.ID))], runtimeImg))
+	}
 	return inst, false, nil
 }
 
@@ -166,29 +177,29 @@ func detectRuntimeFromDir(dir string) (string, []string) {
 		ver := detectJavaVersionFromPom(string(raw))
 		switch ver {
 		case "8":
-			return "maven:3.9-eclipse-temurin-8", []string{"Java 8", "Maven"}
+			return "matrix-sbx/maven:8", []string{"Java 8", "Maven"}
 		case "11":
-			return "maven:3.9-eclipse-temurin-11", []string{"Java 11", "Maven"}
+			return "matrix-sbx/maven:11", []string{"Java 11", "Maven"}
 		case "21":
-			return "maven:3.9-eclipse-temurin-21", []string{"Java 21", "Maven"}
+			return "matrix-sbx/maven:21", []string{"Java 21", "Maven"}
 		default:
-			return "maven:3.9-eclipse-temurin-17", []string{"Java 17", "Maven"}
+			return "matrix-sbx/maven:17", []string{"Java 17", "Maven"}
 		}
 	}
 	if findFile("build.gradle") != "" || findFile("build.gradle.kts") != "" {
-		return "gradle:8-jdk17", []string{"Java", "Gradle"}
+		return "matrix-sbx/gradle:8", []string{"Java", "Gradle"}
 	}
 	if findFile("go.mod") != "" {
-		return "golang:1.27-bookworm", []string{"Go"}
+		return "matrix-sbx/go:1.27", []string{"Go"}
 	}
 	if findFile("package.json") != "" {
-		return "node:22-bookworm-slim", []string{"Node.js"}
+		return "matrix-sbx/node:22", []string{"Node.js"}
 	}
 	if findFile("pyproject.toml") != "" || findFile("requirements.txt") != "" {
-		return "python:3.12-slim", []string{"Python"}
+		return "matrix-sbx/python:3.12", []string{"Python"}
 	}
 	if findFile("Cargo.toml") != "" {
-		return "rust:1.85-bookworm", []string{"Rust"}
+		return "matrix-sbx/rust:1.85", []string{"Rust"}
 	}
 	return "", nil
 }
@@ -233,88 +244,72 @@ func hasTechToken(text string, targets ...string) bool {
 	return false
 }
 
-// resolveSmartRuntimeImage 根据项目技术栈与构建命令自动匹配预装对应工具链的沙箱镜像，
-// 避免在裸容器里临时下载安装 JDK/Maven/Node/Python 拖慢 AI 执行速度。
+// resolveSmartRuntimeImage 根据项目技术栈与构建命令自动匹配预装通用编程 CLI 与对应工具链的派生沙箱镜像，
+// 避免在裸容器里临时下载安装 git/curl/rg/jq/JDK/Node/Python 拖慢 AI 执行速度；同时保留用户自定义非默认镜像。
 func resolveSmartRuntimeImage(proj *domain.Project) string {
 	if proj == nil {
-		return "debian:bookworm-slim"
+		return "matrix-sbx/base"
 	}
 	explicit := strings.TrimSpace(proj.RuntimeImage)
+	// 将历史自动探测写入的官方基础镜像统一映射到预装 rg/fd/git/jq 的派生沙箱镜像，自定义镜像保持原样。
+	switch explicit {
+	case "node:22-bookworm-slim", "node:22-bookworm", "node:22-alpine":
+		return "matrix-sbx/node:22"
+	case "python:3.12-slim", "python:3.12-bookworm":
+		return "matrix-sbx/python:3.12"
+	case "golang:1.27-alpine":
+		return "matrix-sbx/go:1.27"
+	case "maven:3.9-eclipse-temurin-8":
+		return "matrix-sbx/maven:8"
+	case "maven:3.9-eclipse-temurin-11":
+		return "matrix-sbx/maven:11"
+	case "maven:3.9-eclipse-temurin-17":
+		return "matrix-sbx/maven:17"
+	case "maven:3.9-eclipse-temurin-21":
+		return "matrix-sbx/maven:21"
+	case "gradle:8-jdk17":
+		return "matrix-sbx/gradle:8"
+	case "rust:1.85-bookworm":
+		return "matrix-sbx/rust:1.85"
+	case "debian:bookworm-slim":
+		return "matrix-sbx/base"
+	}
 	if explicit != "" && explicit != "golang:1.27-bookworm" {
 		return explicit
 	}
 	joined := strings.ToLower(strings.Join(proj.TechStack, " ") + " " + proj.BuildCmd + " " + proj.TestCmd + " " + proj.InstallCmd)
 	switch {
 	case hasTechToken(joined, "gradle", "gradlew"):
-		return "gradle:8-jdk17"
+		return "matrix-sbx/gradle:8"
 	case hasTechToken(joined, "java", "jdk", "jdk8", "jdk11", "jdk17", "jdk21", "spring", "springboot", "mvn", "maven"):
 		if strings.Contains(joined, "java 8") || hasTechToken(joined, "jdk8") || strings.Contains(joined, "jdk 8") || strings.Contains(joined, "1.8") {
-			return "maven:3.9-eclipse-temurin-8"
+			return "matrix-sbx/maven:8"
 		}
 		if strings.Contains(joined, "java 11") || hasTechToken(joined, "jdk11") || strings.Contains(joined, "jdk 11") {
-			return "maven:3.9-eclipse-temurin-11"
+			return "matrix-sbx/maven:11"
 		}
 		if strings.Contains(joined, "java 21") || hasTechToken(joined, "jdk21") || strings.Contains(joined, "jdk 21") {
-			return "maven:3.9-eclipse-temurin-21"
+			return "matrix-sbx/maven:21"
 		}
-		return "maven:3.9-eclipse-temurin-17"
+		return "matrix-sbx/maven:17"
 	case hasTechToken(joined, "go", "golang"):
-		return "golang:1.27-bookworm"
+		return "matrix-sbx/go:1.27"
 	case hasTechToken(joined, "python", "python3", "pytest", "pip", "pip3", "fastapi", "django", "flask"):
-		return "python:3.12-slim"
+		return "matrix-sbx/python:3.12"
 	case hasTechToken(joined, "node", "nodejs", "npm", "pnpm", "yarn", "vite", "react", "vue", "next", "nextjs", "typescript", "javascript"):
-		return "node:22-bookworm-slim"
+		return "matrix-sbx/node:22"
 	case hasTechToken(joined, "rust", "cargo"):
-		return "rust:1.85-bookworm"
+		return "matrix-sbx/rust:1.85"
 	case explicit != "":
 		return explicit
 	default:
-		return "debian:bookworm-slim"
+		return "matrix-sbx/base"
 	}
 }
 
 // shellQuote 使用 POSIX 单引号转义，避免仓库地址、分支名或令牌中的特殊字符被 Shell 解释。
 func shellQuote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
-}
-
-// ensureDockerSandboxGit 确保 Docker 沙箱内可用 git：精简基础镜像（debian-slim / maven / node-slim 等）
-// 通常未预装 git，此前会导致仓库同步静默失败、AI 只能看到空工作区；这里按镜像包管理器自动补齐。
-func ensureDockerSandboxGit(ctx context.Context, sbx sandbox.Provider, sandboxID string, logFn func(kind, text string)) bool {
-	checkCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	check, err := sbx.Exec(checkCtx, sandboxID, sandbox.ExecCmd{
-		Command: "command -v git >/dev/null 2>&1 && echo GIT_OK",
-		Timeout: 10 * time.Second,
-	}, nil)
-	cancel()
-	if err == nil && check != nil && check.ExitCode == 0 && strings.Contains(check.Stdout, "GIT_OK") {
-		return true
-	}
-	const installScript = `set -e
-if command -v apt-get >/dev/null 2>&1; then
-  DEBIAN_FRONTEND=noninteractive apt-get update -qq >/dev/null 2>&1
-  DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends git ca-certificates >/dev/null 2>&1
-elif command -v apk >/dev/null 2>&1; then
-  apk add --no-cache git ca-certificates >/dev/null 2>&1
-elif command -v microdnf >/dev/null 2>&1; then
-  microdnf install -y git ca-certificates >/dev/null 2>&1
-elif command -v dnf >/dev/null 2>&1; then
-  dnf install -y git ca-certificates >/dev/null 2>&1
-elif command -v yum >/dev/null 2>&1; then
-  yum install -y git ca-certificates >/dev/null 2>&1
-else
-  echo "no supported package manager" >&2
-  exit 1
-fi
-command -v git >/dev/null 2>&1`
-	installCtx, installCancel := context.WithTimeout(ctx, 180*time.Second)
-	defer installCancel()
-	install, ierr := sbx.Exec(installCtx, sandboxID, sandbox.ExecCmd{Command: installScript, Timeout: 180 * time.Second}, nil)
-	if ierr != nil || install == nil || install.ExitCode != 0 {
-		return false
-	}
-	logFn("cmd", "沙箱镜像未预装 git，已自动安装 git 用于同步项目仓库")
-	return true
 }
 
 // isLocalManagedRepoPath 判断仓库地址是否为控制面本机托管仓库路径（非 http/https/ssh/git@ 远程地址）。
@@ -528,10 +523,6 @@ func syncDockerSandboxGit(
 	mp := domain.NormalizeMountPath(mountPath)
 	if mp == "" {
 		mp = domain.DeriveRepoMountPath(repoURL, "repo")
-	}
-	if !ensureDockerSandboxGit(ctx, sbx, sandboxID, logFn) {
-		logFn("err", fmt.Sprintf("Docker 沙箱缺少 git 且自动安装失败，无法同步仓库 [%s/]", mp))
-		return false
 	}
 	if isLocalManagedRepoPath(repoURL) {
 		return syncLocalManagedRepoToDocker(ctx, sbx, sandboxID, mp, strings.TrimSpace(repoURL), defaultBranch, branchName, logFn)
@@ -752,6 +743,140 @@ func maskGitToken(text, token string) string {
 }
 
 // commitAndPushWorkspaceRepositories 遍历项目下所有仓库，仅对有实际变更的仓库执行 commit 与 push。
+// captureRepoBaseSHAs 在编码执行前记录沙箱内各挂载仓库当前的 HEAD SHA，
+// 以便开发结束后基于真实 Git 差异精确统计本次改动文件与增删行数。
+func captureRepoBaseSHAs(ctx context.Context, sbx sandbox.Provider, sandboxID string, repos []domain.ProjectRepository) map[string]string {
+	out := make(map[string]string, len(repos))
+	if sbx == nil || strings.TrimSpace(sandboxID) == "" || len(repos) == 0 {
+		return out
+	}
+	for _, repo := range repos {
+		mp := domain.NormalizeMountPath(repo.MountPath)
+		if mp == "" {
+			mp = domain.DeriveRepoMountPath(repo.RepoURL, repo.Name)
+		}
+		cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		res, err := sbx.Exec(cctx, sandboxID, sandbox.ExecCmd{
+			Command: fmt.Sprintf("cd %s && git rev-parse HEAD 2>/dev/null || true", shellQuote(mp)),
+			Timeout: 10 * time.Second,
+		}, nil)
+		cancel()
+		if err == nil && res != nil {
+			if sha := strings.TrimSpace(res.Stdout); len(sha) >= 7 {
+				out[mp] = sha
+			}
+		}
+	}
+	return out
+}
+
+// collectRealGitFileChanges 从沙箱内各仓库的真实 Git 差异（baseSHA..HEAD）重建最终文件变更与净增删行数，
+// 彻底解决多次 edit_file 覆盖统计、run_command 修改漏记以及已删除临时文件残留进 file_changes 的问题。
+func collectRealGitFileChanges(
+	ctx context.Context,
+	sbx sandbox.Provider,
+	sandboxID string,
+	repos []domain.ProjectRepository,
+	baseSHAs map[string]string,
+) ([]domain.FileChange, int, int, bool) {
+	if sbx == nil || strings.TrimSpace(sandboxID) == "" || len(repos) == 0 || len(baseSHAs) == 0 {
+		return nil, 0, 0, false
+	}
+	var all []domain.FileChange
+	totalAdds, totalDels := 0, 0
+	inspected := false
+
+	for _, repo := range repos {
+		mp := domain.NormalizeMountPath(repo.MountPath)
+		if mp == "" {
+			mp = domain.DeriveRepoMountPath(repo.RepoURL, repo.Name)
+		}
+		baseSHA := strings.TrimSpace(baseSHAs[mp])
+		if baseSHA == "" {
+			continue
+		}
+		cctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+		res, err := sbx.Exec(cctx, sandboxID, sandbox.ExecCmd{
+			Command: fmt.Sprintf(
+				`cd %s && cur=$(git rev-parse HEAD 2>/dev/null || true) && [ -n "$cur" ] && [ "$cur" != %s ] && git diff --name-status %s..HEAD && echo "===NUMSTAT===" && git diff --numstat %s..HEAD || true`,
+				shellQuote(mp), shellQuote(baseSHA), shellQuote(baseSHA), shellQuote(baseSHA),
+			),
+			Timeout: 20 * time.Second,
+		}, nil)
+		cancel()
+		if err != nil || res == nil || res.ExitCode != 0 {
+			continue
+		}
+		inspected = true
+		stdout := strings.TrimSpace(res.Stdout)
+		if stdout == "" {
+			continue
+		}
+		statusPart, numstatPart, _ := strings.Cut(stdout, "===NUMSTAT===")
+		changeTypes := make(map[string]string)
+		var orderedFiles []string
+		for line := range strings.SplitSeq(strings.TrimSpace(statusPart), "\n") {
+			fields := strings.Split(strings.TrimSpace(line), "\t")
+			if len(fields) < 2 {
+				continue
+			}
+			code := strings.TrimSpace(fields[0])
+			fileRel := strings.TrimSpace(fields[len(fields)-1])
+			if fileRel == "" {
+				continue
+			}
+			ct := "modified"
+			switch {
+			case strings.HasPrefix(code, "A"):
+				ct = "added"
+			case strings.HasPrefix(code, "D"):
+				ct = "deleted"
+			}
+			changeTypes[fileRel] = ct
+			orderedFiles = append(orderedFiles, fileRel)
+		}
+		addsMap := make(map[string]int)
+		delsMap := make(map[string]int)
+		for line := range strings.SplitSeq(strings.TrimSpace(numstatPart), "\n") {
+			fields := strings.Split(strings.TrimSpace(line), "\t")
+			if len(fields) < 3 {
+				continue
+			}
+			fileRel := strings.TrimSpace(fields[len(fields)-1])
+			var a, d int
+			_, _ = fmt.Sscanf(fields[0], "%d", &a)
+			_, _ = fmt.Sscanf(fields[1], "%d", &d)
+			addsMap[fileRel] = a
+			delsMap[fileRel] = d
+		}
+
+		for _, fileRel := range orderedFiles {
+			pctx, pcancel := context.WithTimeout(ctx, 10*time.Second)
+			pres, _ := sbx.Exec(pctx, sandboxID, sandbox.ExecCmd{
+				Command: fmt.Sprintf("cd %s && git diff %s..HEAD -- %s | head -c 65536", shellQuote(mp), shellQuote(baseSHA), shellQuote(fileRel)),
+				Timeout: 10 * time.Second,
+			}, nil)
+			pcancel()
+			patch := ""
+			if pres != nil {
+				patch = pres.Stdout
+			}
+			fullPath := strings.TrimSuffix(mp, "/") + "/" + strings.TrimPrefix(filepath.ToSlash(fileRel), "/")
+			a, d := addsMap[fileRel], delsMap[fileRel]
+			totalAdds += a
+			totalDels += d
+			all = append(all, domain.FileChange{
+				Path:       fullPath,
+				ChangeType: changeTypes[fileRel],
+				Additions:  a,
+				Deletions:  d,
+				Patch:      patch,
+			})
+		}
+	}
+	return all, totalAdds, totalDels, inspected
+}
+
 func (w *Worker) commitAndPushWorkspaceRepositories(
 	ctx context.Context,
 	sbx sandbox.Provider,
@@ -767,7 +892,19 @@ func (w *Worker) commitAndPushWorkspaceRepositories(
 		if mp == "" {
 			mp = domain.DeriveRepoMountPath(repo.RepoURL, repo.Name)
 		}
-		if !repoHasChanges(mp, changes) {
+		hasDirty := repoHasChanges(mp, changes)
+		if !hasDirty && sbx != nil && inst != nil && inst.ID != "" {
+			sctx, scancel := context.WithTimeout(ctx, 10*time.Second)
+			sres, serr := sbx.Exec(sctx, inst.ID, sandbox.ExecCmd{
+				Command: fmt.Sprintf("cd %s && git status --porcelain 2>/dev/null | head -n 1", shellQuote(mp)),
+				Timeout: 10 * time.Second,
+			}, nil)
+			scancel()
+			if serr == nil && sres != nil && strings.TrimSpace(sres.Stdout) != "" {
+				hasDirty = true
+			}
+		}
+		if !hasDirty {
 			continue
 		}
 		if inst.Driver == "local" && w.deps.Git != nil && inst.WorkDir != "" {
@@ -906,9 +1043,10 @@ func eventToLogMeta(sessionID string, ev agent.Event) map[string]any {
 	return meta
 }
 
-// buildWorkspaceTreeIndex 零成本扫描沙箱工作区精简目录树（最多 120 条关键源码路径，排除依赖与构建目录），
-// 注入首轮上下文以省去模型前几轮盲目找文件耗时。
+// buildWorkspaceTreeIndex 零成本扫描沙箱工作区精简目录树（最多 120 条关键源码路径，排除依赖与构建目录）
+// 与轻量级 Repo Map 顶层符号骨架（函数/类/类型/导出定义及行号，≤2500 字符），注入首轮上下文以省去模型前几轮盲目找文件与盲读。
 func buildWorkspaceTreeIndex(ctx context.Context, sbx sandbox.Provider, sbxID, workDir string) string {
+	var treeStr string
 	// 优先直接扫描本地沙箱目录（极快、零进程开销）。
 	if workDir != "" && sbx.Name() == "local" {
 		if info, err := os.Stat(workDir); err == nil && info.IsDir() {
@@ -933,19 +1071,63 @@ func buildWorkspaceTreeIndex(ctx context.Context, sbx sandbox.Provider, sbxID, w
 				return nil
 			})
 			if len(paths) > 0 {
-				return strings.Join(paths, "\n")
+				treeStr = strings.Join(paths, "\n")
 			}
 		}
 	}
 
-	// Docker 等远端沙箱：单条极轻量 find 命令采集前 120 条路径。
-	scanCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-	res, err := sbx.Exec(scanCtx, sbxID, sandbox.ExecCmd{
-		Command: `find . -maxdepth 4 \( -name .git -o -name node_modules -o -name target -o -name dist -o -name build -o -name vendor \) -prune -o -type f -print | head -n 120`,
-	}, nil)
-	if err != nil || res == nil || strings.TrimSpace(res.Stdout) == "" {
+	if treeStr == "" {
+		// Docker 等远端沙箱：直接调用预装的 fd 与 rg 单次采集目录树（≤120 条）与 Repo Map 顶层符号骨架。
+		scanCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+		defer cancel()
+		const scanScript = `fd --type f --max-depth 4 --color=never --exclude .git --exclude node_modules --exclude target --exclude dist --exclude build --exclude vendor --exclude .next --exclude __pycache__ . | head -n 120
+echo "===REPO_MAP==="
+rg -n --no-heading --color=never --max-count=25 --max-filesize=256K \
+  --glob '!.git/**' --glob '!node_modules/**' --glob '!dist/**' --glob '!build/**' --glob '!vendor/**' --glob '!target/**' --glob '!.next/**' --glob '!__pycache__/**' --glob '!*.min.*' --glob '!package-lock.json' --glob '!*.lock' \
+  -e '^(export[[:space:]]+)?(async[[:space:]]+)?(function|class|interface|type)[[:space:]]+[A-Za-z0-9_]+|^(export[[:space:]]+)?const[[:space:]]+[A-Za-z0-9_]+[[:space:]]*=[[:space:]]*(async[[:space:]]*)?\(|^(func|type)[[:space:]]+(\([^)]*\)[[:space:]]*)?[A-Za-z0-9_]+|^(def|class)[[:space:]]+[A-Za-z0-9_]+|^(pub[[:space:]]+)?(fn|struct|enum|trait|impl)[[:space:]]+[A-Za-z0-9_]+|^[[:space:]]*(public|private|protected)[[:space:]]+(static[[:space:]]+)?(class|interface|enum|record)[[:space:]]+[A-Za-z0-9_]+' . 2>/dev/null | head -n 80 || true`
+		res, err := sbx.Exec(scanCtx, sbxID, sandbox.ExecCmd{
+			Command: scanScript,
+			Timeout: 8 * time.Second,
+		}, nil)
+		if err != nil || res == nil || strings.TrimSpace(res.Stdout) == "" {
+			return ""
+		}
+		treePart, mapPart, hasMap := strings.Cut(res.Stdout, "===REPO_MAP===")
+		treeStr = strings.TrimSpace(treePart)
+		if hasMap {
+			repoMap := clipRepoMap(strings.TrimSpace(mapPart), 2500)
+			if repoMap != "" {
+				if treeStr != "" {
+					return treeStr + "\n\n【核心源码符号骨架（文件路径:行号:签名，供快速定位）】\n" + repoMap
+				}
+				return "【核心源码符号骨架（文件路径:行号:签名，供快速定位）】\n" + repoMap
+			}
+		}
+	}
+	return treeStr
+}
+
+func clipRepoMap(raw string, maxBytes int) string {
+	if raw == "" {
 		return ""
 	}
-	return strings.TrimSpace(res.Stdout)
+	var out strings.Builder
+	for line := range strings.SplitSeq(raw, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		if len(line) > 140 {
+			line = line[:140] + "..."
+		}
+		if out.Len()+len(line)+1 > maxBytes {
+			out.WriteString("...(符号骨架已截断，完整检索请用 grep_search)")
+			break
+		}
+		if out.Len() > 0 {
+			out.WriteByte('\n')
+		}
+		out.WriteString(line)
+	}
+	return out.String()
 }
