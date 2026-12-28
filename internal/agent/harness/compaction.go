@@ -11,16 +11,22 @@ import (
 const (
 	// 即便底层模型支持百万上下文，编程 Agent 的高质量与高性价比工作区间仍集中在 ~112K 以内：
 	// 0 → 112K 期间严格保持历史前缀字节级不可变，最大化命中各厂商 Prompt Caching；
-	// 达到 160K × 70%（约 112K tokens）时执行一次性检查点压缩，既规避长上下文注意力衰减，又避免跨入 200K 阶梯翻倍计价区间。
+	// 达到 160K × 70%（约 112K tokens）或历史多模态截图累计达上限时执行一次性检查点压缩，
+	// 既规避长上下文注意力衰减与图像 Token 膨胀，又避免中途原地修改历史消息击穿缓存。
 	defaultContextWindowTokens = 160000
 	compactionTriggerRatio     = 70
 	keepRecentMessagesMin      = 8
+	maxHistoryImages           = 12
+	estimatedTokensPerImage    = 1500
 )
 
-// shouldCompact 判断当前上下文是否已逼近物理窗口上限（按上次真实 input_tokens 或字符启发式估算）。
+// shouldCompact 判断当前上下文是否已逼近物理窗口或历史图像上限（按上次真实 input_tokens、字符估算与图片数综合判断）。
 func shouldCompact(msgs []llm.Message, lastInputTokens int64, windowTokens int64) bool {
 	if len(msgs) <= keepRecentMessagesMin+2 {
 		return false
+	}
+	if countMessageImages(msgs) >= maxHistoryImages {
+		return true
 	}
 	if windowTokens <= 0 {
 		windowTokens = defaultContextWindowTokens
@@ -32,16 +38,18 @@ func shouldCompact(msgs []llm.Message, lastInputTokens int64, windowTokens int64
 	return estimateMessagesTokens(msgs) >= threshold
 }
 
-// estimateMessagesTokens 对消息历史做粗略 Token 估算（约 3.5 字节/token，保守覆盖中英文混合代码）。
+// estimateMessagesTokens 对消息历史做粗略 Token 估算（约 3 字节/token，叠加图片估算 Token）。
 func estimateMessagesTokens(msgs []llm.Message) int64 {
 	var totalBytes int64
+	var imageTokens int64
 	for _, m := range msgs {
 		totalBytes += int64(len(m.Content))
 		for _, tc := range m.ToolCalls {
 			totalBytes += int64(len(tc.Name)) + 64
 		}
+		imageTokens += int64(len(m.Images)) * estimatedTokensPerImage
 	}
-	return totalBytes / 3
+	return totalBytes/3 + imageTokens
 }
 
 // compactMessages 将早期对话历史压缩为结构化 <compacted_memory>，严格保持 system、原始目标及最近完整工具调用对。
@@ -77,14 +85,18 @@ func (r *Runner) compactMessages(
 	var transcript strings.Builder
 	for _, m := range middle {
 		content := TruncateHeadTail(m.Content, 1200)
+		imgNote := ""
+		if len(m.Images) > 0 {
+			imgNote = fmt.Sprintf(" [附带 %d 张页面截图]", len(m.Images))
+		}
 		if len(m.ToolCalls) > 0 {
 			names := make([]string, 0, len(m.ToolCalls))
 			for _, tc := range m.ToolCalls {
 				names = append(names, tc.Name)
 			}
-			fmt.Fprintf(&transcript, "[%s] tools=%s %s\n", m.Role, strings.Join(names, ","), content)
+			fmt.Fprintf(&transcript, "[%s] tools=%s %s%s\n", m.Role, strings.Join(names, ","), content, imgNote)
 		} else {
-			fmt.Fprintf(&transcript, "[%s] %s\n", m.Role, content)
+			fmt.Fprintf(&transcript, "[%s] %s%s\n", m.Role, content, imgNote)
 		}
 	}
 

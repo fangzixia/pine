@@ -20,6 +20,7 @@ import (
 const (
 	defaultRunTimeout        = 30 * time.Minute
 	maxToolOutputBytes       = 16 * 1024
+	maxBatchImages           = 4   // 单轮最多附带 4 张工具截图，超限时显式告知模型避免静默丢图
 	streamFlushLineLength    = 600 // 合并流式思考/正文输出，降低 job_logs 数据库写放大 60%-80%
 	streamFlushMinNewlineLen = 180
 )
@@ -128,6 +129,7 @@ type RunRequest struct {
 	Messages            []llm.Message // 初始用户消息或历史检查点恢复消息
 	Tools               *Registry
 	Timeout             time.Duration // 单次运行绝对物理超时，<=0 时默认 30 分钟
+	SoftDeadlineLead    time.Duration // 可选软截止提前量：距超时仅剩该时长时注入一次收口提示，<=0 且 Timeout>=2m 时自动按 min(45s, Timeout/4) 计算
 	SteerProvider       SteerProvider
 	OnEvent             func(Event)
 	OnTurnComplete      func(turn int, toolCalls int, msgs []llm.Message, totalIn, totalOut, lastIn int64)
@@ -195,15 +197,32 @@ func (r *Runner) Run(ctx context.Context, req RunRequest) (*RunResult, error) {
 	messages = append(messages, req.Messages...)
 
 	var toolDefs []llm.ToolDef
+	hasWriteTools := false
 	if req.Tools != nil {
 		toolDefs = req.Tools.Defs()
+		_, hasEdit := req.Tools.Get("edit_file")
+		_, hasWrite := req.Tools.Get("write_file")
+		_, hasPatch := req.Tools.Get("apply_patch")
+		hasWriteTools = hasEdit || hasWrite || hasPatch
 	}
 
 	result := &RunResult{StopReason: "completed"}
+	startedAt := time.Now()
+	deadline := startedAt.Add(timeout)
+	softLead := req.SoftDeadlineLead
+	if softLead <= 0 && timeout >= 2*time.Minute {
+		softLead = min(45*time.Second, timeout/4)
+	}
+	softDeadlineWarned := false
 	var lastErrSig string
 	repeatErrCount := 0
 	anyErrStreak := 0
-	noEditCmdStreak := 0
+	noEditStreak := 0
+	hasEditedAnyFile := false
+	fileEditCount := make(map[string]int)
+	totalEdits := 0
+	totalCmds := 0
+	totalScreenshots := 0
 	visionDisabled := false
 	readRepeatCount := make(map[string]int)
 	readThrashWarned := false
@@ -325,9 +344,10 @@ func (r *Runner) Run(ctx context.Context, req RunRequest) (*RunResult, error) {
 		var stopHit *ToolResult
 		var suspendHit *ToolResult
 		var batchImages []llm.ImagePart
+		var batchImageLabels []string
 		turnHasFileEdit := false
-		turnHasRunCmd := false
 		turnHasErr := false
+		var turnEditedPaths []string
 		for i, tc := range resp.ToolCalls {
 			tr := toolResults[i]
 			outText := TruncateHeadTail(tr.Output, maxToolOutputBytes)
@@ -337,6 +357,10 @@ func (r *Runner) Run(ctx context.Context, req RunRequest) (*RunResult, error) {
 				Content:    outText,
 			})
 			if !visionDisabled && len(tr.Images) > 0 {
+				label := formatToolImageLabel(tc)
+				for range tr.Images {
+					batchImageLabels = append(batchImageLabels, label)
+				}
 				batchImages = append(batchImages, tr.Images...)
 			}
 
@@ -359,8 +383,15 @@ func (r *Runner) Run(ctx context.Context, req RunRequest) (*RunResult, error) {
 					turnHasFileEdit = true
 					clear(readRepeatCount)
 					readThrashWarned = false
+					for _, ep := range extractEditedPaths(tc.Name, tc.Arguments) {
+						fileEditCount[ep]++
+						totalEdits++
+						turnEditedPaths = append(turnEditedPaths, ep)
+					}
 				case "run_command":
-					turnHasRunCmd = true
+					totalCmds++
+				case "capture_screenshot":
+					totalScreenshots++
 				case "read_file":
 					if p, ok := tc.Arguments["path"].(string); ok && strings.TrimSpace(p) != "" {
 						readRepeatCount[strings.TrimSpace(p)]++
@@ -377,20 +408,38 @@ func (r *Runner) Run(ctx context.Context, req RunRequest) (*RunResult, error) {
 				suspendHit = &trCopy
 			}
 		}
-		if turnHasFileEdit || turnHasErr {
-			noEditCmdStreak = 0
-		} else if turnHasRunCmd {
-			noEditCmdStreak++
+		if hasWriteTools {
+			if turnHasFileEdit {
+				hasEditedAnyFile = true
+				noEditStreak = 0
+			} else if turnHasErr {
+				noEditStreak = 0
+			} else {
+				noEditStreak++
+			}
 		}
 		if len(batchImages) > 0 {
-			// 仅保留最新一批截图中的多模态图片载荷，清理较早轮次的旧截图以控制上下文 Token 增长。
-			stripMessageImages(messages)
-			if len(batchImages) > 2 {
-				batchImages = batchImages[:2]
+			totalCaptured := len(batchImages)
+			attachedLabels := batchImageLabels
+			omitted := 0
+			if totalCaptured > maxBatchImages {
+				batchImages = batchImages[:maxBatchImages]
+				attachedLabels = batchImageLabels[:maxBatchImages]
+				omitted = totalCaptured - maxBatchImages
+			}
+			// 严格保持历史消息不可变以保护 Prompt Cache，不再原地清空早期消息图片；
+			// 累计图像达到上限时由 shouldCompact 在检查点压缩中一次性折叠。
+			var imgNote string
+			if omitted > 0 {
+				imgNote = fmt.Sprintf("[工具采集的真实页面渲染截图：本轮共产出 %d 张，已附带前 %d 张（%s），其余 %d 张因单轮上限未附带；如需查看其余画面请分批采集]",
+					totalCaptured, len(batchImages), strings.Join(attachedLabels, "、"), omitted)
+			} else {
+				imgNote = fmt.Sprintf("[工具采集的真实页面渲染截图（共 %d 张：%s），请结合画面细节、排版与控制台诊断进行客观核验]",
+					len(batchImages), strings.Join(attachedLabels, "、"))
 			}
 			messages = append(messages, llm.Message{
 				Role:    "user",
-				Content: "[工具采集的真实页面渲染截图，请结合画面细节、排版与控制台诊断进行客观核验]",
+				Content: imgNote,
 				Images:  batchImages,
 			})
 		}
@@ -419,8 +468,25 @@ func (r *Runner) Run(ctx context.Context, req RunRequest) (*RunResult, error) {
 			return result, nil
 		}
 
-		// 软信号反馈：连续多次相同报错，或连续 4 次任意工具报错（即便微调命令参数）时提醒模型退一步审视根因，绝不强杀循环。
-		if repeatErrCount > 0 && repeatErrCount%3 == 0 {
+		// Append-Only 客观状态反馈（单轮最多注入 1 条，绝不修改历史消息，绝不强杀循环）：
+		// 0) 软截止收口提示（最高优先级）；1) 重复/连续报错复盘；2) 单文件高频返工提醒；3) 连续无编辑空转提醒；4) 全局进度脉冲；5) 重复读文件提醒。
+		elapsed := time.Since(startedAt).Round(time.Second)
+		remaining := time.Until(deadline).Round(time.Second)
+		churnPath, churnCount := detectFileEditChurn(turnEditedPaths, fileEditCount)
+		if !softDeadlineWarned && softLead > 0 && remaining > 0 && remaining <= softLead {
+			softDeadlineWarned = true
+			var notice string
+			if hasWriteTools {
+				notice = fmt.Sprintf("<system_notice>状态同步：本轮运行距离时间上限仅剩约 %s（当前第 %d 轮，已耗时 %s）。请基于已完成改动尽快收尾验证、清理临时文件并输出最终交付总结。</system_notice>", remaining, turn, elapsed)
+			} else {
+				notice = fmt.Sprintf("<system_notice>状态同步：本轮只读分析/核验距离时间上限仅剩约 %s（当前第 %d 轮，已耗时 %s）。请停止继续探索，立即基于已掌握的客观证据调用提交工具输出最终结论。</system_notice>", remaining, turn, elapsed)
+			}
+			messages = append(messages, llm.Message{
+				Role:    "user",
+				Content: notice,
+			})
+			emit(Event{Kind: "info", Text: fmt.Sprintf("接近运行时间上限（剩余约 %s），已注入收口提示", remaining)})
+		} else if repeatErrCount > 0 && repeatErrCount%3 == 0 {
 			notice := fmt.Sprintf("<system_notice>你已连续 %d 次收到相同或高度相似的工具报错。请停下来重新审视根因，考虑换一种排查路径、读取更多相关上下文，或在确实缺少外部条件时向用户说明情况。</system_notice>", repeatErrCount)
 			messages = append(messages, llm.Message{
 				Role:    "user",
@@ -434,13 +500,37 @@ func (r *Runner) Run(ctx context.Context, req RunRequest) (*RunResult, error) {
 				Content: notice,
 			})
 			emit(Event{Kind: "info", Text: fmt.Sprintf("检测到连续 %d 次工具报错，已向模型注入策略复盘提示", anyErrStreak)})
-		} else if noEditCmdStreak > 0 && noEditCmdStreak%12 == 0 {
-			notice := fmt.Sprintf("<system_notice>状态同步：当前已连续 %d 轮执行命令且未产生新的文件代码改动（累计第 %d 轮推理）。如核心改动已就绪，可尽早运行项目正式测试并完成交付；如仍在排查问题，可汇总已得事实后直接落地修改，避免无止境的数值/脚本微调。</system_notice>", noEditCmdStreak, turn)
+		} else if hasWriteTools && churnPath != "" {
+			notice := fmt.Sprintf("<system_notice>状态同步：文件 %s 在本会话已累计修改 %d 次（当前第 %d 轮，已耗时 %s）。若全部验收标准与自动化测试已通过，请清理临时文件并完成交付总结；若仍有真实缺陷未解决，请直击根因一次改到位，避免反复局部微调。</system_notice>", churnPath, churnCount, turn, elapsed)
 			messages = append(messages, llm.Message{
 				Role:    "user",
 				Content: notice,
 			})
-			emit(Event{Kind: "info", Text: fmt.Sprintf("检测到连续 %d 轮命令无新代码改动，已注入收敛状态同步提示", noEditCmdStreak)})
+			emit(Event{Kind: "info", Text: fmt.Sprintf("检测到 %s 累计修改 %d 次，已注入客观收敛状态同步", churnPath, churnCount)})
+		} else if hasWriteTools && noEditStreak > 0 && noEditStreak%7 == 0 {
+			var notice string
+			if !hasEditedAnyFile {
+				notice = fmt.Sprintf("<system_notice>状态同步：当前已连续 %d 轮探索/执行命令且尚未落地代码改动（第 %d 轮，已耗时 %s）。如已掌握足够事实，可直接落地代码修改，避免过度前置推演或反复编写试探脚本。</system_notice>", noEditStreak, turn, elapsed)
+			} else {
+				notice = fmt.Sprintf("<system_notice>状态同步：距上次代码修改已连续 %d 轮未产生新改动（第 %d 轮，已耗时 %s）。如全部验收标准与测试已通过，请清理临时文件并完成交付总结；若仍有待修缺陷，请直接落地修改。</system_notice>", noEditStreak, turn, elapsed)
+			}
+			messages = append(messages, llm.Message{
+				Role:    "user",
+				Content: notice,
+			})
+			emit(Event{Kind: "info", Text: fmt.Sprintf("检测到连续 %d 轮无新代码改动，已注入收敛状态同步提示", noEditStreak)})
+		} else if isProgressPulseTurn(hasWriteTools, turn) {
+			var notice string
+			if hasWriteTools {
+				notice = fmt.Sprintf("<system_notice>进度同步：当前第 %d 轮（已耗时 %s · 已改动 %d 个文件共 %d 次编辑 · 命令 %d 次 · 截图 %d 次）。请对照各条验收标准确认当前是否已全部通过；如已通过请直接清理临时文件并完成交付。</system_notice>", turn, elapsed, len(fileEditCount), totalEdits, totalCmds, totalScreenshots)
+			} else {
+				notice = fmt.Sprintf("<system_notice>进度同步：当前只读分析/核验已进行第 %d 轮（已耗时 %s · 命令 %d 次 · 截图 %d 次）。如已掌握足以得出客观结论的事实依据，请直接提交结构化结论。</system_notice>", turn, elapsed, totalCmds, totalScreenshots)
+			}
+			messages = append(messages, llm.Message{
+				Role:    "user",
+				Content: notice,
+			})
+			emit(Event{Kind: "info", Text: fmt.Sprintf("进度同步：第 %d 轮（已耗时 %s）", turn, elapsed)})
 		} else if !readThrashWarned {
 			for p, cnt := range readRepeatCount {
 				if cnt >= 6 {
@@ -458,6 +548,73 @@ func (r *Runner) Run(ctx context.Context, req RunRequest) (*RunResult, error) {
 	}
 
 	return result, nil
+}
+
+func extractEditedPaths(toolName string, args map[string]any) []string {
+	if args == nil {
+		return nil
+	}
+	if toolName == "apply_patch" {
+		rawFiles, ok := args["files"].([]any)
+		if !ok {
+			return nil
+		}
+		out := make([]string, 0, len(rawFiles))
+		for _, item := range rawFiles {
+			if m, ok := item.(map[string]any); ok {
+				if p, ok := m["path"].(string); ok && strings.TrimSpace(p) != "" {
+					out = append(out, strings.TrimSpace(p))
+				}
+			}
+		}
+		return out
+	}
+	if p, ok := args["path"].(string); ok && strings.TrimSpace(p) != "" {
+		return []string{strings.TrimSpace(p)}
+	}
+	return nil
+}
+
+func detectFileEditChurn(turnEditedPaths []string, counts map[string]int) (string, int) {
+	for _, p := range turnEditedPaths {
+		if cnt := counts[p]; cnt >= 4 && (cnt-4)%3 == 0 {
+			return p, cnt
+		}
+	}
+	return "", 0
+}
+
+func isProgressPulseTurn(hasWriteTools bool, turn int) bool {
+	if hasWriteTools {
+		if turn == 20 || turn == 35 || turn == 50 {
+			return true
+		}
+		return turn >= 70 && (turn-70)%20 == 0
+	}
+	if turn == 8 || turn == 14 {
+		return true
+	}
+	return turn >= 20 && (turn-20)%10 == 0
+}
+
+func formatToolImageLabel(tc llm.ToolCall) string {
+	if tc.Arguments != nil {
+		if p, ok := tc.Arguments["path"].(string); ok && strings.TrimSpace(p) != "" {
+			return strings.TrimSpace(p)
+		}
+	}
+	if strings.TrimSpace(tc.Name) != "" {
+		return tc.Name
+	}
+	return "screenshot"
+}
+
+func countMessageImages(msgs []llm.Message) int {
+	total := 0
+	for _, m := range msgs {
+		total += len(m.Images)
+	}
+	return total
 }
 
 func hasMessageImages(msgs []llm.Message) bool {

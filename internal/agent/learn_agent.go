@@ -205,6 +205,7 @@ func buildLearnSystemPrompt() string {
 - 同类主题优先使用 memory_read 核对旧内容后通过 memory_write 原地合并更新，避免碎片化堆砌；对已被新事实覆盖、过时或失效的旧主题调用 memory_delete 及时淘汰。
 - 仅将脱离具体业务代码、适用于同组织多个项目的共性工程规律沉淀到 org 层级；项目专属事实严格保留在 project 层级。
 - 若本次执行日志中存在经零退出码实测通过的构建/测试/启动命令且项目当前配置为空，可通过 backfill_project_runtime_facts 回填客观运行事实。
+- 运行时的思考、推理过程与记忆内容统一使用中文（代码标识符、路径与命令除外）。
 - 若本次执行没有产生值得长期保留的新经验，无需强行写入，直接调用 finish_consolidation 结束即可。`
 }
 

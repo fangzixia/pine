@@ -157,7 +157,7 @@ func (p *PGStore) publishNotification(n domain.Notification) {
 
 func isActiveRequirementStatus(s domain.RequirementStatus) bool {
 	switch s {
-	case domain.StatusPlanning, domain.StatusDeveloping, domain.StatusTesting, domain.StatusDeploying:
+	case domain.StatusPlanning, domain.StatusPlanReview, domain.StatusDeveloping, domain.StatusTesting, domain.StatusDeploying:
 		return true
 	default:
 		return false

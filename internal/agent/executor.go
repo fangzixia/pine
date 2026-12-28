@@ -109,9 +109,6 @@ func (d *DualExecutor) Execute(ctx context.Context, sbx sandbox.Provider, req Ex
 
 	state := newCodingToolState()
 	tools := buildCodingToolRegistry(sbx, req.SandboxID, state)
-	if strings.EqualFold(strings.TrimSpace(req.ProjectType), "web") {
-		registerVisualScreenshotTool(tools, sbx, req.SandboxID, "")
-	}
 	if req.MemoryStore != nil {
 		RegisterMemoryTools(tools, req.MemoryStore, MemoryToolOptions{
 			OrganizationID: req.OrganizationID,
@@ -266,11 +263,7 @@ func buildCodingEnvSummary(req ExecuteRequest) string {
 	if len(req.Repositories) > 0 {
 		sb.WriteString("- 工作区多仓库挂载映射（平台已自动克隆并检出本轮需求分支，请直接在这些目录内开展工作）：\n")
 		for _, r := range req.Repositories {
-			primaryTag := ""
-			if r.IsPrimary {
-				primaryTag = "（主仓库）"
-			}
-			fmt.Fprintf(&sb, "  - %s/ -> %s%s\n", r.MountPath, r.RepoURL, primaryTag)
+			fmt.Fprintf(&sb, "  - %s\n", formatRepoMountSummary(r))
 		}
 		sb.WriteString("- 仓库访问令牌属于平台托管凭据，不会注入沙箱；请勿向用户索要 Git 账号/令牌，也不要重复执行 git clone。若目录为空或缺少预期文件，请直接说明平台仓库同步异常并在交付说明中报告。\n")
 	}
@@ -302,14 +295,15 @@ func buildCodingSystemPrompt(req ExecuteRequest) string {
 	sb.WriteString(buildCodingEnvSummary(req))
 
 	sb.WriteString("\n【期望目标】\n")
-	sb.WriteString("- 结合当前代码库现状、已有规范与需求说明，自主规划并完成功能实现。\n")
+	sb.WriteString("- 以简洁、最小必要改动满足需求与各条验收标准；构建与自动化测试全部通过后，立即清理仓库内临时验证文件（临时试探脚本请放 /tmp）并输出交付总结，不做超出验收范围的反复微调。\n")
+	sb.WriteString("- 提交代码后，平台会自动执行确定性构建与测试门禁、启动预览环境并由独立验收层完成双端渲染与视觉核验；本阶段聚焦代码实现与工程级构建/自动化测试验证，无需重复搭建预览服务或执行全套多端截图验收。\n")
 	sb.WriteString("- 需求范围与验收标准已在分析阶段由用户确认，请保持高度自治完成交付；仅在存在无法自行决断的硬性阻断或缺失必要外部凭据时，才暂停向用户确认。\n")
-	sb.WriteString("- 交付的代码必须经过实际构建与自动化验证通过，确保满足需求与各条验收标准。\n")
 	if profile, ok := domain.ProfileForProjectType(req.ProjectType); ok {
 		if stp := strings.TrimSpace(profile.CodingSelfTestPrompt); stp != "" {
 			sb.WriteString("- " + strings.ReplaceAll(stp, "\n", "\n  ") + "\n")
 		}
 	}
+	sb.WriteString("- 运行时的思考、推理过程与过程说明统一使用中文（代码标识符、路径与命令除外），便于用户实时理解执行进展。\n")
 	sb.WriteString("- 任务完成时，用面向业务用户的清晰中文总结本次交付的功能变化与验证结果。\n")
 
 	if g := strings.TrimSpace(req.CodingGuidelines); g != "" {
@@ -318,8 +312,8 @@ func buildCodingSystemPrompt(req ExecuteRequest) string {
 		sb.WriteString("\n")
 	}
 	if ho := strings.TrimSpace(req.CodebaseHandoff); ho != "" {
-		sb.WriteString("\n【分析阶段代码交接摘要（内部技术定位参考，可直接验证并使用）】\n")
-		sb.WriteString(truncateAnalyzeRunes(ho, 2500))
+		sb.WriteString("\n【分析阶段代码交接摘要（来自同一工作区刚完成的只读代码分析，文件路径、符号行号与测试入口均已核实，可直接按路径定向定位待改文件，无需开场重复通读无关文件）】\n")
+		sb.WriteString(truncateAnalyzeRunes(ho, 3500))
 		sb.WriteString("\n")
 	}
 	if req.MemoryStore != nil || strings.TrimSpace(req.MemoryIndex) != "" {
@@ -338,4 +332,17 @@ func buildCodingUserPrompt(req ExecuteRequest) string {
 		fmt.Fprintf(&sb, "本轮指令：\n%s\n", ins)
 	}
 	return sb.String()
+}
+
+// formatRepoMountSummary 格式化工作区仓库挂载信息，对控制面本地托管目录脱敏为沙箱内真实路径，避免暴露宿主机目录或误导脚本引用。
+func formatRepoMountSummary(r domain.ProjectRepository) string {
+	primaryTag := ""
+	if r.IsPrimary {
+		primaryTag = "（主仓库）"
+	}
+	u := strings.TrimSpace(r.RepoURL)
+	if u == "" || (!strings.Contains(u, "://") && !strings.HasPrefix(u, "git@")) {
+		return fmt.Sprintf("%s/（沙箱内路径 /workspace/%s，平台托管仓库）%s", r.MountPath, r.MountPath, primaryTag)
+	}
+	return fmt.Sprintf("%s/ -> %s%s", r.MountPath, u, primaryTag)
 }

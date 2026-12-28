@@ -470,6 +470,7 @@ func buildDeploySystemPrompt(req DeployAgentRequest, targetDesc, hostDisplay str
 
 【期望目标】
 - 自主决定发布方式并完成部署，确保服务真实健康可访问；遇高风险操作或缺失必要外部凭据时，通过 ask_user 或 request_plan_review 请求用户确认。
+- 运行时的思考、推理过程与过程说明统一使用中文（代码标识符、路径与命令除外），便于用户实时理解部署进展。
 - 验证服务健康可访问后调用 finish_deploy(success=true, access_url="http://%s:<端口或路径>", host_port=<端口>, summary="简明中文总结")；若存在无法绕过的环境障碍，则调用 finish_deploy(success=false, failure_reason="明确原因")。`,
 		req.ProjectName, req.ProjectSlug, req.VersionTag,
 		targetDesc, reposBlock.String(), notesBlock, hostDisplay,

@@ -26,16 +26,34 @@ const (
 	cmdOutputTailLines    = 90
 )
 
-// codingToolState 记录编码会话中跨工具共享的变更追踪状态（线程安全）。
+// codingToolState 记录编码会话中跨工具共享的变更与截图追踪状态（线程安全）。
 type codingToolState struct {
-	mu          sync.Mutex
-	fileChanges map[string]domain.FileChange
+	mu                   sync.Mutex
+	fileChanges          map[string]domain.FileChange
+	screenshotCount      int
+	cleanScreenshotCount int
 }
 
 func newCodingToolState() *codingToolState {
 	return &codingToolState{
 		fileChanges: make(map[string]domain.FileChange),
 	}
+}
+
+func (s *codingToolState) recordScreenshot(clean bool) (int, int) {
+	if s == nil {
+		if clean {
+			return 1, 1
+		}
+		return 1, 0
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.screenshotCount++
+	if clean {
+		s.cleanScreenshotCount++
+	}
+	return s.screenshotCount, s.cleanScreenshotCount
 }
 
 func (s *codingToolState) recordChange(fc domain.FileChange) {
@@ -77,7 +95,7 @@ func buildCodingToolRegistry(sbx sandbox.Provider, sandboxID string, state *codi
 				"properties": map[string]any{
 					"path":       map[string]any{"type": "string", "description": "相对工作区的文件路径"},
 					"start_line": map[string]any{"type": "integer", "description": "起始行号（从 1 开始，默认 1）"},
-					"end_line":   map[string]any{"type": "integer", "description": "结束行号（含，默认 start_line + 399）"},
+					"end_line":   map[string]any{"type": "integer", "description": "结束行号（含，默认 start_line + 799）"},
 				},
 			},
 		},
@@ -318,7 +336,7 @@ func buildCodingToolRegistry(sbx sandbox.Provider, sandboxID string, state *codi
 					"query":         map[string]any{"type": "string", "description": "要搜索的字符串或正则表达式"},
 					"dir":           map[string]any{"type": "string", "description": "搜索目录，默认 '.'"},
 					"glob":          map[string]any{"type": "string", "description": "可选文件过滤模式，如 '*.go'、'*.ts'"},
-					"is_regex":      map[string]any{"type": "boolean", "description": "是否按正则匹配，默认 false（字面量大小写敏感）"},
+					"is_regex":      map[string]any{"type": "boolean", "description": "是否按正则表达式匹配，默认 true；若搜索含特殊符号的纯字面量可设 false"},
 					"context_lines": map[string]any{"type": "integer", "description": "可选匹配行前后上下文行数（0-5，默认 0）"},
 					"max_results":   map[string]any{"type": "integer", "description": "最大返回匹配行数，默认 80"},
 				},
@@ -334,7 +352,12 @@ func buildCodingToolRegistry(sbx sandbox.Provider, sandboxID string, state *codi
 				dir = "."
 			}
 			globPat := strings.TrimSpace(strArg(args, "glob"))
-			isRegex, _ := args["is_regex"].(bool)
+			isRegex := true
+			if rawRegex, exists := args["is_regex"]; exists {
+				if b, ok := rawRegex.(bool); ok {
+					isRegex = b
+				}
+			}
 			ctxLines := intArg(args, "context_lines", 0)
 			maxRes := intArg(args, "max_results", defaultGrepMaxResults)
 			if maxRes <= 0 {
@@ -579,9 +602,9 @@ func intArg(args map[string]any, key string, def int) int {
 	}
 }
 
-// registerVisualScreenshotTool 为 Web 项目的编码与独立验收阶段注册基于控制面 chromedp 的真实无头截图工具。
+// registerVisualScreenshotTool 为 Web 项目的独立验收阶段注册基于控制面 chromedp 的真实无头截图工具。
 // 仅访问当前隔离沙箱内的运行服务端口，严禁访问外部任意主机；截图通过多模态图片载荷返回给模型（纯文本模型自动降级）。
-func registerVisualScreenshotTool(reg *harness.Registry, sbx sandbox.Provider, sandboxID, defaultBaseURL string) {
+func registerVisualScreenshotTool(reg *harness.Registry, sbx sandbox.Provider, sandboxID, defaultBaseURL string, state *codingToolState) {
 	if reg == nil || sbx == nil || strings.TrimSpace(sandboxID) == "" {
 		return
 	}
@@ -657,9 +680,12 @@ func registerVisualScreenshotTool(reg *harness.Registry, sbx sandbox.Provider, s
 			if len(capRes.NetErrors) > 0 {
 				fmt.Fprintf(&sb, "网络加载失败（%d）：%s\n", len(capRes.NetErrors), strings.Join(capRes.NetErrors, " | "))
 			}
-			if len(capRes.JSErrors) == 0 && len(capRes.ConsoleErrors) == 0 && len(capRes.HTTPErrors) == 0 && len(capRes.NetErrors) == 0 {
+			errTotal := len(capRes.JSErrors) + len(capRes.ConsoleErrors) + len(capRes.HTTPErrors) + len(capRes.NetErrors)
+			if errTotal == 0 {
 				sb.WriteString("运行期异常：无（JS/Console/HTTP/网络均正常）\n")
 			}
+			shotTotal, cleanShotTotal := state.recordScreenshot(errTotal == 0)
+			fmt.Fprintf(&sb, "会话截图统计：本会话已采集 %d 次页面截图（其中无运行异常 %d 次）\n", shotTotal, cleanShotTotal)
 
 			var imgs []llm.ImagePart
 			if len(capRes.PNG) > 0 {
@@ -668,7 +694,7 @@ func registerVisualScreenshotTool(reg *harness.Registry, sbx sandbox.Provider, s
 					DataBase64: base64.StdEncoding.EncodeToString(capRes.PNG),
 				})
 			}
-			emit(harness.Event{Kind: "ok", ToolName: "capture_screenshot", Text: fmt.Sprintf("已完成页面截图（%d×%d，异常 %d 项）", capRes.Width, capRes.Height, len(capRes.JSErrors)+len(capRes.ConsoleErrors)+len(capRes.HTTPErrors)+len(capRes.NetErrors))})
+			emit(harness.Event{Kind: "ok", ToolName: "capture_screenshot", Text: fmt.Sprintf("已完成页面截图（%d×%d，异常 %d 项）", capRes.Width, capRes.Height, errTotal)})
 			return harness.ToolResult{
 				Output: sb.String(),
 				Images: imgs,

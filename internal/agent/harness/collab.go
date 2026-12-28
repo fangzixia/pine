@@ -257,7 +257,7 @@ func RegisterCollabTools(reg *Registry, opts CollabOptions) {
 					childTools = reg.CloneExcluding("ask_user", "request_plan_review", "update_plan", "spawn_subagent")
 				}
 
-				childSys := fmt.Sprintf("你是受主 Agent 委派的子 Agent，角色为「%s」。请专注完成交付给你的子任务，并在最后输出精炼、准确的中文结论（包含关键文件路径、行号、变更或验证结果）。", role)
+				childSys := fmt.Sprintf("你是受主 Agent 委派的子 Agent，角色为「%s」。请专注完成交付给你的子任务，运行时的思考、推理过程与过程说明统一使用中文（代码标识符、路径与命令除外），并在最后输出精炼、准确的中文结论（包含关键文件路径、行号、变更或验证结果）。", role)
 				if opts.BaseSystemHint != "" {
 					childSys += "\n\n" + opts.BaseSystemHint
 				}

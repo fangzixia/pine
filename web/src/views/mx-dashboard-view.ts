@@ -17,7 +17,7 @@ import '../components/mx-charts';
 import '../components/mx-empty-state';
 
 type TrendRange = 7 | 14 | 30;
-type ReqFilter = 'all' | 'developing' | 'testing' | 'failed';
+type ReqFilter = 'all' | 'confirm' | 'developing' | 'testing' | 'failed';
 
 /**
  * 工作台视图：
@@ -309,6 +309,14 @@ export class MxDashboardView extends LitElement {
         border-color: var(--mx-primary-border);
       }
 
+      .ai-task-pending {
+        border-color: var(--mx-gold-border);
+      }
+
+      .ai-task-pending:hover {
+        border-color: var(--mx-gold-vivid);
+      }
+
       .ai-task-head {
         display: flex;
         align-items: center;
@@ -325,6 +333,10 @@ export class MxDashboardView extends LitElement {
         display: flex;
         align-items: center;
         min-width: 0;
+      }
+
+      .ai-task-confirm {
+        color: var(--mx-gold);
       }
 
       .req-prog-cell {
@@ -592,16 +604,27 @@ export class MxDashboardView extends LitElement {
 
     const filteredInProgress = inProgress.filter((r) => {
       if (this.reqFilter === 'all') return true;
+      if (this.reqFilter === 'confirm') return r.status === 'plan_review';
       if (this.reqFilter === 'developing') return r.status === 'planning' || r.status === 'developing';
       if (this.reqFilter === 'testing') return r.status === 'testing' || r.status === 'deploying';
       if (this.reqFilter === 'failed') return r.status === 'failed';
       return true;
     });
 
-    const aiActiveReqs = inProgress.filter(
+    const aiRunningReqs = inProgress.filter(
       (r) => r.status === 'planning' || r.status === 'developing' || r.status === 'testing' || r.status === 'deploying'
     );
-    const hasAiActivity = activeJobs.length > 0 || aiActiveReqs.length > 0;
+    const aiConfirmReqs = inProgress.filter((r) => r.status === 'plan_review');
+    const aiWorkReqs = inProgress.filter(
+      (r) =>
+        r.status === 'planning' ||
+        r.status === 'plan_review' ||
+        r.status === 'developing' ||
+        r.status === 'testing' ||
+        r.status === 'deploying'
+    );
+    const hasAiRunning = activeJobs.length > 0 || aiRunningReqs.length > 0;
+    const hasAiPanel = hasAiRunning || aiConfirmReqs.length > 0;
 
     return html`
       <div class="hero-head">
@@ -677,9 +700,15 @@ export class MxDashboardView extends LitElement {
                   </div>
                   <div class="kpi-num-row">
                     <span class="kpi-val tnum">${d.active_req_count}</span>
-                    ${hasAiActivity ? html`<span class="badge st-ai"><span class="dot pulse"></span>运行中</span>` : null}
+                    ${hasAiRunning
+                      ? html`<span class="badge st-ai"><span class="dot pulse"></span>运行中</span>`
+                      : aiConfirmReqs.length > 0
+                        ? html`<span class="badge st-gold">待确认</span>`
+                        : null}
                   </div>
-                  <div class="kpi-sub">${aiActiveReqs.length} 项 AI 开发或自测中</div>
+                  <div class="kpi-sub">
+                    ${aiRunningReqs.length} 项运行中${aiConfirmReqs.length > 0 ? ` · ${aiConfirmReqs.length} 项待确认` : ''}
+                  </div>
                   <div class="spark-wrap">
                     <mx-sparkline
                       .values=${completedVals.slice(-7).map((v, idx) => v + (idx === 6 ? d.active_req_count : 0))}
@@ -871,46 +900,71 @@ export class MxDashboardView extends LitElement {
                       `}
                 </div>
 
-                <div class="card ${hasAiActivity ? 'ai-flow' : ''}">
+                <div class="card ${hasAiRunning ? 'ai-flow' : ''}">
                   <div class="section-head">
                     <h2>AI 正在工作</h2>
-                    ${hasAiActivity
-                      ? html`<span class="badge st-ai"><span class="dot pulse"></span>${aiActiveReqs.length || activeJobs.length} 运行中</span>`
-                      : html`<span class="badge st-neutral">空闲</span>`}
+                    <div style="display:flex;align-items:center;gap:6px;">
+                      ${hasAiRunning
+                        ? html`<span class="badge st-ai"><span class="dot pulse"></span>${aiRunningReqs.length || activeJobs.length} 运行中</span>`
+                        : null}
+                      ${aiConfirmReqs.length > 0
+                        ? html`<span class="badge st-gold">${aiConfirmReqs.length} 待确认</span>`
+                        : null}
+                      ${!hasAiPanel ? html`<span class="badge st-neutral">空闲</span>` : null}
+                    </div>
                   </div>
-                  ${!hasAiActivity
-                    ? html`<mx-empty-state compact icon="sparkles" title="当前无运行中 AI 任务"></mx-empty-state>`
+                  ${!hasAiPanel
+                    ? html`<mx-empty-state compact icon="sparkles" title="当前无运行中或待确认 AI 任务"></mx-empty-state>`
                     : html`
                         <div class="ai-task-list">
-                          ${aiActiveReqs.slice(0, 3).map((r) => {
+                          ${aiWorkReqs.slice(0, 5).map((r) => {
                             const proj = this.projectById(r.project_id);
                             const meta = requirementStatusMeta(r.status);
+                            const isPendingConfirm = r.status === 'plan_review';
                             const liveText = this.liveReqMessage(r, meta.label);
                             return html`
                               <div
-                                class="ai-task"
+                                class="ai-task ${isPendingConfirm ? 'ai-task-pending' : ''}"
                                 @click=${() => appState.navigate(`/projects/${r.project_id}/requirements/${r.id}`)}
                               >
                                 <div class="ai-task-head">
                                   <strong style="font-size:13px;" class="truncate">${r.title}</strong>
-                                  <span class="mono tnum" style="font-size:11.5px;color:var(--mx-text-faint);">
-                                    ${this.formatElapsed(r.updated_at)}
-                                  </span>
+                                  ${isPendingConfirm
+                                    ? html`<span class="badge st-gold">待确认</span>`
+                                    : html`
+                                        <span class="mono tnum" style="font-size:11.5px;color:var(--mx-text-faint);">
+                                          ${this.formatElapsed(r.updated_at)}
+                                        </span>
+                                      `}
                                 </div>
-                                <div class="ai-task-cmd mono" title=${liveText}>
-                                  <span class="live-msg-line">
-                                    <span class="live-msg-text">${liveText}</span>
-                                    <span class="live-caret" aria-hidden="true"></span>
-                                  </span>
-                                </div>
+                                ${isPendingConfirm
+                                  ? html`
+                                      <div class="ai-task-cmd ai-task-confirm" title=${liveText}>
+                                        <span class="live-msg-line">
+                                          <span class="live-msg-text">${liveText}</span>
+                                        </span>
+                                      </div>
+                                    `
+                                  : html`
+                                      <div class="ai-task-cmd mono" title=${liveText}>
+                                        <span class="live-msg-line">
+                                          <span class="live-msg-text">${liveText}</span>
+                                          <span class="live-caret" aria-hidden="true"></span>
+                                        </span>
+                                      </div>
+                                    `}
                                 <div class="ai-task-foot">
-                                  <span>${proj?.name ?? '项目'}</span>
-                                  <span>${proj ? projectTypeLabel(proj.project_type) : ''}</span>
+                                  <span>
+                                    ${proj?.name ?? '项目'}${proj ? ` · ${projectTypeLabel(proj.project_type)}` : ''}
+                                  </span>
+                                  ${isPendingConfirm
+                                    ? html`<span style="color:var(--mx-primary);font-weight:600;">去确认 →</span>`
+                                    : html`<span>${meta.label}</span>`}
                                 </div>
                               </div>
                             `;
                           })}
-                          ${aiActiveReqs.length === 0
+                          ${aiWorkReqs.length === 0
                             ? activeJobs.slice(0, 3).map((j) => {
                                 const liveText = this.liveJobMessage(j);
                                 return html`
@@ -944,6 +998,7 @@ export class MxDashboardView extends LitElement {
                     <div class="seg">
                       ${([
                         ['all', '全部'],
+                        ['confirm', '待确认'],
                         ['developing', '开发中'],
                         ['testing', '自测中'],
                         ['failed', '需修复'],

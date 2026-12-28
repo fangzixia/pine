@@ -10,7 +10,7 @@ import {
   type Requirement,
 } from '../api/client';
 
-const ACTIVE_REQ_STATUSES = new Set(['planning', 'developing', 'testing', 'deploying']);
+const ACTIVE_REQ_STATUSES = new Set(['planning', 'plan_review', 'developing', 'testing', 'deploying']);
 const ACTIVE_JOB_STATUSES = new Set(['queued', 'running']);
 
 /**

@@ -1613,6 +1613,36 @@ export class MxRequirementDetailView extends LitElement {
     }
   }
 
+  private verifyStatusBadge(cv: { passed?: boolean; status?: string }): { cls: string; label: string } | null {
+    switch (cv.status) {
+      case 'timed_out':
+        return { cls: 'st-warn', label: '核验超时 · 需人工复核' };
+      case 'error':
+        return { cls: 'st-err', label: '核验异常 · 需人工复核' };
+      case 'mock':
+        return { cls: 'st-neutral', label: '未核验' };
+      case 'passed':
+        return { cls: 'st-ok', label: '核验通过' };
+      case 'failed':
+        return { cls: 'st-err', label: '发现缺陷' };
+      default:
+        if (cv.passed === true) return { cls: 'st-ok', label: '核验通过' };
+        if (cv.passed === false) return { cls: 'st-err', label: '发现缺陷' };
+        return null;
+    }
+  }
+
+  private verifyTierLabel(tier?: string): string {
+    switch (tier) {
+      case 'quick_review':
+        return '快速审阅';
+      case 'deep_verify':
+        return '深度核验';
+      default:
+        return '';
+    }
+  }
+
   private verificationMethodLabel(method?: string): string {
     switch (method) {
       case 'unit_test':
@@ -1750,8 +1780,10 @@ export class MxRequirementDetailView extends LitElement {
     const canSubmitFeedback = ['reviewing', 'accepted', 'deployed', 'failed'].includes(r.status);
     const deployedSlug = appState.projects.find((p) => p.id === this.projectId)?.slug || '';
     const criteriaVerification = reports[0]?.gate_results?.['criteria_verification'] as
-      | { summary?: string; verification_method?: string; issues?: string[] }
+      | { passed?: boolean; status?: string; tier?: string; summary?: string; verification_method?: string; issues?: string[] }
       | undefined;
+    const criteriaStatusBadge = criteriaVerification ? this.verifyStatusBadge(criteriaVerification) : null;
+    const criteriaTierLabel = criteriaVerification ? this.verifyTierLabel(criteriaVerification.tier) : '';
     const uiReview = this.extractUIReview(reports[0]);
 
     return html`
@@ -2325,8 +2357,18 @@ export class MxRequirementDetailView extends LitElement {
                 ? html`
                     <div class="card card-pad">
                       <div class="section-head">
-                        <h2>独立验收智能体自检结论</h2>
-                        ${criteriaVerification.verification_method
+                        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                          <h2 style="margin:0;">独立验收智能体自检结论</h2>
+                          ${criteriaStatusBadge
+                            ? html`<span class="badge ${criteriaStatusBadge.cls}">${criteriaStatusBadge.label}</span>`
+                            : null}
+                          ${criteriaTierLabel
+                            ? html`<span class="badge st-neutral">${criteriaTierLabel}</span>`
+                            : null}
+                        </div>
+                        ${criteriaVerification.verification_method &&
+                        criteriaVerification.status !== 'timed_out' &&
+                        criteriaVerification.status !== 'error'
                           ? html`<span class="badge st-info">${this.verificationMethodLabel(criteriaVerification.verification_method)}</span>`
                           : null}
                       </div>

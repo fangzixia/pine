@@ -8,6 +8,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -1230,6 +1231,7 @@ func (w *Worker) runAnalyze(ctx context.Context, job domain.Job) {
 		RequirementDescription:   reqDet.Requirement.Description,
 		ExistingClarifiedPRD:     reqDet.Requirement.ClarifiedPRD,
 		ExistingAcceptancePrompt: reqDet.Requirement.AcceptanceCriteria,
+		ExistingCodebaseHandoff:  reqDet.Requirement.CodebaseHandoff,
 		Attachments:              reqDet.Attachments,
 		IterationInstruction:     instruction,
 		WorkspaceTreeIndex:       treeIdx,
@@ -1650,14 +1652,12 @@ func (w *Worker) runTest(ctx context.Context, job domain.Job) {
 			if desktopVerification != nil {
 				gateResults["desktop_verification"] = desktopVerification
 			}
-			// 独立验收测试智能体（Verify Agent）：与编码智能体完全隔离，仅授予只读代码浏览、
-			// 沙箱只读测试命令与真实截图审查权限，客观核验验收标准与严重视觉缺陷。
+			// 独立验收测试智能体（Verify Agent）：与编码智能体完全隔离，按客观门禁与改动规模分级执行
+			// （Tier 1 单轮快速审阅 → Tier 2 只读沙箱深度核验），客观核验验收标准与严重视觉缺陷。
 			var verifyRes *agent.VerifyResult
 			if strings.TrimSpace(reqDet.Requirement.AcceptanceCriteria) != "" || (profile.SupportsVisualCheck && len(screenshotPaths) > 0) {
-				changedPaths := make([]string, 0, len(reqDet.FileChanges))
-				for _, fc := range reqDet.FileChanges {
-					changedPaths = append(changedPaths, fmt.Sprintf("%s (+%d/-%d)", fc.Path, fc.Additions, fc.Deletions))
-				}
+				changedPaths, codeDiff, diffTruncated, changedLines, hasCorePath := buildVerifyDiffContext(reqDet.FileChanges, runID, 12000)
+				gateSummary := buildVerifyGateSummary(report)
 				gateEvidence := ""
 				if rawDetails, jerr := json.Marshal(map[string]any{
 					"passed":       report.Passed,
@@ -1675,7 +1675,8 @@ func (w *Worker) runTest(ctx context.Context, job domain.Job) {
 					styleSpecMD = projDet.Style.CompiledSpecMD
 				}
 				llmReq := w.resolveLLMRequestTier(ctx, job.OrganizationID, projDet.Project, "standard")
-				verifyCtx, cancelVerify := context.WithTimeout(ctx, 3*time.Minute)
+				const verifyTimeout = 3 * time.Minute
+				verifyCtx, cancelVerify := context.WithTimeout(ctx, verifyTimeout+10*time.Second)
 				verifyCtx = llm.WithUsageScope(verifyCtx, llm.UsageScope{
 					OrganizationID: job.OrganizationID,
 					ProjectID:      job.ProjectID,
@@ -1697,6 +1698,12 @@ func (w *Worker) runTest(ctx context.Context, job domain.Job) {
 					StyleSpecMD:            styleSpecMD,
 					AcceptanceCriteria:     reqDet.Requirement.AcceptanceCriteria,
 					ChangedFiles:           changedPaths,
+					CodeDiff:               codeDiff,
+					CodeDiffTruncated:      diffTruncated,
+					ChangedLineCount:       changedLines,
+					HasCorePathChange:      hasCorePath,
+					GateFullyVerified:      report.FullyVerified(),
+					GateSummary:            gateSummary,
 					GateEvidence:           gateEvidence,
 					ScreenshotPaths:        screenshotPaths,
 					PreviewServiceURL:      previewServiceURL,
@@ -1709,7 +1716,7 @@ func (w *Worker) runTest(ctx context.Context, job domain.Job) {
 					MemoryIndex:            verifyMemIndex,
 					MemoryStore:            w.deps.Repo,
 					LLMRequest:             llmReq,
-					Timeout:                3 * time.Minute,
+					Timeout:                verifyTimeout,
 					OnEvent: func(ev agent.Event) {
 						logFn(ev.Kind, "[独立验收] "+ev.Text)
 					},
@@ -1718,12 +1725,28 @@ func (w *Worker) runTest(ctx context.Context, job domain.Job) {
 				if verr != nil {
 					logFn("info", fmt.Sprintf("独立验收智能体执行遇到异常（已保留客观门禁结果）：%v", verr))
 				}
-				if verifyRes != nil && llmReq.ProviderType != "mock" {
-					if verifyRes.Report != nil {
+				if llmReq.ProviderType != "mock" {
+					if verifyRes != nil && verifyRes.Report != nil {
 						gateResults["criteria_verification"] = verifyRes.Report
 						logFn("ok", "✓ 独立验收智能体核验完成："+verifyRes.Report.Summary)
+					} else {
+						status := "error"
+						failSummary := "独立验收智能体执行异常，未能生成结构化核验结论；本次已保留客观门禁结果，请在验收台人工复核。"
+						if errors.Is(verr, context.DeadlineExceeded) {
+							status = "timed_out"
+							failSummary = "独立验收智能体在时限内未完成结论提交（已超时）；本次已保留客观门禁结果，请在验收台重点人工复核。"
+						} else if verr != nil {
+							failSummary = fmt.Sprintf("独立验收智能体执行异常（%s）；本次已保留客观门禁结果，请在验收台人工复核。", truncateLogText(verr.Error(), 240))
+						}
+						gateResults["criteria_verification"] = &agent.VerifyReportSummary{
+							Passed:             false,
+							Status:             status,
+							Tier:               "deep_verify",
+							Summary:            failSummary,
+							VerificationMethod: "mixed",
+						}
 					}
-					if verifyRes.UIReview != nil {
+					if verifyRes != nil && verifyRes.UIReview != nil {
 						gateResults["ui_review"] = verifyRes.UIReview
 						logFn("ok", fmt.Sprintf("✓ 独立验收智能体界面视觉体检完成：%d 分（%s）", verifyRes.UIReview.Score, verifyRes.UIReview.Verdict))
 					}
@@ -2818,6 +2841,79 @@ func autoFixLimitMessage(detail string) string {
 		msg += "。最后一次失败原因：" + d
 	}
 	return msg
+}
+
+// buildVerifyDiffContext 从当前开发轮次的 FileChanges 提取变更文件清单、内联 Unified Diff 与风险特征，
+// 供独立验收智能体直接审阅（避免重复跑 git diff）并决定走 Tier 1 快速审阅或 Tier 2 深度核验。
+func buildVerifyDiffContext(fileChanges []domain.FileChange, runID string, maxRunes int) ([]string, string, bool, int, bool) {
+	selected := make([]domain.FileChange, 0, len(fileChanges))
+	if runID != "" {
+		for _, fc := range fileChanges {
+			if fc.RunID == runID {
+				selected = append(selected, fc)
+			}
+		}
+	}
+	if len(selected) == 0 {
+		selected = fileChanges
+	}
+
+	changedPaths := make([]string, 0, len(selected))
+	var diffSB strings.Builder
+	usedRunes := 0
+	truncated := false
+	changedLines := 0
+	hasCorePath := false
+
+	for _, fc := range selected {
+		changedPaths = append(changedPaths, fmt.Sprintf("%s (+%d/-%d)", fc.Path, fc.Additions, fc.Deletions))
+		changedLines += fc.Additions + fc.Deletions
+		if fc.IsCorePath {
+			hasCorePath = true
+		}
+		patch := strings.TrimSpace(fc.Patch)
+		if patch == "" || truncated {
+			if patch != "" && truncated {
+				truncated = true
+			}
+			continue
+		}
+		header := fmt.Sprintf("=== %s (%s, +%d/-%d) ===\n", fc.Path, fc.ChangeType, fc.Additions, fc.Deletions)
+		block := header + patch + "\n\n"
+		blockRunes := []rune(block)
+		if maxRunes > 0 && usedRunes+len(blockRunes) > maxRunes {
+			remain := max(0, maxRunes-usedRunes)
+			if remain > 0 {
+				diffSB.WriteString(string(blockRunes[:remain]))
+				diffSB.WriteString("\n...（Diff 已截断）\n")
+			}
+			truncated = true
+			continue
+		}
+		diffSB.WriteString(block)
+		usedRunes += len(blockRunes)
+	}
+	return changedPaths, strings.TrimSpace(diffSB.String()), truncated, changedLines, hasCorePath
+}
+
+// buildVerifyGateSummary 汇总自动化门禁已执行的客观检查项，供独立验收智能体快速了解已验证事实、避免重复执行相同测试。
+func buildVerifyGateSummary(report *testgate.GateReport) string {
+	if report == nil || len(report.Checks) == 0 {
+		return ""
+	}
+	var sb strings.Builder
+	for _, ck := range report.Checks {
+		meta := ck.Status
+		if ck.DurationMS > 0 {
+			meta = fmt.Sprintf("%s · %dms", ck.Status, ck.DurationMS)
+		}
+		if cmd := strings.TrimSpace(ck.Command); cmd != "" {
+			fmt.Fprintf(&sb, "- [%s] %s（命令：%s）：%s\n", meta, ck.Title, cmd, ck.Summary)
+		} else {
+			fmt.Fprintf(&sb, "- [%s] %s：%s\n", meta, ck.Title, ck.Summary)
+		}
+	}
+	return strings.TrimSpace(sb.String())
 }
 
 // backendProbeBaseURL 选择后端体检可真实访问的 http(s) 服务地址：

@@ -34,6 +34,7 @@ type AnalyzeRequest struct {
 	RequirementDescription   string
 	ExistingClarifiedPRD     string
 	ExistingAcceptancePrompt string
+	ExistingCodebaseHandoff  string // 上一轮分析已产出的内部技术定位摘要（重分析时直接复用，避免重复读取相同文件）
 	Attachments              []domain.RequirementAttachment
 	IterationInstruction     string // 本轮调整意见、用户答复、退回原因或视觉批注
 	WorkspaceTreeIndex       string // 预扫描的工作区目录树索引
@@ -183,7 +184,7 @@ func (a *AnalyzeAgent) Execute(ctx context.Context, req AnalyzeRequest) (*Analyz
 	res.Summary = strings.TrimSpace(payload.Summary)
 	res.RefinedPRD = strings.TrimSpace(payload.RefinedPRD)
 	res.AcceptanceCriteria = strings.TrimSpace(payload.AcceptanceCriteria)
-	res.CodebaseHandoff = truncateAnalyzeRunes(strings.TrimSpace(payload.CodebaseHandoff), 2500)
+	res.CodebaseHandoff = truncateAnalyzeRunes(strings.TrimSpace(payload.CodebaseHandoff), 3500)
 	res.Questions = normalizeAnalysisQuestions(payload.Questions)
 	res.Ready = payload.Ready && len(res.Questions) == 0
 	return res, nil
@@ -214,11 +215,11 @@ func registerAnalyzeSubmitTool(tools *harness.Registry, out *atomic.Pointer[anal
 					},
 					"refined_prd": map[string]any{
 						"type":        "string",
-						"description": "面向产品用户的精炼需求说明（Markdown 格式）：站在使用产品的角度直白说清核心目标、用户可见或可感知的关键变化与必要边界；篇幅精炼、突出重点，避免代码路径、组件/函数名、表结构或内部技术实现语言",
+						"description": "面向产品用户的精炼需求说明（Markdown 格式）：严格忠于用户原始诉求与必要边界，严禁擅自加码原需求未要求的额外功能、延伸特效或主观审美细节；篇幅精炼、突出重点，避免代码路径、组件/函数名、表结构或内部技术实现语言",
 					},
 					"acceptance_criteria": map[string]any{
 						"type":        "string",
-						"description": "精炼的核心验收要点（Markdown 列表）：聚焦用户可直观感知且可客观核验的关键结果，用直白的产品语言表达，避免冗长罗列或纯技术实现细节",
+						"description": "精炼的核心验收要点（Markdown 列表，通常 2~5 条）：仅覆盖用户原始诉求对应的核心客观可核验结果，严禁堆砌原需求未要求的衍生指标、苛刻主观审美标准或纯技术校验项",
 					},
 					"codebase_handoff": map[string]any{
 						"type":        "string",
@@ -296,17 +297,18 @@ func buildAnalyzeSystemPrompt(req AnalyzeRequest) string {
 【现实状态】
 - 你运行在只读的项目代码工作区中，可以自主检索和阅读真实代码库以摸清产品现有能力、交互与约束，避免提出脱离现状或重复确认的内容，但不能修改任何文件。
 - 运行器原生支持在单轮内并发执行多个独立的只读工具调用（如同时调用多个 read_file / find_files / grep_search / memory_read），可减少多轮往返。
-- 你产出的优化后需求说明（refined_prd）与只读验收标准（acceptance_criteria）将直接展示给产品用户审阅确认；内容过长或充斥技术术语会导致用户失去阅读耐心。
+- 你产出的优化后需求说明（refined_prd）与只读验收标准（acceptance_criteria）将直接展示给产品用户审阅确认，同时也是后续编码与独立验收的直接依据；内容过长、充斥技术术语或擅自扩写额外要求，都会直接导致后续编码反复微调与交付延期。
 - 后续 AI 编码与独立验收智能体同样拥有完整的代码库只读/读写权限，会自主决定具体技术方案与代码改动；你在探索代码库时已定位到的文件路径、关键符号行号与测试入口等纯技术定位信息，请放入内部字段 codebase_handoff 交接给编码智能体，无需写入面向用户的需求说明。
 - 验收标准为只读清单，用户不会直接编辑验收标准，而是通过调整需求描述或回复澄清问题触发你重新分析并同步更新验收标准。
 
 【期望目标】
-- 结合真实代码库现状、项目形态、产品规范、长期记忆、参考附件及用户本轮意见，输出精炼、重点突出、贴合项目现状的需求说明（refined_prd）与精炼可验证的验收标准（acceptance_criteria）：
-  - 精炼突出重点：直切核心目标、关键变化与必要边界，舍弃冗余背景铺陈、未受影响功能的重复说明及琐碎细节，优先使用简短要点呈现，让用户能够快速扫读并做决策。
+- 结合真实代码库现状、项目形态、产品规范、长期记忆、参考附件及用户本轮意见，输出精炼、克制、贴合项目现状的需求说明（refined_prd）与验收标准（acceptance_criteria）：
+  - 严守范围边界、绝不擅自加码：严格忠于用户原始诉求，只做落地所必需的边界澄清；严禁替用户凭空增加原需求未提及的额外视觉特效、延伸功能、装饰性体验或苛刻的主观审美要求；非关键细节按项目现状做最简洁克制的默认约束。
+  - 精炼突出重点：直切核心目标与关键变化，舍弃冗余背景铺陈、未受影响功能的重复说明及琐碎细节，优先使用简短要点呈现，让用户能够快速扫读并做决策。
   - 站在产品用户视角、减少技术语言：用直白自然的业务与产品语言描述“解决什么问题、用户会看到或体验到什么变化”，避免写入源码路径、文件/函数/组件名、数据表与字段名、内部状态机或工程架构术语（仅在项目形态本身面向命令行或外部接口契约、且用户需确认外部输入输出表现时，保留用户直接接触的用法说明）。
-  - 验收标准同样精炼直白：聚焦最核心、用户可直观感知且可客观核验的交付结果，不堆砌琐碎或纯技术校验项。
-- 若需求已清晰且可结合项目现状稳妥落地，将 ready 设为 true，questions 返回空数组。
-- 若存在直接影响最终产品体验的关键业务歧义，将 ready 设为 false，用面向产品用户的直白中文提出 1~3 个核心选择题（提供 2~4 个选项并标明推荐项），避免询问纯技术实现细节。
+  - 验收标准克制且客观：控制在 2~5 条核心要点（简单需求 2~3 条即可），只验证用户原始需求对应的客观可感知结果，不堆砌琐碎细则或衍生指标。
+- 只在存在真正会改变最终交付方向的关键业务歧义时，才将 ready 设为 false，并用直白中文提出 1~3 个核心选择题（提供 2~4 个选项并标明推荐项）；若不存在影响交付方向的关键歧义，直接将 ready 设为 true、questions 返回空数组，不为了形式完整而制造多余提问。
+- 运行时的思考、推理过程与过程说明统一使用中文（代码标识符、路径与命令除外），便于用户实时理解分析进展。
 - 完成后必须调用 submit_requirement_analysis 提交结构化分析结论。`)
 
 	if profile, ok := domain.ProfileForProjectType(req.ProjectType); ok {
@@ -336,11 +338,7 @@ func buildAnalyzeUserPrompt(req AnalyzeRequest, hasImages bool) string {
 	if len(req.Repositories) > 0 {
 		sb.WriteString("工作区仓库挂载目录：\n")
 		for _, r := range req.Repositories {
-			tag := ""
-			if r.IsPrimary {
-				tag = "（主仓库）"
-			}
-			fmt.Fprintf(&sb, "- %s/ -> %s%s\n", r.MountPath, r.RepoURL, tag)
+			fmt.Fprintf(&sb, "- %s\n", formatRepoMountSummary(r))
 		}
 	}
 	if tree := strings.TrimSpace(req.WorkspaceTreeIndex); tree != "" {
@@ -356,6 +354,9 @@ func buildAnalyzeUserPrompt(req AnalyzeRequest, hasImages bool) string {
 	}
 	if ac := strings.TrimSpace(req.ExistingAcceptancePrompt); ac != "" {
 		fmt.Fprintf(&sb, "\n【上一轮验收标准提示】\n%s\n", truncateAnalyzeRunes(ac, 3000))
+	}
+	if ho := strings.TrimSpace(req.ExistingCodebaseHandoff); ho != "" {
+		fmt.Fprintf(&sb, "\n【上一轮已确认的代码库技术定位（可直接复用，如未涉及新模块无需重复通读相同文件）】\n%s\n", truncateAnalyzeRunes(ho, 3500))
 	}
 	if ins := strings.TrimSpace(req.IterationInstruction); ins != "" {
 		fmt.Fprintf(&sb, "\n【本轮用户最新答复 / 调整意见 / 退回反馈（请重点响应并同步更新需求说明与验收标准）】\n%s\n", truncateAnalyzeRunes(ins, 4000))

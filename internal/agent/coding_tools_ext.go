@@ -106,6 +106,9 @@ func execSandboxGrep(ctx context.Context, sbx sandbox.Provider, sandboxID, query
 		if errMsg == "" {
 			errMsg = fmt.Sprintf("rg 退出码 %d", res.ExitCode)
 		}
+		if isRegex && res.ExitCode == 2 {
+			return nil, false, fmt.Errorf("rg 正则搜索失败（若需按纯字面量搜索请设 is_regex=false）: %s", errMsg)
+		}
 		return nil, false, fmt.Errorf("rg 搜索失败: %s", errMsg)
 	}
 	raw := strings.TrimSpace(res.Stdout)
@@ -247,10 +250,10 @@ func registerApplyPatchTool(reg *harness.Registry, sbx sandbox.Provider, sandbox
 									"type": "array",
 									"items": map[string]any{
 										"type":     "object",
-										"required": []string{"old_string", "new_string"},
+										"required": []string{"old_text", "new_text"},
 										"properties": map[string]any{
-											"old_string":  map[string]any{"type": "string"},
-											"new_string":  map[string]any{"type": "string"},
+											"old_text":    map[string]any{"type": "string", "description": "文件中待替换的精确原文片段"},
+											"new_text":    map[string]any{"type": "string", "description": "替换后的新内容"},
 											"replace_all": map[string]any{"type": "boolean"},
 										},
 									},
@@ -298,18 +301,18 @@ func registerApplyPatchTool(reg *harness.Registry, sbx sandbox.Provider, sandbox
 					if !ok {
 						return harness.ToolResult{Output: fmt.Sprintf("error: %s edits[%d] 非法", relPath, eidx), IsError: true}
 					}
-					oldStr := strArg(em, "old_string")
-					newStr := strArg(em, "new_string")
+					oldStr := strArg(em, "old_text")
+					newStr := strArg(em, "new_text")
 					replaceAll, _ := em["replace_all"].(bool)
 					if oldStr == "" {
-						return harness.ToolResult{Output: fmt.Sprintf("error: %s edits[%d].old_string 不能为空", relPath, eidx), IsError: true}
+						return harness.ToolResult{Output: fmt.Sprintf("error: %s edits[%d].old_text 不能为空", relPath, eidx), IsError: true}
 					}
 					cnt := strings.Count(updated, oldStr)
 					if cnt == 0 {
-						return harness.ToolResult{Output: fmt.Sprintf("error: %s 中未找到 edits[%d].old_string（已中止整批补丁）", relPath, eidx), IsError: true}
+						return harness.ToolResult{Output: fmt.Sprintf("error: %s 中未找到 edits[%d].old_text（已中止整批补丁）", relPath, eidx), IsError: true}
 					}
 					if cnt > 1 && !replaceAll {
-						return harness.ToolResult{Output: fmt.Sprintf("error: %s 中 edits[%d].old_string 命中 %d 处，请补充上下文或设 replace_all=true（已中止整批补丁）", relPath, eidx, cnt), IsError: true}
+						return harness.ToolResult{Output: fmt.Sprintf("error: %s 中 edits[%d].old_text 命中 %d 处，请补充上下文或设 replace_all=true（已中止整批补丁）", relPath, eidx, cnt), IsError: true}
 					}
 					if replaceAll {
 						updated = strings.ReplaceAll(updated, oldStr, newStr)

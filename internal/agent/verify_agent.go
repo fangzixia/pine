@@ -1,6 +1,8 @@
 // Package agent 提供基于统一 Thin Harness 的独立验收测试智能体（Verify Profile）：
-// 与编码构建智能体（Coding Profile）在会话、上下文与工具权限上完全隔离——仅授予只读代码浏览、
-// 沙箱测试探测命令与真实截图多模态审查权限，严禁写入或修改业务代码，杜绝“自己编码自己测试”。
+// 与编码构建智能体（Coding Profile）在会话、上下文与工具权限上完全隔离——采用分级验证架构：
+// 客观门禁全绿且改动范围可控时，优先执行单轮无工具快速审阅（Tier 1）；存在动态核查疑点、
+// 无自动化测试（Unverified）、大改动或核心路径改动时，自动升级为只读沙箱深度核验（Tier 2），
+// 严禁写入或修改业务代码，杜绝“自己编码自己测试”与双重重型验收。
 package agent
 
 import (
@@ -19,8 +21,15 @@ import (
 	"matrix/internal/sandbox"
 )
 
+const (
+	// quickReviewMaxChangedLines 是触发 Tier 1 单轮快速审阅的净增删行数上限；超出则直接进入 Tier 2 深度核验。
+	quickReviewMaxChangedLines = 500
+	// verifyDiffMaxRunes 是注入给独立验收智能体的代码 Diff 字符上限，避免超大补丁撑爆上下文。
+	verifyDiffMaxRunes = 12000
+)
+
 // VerifyRequest 描述一次交由独立验收测试智能体执行的自检请求。
-// 注意：刻意不接收 Coding Agent 的会话历史与自述摘要，确保检查完全基于客观需求、代码与运行证据。
+// 注意：刻意不接收 Coding Agent 的会话历史与自述摘要，确保检查完全基于客观需求、代码 Diff 与运行证据。
 type VerifyRequest struct {
 	ProjectName            string
 	ProjectType            string
@@ -29,6 +38,12 @@ type VerifyRequest struct {
 	StyleSpecMD            string
 	AcceptanceCriteria     string
 	ChangedFiles           []string
+	CodeDiff               string
+	CodeDiffTruncated      bool
+	ChangedLineCount       int
+	HasCorePathChange      bool
+	GateFullyVerified      bool
+	GateSummary            string
 	GateEvidence           string
 	ScreenshotPaths        []string
 	PreviewServiceURL      string
@@ -48,6 +63,8 @@ type VerifyRequest struct {
 // VerifyReportSummary 表示持久化在验收报告中的独立验收核验摘要（不维护逐条结构化状态）。
 type VerifyReportSummary struct {
 	Passed             bool     `json:"passed"`
+	Status             string   `json:"status,omitempty"` // passed | failed | timed_out | error | mock
+	Tier               string   `json:"tier,omitempty"`   // quick_review | deep_verify
 	Summary            string   `json:"summary"`
 	VerificationMethod string   `json:"verification_method"` // unit_test | api_probe | cli_check | web_preview | mixed
 	Issues             []string `json:"issues,omitempty"`
@@ -79,7 +96,17 @@ func NewVerifyAgent(gw *llm.Gateway) *VerifyAgent {
 	}
 }
 
-// Execute 启动独立只读验证会话，对照需求、验收标准、客观门禁证据与真实截图完成核验。
+// canTryQuickReview 判断当前请求是否满足 Tier 1 单轮快速审阅条件：
+// 客观门禁已实际验证通过、完整 Diff 可内联、未触及核心路径且改动规模可控。
+func canTryQuickReview(req VerifyRequest) bool {
+	return req.GateFullyVerified &&
+		!req.CodeDiffTruncated &&
+		!req.HasCorePathChange &&
+		strings.TrimSpace(req.CodeDiff) != "" &&
+		req.ChangedLineCount <= quickReviewMaxChangedLines
+}
+
+// Execute 启动独立只读验证会话，对照需求、验收标准、代码 Diff、客观门禁证据与真实截图完成分级核验。
 func (v *VerifyAgent) Execute(ctx context.Context, req VerifyRequest) (*VerifyResult, error) {
 	start := time.Now()
 	emit := func(ev Event) {
@@ -93,18 +120,75 @@ func (v *VerifyAgent) Execute(ctx context.Context, req VerifyRequest) (*VerifyRe
 		return buildMockVerifyResult(req, time.Since(start).Milliseconds()), nil
 	}
 
+	totalTimeout := req.Timeout
+	if totalTimeout <= 0 {
+		totalTimeout = 3 * time.Minute
+	}
+	images := loadVerifyScreenshots(req.ScreenshotPaths, 2)
+	res := &VerifyResult{}
+	accumulateRun := func(rr *harness.RunResult) {
+		if rr == nil {
+			return
+		}
+		res.Rounds += rr.Turns
+		res.ToolCalls += rr.ToolCalls
+		res.TokenInput += rr.TokenInput
+		res.TokenOutput += rr.TokenOutput
+	}
+
+	// Tier 1：客观门禁全绿且改动范围可控时，先执行单轮无工具多模态审阅；
+	// 信息充分则直接收口（1 轮完成），存在动态行为或边界疑点则携焦点升级至 Tier 2 深度核验。
+	deepFocus := ""
+	if canTryQuickReview(req) {
+		emit(Event{
+			Kind: "ai",
+			Text: fmt.Sprintf("独立验收测试智能体已启动快速审阅（模型：%s，单轮 Diff + 门禁证据 + 截图审阅）...", req.LLMRequest.Model),
+		})
+		quickTimeout := min(45*time.Second, totalTimeout/2)
+		quickPayload, quickRun, quickErr := v.runQuickReview(ctx, req, images, quickTimeout, emit)
+		accumulateRun(quickRun)
+		if ctx.Err() != nil {
+			res.DurationMS = time.Since(start).Milliseconds()
+			return res, ctx.Err()
+		}
+		if quickPayload != nil && !quickPayload.NeedsDeepVerify {
+			res.DurationMS = time.Since(start).Milliseconds()
+			populateVerifyResult(res, req, quickPayload, "quick_review")
+			return res, nil
+		}
+		if quickPayload != nil && quickPayload.NeedsDeepVerify {
+			deepFocus = strings.TrimSpace(quickPayload.DeepVerifyFocus)
+			if deepFocus != "" {
+				emit(Event{Kind: "info", Text: "快速审阅识别到需实测核查的焦点，已自动升级为只读沙箱深度核验：" + truncateVerifyRunes(deepFocus, 180)})
+			} else {
+				emit(Event{Kind: "info", Text: "快速审阅建议进一步沙箱实测，已自动升级为只读沙箱深度核验..."})
+			}
+		} else {
+			if quickErr != nil {
+				emit(Event{Kind: "info", Text: "快速审阅未直接得出结论，已自动切换为只读沙箱深度核验..."})
+			} else {
+				emit(Event{Kind: "info", Text: "快速审阅未提交结构化报告，已自动切换为只读沙箱深度核验..."})
+			}
+		}
+	}
+
+	// Tier 2：多轮只读沙箱深度核验（预留软截止收口窗口，避免跑满超时零输出）。
+	remaining := max(totalTimeout-time.Since(start), 60*time.Second)
+	softLead := min(40*time.Second, remaining/4)
+
 	tools := harness.NewRegistry()
 	if req.Sandbox != nil && strings.TrimSpace(req.SandboxID) != "" {
 		// 角色职责隔离：移除文件写入工具，保留代码读取与命令执行能力供智能体自主验证。
-		baseTools := buildCodingToolRegistry(req.Sandbox, req.SandboxID, newCodingToolState())
+		verifyToolState := newCodingToolState()
+		baseTools := buildCodingToolRegistry(req.Sandbox, req.SandboxID, verifyToolState)
 		tools = baseTools.CloneExcluding("edit_file", "write_file", "apply_patch")
 		if strings.EqualFold(strings.TrimSpace(req.ProjectType), "web") {
-			registerVisualScreenshotTool(tools, req.Sandbox, req.SandboxID, req.PreviewServiceURL)
+			registerVisualScreenshotTool(tools, req.Sandbox, req.SandboxID, req.PreviewServiceURL, verifyToolState)
 		}
 	}
 
 	var submitted atomic.Pointer[verifySubmissionPayload]
-	registerVerifySubmitTool(tools, &submitted)
+	registerVerifySubmitTool(tools, &submitted, false)
 	if req.MemoryStore != nil {
 		RegisterMemoryTools(tools, req.MemoryStore, MemoryToolOptions{
 			OrganizationID: req.OrganizationID,
@@ -116,29 +200,21 @@ func (v *VerifyAgent) Execute(ctx context.Context, req VerifyRequest) (*VerifyRe
 	}
 
 	sysPrompt := buildVerifySystemPrompt(req)
-	images := loadVerifyScreenshots(req.ScreenshotPaths, 2)
-
-	timeout := req.Timeout
-	if timeout <= 0 {
-		timeout = 3 * time.Minute
-	}
-
 	emit(Event{
 		Kind: "ai",
-		Text: fmt.Sprintf("独立验收测试智能体已启动（模型：%s，只读隔离环境），开始核验需求产出...", req.LLMRequest.Model),
+		Text: fmt.Sprintf("独立验收测试智能体已启动深度核验（模型：%s，只读隔离环境），开始核验需求产出...", req.LLMRequest.Model),
 	})
 
 	runWithImages := func(imgs []llm.ImagePart) (*harness.RunResult, error) {
-		userPrompt := buildVerifyUserPrompt(req, len(imgs) > 0)
+		userPrompt := buildVerifyUserPrompt(req, len(imgs) > 0, deepFocus)
 		return v.runner.Run(ctx, harness.RunRequest{
-			AgentID:      "verifier",
-			LLMRequest:   req.LLMRequest,
-			SystemPrompt: sysPrompt,
-			Messages: []llm.Message{
-				{Role: "user", Content: userPrompt, Images: imgs},
-			},
-			Tools:   tools,
-			Timeout: timeout,
+			AgentID:          "verifier",
+			LLMRequest:       req.LLMRequest,
+			SystemPrompt:     sysPrompt,
+			Messages:         []llm.Message{{Role: "user", Content: userPrompt, Images: imgs}},
+			Tools:            tools,
+			Timeout:          remaining,
+			SoftDeadlineLead: softLead,
 			OnEvent: func(ev harness.Event) {
 				emit(Event{
 					Kind:          ev.Kind,
@@ -152,17 +228,6 @@ func (v *VerifyAgent) Execute(ctx context.Context, req VerifyRequest) (*VerifyRe
 		})
 	}
 
-	res := &VerifyResult{}
-	accumulateRun := func(rr *harness.RunResult) {
-		if rr == nil {
-			return
-		}
-		res.Rounds += rr.Turns
-		res.ToolCalls += rr.ToolCalls
-		res.TokenInput += rr.TokenInput
-		res.TokenOutput += rr.TokenOutput
-	}
-
 	runRes, err := runWithImages(images)
 	accumulateRun(runRes)
 	// 仅在上下文未取消且首轮尚未产出工具调用时，判定为模型不支持多模态图片并降级纯文本重试。
@@ -170,7 +235,7 @@ func (v *VerifyAgent) Execute(ctx context.Context, req VerifyRequest) (*VerifyRe
 		len(images) > 0 &&
 		submitted.Load() == nil &&
 		ctx.Err() == nil &&
-		(runRes == nil || (runRes.StopReason != "canceled" && runRes.ToolCalls == 0))
+		(runRes == nil || (runRes.StopReason != "canceled" && runRes.StopReason != "timeout" && runRes.ToolCalls == 0))
 	if shouldFallbackText {
 		emit(Event{Kind: "info", Text: "当前模型不支持图片输入，已降级为代码与门禁证据核验..."})
 		runRes, err = runWithImages(nil)
@@ -194,8 +259,65 @@ func (v *VerifyAgent) Execute(ctx context.Context, req VerifyRequest) (*VerifyRe
 		return res, nil
 	}
 
-	populateVerifyResult(res, req, payload)
+	populateVerifyResult(res, req, payload, "deep_verify")
 	return res, nil
+}
+
+// runQuickReview 执行 Tier 1 单轮无工具多模态审阅：仅提供 submit_verification_report 工具，
+// 基于完整代码 Diff、客观门禁结果与渲染截图直接判断通过/失败，或给出明确焦点升级至 Tier 2 深度核验。
+func (v *VerifyAgent) runQuickReview(
+	ctx context.Context,
+	req VerifyRequest,
+	images []llm.ImagePart,
+	timeout time.Duration,
+	emit func(Event),
+) (*verifySubmissionPayload, *harness.RunResult, error) {
+	tools := harness.NewRegistry()
+	var submitted atomic.Pointer[verifySubmissionPayload]
+	registerVerifySubmitTool(tools, &submitted, true)
+
+	sysPrompt := buildQuickVerifySystemPrompt(req)
+	runOnce := func(imgs []llm.ImagePart) (*harness.RunResult, error) {
+		userPrompt := buildVerifyUserPrompt(req, len(imgs) > 0, "")
+		return v.runner.Run(ctx, harness.RunRequest{
+			AgentID:      "verifier",
+			LLMRequest:   req.LLMRequest,
+			SystemPrompt: sysPrompt,
+			Messages:     []llm.Message{{Role: "user", Content: userPrompt, Images: imgs}},
+			Tools:        tools,
+			Timeout:      timeout,
+			OnEvent: func(ev harness.Event) {
+				emit(Event{
+					Kind:          ev.Kind,
+					Text:          ev.Text,
+					AgentID:       ev.AgentID,
+					ParentAgentID: ev.ParentAgentID,
+					ToolName:      ev.ToolName,
+					Meta:          ev.Meta,
+				})
+			},
+		})
+	}
+
+	runRes, err := runOnce(images)
+	shouldFallbackText := err != nil &&
+		len(images) > 0 &&
+		submitted.Load() == nil &&
+		ctx.Err() == nil &&
+		(runRes == nil || (runRes.StopReason != "canceled" && runRes.StopReason != "timeout" && runRes.ToolCalls == 0))
+	if shouldFallbackText {
+		emit(Event{Kind: "info", Text: "当前模型不支持图片输入，快速审阅已降级为纯文本 Diff 与门禁证据审阅..."})
+		runRes, err = runOnce(nil)
+	}
+
+	payload := submitted.Load()
+	if payload == nil && runRes != nil && strings.TrimSpace(runRes.Summary) != "" {
+		var fallback verifySubmissionPayload
+		if decodeVerifyJSON(runRes.Summary, &fallback) == nil {
+			payload = &fallback
+		}
+	}
+	return payload, runRes, err
 }
 
 type verifySubmissionPayload struct {
@@ -204,59 +326,73 @@ type verifySubmissionPayload struct {
 	VerificationMethod string                 `json:"verification_method"`
 	Issues             []string               `json:"issues,omitempty"`
 	UIReview           *domain.UIReviewReport `json:"ui_review,omitempty"`
+	NeedsDeepVerify    bool                   `json:"needs_deep_verify,omitempty"`
+	DeepVerifyFocus    string                 `json:"deep_verify_focus,omitempty"`
 }
 
-func registerVerifySubmitTool(tools *harness.Registry, out *atomic.Pointer[verifySubmissionPayload]) {
+func registerVerifySubmitTool(tools *harness.Registry, out *atomic.Pointer[verifySubmissionPayload], allowEscalate bool) {
+	props := map[string]any{
+		"passed": map[string]any{
+			"type":        "boolean",
+			"description": "核心功能与验收提示整体是否核验通过",
+		},
+		"summary": map[string]any{
+			"type":        "string",
+			"description": "面向业务与研发的简明客观核验总评",
+		},
+		"verification_method": map[string]any{
+			"type":        "string",
+			"description": "核验方式：unit_test | api_probe | cli_check | web_preview | mixed",
+		},
+		"issues": map[string]any{
+			"type":        "array",
+			"description": "当 passed=false 时列出客观存在、必须退回编码修复的具体缺陷描述；全部通过时留空数组",
+			"items":       map[string]any{"type": "string"},
+		},
+		"ui_review": map[string]any{
+			"type":        "object",
+			"description": "附带界面渲染截图时填写，否则省略",
+			"properties": map[string]any{
+				"score":      map[string]any{"type": "integer", "description": "0-100 客观综合评分"},
+				"verdict":    map[string]any{"type": "string", "description": "优秀 | 良好 | 存在严重缺陷"},
+				"summary":    map[string]any{"type": "string", "description": "视觉与可用性总体结论"},
+				"highlights": map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+				"issues": map[string]any{
+					"type": "array",
+					"items": map[string]any{
+						"type":     "object",
+						"required": []string{"severity", "area", "title", "suggestion"},
+						"properties": map[string]any{
+							"severity":   map[string]any{"type": "string", "description": "high | medium | low（high 表示阻断核心使用或严重违背需求/项目规范的缺陷）"},
+							"area":       map[string]any{"type": "string", "description": "视觉统一 | 排版与留白 | 交互完整度 | 易用性"},
+							"title":      map[string]any{"type": "string"},
+							"suggestion": map[string]any{"type": "string"},
+						},
+					},
+				},
+			},
+		},
+	}
+	if allowEscalate {
+		props["needs_deep_verify"] = map[string]any{
+			"type":        "boolean",
+			"description": "仅当已提供的 Diff、门禁结果与首屏截图不足以确认动态运行行为或存在必须进入沙箱实测核查的疑点时设为 true；若已有足够证据做出客观判断则设为 false",
+		}
+		props["deep_verify_focus"] = map[string]any{
+			"type":        "string",
+			"description": "当 needs_deep_verify=true 时填写需进入只读沙箱重点核查的具体问题焦点",
+		}
+	}
+
 	tools.Register(harness.Tool{
 		ReadOnly: true,
 		Def: llm.ToolDef{
 			Name:        "submit_verification_report",
 			Description: "提交独立验收核验的最终总评与客观缺陷（如有）并结束本轮核验。",
 			Parameters: map[string]any{
-				"type":     "object",
-				"required": []string{"passed", "summary", "verification_method"},
-				"properties": map[string]any{
-					"passed": map[string]any{
-						"type":        "boolean",
-						"description": "核心功能与验收提示整体是否核验通过",
-					},
-					"summary": map[string]any{
-						"type":        "string",
-						"description": "面向业务与研发的简明客观核验总评",
-					},
-					"verification_method": map[string]any{
-						"type":        "string",
-						"description": "核验方式：unit_test | api_probe | cli_check | web_preview | mixed",
-					},
-					"issues": map[string]any{
-						"type":        "array",
-						"description": "当 passed=false 时列出客观存在、必须退回编码修复的具体缺陷描述；全部通过时留空数组",
-						"items":       map[string]any{"type": "string"},
-					},
-					"ui_review": map[string]any{
-						"type":        "object",
-						"description": "附带界面渲染截图时填写，否则省略",
-						"properties": map[string]any{
-							"score":      map[string]any{"type": "integer", "description": "0-100 客观综合评分"},
-							"verdict":    map[string]any{"type": "string", "description": "优秀 | 良好 | 存在严重缺陷"},
-							"summary":    map[string]any{"type": "string", "description": "视觉与可用性总体结论"},
-							"highlights": map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
-							"issues": map[string]any{
-								"type": "array",
-								"items": map[string]any{
-									"type":     "object",
-									"required": []string{"severity", "area", "title", "suggestion"},
-									"properties": map[string]any{
-										"severity":   map[string]any{"type": "string", "description": "high | medium | low（high 表示阻断核心使用或严重违背需求/项目规范的缺陷）"},
-										"area":       map[string]any{"type": "string", "description": "视觉统一 | 排版与留白 | 交互完整度 | 易用性"},
-										"title":      map[string]any{"type": "string"},
-										"suggestion": map[string]any{"type": "string"},
-									},
-								},
-							},
-						},
-					},
-				},
+				"type":       "object",
+				"required":   []string{"passed", "summary", "verification_method"},
+				"properties": props,
 			},
 		},
 		Execute: func(_ context.Context, args map[string]any, emit func(harness.Event)) harness.ToolResult {
@@ -268,11 +404,19 @@ func registerVerifySubmitTool(tools *harness.Registry, out *atomic.Pointer[verif
 			if err := json.Unmarshal(raw, &parsed); err != nil {
 				return harness.ToolResult{Output: "error: 参数结构非法: " + err.Error(), IsError: true}
 			}
-			if strings.TrimSpace(parsed.Summary) == "" {
+			if !allowEscalate {
+				parsed.NeedsDeepVerify = false
+				parsed.DeepVerifyFocus = ""
+			}
+			if strings.TrimSpace(parsed.Summary) == "" && !parsed.NeedsDeepVerify {
 				return harness.ToolResult{Output: "error: summary 不能为空", IsError: true}
 			}
 			out.Store(&parsed)
-			emit(harness.Event{Kind: "ok", Text: "独立验收智能体已提交核验报告"})
+			if parsed.NeedsDeepVerify {
+				emit(harness.Event{Kind: "info", Text: "快速审阅请求升级为只读沙箱深度核验"})
+			} else {
+				emit(harness.Event{Kind: "ok", Text: "独立验收智能体已提交核验报告"})
+			}
 			return harness.ToolResult{
 				Output:     "ok: verification report accepted",
 				StopLoop:   true,
@@ -283,18 +427,43 @@ func registerVerifySubmitTool(tools *harness.Registry, out *atomic.Pointer[verif
 	})
 }
 
+func buildQuickVerifySystemPrompt(req VerifyRequest) string {
+	var sb strings.Builder
+	sb.WriteString(`你是独立于编码实现的质量验收智能体，当前处于「快速审阅（Tier 1）」模式，不负责修改业务代码。
+
+【现实状态】
+- 本轮产出的自动化构建/测试门禁已执行通过，下方已提供完整代码变更 Diff、客观门禁摘要与自动采集的首屏渲染截图（如有）。
+- 你的核验结论将直接决定本轮产出是交付人工验收台、自动升级为沙箱深度核验，还是退回编码智能体修复（passed=false 或 severity="high" 的视觉缺陷会触发自动回炉修复）。
+
+【期望目标】
+- 直接对照需求说明、验收标准提示、真实代码 Diff、客观门禁证据与渲染截图做出客观判断，并调用 submit_verification_report 提交结论。
+- 若现有证据已足以做出明确判断（通过或明确存在客观缺陷），直接设置 needs_deep_verify=false 收口，避免无意义的二次探测。
+- 仅当静态 Diff 与首屏快照不足以确认关键动态行为、跨模块联动或存在必须进入沙箱实测核查的明确疑点时，才设置 needs_deep_verify=true 并在 deep_verify_focus 中写明待核查焦点。
+- 运行时的思考、推理过程与核验结论统一使用中文（代码标识符、路径与命令除外）。`)
+	if req.SupportsVisualCheck && strings.TrimSpace(req.StyleSpecMD) != "" {
+		sb.WriteString("\n\n【项目设计规范】\n")
+		sb.WriteString(truncateVerifyRunes(req.StyleSpecMD, 2500))
+	}
+	if strings.TrimSpace(req.MemoryIndex) != "" {
+		sb.WriteString("\n")
+		sb.WriteString(FormatMemoryPromptSection(req.MemoryIndex, true))
+	}
+	return sb.String()
+}
+
 func buildVerifySystemPrompt(req VerifyRequest) string {
 	var sb strings.Builder
 	sb.WriteString(`你是独立于编码实现的质量验收智能体，职责是对项目产出进行客观核验，不负责修改业务代码。
 
 【现实状态】
-- 你运行在与编码会话隔离的独立环境中，可读取项目工作区、执行验证命令并审阅客观门禁证据与渲染截图（如有）；Docker 沙箱已预装 git、curl、jq、rg（ripgrep）、fd、python3、ps/pkill、ss/nc/lsof、unzip/zip 等基础工具链。
-- 运行器原生支持在单轮内并发执行多个独立的只读工具调用（如同时调用多个 read_file / find_files / grep_search / memory_read），可减少多轮往返。
+- 你运行在与编码会话隔离的只读环境中，已预先提供本轮代码变更 Diff、自动化门禁已执行的客观结果与预览服务状态；如确有必要，可按需读取关联源码、执行补充探测命令或截取关键画面（Docker 沙箱已预装 git、curl、jq、rg、fd、python3、ps/pkill、ss/nc/lsof、unzip/zip 等工具链）。
+- 运行器原生支持在单轮内并发执行多个独立的只读工具调用（如同时调用多个 read_file / find_files / grep_search / capture_screenshot），可减少多轮往返。
+- 自动化构建/测试门禁刚在进入本阶段前执行完毕，客观结果已在下方给出，无需重复执行已通过的相同测试或重复启动已就绪的预览服务。
 - 你的核验结论将直接决定本轮产出是交付真实验收台，还是将客观缺陷退回编码智能体修复（passed=false 或 severity="high" 的视觉缺陷会触发自动回炉修复）。
 
 【期望目标】
-- 对照需求说明与验收标准提示，基于真实代码与客观运行证据自主决定核验方式，给出清晰、可追溯的整体核验结论；如附带渲染截图，同时对照项目规范评估界面表现。
-- 完成后调用 submit_verification_report 提交核验报告。`)
+- 对照需求说明与验收标准提示，聚焦真实代码改动与客观证据高效核验，在掌握足以支撑结论的事实后立即调用 submit_verification_report 提交清晰、可追溯的核验报告；如附带渲染截图，同时对照项目规范评估界面表现。
+- 运行时的思考、推理过程与核验结论统一使用中文（代码标识符、路径与命令除外），便于用户实时理解验收进展。`)
 	if req.SupportsVisualCheck && strings.TrimSpace(req.StyleSpecMD) != "" {
 		sb.WriteString("\n\n【项目设计规范】\n")
 		sb.WriteString(truncateVerifyRunes(req.StyleSpecMD, 2500))
@@ -306,7 +475,7 @@ func buildVerifySystemPrompt(req VerifyRequest) string {
 	return sb.String()
 }
 
-func buildVerifyUserPrompt(req VerifyRequest, hasScreenshots bool) string {
+func buildVerifyUserPrompt(req VerifyRequest, hasScreenshots bool, deepFocus string) string {
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "项目名称：%s（项目形态：%s）\n", req.ProjectName, req.ProjectType)
 	fmt.Fprintf(&sb, "需求标题：%s\n需求说明：\n%s\n\n", req.RequirementTitle, truncateVerifyRunes(req.RequirementDescription, 2000))
@@ -315,9 +484,26 @@ func buildVerifyUserPrompt(req VerifyRequest, hasScreenshots bool) string {
 		fmt.Fprintf(&sb, "【验收标准提示（核验参考）】\n%s\n\n", truncateVerifyRunes(ac, 2500))
 	}
 
+	if focus := strings.TrimSpace(deepFocus); focus != "" {
+		fmt.Fprintf(&sb, "【初审待核查焦点】\n%s\n\n", truncateVerifyRunes(focus, 1200))
+	}
+
 	if len(req.ChangedFiles) > 0 {
 		limit := min(len(req.ChangedFiles), 30)
 		fmt.Fprintf(&sb, "【本轮变更文件】\n%s\n\n", strings.Join(req.ChangedFiles[:limit], "\n"))
+	}
+
+	if diff := strings.TrimSpace(req.CodeDiff); diff != "" {
+		sb.WriteString("【本轮代码变更 Diff（已由平台提取，无需重复执行 git diff）】\n")
+		sb.WriteString(truncateVerifyRunes(diff, verifyDiffMaxRunes))
+		if req.CodeDiffTruncated {
+			sb.WriteString("\n（注：Diff 较长已截断，如需查看完整上下文可按路径读取对应文件）")
+		}
+		sb.WriteString("\n\n")
+	}
+
+	if summary := strings.TrimSpace(req.GateSummary); summary != "" {
+		fmt.Fprintf(&sb, "【自动化门禁已执行项】\n%s\n\n", truncateVerifyRunes(summary, 2000))
 	}
 
 	if strings.TrimSpace(req.GateEvidence) != "" {
@@ -326,8 +512,12 @@ func buildVerifyUserPrompt(req VerifyRequest, hasScreenshots bool) string {
 		sb.WriteString("【自动化门禁客观证据】无。\n\n")
 	}
 
+	if previewURL := strings.TrimSpace(req.PreviewServiceURL); strings.HasPrefix(strings.ToLower(previewURL), "http") {
+		fmt.Fprintf(&sb, "【已就绪的预览服务】当前隔离沙箱内的应用服务已在 %s 启动就绪；如需页面截图可直接调用 capture_screenshot（省略 port 即直连该服务），无需重复启动本地服务。\n\n", previewURL)
+	}
+
 	if req.SupportsVisualCheck && hasScreenshots {
-		sb.WriteString("【渲染截图】已随消息附带当前产出的真实渲染截图。\n")
+		sb.WriteString("【渲染截图】已随消息附带客观门禁自动采集的首屏真实渲染截图（桌面端 1280×800 / 移动端 390×844，为页面初始加载时刻快照）。\n")
 	}
 	return sb.String()
 }
@@ -350,7 +540,7 @@ func loadVerifyScreenshots(paths []string, limit int) []llm.ImagePart {
 	return imgs
 }
 
-func populateVerifyResult(res *VerifyResult, req VerifyRequest, payload *verifySubmissionPayload) {
+func populateVerifyResult(res *VerifyResult, req VerifyRequest, payload *verifySubmissionPayload, tier string) {
 	method := strings.TrimSpace(payload.VerificationMethod)
 	if method == "" {
 		method = "mixed"
@@ -366,8 +556,15 @@ func populateVerifyResult(res *VerifyResult, req VerifyRequest, payload *verifyS
 		res.HasFailedChecks = true
 	}
 	if strings.TrimSpace(payload.Summary) != "" || len(issues) > 0 {
+		passed := payload.Passed && len(issues) == 0
+		status := "passed"
+		if !passed {
+			status = "failed"
+		}
 		res.Report = &VerifyReportSummary{
-			Passed:             payload.Passed && len(issues) == 0,
+			Passed:             passed,
+			Status:             status,
+			Tier:               tier,
 			Summary:            strings.TrimSpace(payload.Summary),
 			VerificationMethod: method,
 			Issues:             issues,
@@ -435,6 +632,7 @@ func buildMockVerifyResult(_ VerifyRequest, durMS int64) *VerifyResult {
 		DurationMS: durMS,
 		Report: &VerifyReportSummary{
 			Passed:             false,
+			Status:             "mock",
 			Summary:            "当前未配置真实 AI 模型渠道，独立验收智能体未执行核验。",
 			VerificationMethod: "mock",
 		},

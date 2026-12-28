@@ -303,7 +303,7 @@ func (p *PGStore) GetDashboard(ctx context.Context, orgID string) (DashboardSumm
 	_ = p.pool.QueryRow(ctx, `
 		SELECT COUNT(*) FROM requirements r
 		JOIN projects p ON p.id = r.project_id AND p.deleted_at IS NULL
-		WHERE r.organization_id = $1::uuid AND r.deleted_at IS NULL AND r.status IN ('planning','developing','testing','failed','deploying')
+		WHERE r.organization_id = $1::uuid AND r.deleted_at IS NULL AND r.status IN ('planning','plan_review','developing','testing','failed','deploying')
 	`, orgID).Scan(&sum.ActiveReqCount)
 	_ = p.pool.QueryRow(ctx, `
 		SELECT COUNT(*) FROM requirements r
@@ -320,7 +320,7 @@ func (p *PGStore) GetDashboard(ctx context.Context, orgID string) (DashboardSumm
 	for _, r := range reqs {
 		if r.Status == domain.StatusReviewing {
 			sum.PendingReviewItems = append(sum.PendingReviewItems, r)
-		} else if r.Status == domain.StatusPlanning || r.Status == domain.StatusDeveloping || r.Status == domain.StatusTesting || r.Status == domain.StatusFailed || r.Status == domain.StatusDeploying {
+		} else if r.Status == domain.StatusPlanning || r.Status == domain.StatusPlanReview || r.Status == domain.StatusDeveloping || r.Status == domain.StatusTesting || r.Status == domain.StatusFailed || r.Status == domain.StatusDeploying {
 			sum.InProgressItems = append(sum.InProgressItems, r)
 		}
 	}
