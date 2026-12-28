@@ -824,7 +824,7 @@ export class PineAuthView extends LitElement {
         <header class="auth-top">
           <div class="auth-brand">
             <span class="auth-logo">${pineIcon('logo', 30)}</span>
-            <span class="auth-brand-name">Pine</span>
+            <span class="auth-brand-name">Pine AI 研发平台</span>
             <span class="auth-tag">交付平台</span>
           </div>
         </header>
@@ -844,7 +844,7 @@ export class PineAuthView extends LitElement {
           <section class="auth-card">${this.renderCard()}</section>
         </main>
 
-        <footer class="auth-foot">© 2026 Pine · 仅限授权成员访问</footer>
+        <footer class="auth-foot">© 2026 Pine AI 研发平台 · 仅限授权成员访问</footer>
       </div>
     `;
   }

@@ -31,7 +31,7 @@ type Config struct {
 	SMTPPort      int    // SMTP 端口（默认 587，STARTTLS）
 	SMTPUsername  string // SMTP 认证用户名（可选）
 	SMTPPassword  string // SMTP 认证密码（可选）
-	SMTPFrom      string // 发件人地址（默认 Pine <no-reply@pine.local>）
+	SMTPFrom      string // 发件人地址（默认 Pine AI 研发平台 <no-reply@pine.local>）
 }
 
 // IsProduction 返回当前是否为生产环境（local 沙箱等高风险能力仅允许在开发环境启用）。
@@ -59,7 +59,7 @@ func Load(ctx context.Context) (Config, error) {
 		SMTPPort:      envIntOr("PINE_SMTP_PORT", 587),
 		SMTPUsername:  strings.TrimSpace(os.Getenv("PINE_SMTP_USERNAME")),
 		SMTPPassword:  os.Getenv("PINE_SMTP_PASSWORD"),
-		SMTPFrom:      envOr("PINE_SMTP_FROM", "Pine <no-reply@pine.local>"),
+		SMTPFrom:      envOr("PINE_SMTP_FROM", "Pine AI 研发平台 <no-reply@pine.local>"),
 	}
 
 	if cfg.DatabaseURL == "" {

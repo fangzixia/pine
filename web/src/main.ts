@@ -80,7 +80,7 @@ export class PineApp extends LitElement {
       case 'dev-components':
         return 'UI 组件规范';
       default:
-        return 'Pine';
+        return 'AI 研发平台';
     }
   }
 
