@@ -16,13 +16,13 @@ import (
 type Config struct {
 	Version           string   // 当前构建版本号
 	Slot              string   // 当前运行槽位（blue / green / local）
-	Environment       string   // 运行环境：production | development（默认 production，生产禁用 local 沙箱）
+	Environment       string   // 运行环境：production | development（默认 production）
 	Mode              string   // 运行模式：all | api | worker | proxy
 	ListenAddr        string   // 主 HTTP 服务监听地址
 	PreviewBaseDomain string   // 预览泛域名基础域（如 preview.pine.local 或 lvh.me）
 	DatabaseURL       string   // PostgreSQL 连接字符串（必填）
 	MasterKeyHex      string   // 32 字节 AES-256-GCM 主密钥（64 位十六进制，必填）
-	SandboxDriver     string   // 沙箱驱动：docker | local（默认 docker；生产环境禁用 local）
+	SandboxDriver     string   // 沙箱驱动：docker | cloud（默认 docker）
 	WorkerConcurrency int      // 后台队列并发度
 	SystemAdminEmails []string // 系统管理员引导邮箱名单（逗号分隔），命中的已有/新注册账号自动授予 system_admin
 
@@ -34,7 +34,7 @@ type Config struct {
 	SMTPFrom      string // 发件人地址（默认 Pine AI 研发平台 <no-reply@pine.local>）
 }
 
-// IsProduction 返回当前是否为生产环境（local 沙箱等高风险能力仅允许在开发环境启用）。
+// IsProduction 返回当前是否为生产环境。
 func (c Config) IsProduction() bool {
 	return !strings.EqualFold(strings.TrimSpace(c.Environment), "development")
 }
@@ -88,12 +88,12 @@ func Load(ctx context.Context) (Config, error) {
 	}
 
 	switch cfg.SandboxDriver {
-	case "docker", "local":
+	case "docker", "cloud":
 	default:
-		return Config{}, fmt.Errorf("不支持的 PINE_SANDBOX_DRIVER: %s", cfg.SandboxDriver)
+		return Config{}, fmt.Errorf("不支持的 PINE_SANDBOX_DRIVER: %s（可选 docker / cloud）", cfg.SandboxDriver)
 	}
-	if cfg.SandboxDriver == "local" && cfg.IsProduction() {
-		return Config{}, fmt.Errorf("生产环境禁止使用 local 沙箱驱动（AI 生成的命令会直接在控制面宿主机执行）；请改用 docker，或仅在开发环境显式设置 PINE_ENV=development")
+	if cfg.SandboxDriver == "cloud" && strings.TrimSpace(os.Getenv("PINE_CLOUD_SANDBOX_URL")) == "" {
+		return Config{}, fmt.Errorf("启用 cloud 沙箱驱动时必须设置 PINE_CLOUD_SANDBOX_URL")
 	}
 
 	// 持久化数据目录必须可创建且可写：启动前校验失败直接终止，避免运行期业务数据无落盘位置。

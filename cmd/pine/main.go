@@ -27,9 +27,7 @@ import (
 	"pine/internal/sandbox"
 	"pine/internal/sandbox/cloud"
 	"pine/internal/sandbox/docker"
-	"pine/internal/sandbox/local"
 	"pine/internal/server"
-	"pine/internal/storage"
 	"pine/internal/store"
 	"pine/internal/testgate"
 	"pine/internal/tokens"
@@ -100,16 +98,10 @@ func main() {
 	px.SetRouteStore(repo)
 	deployReg := deploy.NewRegistry()
 
-	sbxDir := storage.SandboxesDir()
-	// 沙箱驱动注册表按运行环境收敛：local 驱动会让 AI 生成的命令直接在控制面宿主机执行，
-	// 仅允许在显式 PINE_ENV=development 的开发环境注册；生产环境只注册容器/远程集群驱动。
+	// 沙箱驱动统一收敛为容器与远程云端隔离执行（docker / cloud），不再支持在控制面宿主机直接运行 AI 命令。
 	dockerDrv := docker.NewDriver()
 	dockerDrv.SetCredentialDeriver(cipher.DeriveCredential)
-	sbxProviders := []sandbox.Provider{dockerDrv, cloud.NewDriver()}
-	if !cfg.IsProduction() {
-		sbxProviders = append(sbxProviders, local.NewDriver(sbxDir))
-	}
-	sbxMgr := sandbox.NewManager(cfg.SandboxDriver, sbxProviders...)
+	sbxMgr := sandbox.NewManager(cfg.SandboxDriver, dockerDrv, cloud.NewDriver())
 	gw := llm.NewGateway()
 	// 注册全局 AI 用量遥测观察者：所有阶段的大模型调用自动按组织/项目/需求/阶段入库，并向关联 Job 实时推送 SSE 用量。
 	gw.SetUsageObserver(func(obsCtx context.Context, ev llm.UsageEvent) {

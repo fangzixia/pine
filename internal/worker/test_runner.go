@@ -68,12 +68,8 @@ func (w *Worker) runTest(ctx context.Context, job domain.Job) {
 	}
 
 	workDir, _ := job.Payload["work_dir"].(string)
-	if workDir == "" && sbx != nil && sbxID != "" {
-		if loc, ok := sbx.(sandbox.WorkDirLocator); ok {
-			if found, exists := loc.WorkDir(sbxID); exists {
-				workDir = found
-			}
-		}
+	if strings.TrimSpace(workDir) == "" {
+		workDir = "/workspace"
 	}
 
 	start := time.Now()

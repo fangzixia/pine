@@ -8,7 +8,6 @@ import (
 	"context"
 	"fmt"
 	"os/exec"
-	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
@@ -19,7 +18,6 @@ import (
 	"pine/internal/deploy"
 	"pine/internal/domain"
 	"pine/internal/llm"
-	"pine/internal/sandbox/local"
 )
 
 // DeployAgentRequest 描述一次交由统一 Thin Harness 自主控制执行的部署请求。
@@ -112,13 +110,10 @@ func (d *DeployAgent) Execute(ctx context.Context, req DeployAgentRequest) (*Dep
 		targetDesc = fmt.Sprintf("远程 SSH 服务器 %s（对外宿主机地址 %s）", sshRunner.Target(), hostDisplay)
 	}
 
-	// 将待发布工作区包装为局部只读/读写沙箱，直接复用 Coding Profile 的文件原语（read_file/edit_file/write_file/find_files/grep_search）。
-	wsParent := filepath.Dir(req.WorkDir)
-	wsID := filepath.Base(req.WorkDir)
-	wsSbx := local.NewDriver(wsParent)
-	_, _ = wsSbx.Exists(ctx, wsID)
+	// 将待发布工作区包装为仅支持文件读写的适配器，复用 Coding Profile 的文件原语（read_file/edit_file/write_file/find_files/grep_search）。
+	wsSbx := newDeployWorkspaceFS(req.WorkDir)
 	wsState := newCodingToolState()
-	baseTools := buildCodingToolRegistry(wsSbx, wsID, wsState)
+	baseTools := buildCodingToolRegistry(wsSbx, deployWorkspaceFSName, wsState)
 	// 部署工作区不需要本地 run_command（统一由 run_target_cmd 明确区分目标宿主机执行）。
 	tools := baseTools.CloneExcluding("run_command")
 

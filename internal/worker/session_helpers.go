@@ -39,22 +39,12 @@ func (w *Worker) ensureRequirementSandbox(
 	}
 	if candidateID != "" {
 		if alive, err := sbx.Exists(ctx, candidateID); err == nil && alive {
-			workDir := "/workspace"
-			if sbx.Name() == "local" {
-				// Local 沙箱的 WorkDir 由驱动内部维护，通过可选定位接口恢复真实目录，避免复用沙箱时找不到工作区。
-				workDir = ""
-				if loc, ok := sbx.(sandbox.WorkDirLocator); ok {
-					if wd, found := loc.WorkDir(candidateID); found {
-						workDir = wd
-					}
-				}
-			}
 			logFn("ok", fmt.Sprintf("♻ 已复用同需求隔离沙箱 %s（保留依赖缓存与工作区状态）", candidateID[:min(8, len(candidateID))]))
 			return &sandbox.Instance{
 				ID:      candidateID,
 				Driver:  sbx.Name(),
 				Status:  "running",
-				WorkDir: workDir,
+				WorkDir: "/workspace",
 			}, true, nil
 		}
 	}
@@ -700,31 +690,7 @@ func (w *Worker) syncWorkspaceRepositories(
 		if mp == "" {
 			mp = domain.DeriveRepoMountPath(repo.RepoURL, repo.Name)
 		}
-		if inst.Driver == "local" && w.deps.Git != nil && inst.WorkDir != "" {
-			destDir := filepath.Join(inst.WorkDir, filepath.FromSlash(mp))
-			if isGitRepoDir(destDir) {
-				continue
-			}
-			_ = os.MkdirAll(destDir, 0o755)
-			cloneCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
-			_, isEmpty, cerr := w.deps.Git.CloneOrInit(
-				cloneCtx,
-				repo.RepoURL,
-				proj.DefaultBranch,
-				branchName,
-				destDir,
-				gitToken,
-			)
-			cancel()
-			if cerr != nil {
-				allReady = false
-				logFn("err", fmt.Sprintf("仓库 [%s/] 拉取失败: %v", mp, maskGitToken(cerr.Error(), gitToken)))
-			} else if isEmpty {
-				logFn("ok", fmt.Sprintf("✓ 仓库 [%s/] 为空仓库，已初始化分支 %s", mp, branchName))
-			} else {
-				logFn("ok", fmt.Sprintf("✓ 仓库 [%s/] 已同步并检出分支 %s", mp, branchName))
-			}
-		} else if inst.Driver == "docker" {
+		if inst.Driver == "docker" || inst.Driver == "cloud" {
 			if !syncDockerSandboxGit(ctx, sbx, inst.ID, mp, repo.RepoURL, proj.DefaultBranch, branchName, gitToken, logFn) {
 				allReady = false
 			}
@@ -734,14 +700,6 @@ func (w *Worker) syncWorkspaceRepositories(
 		}
 	}
 	return allReady
-}
-
-func isGitRepoDir(dir string) bool {
-	if strings.TrimSpace(dir) == "" {
-		return false
-	}
-	info, err := os.Stat(filepath.Join(dir, ".git"))
-	return err == nil && info.IsDir()
 }
 
 // maskGitToken 将日志中的明文令牌（含 URL 编码形式）替换为掩码，避免凭据泄露到任务日志。
@@ -957,23 +915,7 @@ func (w *Worker) commitAndPushWorkspaceRepositories(
 		if !hasDirty {
 			continue
 		}
-		if inst.Driver == "local" && w.deps.Git != nil && inst.WorkDir != "" {
-			destDir := filepath.Join(inst.WorkDir, filepath.FromSlash(mp))
-			if sha, cerr := w.deps.Git.CommitAll(ctx, destDir, commitMsg); cerr == nil && sha != "" {
-				latestSHA = sha
-				pushCtx, pushCancel := context.WithTimeout(ctx, 15*time.Second)
-				if perr := w.deps.Git.Push(pushCtx, destDir, branchName, gitToken); perr != nil {
-					errMsg := perr.Error()
-					if gitToken != "" {
-						errMsg = strings.ReplaceAll(errMsg, gitToken, "***")
-					}
-					logFn("err", fmt.Sprintf("仓库 [%s/] 已本地提交 %s，但推送分支 %s 到远端 Git 失败（请检查访问令牌写权限）: %s", mp, sha, branchName, errMsg))
-				} else {
-					logFn("ok", fmt.Sprintf("✓ 仓库 [%s/] 已提交 %s 并推送至分支 %s", mp, sha, branchName))
-				}
-				pushCancel()
-			}
-		} else if inst.Driver == "docker" {
+		if inst.Driver == "docker" || inst.Driver == "cloud" {
 			if sha := commitAndPushDockerSandboxGit(ctx, sbx, inst.ID, mp, repo.RepoURL, branchName, commitMsg, gitToken, logFn); sha != "" {
 				latestSHA = sha
 			}
@@ -1095,63 +1037,31 @@ func eventToLogMeta(sessionID string, ev agent.Event) map[string]any {
 
 // buildWorkspaceTreeIndex 零成本扫描沙箱工作区精简目录树（最多 120 条关键源码路径，排除依赖与构建目录）
 // 与轻量级 Repo Map 顶层符号骨架（函数/类/类型/导出定义及行号，≤2500 字符），注入首轮上下文以省去模型前几轮盲目找文件与盲读。
-func buildWorkspaceTreeIndex(ctx context.Context, sbx sandbox.Provider, sbxID, workDir string) string {
-	var treeStr string
-	// 优先直接扫描本地沙箱目录（极快、零进程开销）。
-	if workDir != "" && sbx.Name() == "local" {
-		if info, err := os.Stat(workDir); err == nil && info.IsDir() {
-			var paths []string
-			_ = filepath.WalkDir(workDir, func(p string, d os.DirEntry, err error) error {
-				if err != nil {
-					return nil
-				}
-				name := d.Name()
-				if d.IsDir() {
-					if name == ".git" || name == "node_modules" || name == "target" || name == "dist" || name == "build" || name == "vendor" || name == ".next" || name == "__pycache__" {
-						return filepath.SkipDir
-					}
-					return nil
-				}
-				if len(paths) >= 120 {
-					return filepath.SkipAll
-				}
-				if rel, rerr := filepath.Rel(workDir, p); rerr == nil {
-					paths = append(paths, filepath.ToSlash(rel))
-				}
-				return nil
-			})
-			if len(paths) > 0 {
-				treeStr = strings.Join(paths, "\n")
-			}
-		}
-	}
-
-	if treeStr == "" {
-		// Docker 等远端沙箱：直接调用预装的 fd 与 rg 单次采集目录树（≤120 条）与 Repo Map 顶层符号骨架。
-		scanCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
-		defer cancel()
-		const scanScript = `fd --type f --max-depth 4 --color=never --exclude .git --exclude node_modules --exclude target --exclude dist --exclude build --exclude vendor --exclude .next --exclude __pycache__ . | head -n 120
+func buildWorkspaceTreeIndex(ctx context.Context, sbx sandbox.Provider, sbxID, _ string) string {
+	// 隔离沙箱（docker / cloud）：直接调用预装的 fd 与 rg 单次采集目录树（≤120 条）与 Repo Map 顶层符号骨架。
+	scanCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	const scanScript = `fd --type f --max-depth 4 --color=never --exclude .git --exclude node_modules --exclude target --exclude dist --exclude build --exclude vendor --exclude .next --exclude __pycache__ . | head -n 120
 echo "===REPO_MAP==="
 rg -n --no-heading --color=never --max-count=25 --max-filesize=256K \
   --glob '!.git/**' --glob '!node_modules/**' --glob '!dist/**' --glob '!build/**' --glob '!vendor/**' --glob '!target/**' --glob '!.next/**' --glob '!__pycache__/**' --glob '!*.min.*' --glob '!package-lock.json' --glob '!*.lock' \
   -e '^(export[[:space:]]+)?(async[[:space:]]+)?(function|class|interface|type)[[:space:]]+[A-Za-z0-9_]+|^(export[[:space:]]+)?const[[:space:]]+[A-Za-z0-9_]+[[:space:]]*=[[:space:]]*(async[[:space:]]*)?\(|^(func|type)[[:space:]]+(\([^)]*\)[[:space:]]*)?[A-Za-z0-9_]+|^(def|class)[[:space:]]+[A-Za-z0-9_]+|^(pub[[:space:]]+)?(fn|struct|enum|trait|impl)[[:space:]]+[A-Za-z0-9_]+|^[[:space:]]*(public|private|protected)[[:space:]]+(static[[:space:]]+)?(class|interface|enum|record)[[:space:]]+[A-Za-z0-9_]+' . 2>/dev/null | head -n 80 || true`
-		res, err := sbx.Exec(scanCtx, sbxID, sandbox.ExecCmd{
-			Command: scanScript,
-			Timeout: 8 * time.Second,
-		}, nil)
-		if err != nil || res == nil || strings.TrimSpace(res.Stdout) == "" {
-			return ""
-		}
-		treePart, mapPart, hasMap := strings.Cut(res.Stdout, "===REPO_MAP===")
-		treeStr = strings.TrimSpace(treePart)
-		if hasMap {
-			repoMap := clipRepoMap(strings.TrimSpace(mapPart), 2500)
-			if repoMap != "" {
-				if treeStr != "" {
-					return treeStr + "\n\n【核心源码符号骨架（文件路径:行号:签名，供快速定位）】\n" + repoMap
-				}
-				return "【核心源码符号骨架（文件路径:行号:签名，供快速定位）】\n" + repoMap
+	res, err := sbx.Exec(scanCtx, sbxID, sandbox.ExecCmd{
+		Command: scanScript,
+		Timeout: 8 * time.Second,
+	}, nil)
+	if err != nil || res == nil || strings.TrimSpace(res.Stdout) == "" {
+		return ""
+	}
+	treePart, mapPart, hasMap := strings.Cut(res.Stdout, "===REPO_MAP===")
+	treeStr := strings.TrimSpace(treePart)
+	if hasMap {
+		repoMap := clipRepoMap(strings.TrimSpace(mapPart), 2500)
+		if repoMap != "" {
+			if treeStr != "" {
+				return treeStr + "\n\n【核心源码符号骨架（文件路径:行号:签名，供快速定位）】\n" + repoMap
 			}
+			return "【核心源码符号骨架（文件路径:行号:签名，供快速定位）】\n" + repoMap
 		}
 	}
 	return treeStr

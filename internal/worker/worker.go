@@ -45,7 +45,7 @@ type Deps struct {
 	Notifier  *notify.Service
 	Logger    *slog.Logger
 	Workers   int
-	// SandboxDriver 是平台部署配置指定的沙箱驱动（docker/local/cloud）。
+	// SandboxDriver 是平台部署配置指定的沙箱驱动（docker/cloud）。
 	// 沙箱隔离级别属于平台级安全配置，租户组织设置无权覆盖。
 	SandboxDriver string
 }

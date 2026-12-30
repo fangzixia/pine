@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"time"
 
@@ -92,9 +91,7 @@ func (w *Worker) resolveLLMRequestTier(ctx context.Context, orgID string, proj d
 	}
 }
 
-// resolveSandboxDriver 统一返回平台部署配置的沙箱驱动。
-// 旧实现会读取组织设置 settings["sandbox_mode"] 并默认回落 local，导致租户可绕过平台隔离基线在控制面宿主机执行命令；
-// 现改为只信任平台配置（且生产环境由 config.Load 与驱动注册双重禁用 local）。
+// resolveSandboxDriver 统一返回平台部署配置的隔离沙箱驱动（docker / cloud）。
 func (w *Worker) resolveSandboxDriver(_ context.Context, _ string) string {
 	driver := strings.ToLower(strings.TrimSpace(w.deps.SandboxDriver))
 	if driver == "" {
@@ -254,14 +251,9 @@ func detectRuntimeStartSpec(ctx context.Context, sbx sandbox.Provider, sbxID str
 			addDir(slug)
 		}
 	}
-	psMode := runtime.GOOS == "windows" && sbx != nil && sbx.Name() == "local"
 	wrapDir := func(dir, cmd string) string {
 		if dir == "" {
 			return cmd
-		}
-		if psMode {
-			escaped := strings.ReplaceAll(dir, "'", "''")
-			return "Set-Location -LiteralPath '" + escaped + "'; " + cmd
 		}
 		return "cd " + shellQuote(dir) + " && " + cmd
 	}
@@ -316,11 +308,7 @@ func detectRuntimeStartSpec(ctx context.Context, sbx sandbox.Provider, sbxID str
 		}
 		for _, candidate := range []string{"app.py", "main.py", "server.py"} {
 			if _, err := sbx.ReadFile(ctx, sbxID, joinRel(dir, candidate)); err == nil {
-				pyBin := "python3"
-				if psMode {
-					pyBin = "python"
-				}
-				return wrapDir(dir, pyBin+" "+candidate), appPort, healthPath
+				return wrapDir(dir, "python3 "+candidate), appPort, healthPath
 			}
 		}
 	}

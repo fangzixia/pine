@@ -598,39 +598,8 @@ func (s *Server) handleCreateRequirementPR(w http.ResponseWriter, r *http.Reques
 		return apperr.BadRequest("REMOTE_CHECK_FAILED", "校验远端 Git 分支失败，请检查仓库地址与访问令牌权限: "+checkErr.Error())
 	}
 	if !exists {
-		// 若本地沙箱目录仍在，尝试自动补推一次需求分支后再创建 PR。
-		pushed := false
-		if sbxID := strings.TrimSpace(det.Requirement.ActiveSandboxID); sbxID != "" {
-			mp := domain.NormalizeMountPath(primary.MountPath)
-			if mp == "" {
-				mp = domain.DeriveRepoMountPath(primary.RepoURL, primary.Name)
-			}
-			// 沙箱工作目录已迁移至持久化数据根目录（<root>/work/<sandboxID>），并校验挂载子路径不越界。
-			localRepoDir := ""
-			if sbxDir, baseErr := storage.SandboxDir(org.OrganizationID, sbxID); baseErr == nil {
-				candidate := filepath.Join(sbxDir, filepath.FromSlash(mp))
-				if rel, relErr := filepath.Rel(sbxDir, candidate); relErr == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-					localRepoDir = candidate
-				}
-			}
-			if localRepoDir != "" {
-				if st, serr := os.Stat(filepath.Join(localRepoDir, ".git")); serr == nil && st.IsDir() {
-					pushCtx, pushCancel := context.WithTimeout(r.Context(), 20*time.Second)
-					if perr := gc.Push(pushCtx, localRepoDir, det.Requirement.BranchName, token); perr == nil {
-						pushed = true
-					} else {
-						pushCancel()
-						return apperr.BadRequest("REMOTE_BRANCH_PUSH_FAILED",
-							fmt.Sprintf("远端仓库尚不存在分支 %s，自动补推也失败（请检查 Git 令牌是否具备 write_repository 写权限）: %v", det.Requirement.BranchName, perr))
-					}
-					pushCancel()
-				}
-			}
-		}
-		if !pushed {
-			return apperr.BadRequest("REMOTE_BRANCH_NOT_FOUND",
-				fmt.Sprintf("远端仓库中尚不存在分支 %s（可能因之前推送失败或本次未提交代码变更）。请确认 Git 令牌具备写权限后重新运行一次开发或补充指令触发推送。", det.Requirement.BranchName))
-		}
+		return apperr.BadRequest("REMOTE_BRANCH_NOT_FOUND",
+			fmt.Sprintf("远端仓库中尚不存在分支 %s（可能因之前推送失败或本次未提交代码变更）。请确认 Git 令牌具备写权限后重新运行一次开发或补充指令触发推送。", det.Requirement.BranchName))
 	}
 
 	prRes, err := gc.CreatePullRequest(

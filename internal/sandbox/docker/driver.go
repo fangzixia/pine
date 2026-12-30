@@ -12,7 +12,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
-	"net"
+	"net/http"
 	"os"
 	"path"
 	"strconv"
@@ -27,8 +27,12 @@ import (
 	"github.com/docker/docker/api/types/network"
 	"github.com/docker/docker/client"
 	"github.com/docker/docker/pkg/stdcopy"
+	"github.com/docker/go-connections/nat"
 	"pine/internal/sandbox"
 )
+
+// sandboxPreviewPorts 列出控制面运行在宿主机（如 Windows/macOS Docker Desktop）时自动映射到 127.0.0.1 随机端口的常用预览端口。
+var sandboxPreviewPorts = []int{8080, 5173, 3000, 4173, 5000, 8000}
 
 // Driver 封装基于官方 Docker Engine SDK 的隔离容器沙箱实现。
 type Driver struct {
@@ -264,13 +268,28 @@ func (d *Driver) Create(ctx context.Context, spec sandbox.CreateSpec) (*sandbox.
 	if tenant := strings.TrimSpace(spec.OrganizationID); tenant != "" {
 		cacheSuffix = stableShortHash(tenant, 16)
 	}
+	// 当控制面直接运行在宿主机（如 Windows/macOS Docker Desktop）时，容器桥接 IP 在宿主机不可直连；
+	// 仅绑定 127.0.0.1 随机宿主端口，既保证预览代理与后端体检可达，又绝不对局域网/外网暴露。
+	var exposedPorts nat.PortSet
+	var portBindings nat.PortMap
+	if d.selfContainerID(ctx, cli) == "" {
+		exposedPorts = make(nat.PortSet, len(sandboxPreviewPorts))
+		portBindings = make(nat.PortMap, len(sandboxPreviewPorts))
+		for _, p := range sandboxPreviewPorts {
+			np := nat.Port(fmt.Sprintf("%d/tcp", p))
+			exposedPorts[np] = struct{}{}
+			portBindings[np] = []nat.PortBinding{{HostIP: "127.0.0.1", HostPort: ""}}
+		}
+	}
+
 	pidsLimit := int64(512)
 	created, err := cli.ContainerCreate(ctx,
 		&container.Config{
-			Image:      image,
-			WorkingDir: "/workspace",
-			Env:        envSlice,
-			Cmd:        []string{"sleep", "infinity"},
+			Image:        image,
+			WorkingDir:   "/workspace",
+			Env:          envSlice,
+			Cmd:          []string{"sleep", "infinity"},
+			ExposedPorts: exposedPorts,
 			Labels: map[string]string{
 				"pine.managed":         "true",
 				"pine.sandbox":         "true",
@@ -280,6 +299,7 @@ func (d *Driver) Create(ctx context.Context, spec sandbox.CreateSpec) (*sandbox.
 			},
 		},
 		&container.HostConfig{
+			PortBindings: portBindings,
 			Mounts: []mount.Mount{
 				{Type: mount.TypeVolume, Source: "pine-cache-m2-" + cacheSuffix, Target: "/root/.m2"},
 				{Type: mount.TypeVolume, Source: "pine-cache-npm-" + cacheSuffix, Target: "/root/.npm"},
@@ -558,45 +578,42 @@ func (d *Driver) StartApp(ctx context.Context, id string, spec sandbox.StartAppS
 		return "", err
 	}
 	// 当控制面运行在独立 Docker 容器中时，仅将控制面接入当前沙箱的隔离网络，确保预览代理与无头体检可达；
-	// 不同沙箱之间依然处于各自专属网络，彼此完全隔离。
-	if selfID := d.selfContainerID(ctx, cli); selfID != "" {
+	// 当控制面运行在宿主机（Windows/macOS Docker Desktop）时，优先走 127.0.0.1 映射端口直连容器服务。
+	selfID := d.selfContainerID(ctx, cli)
+	if selfID != "" {
 		_ = cli.NetworkConnect(ctx, netName, selfID, nil)
 	}
-	// 返回容器在隔离网络中的可达 IP，确保控制面预览代理与 chromedp 可直接访问。
 	inspect, ierr := cli.ContainerInspect(ctx, containerName)
-	endpointHost := containerName
-	if ierr == nil && inspect.NetworkSettings != nil {
-		if netw, ok := inspect.NetworkSettings.Networks[netName]; ok && netw != nil && strings.TrimSpace(netw.IPAddress) != "" {
-			endpointHost = netw.IPAddress
-		} else if ip := strings.TrimSpace(inspect.NetworkSettings.IPAddress); ip != "" {
-			endpointHost = ip
-		} else {
-			for _, netw := range inspect.NetworkSettings.Networks {
-				if netw != nil && strings.TrimSpace(netw.IPAddress) != "" {
-					endpointHost = netw.IPAddress
-					break
-				}
-			}
-		}
+	endpointHost, endpointPort := containerName, port
+	if ierr == nil {
+		endpointHost, endpointPort = resolveContainerEndpoint(inspect, netName, port, selfID == "")
 	}
-	// 等待目标端口进入监听状态（最多 20 秒），避免预览与无头体检在服务尚未绑定端口时抢跑失败。
-	targetAddr := net.JoinHostPort(endpointHost, fmt.Sprintf("%d", port))
-	deadline := time.Now().Add(20 * time.Second)
+	// 等待目标 HTTP 服务真实就绪（最多 25 秒）：使用短超时 HTTP 探测而非纯 TCP Dial，
+	// 避免 Docker Desktop 用户态代理提前 accept TCP 连接导致 go run 尚未编译完成就被误判就绪。
+	baseURL := fmt.Sprintf("http://%s:%d", endpointHost, endpointPort)
+	probePath := strings.TrimSpace(spec.HealthPath)
+	if probePath == "" || !strings.HasPrefix(probePath, "/") {
+		probePath = "/"
+	}
+	probeClient := &http.Client{Timeout: 800 * time.Millisecond}
+	deadline := time.Now().Add(25 * time.Second)
 	for time.Now().Before(deadline) {
 		if ctx.Err() != nil {
 			break
 		}
-		conn, derr := net.DialTimeout("tcp", targetAddr, 500*time.Millisecond)
-		if derr == nil {
-			_ = conn.Close()
-			break
+		req, rerr := http.NewRequestWithContext(ctx, http.MethodGet, baseURL+probePath, nil)
+		if rerr == nil {
+			if resp, herr := probeClient.Do(req); herr == nil {
+				_ = resp.Body.Close()
+				break
+			}
 		}
 		select {
 		case <-ctx.Done():
-		case <-time.After(250 * time.Millisecond):
+		case <-time.After(300 * time.Millisecond):
 		}
 	}
-	return fmt.Sprintf("http://%s:%d", endpointHost, port), nil
+	return baseURL, nil
 }
 
 // ResolveEndpoint 返回控制面可直连的沙箱指定端口 HTTP 基地址，必要时将控制面容器接入当前沙箱专属网络。
@@ -609,29 +626,49 @@ func (d *Driver) ResolveEndpoint(ctx context.Context, id string, port int) (stri
 		port = 8080
 	}
 	containerName, netName := sandboxResourceNames(id)
-	if selfID := d.selfContainerID(ctx, cli); selfID != "" {
+	selfID := d.selfContainerID(ctx, cli)
+	if selfID != "" {
 		_ = cli.NetworkConnect(ctx, netName, selfID, nil)
 	}
 	inspect, err := cli.ContainerInspect(ctx, containerName)
 	if err != nil {
 		return "", fmt.Errorf("检查沙箱容器网络失败: %w", err)
 	}
-	endpointHost := containerName
+	endpointHost, endpointPort := resolveContainerEndpoint(inspect, netName, port, selfID == "")
+	return fmt.Sprintf("http://%s:%d", endpointHost, endpointPort), nil
+}
+
+// resolveContainerEndpoint 解析沙箱容器对控制面可达的主机与端口：
+// 控制面位于宿主机时优先取 127.0.0.1 映射端口（适配 Windows/macOS Docker Desktop），否则取沙箱隔离网络内的容器 IP。
+func resolveContainerEndpoint(inspect container.InspectResponse, netName string, port int, preferHostBinding bool) (string, int) {
 	if inspect.NetworkSettings != nil {
-		if netw, ok := inspect.NetworkSettings.Networks[netName]; ok && netw != nil && strings.TrimSpace(netw.IPAddress) != "" {
-			endpointHost = netw.IPAddress
-		} else if ip := strings.TrimSpace(inspect.NetworkSettings.IPAddress); ip != "" {
-			endpointHost = ip
-		} else {
-			for _, netw := range inspect.NetworkSettings.Networks {
-				if netw != nil && strings.TrimSpace(netw.IPAddress) != "" {
-					endpointHost = netw.IPAddress
-					break
+		if preferHostBinding {
+			np := nat.Port(fmt.Sprintf("%d/tcp", port))
+			if bindings := inspect.NetworkSettings.Ports[np]; len(bindings) > 0 {
+				for _, b := range bindings {
+					if hp, err := strconv.Atoi(strings.TrimSpace(b.HostPort)); err == nil && hp > 0 {
+						host := strings.TrimSpace(b.HostIP)
+						if host == "" || host == "0.0.0.0" || host == "::" {
+							host = "127.0.0.1"
+						}
+						return host, hp
+					}
 				}
 			}
 		}
+		if netw, ok := inspect.NetworkSettings.Networks[netName]; ok && netw != nil && strings.TrimSpace(netw.IPAddress) != "" {
+			return netw.IPAddress, port
+		}
+		if ip := strings.TrimSpace(inspect.NetworkSettings.IPAddress); ip != "" {
+			return ip, port
+		}
+		for _, netw := range inspect.NetworkSettings.Networks {
+			if netw != nil && strings.TrimSpace(netw.IPAddress) != "" {
+				return netw.IPAddress, port
+			}
+		}
 	}
-	return fmt.Sprintf("http://%s:%d", endpointHost, port), nil
+	return strings.TrimPrefix(inspect.Name, "/"), port
 }
 
 // Destroy 删除沙箱容器与沙箱专属网络（不销毁项目级持久化托管存储容器与数据卷）。

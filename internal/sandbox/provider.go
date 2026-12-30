@@ -68,7 +68,7 @@ type FileEntry struct {
 	Size  int64  `json:"size"`
 }
 
-// Provider 定义所有沙箱驱动（Docker / Local / Cloud）必须实现的统一契约。
+// Provider 定义所有沙箱驱动（Docker / Cloud）必须实现的统一契约。
 type Provider interface {
 	Name() string
 	Create(ctx context.Context, spec CreateSpec) (*Instance, error)
@@ -79,11 +79,6 @@ type Provider interface {
 	ListFiles(ctx context.Context, id, relDir string) ([]FileEntry, error)
 	StartApp(ctx context.Context, id string, spec StartAppSpec) (internalURL string, err error)
 	Destroy(ctx context.Context, id string) error
-}
-
-// WorkDirLocator 为可选能力接口：由沙箱驱动返回已存在实例的工作目录，供复用实例时恢复工作区路径。
-type WorkDirLocator interface {
-	WorkDir(id string) (string, bool)
 }
 
 // EndpointResolver 为可选能力接口：将沙箱内监听端口解析为控制面可直接访问的 HTTP 基地址，供无头浏览器截图与预览代理使用。

@@ -9,7 +9,6 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
-	"runtime"
 	"slices"
 	"strings"
 	"time"
@@ -25,8 +24,10 @@ func shellSingleQuote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
-func isWindowsLocalSandbox(sbx sandbox.Provider) bool {
-	return runtime.GOOS == "windows" && sbx != nil && sbx.Name() == "local"
+// isFileOnlyWorkspace 判断当前工作区是否为 DeployAgent 使用的纯文件适配器（不支持 Exec），
+// 此类场景自动走纯 Go 遍历/检索并跳过依赖容器 Exec 的静态诊断。
+func isFileOnlyWorkspace(sbx sandbox.Provider) bool {
+	return sbx != nil && sbx.Name() == deployWorkspaceFSName
 }
 
 // formatEditMismatchHint 在 edit_file / apply_patch 未找到精确匹配时，按首非空行与空白归一化扫描候选位置，
@@ -87,15 +88,12 @@ func runPostEditDiagnostics(ctx context.Context, sbx sandbox.Provider, sandboxID
 		}
 		return ""
 	case ".js", ".mjs", ".cjs":
-		if sbx == nil || sandboxID == "" {
+		if sbx == nil || sandboxID == "" || isFileOnlyWorkspace(sbx) {
 			return ""
 		}
 		dctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 		defer cancel()
 		cmd := fmt.Sprintf("if command -v node >/dev/null 2>&1; then node --check %s; fi", shellSingleQuote(relPath))
-		if isWindowsLocalSandbox(sbx) {
-			cmd = fmt.Sprintf("if (Get-Command node -ErrorAction SilentlyContinue) { node --check '%s' }", strings.ReplaceAll(relPath, "'", "''"))
-		}
 		res, err := sbx.Exec(dctx, sandboxID, sandbox.ExecCmd{Command: cmd, Timeout: 5 * time.Second}, nil)
 		if err == nil && res != nil && res.ExitCode != 0 {
 			out := strings.TrimSpace(res.Stderr + "\n" + res.Stdout)
@@ -103,7 +101,7 @@ func runPostEditDiagnostics(ctx context.Context, sbx sandbox.Provider, sandboxID
 		}
 		return ""
 	case ".ts", ".tsx":
-		if sbx == nil || sandboxID == "" || isWindowsLocalSandbox(sbx) {
+		if sbx == nil || sandboxID == "" || isFileOnlyWorkspace(sbx) {
 			return ""
 		}
 		loader := "ts"
@@ -124,15 +122,12 @@ func runPostEditDiagnostics(ctx context.Context, sbx sandbox.Provider, sandboxID
 		}
 		return ""
 	case ".py":
-		if sbx == nil || sandboxID == "" {
+		if sbx == nil || sandboxID == "" || isFileOnlyWorkspace(sbx) {
 			return ""
 		}
 		dctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 		defer cancel()
 		cmd := fmt.Sprintf("python3 -m py_compile %s", shellSingleQuote(relPath))
-		if isWindowsLocalSandbox(sbx) {
-			cmd = fmt.Sprintf("if (Get-Command python -ErrorAction SilentlyContinue) { python -m py_compile '%s' }", strings.ReplaceAll(relPath, "'", "''"))
-		}
 		res, err := sbx.Exec(dctx, sandboxID, sandbox.ExecCmd{Command: cmd, Timeout: 5 * time.Second}, nil)
 		if err == nil && res != nil && res.ExitCode != 0 {
 			out := strings.TrimSpace(res.Stderr + "\n" + res.Stdout)
@@ -284,9 +279,9 @@ func execSandboxGrepGo(ctx context.Context, sbx sandbox.Provider, sandboxID, que
 	return hits, truncated, nil
 }
 
-// execSandboxGrep 在 POSIX/Docker 沙箱中调用预装 ripgrep (rg)，在 Windows 本机开发沙箱中自动走纯 Go 跨平台检索。
+// execSandboxGrep 在容器/云端沙箱中调用预装 ripgrep (rg)，在 DeployAgent 纯文件工作区中走纯 Go 检索。
 func execSandboxGrep(ctx context.Context, sbx sandbox.Provider, sandboxID, query, dir, globPat string, isRegex bool, contextLines, maxRes int) ([]string, bool, error) {
-	if isWindowsLocalSandbox(sbx) {
+	if isFileOnlyWorkspace(sbx) {
 		return execSandboxGrepGo(ctx, sbx, sandboxID, query, dir, globPat, isRegex, contextLines, maxRes)
 	}
 	var args []string
@@ -341,9 +336,9 @@ func execSandboxGrep(ctx context.Context, sbx sandbox.Provider, sandboxID, query
 	return lines, truncated, nil
 }
 
-// execSandboxFind 在 POSIX/Docker 沙箱中调用预装 fd，在 Windows 本机开发沙箱中自动走纯 Go 跨平台目录遍历。
+// execSandboxFind 在容器/云端沙箱中调用预装 fd，在 DeployAgent 纯文件工作区中走纯 Go 目录遍历。
 func execSandboxFind(ctx context.Context, sbx sandbox.Provider, sandboxID, dir, pattern string, maxDepth, maxRes int) ([]string, bool, error) {
-	if isWindowsLocalSandbox(sbx) {
+	if isFileOnlyWorkspace(sbx) {
 		return walkSandboxFilesGo(ctx, sbx, sandboxID, dir, pattern, maxDepth, maxRes)
 	}
 	var args []string

@@ -24,12 +24,11 @@ docker compose -f deploy/docker-compose.yml up -d postgres
 npm --prefix web install
 npm --prefix web run build
 
-# 3. 设置数据库连接并启动服务（默认监听 :8080）
+# 3. 设置数据库连接并启动服务（默认监听 :8080，默认使用 docker 隔离沙箱）
 $env:PINE_DATABASE_URL = "postgres://pine:pine_dev_password@127.0.0.1:5432/pine?sslmode=disable"
 $env:PINE_MASTER_KEY = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-# 本地开发允许使用 local 沙箱；生产环境（默认）仅允许 docker 驱动
 $env:PINE_ENV = "development"
-$env:PINE_SANDBOX_DRIVER = "local"
+$env:PINE_SANDBOX_DRIVER = "docker"
 go run ./cmd/pine
 ```
 
@@ -45,9 +44,10 @@ go run ./cmd/pine admin bootstrap --email admin@example.com --password "YourStro
 | --- | --- |
 | `PINE_DATABASE_URL` | 必填，PostgreSQL 连接串 |
 | `PINE_MASTER_KEY` | 必填，64 位十六进制（32 字节）AES-256-GCM 主密钥；缺失时启动失败 |
-| `PINE_ENV` | `production`（默认）或 `development`；生产环境禁止 `local` 沙箱驱动 |
-| `PINE_SANDBOX_DRIVER` | `docker`（默认）或 `local`（仅开发环境允许） |
-| `PINE_DATA_DIR` | 业务持久化数据根目录（托管仓库、已发布静态应用、验收产物、沙箱工作区）；默认 Unix `/var/lib/pine`、Windows `%ProgramData%\Pine`，默认位置不可创建时回退用户主目录 `.pine` |
+| `PINE_ENV` | `production`（默认）或 `development` |
+| `PINE_SANDBOX_DRIVER` | `docker`（默认）或 `cloud`（远程云端沙箱，需同时配置 `PINE_CLOUD_SANDBOX_URL`） |
+| `PINE_CLOUD_SANDBOX_URL` / `PINE_CLOUD_SANDBOX_TOKEN` | 可选，远程云端沙箱网关地址与鉴权令牌（`PINE_SANDBOX_DRIVER=cloud` 时必填地址） |
+| `PINE_DATA_DIR` | 业务持久化数据根目录（托管仓库、已发布静态应用、验收产物）；默认 Unix `/var/lib/pine`、Windows `%ProgramData%\Pine`，默认位置不可创建时回退用户主目录 `.pine` |
 | `PINE_ENGINE_STANDARD_API_KEY` | 平台内置日常任务引擎（standard）密钥，可选 |
 | `PINE_ENGINE_ENHANCED_API_KEY` | 平台内置复杂任务引擎（enhanced）密钥，可选 |
 | `PINE_ENGINE_<CODE>_BASE_URL` / `_MODEL` | 覆盖对应内置引擎的接入地址或模型名，可选 |

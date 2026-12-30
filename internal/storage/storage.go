@@ -25,7 +25,6 @@ const (
 	dirArtifacts    = "artifacts"
 	dirExports      = "exports"
 	dirWork         = "work"
-	dirSandboxes    = "sandboxes"
 	dirPreviews     = "previews"
 	dirDeploys      = "deploys"
 )
@@ -127,17 +126,12 @@ func ExportsDir() string {
 	return filepath.Join(rootDir(), dirExports)
 }
 
-// WorkDir 返回沙箱工作区、预览检出与发布暂存根目录：<root>/work。
+// WorkDir 返回预览检出与发布暂存根目录：<root>/work。
 func WorkDir() string {
 	return filepath.Join(rootDir(), dirWork)
 }
 
-// SandboxesDir 返回本机沙箱实例工作目录的独立命名空间：<root>/work/sandboxes。
-func SandboxesDir() string {
-	return filepath.Join(WorkDir(), dirSandboxes)
-}
-
-// Ensure 创建持久化根目录及一级子目录（含沙箱工作区命名空间），并通过写探测验证根目录确实可写。
+// Ensure 创建持久化根目录及一级子目录，并通过写探测验证根目录确实可写。
 func Ensure(ctx context.Context) error {
 	if ctx == nil {
 		ctx = context.Background()
@@ -153,7 +147,6 @@ func Ensure(ctx context.Context) error {
 		filepath.Join(root, dirArtifacts),
 		filepath.Join(root, dirExports),
 		filepath.Join(root, dirWork),
-		filepath.Join(root, dirWork, dirSandboxes),
 	}
 	for _, dir := range dirs {
 		if err := os.MkdirAll(dir, 0o750); err != nil {
@@ -245,19 +238,6 @@ func ArtifactDir(orgID string) (string, error) {
 // ExportDir 返回按租户隔离的项目临时导出归档目录：<root>/exports/<orgID>。
 func ExportDir(orgID string) (string, error) {
 	return OrgDir(ExportsDir(), orgID)
-}
-
-// SandboxDir 返回按租户隔离的沙箱工作目录：<root>/work/<orgID>/sandboxes/<sandboxID>。
-func SandboxDir(orgID, sandboxID string) (string, error) {
-	sandboxID = strings.TrimSpace(sandboxID)
-	if !ValidObjectID(sandboxID) {
-		return "", fmt.Errorf("沙箱标识不合法，拒绝解析工作目录")
-	}
-	orgWork, err := OrgDir(WorkDir(), orgID)
-	if err != nil {
-		return "", err
-	}
-	return safeJoin(filepath.Join(orgWork, dirSandboxes), sandboxID)
 }
 
 // PreviewDir 返回按租户隔离的需求静态预览源码检出目录：<root>/work/<orgID>/previews/<requirementID>。

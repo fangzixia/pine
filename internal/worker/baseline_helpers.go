@@ -2,17 +2,13 @@
 package worker
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"fmt"
 	"maps"
-	"os"
-	"os/exec"
 	"path"
-	"path/filepath"
 	"regexp"
 	"strings"
 	"time"
@@ -96,9 +92,8 @@ func baselineReposcopes(proj domain.Project) []string {
 	return scopes
 }
 
-// baselineGit 封装在沙箱仓库目录执行只读 git 查询的能力。
-// local 驱动的仓库位于宿主目录，直接调用宿主 git（二进制安全、不经过 PowerShell 文本转码）；
-// docker/cloud 驱动通过 sbx.Exec 在容器内执行 sh 命令，文件内容经 base64 回传避免终端编码破坏字节。
+// baselineGit 封装在隔离沙箱（docker / cloud）仓库目录执行只读 git 查询的能力，
+// 文件内容经 base64 回传避免终端编码破坏字节。
 type baselineGit struct {
 	sbx     sandbox.Provider
 	sbxID   string
@@ -107,22 +102,6 @@ type baselineGit struct {
 
 // run 执行只读 git 子命令并返回标准输出字节；失败时携带退出码与截断后的标准错误。
 func (g baselineGit) run(ctx context.Context, args ...string) ([]byte, error) {
-	if g.sbx.Name() == "local" {
-		fullArgs := append([]string{"-C", g.repoDir, "-c", "core.quotepath=false"}, args...)
-		cmd := exec.CommandContext(ctx, "git", fullArgs...)
-		var stdout, stderr bytes.Buffer
-		cmd.Stdout = &stdout
-		cmd.Stderr = &stderr
-		if err := cmd.Run(); err != nil {
-			detail := strings.TrimSpace(stderr.String())
-			if detail == "" {
-				detail = err.Error()
-			}
-			return nil, fmt.Errorf("git %s 执行失败: %s", args[0], truncateLogText(detail, 300))
-		}
-		return stdout.Bytes(), nil
-	}
-
 	parts := make([]string, 0, len(args)+4)
 	parts = append(parts, "git", "-C", shellQuote(g.repoDir), "-c", "core.quotepath=false")
 	for _, a := range args {
@@ -152,9 +131,6 @@ func (g baselineGit) run(ctx context.Context, args ...string) ([]byte, error) {
 
 // blob 读取基线提交中指定文件（spec 形如 <commit>:<path>）的原始字节。
 func (g baselineGit) blob(ctx context.Context, spec string) ([]byte, error) {
-	if g.sbx.Name() == "local" {
-		return g.run(ctx, "cat-file", "blob", spec)
-	}
 	// 容器内先校验对象存在（避免管道吞掉 git 退出码），再以 base64 输出保证任意字节安全回传。
 	base := []string{"git", "-C", shellQuote(g.repoDir)}
 	cmd := strings.Join(base, " ") + " cat-file -e " + shellQuote(spec) +
@@ -197,12 +173,7 @@ func collectRepoBaselineHashes(
 	proj domain.Project,
 	req domain.Requirement,
 ) (map[string]string, error) {
-	repoDir := baselineRepoDir(sbx, workDir, scope)
-	if sbx.Name() == "local" {
-		if info, err := os.Stat(repoDir); err != nil || !info.IsDir() {
-			return nil, fmt.Errorf("本地仓库目录不存在: %s", repoDir)
-		}
-	}
+	repoDir := baselineRepoDir(workDir, scope)
 	repoCtx, cancel := context.WithTimeout(ctx, baselineGitTimeout)
 	defer cancel()
 	g := baselineGit{sbx: sbx, sbxID: sbxID, repoDir: repoDir}
@@ -249,14 +220,8 @@ func collectRepoBaselineHashes(
 	return hashes, nil
 }
 
-// baselineRepoDir 返回仓库在宿主或容器内的目录路径。
-func baselineRepoDir(sbx sandbox.Provider, workDir, scope string) string {
-	if sbx.Name() == "local" {
-		if scope == "" {
-			return workDir
-		}
-		return filepath.Join(workDir, filepath.FromSlash(scope))
-	}
+// baselineRepoDir 返回仓库在隔离沙箱内的 POSIX 目录路径。
+func baselineRepoDir(workDir, scope string) string {
 	base := strings.ReplaceAll(strings.TrimSpace(workDir), "\\", "/")
 	if scope == "" {
 		return base
