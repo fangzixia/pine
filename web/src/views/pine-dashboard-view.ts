@@ -15,6 +15,23 @@ import { pineIcon } from '../components/pine-icons';
 import { projectAvatarClass } from '../components/pine-app-shell';
 import '../components/pine-charts';
 import '../components/pine-empty-state';
+import '../components/ui';
+import type { PineSegmentedOption } from '../components/ui';
+import '../components/templates';
+
+const TREND_RANGE_OPTIONS: readonly PineSegmentedOption[] = [
+  { value: '7', label: '7 天' },
+  { value: '14', label: '14 天' },
+  { value: '30', label: '30 天' },
+];
+
+const REQ_FILTER_OPTIONS: readonly PineSegmentedOption[] = [
+  { value: 'all', label: '全部' },
+  { value: 'confirm', label: '待确认' },
+  { value: 'developing', label: '开发中' },
+  { value: 'testing', label: '自测中' },
+  { value: 'failed', label: '需修复' },
+];
 
 type TrendRange = 7 | 14 | 30;
 type ReqFilter = 'all' | 'confirm' | 'developing' | 'testing' | 'failed';
@@ -393,32 +410,8 @@ export class PineDashboardView extends LitElement {
         background: var(--pine-surface-hover);
       }
 
-      .modal-backdrop {
-        position: fixed;
-        inset: 0;
-        z-index: 80;
-        background: var(--pine-overlay);
-        backdrop-filter: blur(4px);
-        display: flex;
-        align-items: center;
-        justify-content: center;
-        padding: 16px;
-      }
-
-      .modal {
-        width: 460px;
-        max-width: 100%;
-        max-height: 80vh;
-        overflow: auto;
-        background: var(--pine-surface);
-        border: 1px solid var(--pine-border);
-        border-radius: var(--pine-radius-xl);
-        box-shadow: var(--pine-shadow-lg);
-        padding: 18px 20px 10px;
-      }
-
       .picker-list > li {
-        padding: 12px 6px;
+        padding: 10px 6px;
       }
 
       .kpi-card:focus-visible,
@@ -627,20 +620,14 @@ export class PineDashboardView extends LitElement {
     const hasAiPanel = hasAiRunning || aiConfirmReqs.length > 0;
 
     return html`
-      <div class="hero-head">
-        <div>
-          <div class="hero-date">${this.formattedDate()}</div>
-          <h1 class="hero-title">${this.greetingPrefix()}，${appState.user?.display_name ?? '团队成员'}</h1>
-        </div>
-        <div style="display:flex;gap:10px;flex-wrap:wrap;">
-          <button type="button" class="btn btn-outline" @click=${() => appState.navigate('/projects/new')}>
-            ${pineIcon('plus', 15)} 新建项目
-          </button>
-          <button type="button" class="btn btn-primary" @click=${this.handleNewRequirement}>
-            ${pineIcon('plus', 15)} 新建需求
-          </button>
-        </div>
-      </div>
+      <pine-dashboard-layout heading="${this.greetingPrefix()}，${appState.user?.display_name ?? '团队成员'}">
+        <span slot="header-meta" class="badge st-neutral">${this.formattedDate()}</span>
+        <button slot="header-actions" type="button" class="btn btn-outline" @click=${() => appState.navigate('/projects/new')}>
+          ${pineIcon('plus', 15)} 新建项目
+        </button>
+        <button slot="header-actions" type="button" class="btn btn-primary" @click=${this.handleNewRequirement}>
+          ${pineIcon('plus', 15)} 新建需求
+        </button>
 
       ${this.loading && !d
         ? html`
@@ -786,21 +773,15 @@ export class PineDashboardView extends LitElement {
                           <span class="legend-dot" style="background:var(--pine-gold-vivid);"></span>发布交付
                         </span>
                       </div>
-                      <div class="seg">
-                        ${([7, 14, 30] as const).map(
-                          (days) => html`
-                            <button
-                              type="button"
-                              class="seg-btn ${this.trendRange === days ? 'active' : ''}"
-                              @click=${() => {
-                                this.trendRange = days;
-                              }}
-                            >
-                              ${days} 天
-                            </button>
-                          `
-                        )}
-                      </div>
+                      <pine-segmented
+                        size="sm"
+                        ariaLabel="时间范围"
+                        .options=${TREND_RANGE_OPTIONS}
+                        .value=${String(this.trendRange)}
+                        @change=${(e: CustomEvent<{ value: string }>) => {
+                          this.trendRange = Number(e.detail.value) as TrendRange;
+                        }}
+                      ></pine-segmented>
                     </div>
                   </div>
                   <div class="chart-stage">
@@ -995,27 +976,15 @@ export class PineDashboardView extends LitElement {
                 <div class="card">
                   <div class="section-head" style="flex-wrap:wrap;">
                     <h2>进行中需求</h2>
-                    <div class="seg">
-                      ${([
-                        ['all', '全部'],
-                        ['confirm', '待确认'],
-                        ['developing', '开发中'],
-                        ['testing', '自测中'],
-                        ['failed', '需修复'],
-                      ] as const).map(
-                        ([key, label]) => html`
-                          <button
-                            type="button"
-                            class="seg-btn ${this.reqFilter === key ? 'active' : ''}"
-                            @click=${() => {
-                              this.reqFilter = key;
-                            }}
-                          >
-                            ${label}
-                          </button>
-                        `
-                      )}
-                    </div>
+                    <pine-segmented
+                      size="sm"
+                      ariaLabel="状态筛选"
+                      .options=${REQ_FILTER_OPTIONS}
+                      .value=${this.reqFilter}
+                      @change=${(e: CustomEvent<{ value: string }>) => {
+                        this.reqFilter = e.detail.value as ReqFilter;
+                      }}
+                    ></pine-segmented>
                   </div>
                   ${filteredInProgress.length === 0
                     ? html`<pine-empty-state compact icon="list" title="暂无匹配的需求"></pine-empty-state>`
@@ -1152,46 +1121,39 @@ export class PineDashboardView extends LitElement {
             `
           : null}
 
-      ${this.pickerOpen
-        ? html`
-            <div
-              class="modal-backdrop"
-              @click=${(e: Event) => {
-                if (e.target === e.currentTarget) this.pickerOpen = false;
-              }}
-            >
-              <div class="modal">
-                <div class="row-between" style="margin-bottom:10px;">
-                  <strong style="font-size:15px;">选择要提需求的项目</strong>
-                  <button type="button" class="btn btn-ghost btn-sm" @click=${() => (this.pickerOpen = false)}>
-                    取消
-                  </button>
+      <pine-modal
+        slot="overlays"
+        ?open=${this.pickerOpen}
+        heading="选择要提需求的项目"
+        size="sm"
+        hideFooter
+        @close=${() => {
+          this.pickerOpen = false;
+        }}
+      >
+        <ul class="row-list picker-list">
+          ${this.projects.map(
+            (p, idx) => html`
+              <li @click=${() => this.openNewRequirement(p.id)}>
+                <div style="display:flex;align-items:center;gap:10px;min-width:0;">
+                  <span
+                    class="avatar ${projectAvatarClass(p, idx)}"
+                    style="width:30px;height:30px;border-radius:8px;font-size:12px;"
+                  >
+                    ${p.name.slice(0, 1).toUpperCase()}
+                  </span>
+                  <div style="min-width:0;">
+                    <div style="font-weight:600;font-size:13.5px;" class="truncate">${p.name}</div>
+                    <div class="muted" style="font-size:12px;">${projectTypeLabel(p.project_type)}</div>
+                  </div>
                 </div>
-                <ul class="row-list picker-list">
-                  ${this.projects.map(
-                    (p, idx) => html`
-                      <li @click=${() => this.openNewRequirement(p.id)}>
-                        <div style="display:flex;align-items:center;gap:10px;min-width:0;">
-                          <span
-                            class="avatar ${projectAvatarClass(p, idx)}"
-                            style="width:30px;height:30px;border-radius:8px;font-size:12px;"
-                          >
-                            ${p.name.slice(0, 1).toUpperCase()}
-                          </span>
-                          <div style="min-width:0;">
-                            <div style="font-weight:600;font-size:13.5px;" class="truncate">${p.name}</div>
-                            <div class="muted" style="font-size:12px;">${projectTypeLabel(p.project_type)}</div>
-                          </div>
-                        </div>
-                        ${pineIcon('chevron-right', 15)}
-                      </li>
-                    `
-                  )}
-                </ul>
-              </div>
-            </div>
-          `
-        : null}
+                ${pineIcon('chevron-right', 15)}
+              </li>
+            `
+          )}
+        </ul>
+      </pine-modal>
+      </pine-dashboard-layout>
     `;
   }
 }

@@ -12,6 +12,9 @@ import {
 } from '../styles/primitives';
 import { pineIcon, type PineIconName } from '../components/pine-icons';
 import '../components/pine-empty-state';
+import '../components/ui';
+import type { PineTabItem } from '../components/ui';
+import '../components/templates';
 
 type JobFilter = 'all' | 'running' | 'queued' | 'failed';
 
@@ -51,7 +54,7 @@ export class PineJobsView extends LitElement {
         justify-content: space-between;
         gap: 12px;
         padding: 0 18px;
-        border-bottom: 1px solid var(--pine-line);
+        border-bottom: 1px solid var(--pine-border);
         flex-wrap: wrap;
       }
       .list-toolbar .tabs {
@@ -67,7 +70,7 @@ export class PineJobsView extends LitElement {
         left: 10px;
         top: 50%;
         transform: translateY(-50%);
-        color: var(--pine-text-subtle);
+        color: var(--pine-text-faint);
         pointer-events: none;
       }
       .search-wrap .input {
@@ -80,7 +83,7 @@ export class PineJobsView extends LitElement {
         align-items: center;
         gap: 12px;
         padding: 13px 18px;
-        border-bottom: 1px solid var(--pine-line-soft);
+        border-bottom: 1px solid var(--pine-border-subtle);
         cursor: pointer;
         transition: background 0.14s ease;
       }
@@ -88,7 +91,7 @@ export class PineJobsView extends LitElement {
         border-bottom: none;
       }
       .job-row:hover {
-        background: var(--pine-bg-subtle);
+        background: var(--pine-surface-subtle);
       }
       .job-row:focus-visible {
         outline: 2px solid var(--pine-primary);
@@ -121,7 +124,7 @@ export class PineJobsView extends LitElement {
       .job-prog-bar {
         height: 4px;
         border-radius: 999px;
-        background: var(--pine-line);
+        background: var(--pine-border);
         overflow: hidden;
         margin-top: 6px;
         max-width: 220px;
@@ -139,12 +142,12 @@ export class PineJobsView extends LitElement {
       .detail-metrics {
         display: grid;
         grid-template-columns: repeat(3, minmax(0, 1fr));
-        border-bottom: 1px solid var(--pine-line);
-        background: var(--pine-bg-subtle);
+        border-bottom: 1px solid var(--pine-border);
+        background: var(--pine-surface-subtle);
       }
       .detail-metric {
         padding: 12px 16px;
-        border-right: 1px solid var(--pine-line);
+        border-right: 1px solid var(--pine-border);
       }
       .detail-metric:last-child {
         border-right: none;
@@ -170,7 +173,7 @@ export class PineJobsView extends LitElement {
         justify-content: space-between;
         gap: 10px;
         padding: 12px 16px;
-        border-top: 1px solid var(--pine-line);
+        border-top: 1px solid var(--pine-border);
         background: var(--pine-surface);
         border-radius: 0 0 var(--pine-radius-lg) var(--pine-radius-lg);
       }
@@ -183,7 +186,7 @@ export class PineJobsView extends LitElement {
         font-size: 12.5px;
         font-weight: 500;
         background: var(--pine-surface);
-        border: 1px solid var(--pine-line);
+        border: 1px solid var(--pine-border);
         color: var(--pine-text);
       }
       @media (max-width: 1120px) {
@@ -323,6 +326,8 @@ export class PineJobsView extends LitElement {
         return { label: '构建部署', tile: 'tile-emerald', icon: 'rocket' };
       case 'learn':
         return { label: '后台经验整理', tile: 'tile-indigo', icon: 'sparkles' };
+      case 'export':
+        return { label: '项目导出', tile: 'tile-sky', icon: 'download' };
       default:
         return { label: '镜像构建', tile: 'tile-indigo', icon: 'box' };
     }
@@ -382,71 +387,61 @@ export class PineJobsView extends LitElement {
     const job = this.selectedJob;
     const isActive = job?.status === 'running' || job?.status === 'queued';
 
-    return html`
-      <div class="page-header">
-        <div>
-          <h1 class="page-title">任务队列</h1>
-        </div>
-        <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
-          <span class="worker-pill">
-            <span
-              class="dot ${this.queuePaused ? '' : 'pulse'}"
-              style="width:7px;height:7px;border-radius:50%;background:${this.queuePaused
-                ? 'var(--pine-warn)'
-                : 'var(--pine-ok)'};"
-            ></span>
-            ${this.queuePaused ? '队列已暂停' : `Worker 在线 · ${counts.running} 运行中`}
-          </span>
-          <button
-            class="btn btn-secondary btn-sm"
-            ?disabled=${this.togglingPause}
-            @click=${this.togglePauseQueue}
-          >
-            ${pineIcon(this.queuePaused ? 'play' : 'pause', 14)}
-            ${this.queuePaused ? '恢复队列' : '暂停队列'}
-          </button>
-          <button class="btn btn-secondary btn-sm" @click=${this.load}>
-            ${pineIcon('refresh', 14)} 刷新
-          </button>
-        </div>
-      </div>
+    const jobTabs: PineTabItem[] = [
+      { id: 'all', label: '全部', count: counts.all },
+      { id: 'running', label: '运行中', count: counts.running },
+      { id: 'queued', label: '排队', count: counts.queued },
+      { id: 'failed', label: '失败', count: counts.failed },
+    ];
 
-      <div class="jobs-split">
-        <div class="card">
-          <div class="list-toolbar">
-            <div class="tabs">
-              ${(
-                [
-                  { k: 'all', l: '全部', c: counts.all },
-                  { k: 'running', l: '运行中', c: counts.running },
-                  { k: 'queued', l: '排队', c: counts.queued },
-                  { k: 'failed', l: '失败', c: counts.failed },
-                ] as const
-              ).map(
-                (t) => html`
-                  <button
-                    class="tab ${this.filter === t.k ? 'active' : ''}"
-                    @click=${() => {
-                      this.filter = t.k;
-                    }}
-                  >
-                    ${t.l} <span class="count">${t.c}</span>
-                  </button>
-                `
-              )}
-            </div>
-            <div class="search-wrap">
-              ${pineIcon('search', 14)}
-              <input
-                class="input"
-                placeholder="筛选任务标题或项目..."
-                .value=${this.search}
-                @input=${(e: Event) => {
-                  this.search = (e.target as HTMLInputElement).value;
+    return html`
+      <pine-list-layout heading="任务队列">
+        <span slot="header-meta" class="worker-pill">
+          <span
+            class="dot ${this.queuePaused ? '' : 'pulse'}"
+            style="width:7px;height:7px;border-radius:50%;background:${this.queuePaused
+              ? 'var(--pine-warning)'
+              : 'var(--pine-success)'};"
+          ></span>
+          ${this.queuePaused ? '队列已暂停' : `Worker 在线 · ${counts.running} 运行中`}
+        </span>
+        <button
+          slot="header-actions"
+          type="button"
+          class="btn btn-outline btn-sm"
+          ?disabled=${this.togglingPause}
+          @click=${this.togglePauseQueue}
+        >
+          ${pineIcon(this.queuePaused ? 'play' : 'pause', 14)}
+          ${this.queuePaused ? '恢复队列' : '暂停队列'}
+        </button>
+        <button slot="header-actions" type="button" class="btn btn-outline btn-sm" @click=${this.load}>
+          ${pineIcon('refresh', 14)} 刷新
+        </button>
+
+        <div class="jobs-split">
+          <div class="card">
+            <div class="list-toolbar">
+              <pine-tabs
+                size="sm"
+                .items=${jobTabs}
+                .value=${this.filter}
+                @change=${(e: CustomEvent<{ value: string }>) => {
+                  this.filter = e.detail.value as JobFilter;
                 }}
-              />
+              ></pine-tabs>
+              <div class="search-wrap">
+                ${pineIcon('search', 14)}
+                <input
+                  class="input"
+                  placeholder="筛选任务标题或项目..."
+                  .value=${this.search}
+                  @input=${(e: Event) => {
+                    this.search = (e.target as HTMLInputElement).value;
+                  }}
+                />
+              </div>
             </div>
-          </div>
 
           ${filtered.length === 0
             ? html`
@@ -566,7 +561,7 @@ export class PineJobsView extends LitElement {
 
                 <div class="detail-footer">
                   <div class="muted" style="font-size:12px;">
-                    ${job.last_error ? html`<span style="color:var(--pine-err);">${job.last_error}</span>` : 'SSE 实时日志流已连接'}
+                    ${job.last_error ? html`<span style="color:var(--pine-danger);">${job.last_error}</span>` : 'SSE 实时日志流已连接'}
                   </div>
                   <div style="display:flex;gap:8px;">
                     ${job.project_id && job.requirement_id
@@ -593,6 +588,7 @@ export class PineJobsView extends LitElement {
               `}
         </div>
       </div>
+      </pine-list-layout>
     `;
   }
 }

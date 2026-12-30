@@ -16,8 +16,55 @@ import {
   pineFormStyles,
 } from '../styles/primitives';
 import { pineIcon } from '../components/pine-icons';
+import '../components/ui';
+import type { PineKvItem, PineOptionItem, PineSegmentedOption } from '../components/ui';
+import '../components/templates';
+import type { PineWizardStep } from '../components/templates';
 import '../components/repo';
 import type { RepoAuthType, RepoProvider, RepoUrlItem } from '../components/repo';
+
+const WIZARD_SOURCE_OPTIONS: readonly PineOptionItem[] = [
+  {
+    value: 'platform',
+    label: '平台托管仓库',
+    meta: '自动初始化 · 默认 main',
+    icon: 'sparkles',
+    iconTone: 'ok',
+    tag: '推荐',
+    tagTone: 'primary',
+  },
+  {
+    value: 'external',
+    label: '接入外部仓库',
+    meta: 'GitHub / GitLab / Gitee / Gitea',
+    icon: 'git',
+    iconTone: 'primary',
+  },
+];
+
+const WIZARD_DEPLOY_OPTIONS: readonly PineOptionItem[] = [
+  {
+    value: 'docker_local',
+    label: '本平台容器',
+    meta: '平台自动托管运行',
+    icon: 'box',
+    iconTone: 'info',
+    tag: '托管',
+    tagTone: 'primary',
+  },
+  {
+    value: 'docker_ssh',
+    label: '远程 SSH 主机',
+    meta: '部署至自有服务器',
+    icon: 'server',
+    iconTone: 'primary',
+  },
+];
+
+const STORAGE_MODE_OPTIONS: readonly PineSegmentedOption[] = [
+  { value: 'platform', label: '平台托管' },
+  { value: 'external', label: '接入外部实例' },
+];
 
 type ResourceProvisionMode = 'platform' | 'external';
 type WizardStep = 1 | 2 | 3 | 4;
@@ -453,88 +500,15 @@ export class PineNewProjectView extends LitElement {
     pineBadgeStyles,
     pineFormStyles,
     css`
-      .wizard-layout {
-        display: grid;
-        grid-template-columns: minmax(0, 1fr) 310px;
-        gap: 24px;
-        align-items: start;
-        padding-bottom: 84px;
-      }
-      @media (max-width: 1020px) {
-        .wizard-layout {
-          grid-template-columns: 1fr;
-        }
-      }
-      .stepper-bar {
-        display: flex;
-        align-items: center;
-        gap: 8px;
-        padding: 14px 20px;
-        flex-wrap: wrap;
-      }
-      .step-btn {
-        display: inline-flex;
-        align-items: center;
-        gap: 8px;
-        background: transparent;
-        border: none;
-        cursor: pointer;
-        padding: 2px 4px;
-        font-family: var(--pine-font-sans);
-      }
-      .step-num {
-        width: 24px;
-        height: 24px;
-        border-radius: 9999px;
-        display: grid;
-        place-items: center;
-        font-size: 12px;
-        font-weight: 600;
-        border: 1.5px solid var(--pine-border-strong);
-        color: var(--pine-text-muted);
-      }
-      .step-btn.done .step-num {
-        background: var(--pine-success);
-        border-color: var(--pine-success);
-        color: var(--pine-on-primary);
-      }
-      .step-btn.current .step-num {
-        background: var(--pine-primary);
-        border-color: var(--pine-primary);
-        color: var(--pine-on-primary);
-        box-shadow: 0 0 0 4px var(--pine-primary-soft);
-      }
-      .step-label {
-        font-size: 13px;
-        color: var(--pine-text-muted);
-        font-weight: 500;
-      }
-      .step-btn.done .step-label {
-        color: var(--pine-text);
-      }
-      .step-btn.current .step-label {
-        color: var(--pine-primary);
-        font-weight: 600;
-      }
-      .step-line {
-        flex: 1;
-        min-width: 20px;
-        height: 1px;
-        background: var(--pine-border);
-      }
-      .step-line.done {
-        background: var(--pine-success-border);
-      }
       .storage-row {
         border: 1px solid var(--pine-border);
-        border-radius: 12px;
-        padding: 16px;
+        border-radius: var(--pine-radius-md);
+        padding: 14px 16px;
         background: var(--pine-surface);
-        transition: border-color 150ms ease, box-shadow 150ms ease;
+        transition: border-color var(--pine-dur-fast) var(--pine-ease);
       }
       .storage-row.enabled {
         border-color: var(--pine-primary-border);
-        box-shadow: var(--pine-shadow-xs);
       }
       .storage-head {
         display: flex;
@@ -544,73 +518,19 @@ export class PineNewProjectView extends LitElement {
         flex-wrap: wrap;
       }
       .storage-body {
-        margin-top: 14px;
-        padding-top: 14px;
+        margin-top: 12px;
+        padding-top: 12px;
         border-top: 1px solid var(--pine-border-subtle);
       }
-      .platform-chip {
-        display: inline-flex;
-        align-items: center;
-        gap: 6px;
-        padding: 8px 12px;
-        border-radius: 8px;
-        background: var(--pine-primary-soft);
-        border: 1px solid var(--pine-primary-border);
-        color: var(--pine-primary);
-        font-size: 12.5px;
-      }
-      .side-sticky {
-        position: sticky;
-        top: 76px;
+      .ssh-box {
+        margin-top: 16px;
+        padding: 16px;
+        border-radius: var(--pine-radius-md);
+        background: var(--pine-surface-subtle);
+        border: 1px solid var(--pine-border);
         display: flex;
         flex-direction: column;
-        gap: 16px;
-      }
-      .ai-kv {
-        display: flex;
-        justify-content: space-between;
-        align-items: center;
-        gap: 10px;
-        font-size: 12.5px;
-        padding: 7px 0;
-        border-bottom: 1px solid var(--pine-border-subtle);
-      }
-      .ai-kv:last-child {
-        border-bottom: none;
-      }
-      .bottom-bar {
-        position: fixed;
-        bottom: 0;
-        left: var(--pine-sidebar-w);
-        right: 0;
-        z-index: 25;
-        border-top: 1px solid var(--pine-border);
-        background: color-mix(in srgb, var(--pine-surface) 88%, transparent);
-        backdrop-filter: blur(12px);
-      }
-      .bottom-inner {
-        width: 100%;
-        padding: 12px clamp(18px, 2.2vw, 36px);
-        display: flex;
-        align-items: center;
-        gap: 10px;
-      }
-      button.select-card {
-        display: block;
-        width: 100%;
-        font-family: inherit;
-        font-size: inherit;
-        color: inherit;
-        text-align: left;
-      }
-      button.select-card:focus-visible {
-        outline: 2px solid var(--pine-primary);
-        outline-offset: 2px;
-      }
-      @media (max-width: 900px) {
-        .bottom-bar {
-          left: 0;
-        }
+        gap: 12px;
       }
     `,
   ];
@@ -626,52 +546,38 @@ export class PineNewProjectView extends LitElement {
     return html`
       <div class="storage-row ${st.enabled ? 'enabled' : ''}">
         <div class="storage-head">
-          <div style="display:flex;align-items:center;gap:12px;">
-            <span class="tile ${tileClass}">${pineIcon(iconName, 16)}</span>
-            <div>
-              <div style="display:flex;align-items:center;gap:8px;">
-                <span style="font-weight:600;font-size:14px;">${title}</span>
-                <span class="mono muted" style="font-size:11.5px;">${envKey}</span>
-              </div>
-            </div>
+          <div class="row-gap">
+            <span class="tile tile-sm ${tileClass}">${pineIcon(iconName, 15)}</span>
+            <span style="font-weight:600;font-size:13.5px;">${title}</span>
+            <span class="mono muted" style="font-size:11.5px;">${envKey}</span>
           </div>
-          <button
-            type="button"
-            class="switch ${st.enabled ? 'on' : ''}"
-            aria-label=${title}
-            @click=${() => onChange({ ...st, enabled: !st.enabled })}
-          ></button>
+          <pine-switch
+            ariaLabel=${title}
+            ?checked=${st.enabled}
+            @change=${(e: CustomEvent<{ checked: boolean }>) => onChange({ ...st, enabled: e.detail.checked })}
+          ></pine-switch>
         </div>
 
         ${st.enabled
           ? html`
-              <div class="storage-body">
-                <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:10px;">
+              <div class="storage-body stack-sm">
+                <div class="row-between">
                   <span style="font-size:12.5px;font-weight:500;color:var(--pine-text-secondary);">资源来源</span>
-                  <div class="seg">
-                    <button
-                      type="button"
-                      class="${st.mode === 'platform' ? 'active' : ''}"
-                      @click=${() => onChange({ ...st, mode: 'platform' })}
-                    >
-                      平台托管
-                    </button>
-                    <button
-                      type="button"
-                      class="${st.mode === 'external' ? 'active' : ''}"
-                      @click=${() => onChange({ ...st, mode: 'external' })}
-                    >
-                      接入外部实例
-                    </button>
-                  </div>
+                  <pine-segmented
+                    size="sm"
+                    ariaLabel="资源来源"
+                    .options=${STORAGE_MODE_OPTIONS}
+                    .value=${st.mode}
+                    @change=${(e: CustomEvent<{ value: string }>) =>
+                      onChange({ ...st, mode: e.detail.value as ResourceProvisionMode })}
+                  ></pine-segmented>
                 </div>
 
                 ${st.mode === 'platform'
                   ? html`
-                      <div class="platform-chip">
-                        ${pineIcon('sparkles', 14)}
-                        <span>平台托管 · 自动注入 <code class="mono">${envKey}</code></span>
-                      </div>
+                      <pine-alert tone="info" compact>
+                        平台托管 · 自动注入 <code class="mono">${envKey}</code>
+                      </pine-alert>
                     `
                   : html`
                       <input
@@ -692,549 +598,424 @@ export class PineNewProjectView extends LitElement {
 
   override render() {
     const steps = this.wizardSteps();
+    const wizardSteps: PineWizardStep[] = steps.map((s) => ({ id: s.n, label: s.label }));
     const stepIndex = Math.max(1, steps.findIndex((s) => s.n === this.step) + 1);
     const totalSteps = steps.length;
     const resolvedName = this.derivedName();
     const enabledStorageCount = [this.pg.enabled, this.redis.enabled, this.minio.enabled].filter(Boolean).length;
 
+    const typeSegOptions: PineSegmentedOption[] = PROJECT_TYPE_OPTIONS.map((opt) => ({
+      value: opt.value,
+      label: opt.label,
+    }));
+
+    const summaryItems: PineKvItem[] = [
+      { label: '项目类型', value: this.projectTypeLabel() },
+      { label: '项目名称', value: resolvedName || '待填写' },
+      { label: '源码存储', value: this.sourceTargetLabel(), tone: this.sourceMode === 'platform' ? 'primary' : 'default' },
+      {
+        label: '默认分支',
+        value: this.sourceMode === 'platform' ? 'main' : this.defaultBranch || '待获取',
+        mono: true,
+      },
+      { label: '数据存储', value: `${enabledStorageCount} 项 · ${this.storageTargetLabel()}` },
+      ...(this.isHostedType()
+        ? [
+            {
+              label: '部署平台',
+              value: this.deployTargetLabel(),
+              tone: (this.deployProvider === 'docker_local' ? 'primary' : 'default') as PineKvItem['tone'],
+            },
+          ]
+        : this.projectType
+          ? [{ label: '交付方式', value: '构建产物下载' }]
+          : []),
+      ...(this.sourceMode === 'external'
+        ? [
+            {
+              label: '技术栈识别',
+              value: this.repoStatus.techStack?.length ? this.repoStatus.techStack.join(' / ') : 'AI 自动识别',
+              tone: (this.repoStatus.techStack?.length ? 'default' : 'ai') as PineKvItem['tone'],
+            },
+          ]
+        : []),
+    ];
+
     return html`
-      <div class="page-back">
-        <button class="btn btn-ghost btn-sm" @click=${() => appState.navigate('/projects')}>
-          ${pineIcon('arrow-left', 14)} 返回项目列表
-        </button>
-      </div>
-      <div class="page-header">
-        <div>
-          <h1 class="page-title">新建项目</h1>
-        </div>
-      </div>
-
-      <div class="wizard-layout">
-        <div>
-          <div class="card stepper-bar">
-            ${steps.map(
-              (s, i) => html`
-                <button
-                  type="button"
-                  class="step-btn ${this.step > s.n ? 'done' : this.step === s.n ? 'current' : ''}"
-                  @click=${() => {
-                    this.step = s.n;
-                  }}
-                >
-                  <span class="step-num">${this.step > s.n ? pineIcon('check', 12) : i + 1}</span>
-                  <span class="step-label">${s.label}</span>
-                </button>
-                ${i < steps.length - 1 ? html`<div class="step-line ${this.step > s.n ? 'done' : ''}"></div>` : null}
-              `
-            )}
-          </div>
-
-          <!-- Step 1: 基本信息 -->
-          ${this.step === 1
-            ? html`
-                <section class="card" style="margin-top:20px;">
-                  <div class="section-head">
-                    <div style="display:flex;align-items:center;gap:12px;">
-                      <span class="tile tile-indigo">${pineIcon('projects', 16)}</span>
-                      <h2 class="section-title">基本信息</h2>
-                    </div>
-                    ${this.projectType
-                      ? html`<span class="badge st-ok">${this.projectTypeLabel()}</span>`
-                      : html`<span class="badge st-neutral">待选择类型</span>`}
+      <pine-wizard-layout
+        heading="新建项目"
+        backLabel="返回项目列表"
+        .steps=${wizardSteps}
+        .currentStep=${this.step}
+        @back=${() => appState.navigate('/projects')}
+        @step-select=${(e: CustomEvent<{ id: number }>) => {
+          this.step = e.detail.id as WizardStep;
+        }}
+      >
+        ${this.step === 1
+          ? html`
+              <section class="card">
+                <div class="section-head">
+                  <div class="row-gap">
+                    <span class="tile tile-sm tile-indigo">${pineIcon('projects', 15)}</span>
+                    <h2 class="section-title">基本信息</h2>
                   </div>
-                  <div class="card-body" style="display:flex;flex-direction:column;gap:16px;">
-                    <div class="field" style="margin-bottom:0;">
-                      <label class="label">项目类型 *</label>
-                      <div class="seg" style="margin-top:6px;">
-                        ${PROJECT_TYPE_OPTIONS.map(
-                          (opt) => html`
+                  <span class="badge ${this.projectType ? 'st-ok' : 'st-neutral'}">
+                    ${this.projectType ? this.projectTypeLabel() : '待选择类型'}
+                  </span>
+                </div>
+                <div class="card-body stack-md">
+                  <pine-form-field label="项目类型" required flush>
+                    <pine-segmented
+                      ariaLabel="项目类型"
+                      .options=${typeSegOptions}
+                      .value=${this.projectType}
+                      @change=${(e: CustomEvent<{ value: string }>) =>
+                        this.selectProjectType(e.detail.value as ProjectType)}
+                    ></pine-segmented>
+                  </pine-form-field>
+
+                  <pine-form-field
+                    label=${this.sourceMode === 'platform' ? '项目名称' : '项目名称（可选）'}
+                    ?required=${this.sourceMode === 'platform'}
+                    width="md"
+                    flush
+                  >
+                    <input
+                      class="input"
+                      placeholder=${this.sourceMode === 'platform'
+                        ? '例如：华东区客户跟进看板'
+                        : resolvedName || '留空使用仓库名'}
+                      .value=${this.customName}
+                      @input=${(e: Event) => {
+                        this.customName = (e.target as HTMLInputElement).value;
+                      }}
+                    />
+                  </pine-form-field>
+
+                  <pine-form-field label="项目描述（可选）" width="lg" flush>
+                    <textarea
+                      class="textarea"
+                      rows="3"
+                      placeholder="业务目标、核心功能或使用场景"
+                      .value=${this.description}
+                      @input=${(e: Event) => {
+                        this.description = (e.target as HTMLTextAreaElement).value;
+                      }}
+                    ></textarea>
+                  </pine-form-field>
+
+                  <pine-form-field label="项目约束与偏好（可选）" width="lg" flush>
+                    <textarea
+                      class="textarea"
+                      rows="2"
+                      placeholder="界面风格、必须遵循的业务规则或技术约束"
+                      .value=${this.constraintNote}
+                      @input=${(e: Event) => {
+                        this.constraintNote = (e.target as HTMLTextAreaElement).value;
+                      }}
+                    ></textarea>
+                  </pine-form-field>
+                </div>
+              </section>
+            `
+          : null}
+
+        ${this.step === 2
+          ? html`
+              <section class="card">
+                <div class="section-head">
+                  <div class="row-gap">
+                    <span class="tile tile-sm tile-zinc">${pineIcon('git', 15)}</span>
+                    <h2 class="section-title">源码存储</h2>
+                  </div>
+                  <span class="badge ${this.sourceMode === 'platform' ? 'st-ok' : 'st-info'}">
+                    ${this.sourceTargetLabel()}
+                  </span>
+                </div>
+                <div class="card-body stack-md">
+                  <pine-form-field label="源码托管方式" flush>
+                    <pine-option-group
+                      ariaLabel="源码托管方式"
+                      .options=${WIZARD_SOURCE_OPTIONS}
+                      .value=${this.sourceMode}
+                      @change=${(e: CustomEvent<{ value: string }>) => {
+                        this.sourceMode = e.detail.value as ResourceProvisionMode;
+                      }}
+                    ></pine-option-group>
+                  </pine-form-field>
+
+                  ${this.sourceMode === 'platform'
+                    ? html`
+                        <pine-alert tone="info" compact>
+                          平台自动初始化独立 Git 仓库 · 默认分支 <code class="mono">main</code>
+                        </pine-alert>
+                      `
+                    : html`
+                        <div class="stack-sm">
+                          <div class="row-gap">
                             <button
                               type="button"
-                              class="${this.projectType === opt.value ? 'active' : ''}"
-                              @click=${() => this.selectProjectType(opt.value)}
+                              class="btn btn-outline btn-sm"
+                              ?disabled=${this.detectingAI}
+                              @click=${this.handleAIDetectRepo}
                             >
-                              ${opt.label}
+                              ${pineIcon('sparkles', 14)}
+                              ${this.detectingAI ? 'AI 正在探测仓库...' : 'AI 自动探测外部仓库技术栈'}
                             </button>
-                          `
-                        )}
-                      </div>
-                    </div>
-
-                    <div class="field" style="margin-bottom:0;max-width:460px;">
-                      <label class="label">
-                        项目名称 ${this.sourceMode === 'platform' ? '*' : '（可选）'}
-                      </label>
-                      <input
-                        class="input"
-                        placeholder=${this.sourceMode === 'platform'
-                          ? '例如：华东区客户跟进看板'
-                          : resolvedName || '留空使用仓库名'}
-                        .value=${this.customName}
-                        @input=${(e: Event) => {
-                          this.customName = (e.target as HTMLInputElement).value;
-                        }}
-                      />
-                    </div>
-
-                    <div class="field" style="margin-bottom:0;">
-                      <label class="label">项目描述（可选）</label>
-                      <textarea
-                        class="textarea"
-                        rows="3"
-                        placeholder="业务目标、核心功能或使用场景"
-                        .value=${this.description}
-                        @input=${(e: Event) => {
-                          this.description = (e.target as HTMLTextAreaElement).value;
-                        }}
-                      ></textarea>
-                    </div>
-
-                    <div class="field" style="margin-bottom:0;">
-                      <label class="label">项目约束与偏好（可选）</label>
-                      <textarea
-                        class="textarea"
-                        rows="2"
-                        placeholder="界面风格、必须遵循的业务规则或技术约束"
-                        .value=${this.constraintNote}
-                        @input=${(e: Event) => {
-                          this.constraintNote = (e.target as HTMLTextAreaElement).value;
-                        }}
-                      ></textarea>
-                    </div>
-                  </div>
-                </section>
-              `
-            : null}
-
-          <!-- Step 2: 源码存储 -->
-          ${this.step === 2
-            ? html`
-                <section class="card" style="margin-top:20px;">
-                  <div class="section-head">
-                    <div style="display:flex;align-items:center;gap:12px;">
-                      <span class="tile tile-zinc">${pineIcon('git', 16)}</span>
-                      <h2 class="section-title">源码存储</h2>
-                    </div>
-                    <span class="badge ${this.sourceMode === 'platform' ? 'st-ok' : 'st-info'}">${this.sourceTargetLabel()}</span>
-                  </div>
-                  <div class="card-body">
-                    <div class="grid-2" style="gap:12px;">
-                      ${(
-                        [
-                          {
-                            id: 'platform' as const,
-                            tile: 'tile-emerald',
-                            icon: 'sparkles' as const,
-                            badge: '平台托管',
-                            title: '本平台托管 Git 仓库',
-                          },
-                          {
-                            id: 'external' as const,
-                            tile: 'tile-indigo',
-                            icon: 'git' as const,
-                            badge: '外部仓库',
-                            title: '接入外部 Git 仓库',
-                          },
-                        ] as const
-                      ).map(
-                        (opt) => html`
-                          <button
-                            type="button"
-                            class="select-card ${this.sourceMode === opt.id ? 'selected' : ''}"
-                            aria-pressed=${this.sourceMode === opt.id}
-                            @click=${() => {
-                              this.sourceMode = opt.id;
-                            }}
-                          >
-                            ${this.sourceMode === opt.id
-                              ? html`<span class="check-mark">${pineIcon('check', 12)}</span>`
+                            ${this.detectedSummary
+                              ? html`<span class="muted" style="font-size:12.5px;">${this.detectedSummary}</span>`
                               : null}
-                            <div style="display:flex;align-items:center;gap:8px;margin-bottom:10px;">
-                              <span class="tile tile-sm ${opt.tile}">${pineIcon(opt.icon, 14)}</span>
-                              <span class="badge ${opt.id === 'platform' ? 'badge-primary' : 'badge-neutral'}">
-                                ${opt.badge}
-                              </span>
-                            </div>
-                            <div style="font-weight:600;font-size:13.5px;">${opt.title}</div>
-                          </button>
-                        `
-                      )}
-                    </div>
-
-                    ${this.sourceMode === 'platform'
-                      ? html`
-                          <div class="platform-chip" style="margin-top:16px;">
-                            ${pineIcon('check', 14)}
-                            <span>平台自动初始化独立 Git 仓库 · 默认分支 <code class="mono">main</code></span>
                           </div>
-                        `
-                      : html`
-                          <div style="margin-top:18px;">
-                            <div style="margin-bottom:12px;display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
-                              <button
-                                type="button"
-                                class="btn btn-outline btn-sm"
-                                ?disabled=${this.detectingAI}
-                                @click=${this.handleAIDetectRepo}
-                              >
-                                ${pineIcon('sparkles', 14)}
-                                ${this.detectingAI ? 'AI 正在探测仓库...' : 'AI 自动探测外部仓库技术栈'}
-                              </button>
-                              ${this.detectedSummary
-                                ? html`<span class="muted" style="font-size:12.5px;">${this.detectedSummary}</span>`
-                                : null}
-                            </div>
-                            <pine-repo-card
-                              heading="外部 Git 仓库配置"
-                              icon="git"
-                              .provider=${this.repoProvider}
-                              .items=${this.repoItems}
-                              .authType=${this.repoAuth}
-                              .credential=${this.repoCredential}
-                              .defaultBranch=${this.defaultBranch}
-                              .remoteBranches=${this.remoteBranches}
-                              .detectedDefaultBranch=${this.detectedDefaultBranch}
-                              ?branchesLoaded=${this.branchesLoaded}
-                              ?fetchingBranches=${this.fetchingBranches}
-                              ?probing=${this.probing}
-                              .probeStatus=${this.repoStatus}
-                              @provider-change=${(e: CustomEvent<{ value: RepoProvider }>) => {
-                                this.repoProvider = e.detail.value;
-                              }}
-                              @items-change=${(
-                                e: CustomEvent<{ items: RepoUrlItem[]; primaryChanged: boolean }>
-                              ) => {
-                                this.repoItems = e.detail.items;
-                                if (e.detail.primaryChanged) {
-                                  this.remoteBranches = [];
-                                  this.detectedDefaultBranch = '';
-                                  this.branchesLoaded = false;
-                                  this.defaultBranch = '';
-                                  this.repoStatus = { tested: false, ok: false, msg: '' };
-                                }
-                              }}
-                              @probe-repo=${(e: CustomEvent<{ url: string }>) => {
-                                void this.testRepo(e.detail.url);
-                              }}
-                              @auth-type-change=${(e: CustomEvent<{ authType: RepoAuthType }>) => {
-                                this.repoAuth = e.detail.authType;
-                                this.repoCredential = '';
-                              }}
-                              @credential-change=${(e: CustomEvent<{ credential: string }>) => {
-                                this.repoCredential = e.detail.credential;
-                              }}
-                              @branch-change=${(e: CustomEvent<{ branch: string }>) => {
-                                this.defaultBranch = e.detail.branch;
-                              }}
-                              @fetch-branches=${() => {
-                                void this.testRepo();
-                              }}
-                            ></pine-repo-card>
-                          </div>
-                        `}
-                  </div>
-                </section>
-              `
-            : null}
-
-          <!-- Step 3: 数据存储 -->
-          ${this.step === 3
-            ? html`
-                <section class="card" style="margin-top:20px;">
-                  <div class="section-head">
-                    <div style="display:flex;align-items:center;gap:12px;">
-                      <span class="tile tile-indigo">${pineIcon('database', 16)}</span>
-                      <h2 class="section-title">数据存储</h2>
-                    </div>
-                    <span class="badge ${this.storageTargetLabel() === '平台托管' ? 'st-ok' : this.storageTargetLabel() === '含外部实例' ? 'st-info' : 'st-neutral'}">${this.storageTargetLabel()}</span>
-                  </div>
-                  <div class="card-body" style="display:flex;flex-direction:column;gap:12px;">
-                    ${this.renderStorageCard(
-                      'PostgreSQL 17 关系数据库',
-                      'DATABASE_URL',
-                      'database',
-                      'tile-indigo',
-                      this.pg,
-                      (next) => {
-                        this.pg = next;
-                      }
-                    )}
-                    ${this.renderStorageCard(
-                      'Redis 7 内存缓存',
-                      'REDIS_URL',
-                      'zap',
-                      'tile-rose',
-                      this.redis,
-                      (next) => {
-                        this.redis = next;
-                      }
-                    )}
-                    ${this.renderStorageCard(
-                      'MinIO / S3 对象存储',
-                      'S3_ENDPOINT',
-                      'hard-drive',
-                      'tile-sky',
-                      this.minio,
-                      (next) => {
-                        this.minio = next;
-                      }
-                    )}
-                  </div>
-                </section>
-              `
-            : null}
-
-          <!-- Step 4: 部署平台（仅 Web 与后端服务） -->
-          ${this.step === 4 && this.isHostedType()
-            ? html`
-                <section class="card" style="margin-top:20px;">
-                  <div class="section-head">
-                    <div style="display:flex;align-items:center;gap:12px;">
-                      <span class="tile tile-sky">${pineIcon('rocket', 16)}</span>
-                      <h2 class="section-title">部署平台</h2>
-                    </div>
-                    <span class="badge ${this.deployProvider === 'docker_ssh' ? 'st-info' : 'st-ok'}">${this.deployTargetLabel()}</span>
-                  </div>
-                  <div class="card-body">
-                    <div class="grid-2" style="gap:12px;">
-                      ${(
-                        [
-                          {
-                            id: 'docker_local' as const,
-                            tile: 'tile-sky',
-                            icon: 'box' as const,
-                            badge: '平台托管',
-                            title: '本平台 Docker 容器',
-                          },
-                          {
-                            id: 'docker_ssh' as const,
-                            tile: 'tile-indigo',
-                            icon: 'server' as const,
-                            badge: '外部自有服务器',
-                            title: '远程服务器 SSH',
-                          },
-                        ] as const
-                      ).map(
-                        (dp) => html`
-                          <button
-                            type="button"
-                            class="select-card ${this.deployProvider === dp.id ? 'selected' : ''}"
-                            aria-pressed=${this.deployProvider === dp.id}
-                            @click=${() => {
-                              this.deployProvider = dp.id;
+                          <pine-repo-card
+                            heading="外部 Git 仓库配置"
+                            icon="git"
+                            .provider=${this.repoProvider}
+                            .items=${this.repoItems}
+                            .authType=${this.repoAuth}
+                            .credential=${this.repoCredential}
+                            .defaultBranch=${this.defaultBranch}
+                            .remoteBranches=${this.remoteBranches}
+                            .detectedDefaultBranch=${this.detectedDefaultBranch}
+                            ?branchesLoaded=${this.branchesLoaded}
+                            ?fetchingBranches=${this.fetchingBranches}
+                            ?probing=${this.probing}
+                            .probeStatus=${this.repoStatus}
+                            @provider-change=${(e: CustomEvent<{ value: RepoProvider }>) => {
+                              this.repoProvider = e.detail.value;
                             }}
-                          >
-                            ${this.deployProvider === dp.id
-                              ? html`<span class="check-mark">${pineIcon('check', 12)}</span>`
-                              : null}
-                            <div style="display:flex;align-items:center;gap:8px;margin-bottom:10px;">
-                              <span class="tile tile-sm ${dp.tile}">${pineIcon(dp.icon, 14)}</span>
-                              <span class="badge ${dp.id === 'docker_ssh' ? 'badge-neutral' : 'badge-primary'}">
-                                ${dp.badge}
-                              </span>
-                            </div>
-                            <div style="font-weight:600;font-size:13.5px;">${dp.title}</div>
-                          </button>
-                        `
-                      )}
-                    </div>
+                            @items-change=${(
+                              e: CustomEvent<{ items: RepoUrlItem[]; primaryChanged: boolean }>
+                            ) => {
+                              this.repoItems = e.detail.items;
+                              if (e.detail.primaryChanged) {
+                                this.remoteBranches = [];
+                                this.detectedDefaultBranch = '';
+                                this.branchesLoaded = false;
+                                this.defaultBranch = '';
+                                this.repoStatus = { tested: false, ok: false, msg: '' };
+                              }
+                            }}
+                            @probe-repo=${(e: CustomEvent<{ url: string }>) => {
+                              void this.testRepo(e.detail.url);
+                            }}
+                            @auth-type-change=${(e: CustomEvent<{ authType: RepoAuthType }>) => {
+                              this.repoAuth = e.detail.authType;
+                              this.repoCredential = '';
+                            }}
+                            @credential-change=${(e: CustomEvent<{ credential: string }>) => {
+                              this.repoCredential = e.detail.credential;
+                            }}
+                            @branch-change=${(e: CustomEvent<{ branch: string }>) => {
+                              this.defaultBranch = e.detail.branch;
+                            }}
+                            @fetch-branches=${() => {
+                              void this.testRepo();
+                            }}
+                          ></pine-repo-card>
+                        </div>
+                      `}
+                </div>
+              </section>
+            `
+          : null}
 
-                    ${this.deployProvider === 'docker_ssh'
-                      ? html`
-                          <div
-                            style="margin-top:18px;padding:16px;border-radius:10px;background:var(--pine-surface-subtle);border:1px solid var(--pine-border);"
-                          >
-                            <div style="font-weight:600;font-size:13px;margin-bottom:12px;">远程主机连接信息</div>
-                            <div class="grid-3">
-                              <div class="field">
-                                <label class="label">主机 IP / 域名 *</label>
-                                <input
-                                  class="input mono"
-                                  placeholder="10.0.0.12"
-                                  .value=${this.sshHost}
-                                  @input=${(e: Event) => {
-                                    this.sshHost = (e.target as HTMLInputElement).value;
-                                  }}
-                                />
-                              </div>
-                              <div class="field">
-                                <label class="label">SSH 端口</label>
-                                <input
-                                  class="input mono"
-                                  type="number"
-                                  .value=${String(this.sshPort)}
-                                  @input=${(e: Event) => {
-                                    this.sshPort = Number((e.target as HTMLInputElement).value);
-                                  }}
-                                />
-                              </div>
-                              <div class="field">
-                                <label class="label">用户名</label>
-                                <input
-                                  class="input mono"
-                                  .value=${this.sshUser}
-                                  @input=${(e: Event) => {
-                                    this.sshUser = (e.target as HTMLInputElement).value;
-                                  }}
-                                />
-                              </div>
-                            </div>
-                            <div class="field" style="margin-bottom:10px;">
-                              <label class="label">SSH 私钥 / 凭证</label>
-                              <textarea
-                                class="textarea mono"
-                                placeholder="-----BEGIN OPENSSH PRIVATE KEY-----"
-                                .value=${this.sshKey}
+        ${this.step === 3
+          ? html`
+              <section class="card">
+                <div class="section-head">
+                  <div class="row-gap">
+                    <span class="tile tile-sm tile-indigo">${pineIcon('database', 15)}</span>
+                    <h2 class="section-title">数据存储</h2>
+                  </div>
+                  <span
+                    class="badge ${this.storageTargetLabel() === '平台托管'
+                      ? 'st-ok'
+                      : this.storageTargetLabel() === '含外部实例'
+                        ? 'st-info'
+                        : 'st-neutral'}"
+                  >
+                    ${this.storageTargetLabel()}
+                  </span>
+                </div>
+                <div class="card-body stack-sm">
+                  ${this.renderStorageCard(
+                    'PostgreSQL 17 关系数据库',
+                    'DATABASE_URL',
+                    'database',
+                    'tile-indigo',
+                    this.pg,
+                    (next) => {
+                      this.pg = next;
+                    }
+                  )}
+                  ${this.renderStorageCard(
+                    'Redis 7 内存缓存',
+                    'REDIS_URL',
+                    'zap',
+                    'tile-rose',
+                    this.redis,
+                    (next) => {
+                      this.redis = next;
+                    }
+                  )}
+                  ${this.renderStorageCard(
+                    'MinIO / S3 对象存储',
+                    'S3_ENDPOINT',
+                    'hard-drive',
+                    'tile-sky',
+                    this.minio,
+                    (next) => {
+                      this.minio = next;
+                    }
+                  )}
+                </div>
+              </section>
+            `
+          : null}
+
+        ${this.step === 4 && this.isHostedType()
+          ? html`
+              <section class="card">
+                <div class="section-head">
+                  <div class="row-gap">
+                    <span class="tile tile-sm tile-sky">${pineIcon('rocket', 15)}</span>
+                    <h2 class="section-title">部署平台</h2>
+                  </div>
+                  <span class="badge ${this.deployProvider === 'docker_ssh' ? 'st-info' : 'st-ok'}">
+                    ${this.deployTargetLabel()}
+                  </span>
+                </div>
+                <div class="card-body stack-md">
+                  <pine-form-field label="目标运行环境" flush>
+                    <pine-option-group
+                      ariaLabel="部署平台"
+                      .options=${WIZARD_DEPLOY_OPTIONS}
+                      .value=${this.deployProvider}
+                      @change=${(e: CustomEvent<{ value: string }>) => {
+                        this.deployProvider = e.detail.value as 'docker_local' | 'docker_ssh';
+                      }}
+                    ></pine-option-group>
+                  </pine-form-field>
+
+                  ${this.deployProvider === 'docker_ssh'
+                    ? html`
+                        <div class="ssh-box">
+                          <div style="font-weight:600;font-size:13px;">远程主机连接信息</div>
+                          <div class="grid-3">
+                            <pine-form-field label="主机 IP / 域名" required flush>
+                              <input
+                                class="input mono"
+                                placeholder="10.0.0.12"
+                                .value=${this.sshHost}
                                 @input=${(e: Event) => {
-                                  this.sshKey = (e.target as HTMLTextAreaElement).value;
+                                  this.sshHost = (e.target as HTMLInputElement).value;
                                 }}
-                              ></textarea>
-                            </div>
-                            <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
-                              <div style="font-size:12.5px;flex:1;min-width:0;">
-                                ${this.sshTestResult
-                                  ? html`
-                                      <span style="color:${this.sshTestResult.ok ? 'var(--pine-success)' : 'var(--pine-danger)'};">
-                                        ${this.sshTestResult.ok ? '✓' : '✕'} ${this.sshTestResult.msg}
-                                      </span>
-                                    `
-                                  : null}
-                              </div>
-                              <button
-                                type="button"
-                                class="btn btn-outline btn-sm"
-                                ?disabled=${this.testingSSH}
-                                @click=${this.testSSHConnection}
-                              >
-                                ${pineIcon('refresh', 13)} ${this.testingSSH ? '测试中...' : '测试 SSH 连接'}
-                              </button>
-                            </div>
+                              />
+                            </pine-form-field>
+                            <pine-form-field label="SSH 端口" flush>
+                              <input
+                                class="input mono"
+                                type="number"
+                                .value=${String(this.sshPort)}
+                                @input=${(e: Event) => {
+                                  this.sshPort = Number((e.target as HTMLInputElement).value);
+                                }}
+                              />
+                            </pine-form-field>
+                            <pine-form-field label="用户名" flush>
+                              <input
+                                class="input mono"
+                                .value=${this.sshUser}
+                                @input=${(e: Event) => {
+                                  this.sshUser = (e.target as HTMLInputElement).value;
+                                }}
+                              />
+                            </pine-form-field>
                           </div>
-                        `
-                      : html`
-                          <div class="platform-chip" style="margin-top:16px;">
-                            ${pineIcon('check', 14)}
-                            <span>平台托管 · 自动部署到本平台容器</span>
+                          <pine-form-field label="SSH 私钥 / 凭证" flush>
+                            <textarea
+                              class="textarea mono"
+                              rows="3"
+                              placeholder="-----BEGIN OPENSSH PRIVATE KEY-----"
+                              .value=${this.sshKey}
+                              @input=${(e: Event) => {
+                                this.sshKey = (e.target as HTMLTextAreaElement).value;
+                              }}
+                            ></textarea>
+                          </pine-form-field>
+                          ${this.sshTestResult
+                            ? html`
+                                <pine-alert tone=${this.sshTestResult.ok ? 'success' : 'danger'} compact>
+                                  ${this.sshTestResult.msg}
+                                </pine-alert>
+                              `
+                            : null}
+                          <div class="row-between">
+                            <span></span>
+                            <button
+                              type="button"
+                              class="btn btn-outline btn-sm"
+                              ?disabled=${this.testingSSH}
+                              @click=${this.testSSHConnection}
+                            >
+                              ${pineIcon('refresh', 13)} ${this.testingSSH ? '测试中...' : '测试 SSH 连接'}
+                            </button>
                           </div>
-                        `}
-                  </div>
-                </section>
-              `
-            : null}
+                        </div>
+                      `
+                    : html`
+                        <pine-alert tone="info" compact>平台托管 · 自动部署到本平台容器</pine-alert>
+                      `}
+                </div>
+              </section>
+            `
+          : null}
+
+        <div slot="summary" class="card card-pad">
+          <div class="row-between" style="margin-bottom:10px;">
+            <div class="row-gap" style="font-weight:600;font-size:13.5px;">
+              <span style="color:var(--pine-ai);">${pineIcon('sparkles', 15)}</span>
+              创建配置清单
+            </div>
+            <span class="badge st-ai tnum">${stepIndex} / ${totalSteps}</span>
+          </div>
+          <pine-kv-list compact .items=${summaryItems}></pine-kv-list>
         </div>
 
-        <!-- 右侧：实时配置清单 -->
-        <aside class="side-sticky">
-          <div class="card card-pad">
-            <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:12px;">
-              <div style="display:flex;align-items:center;gap:8px;font-weight:600;font-size:14px;">
-                <span style="color:var(--pine-ai);">${pineIcon('sparkles', 15)}</span>
-                创建配置清单
-              </div>
-              <span class="badge badge-ai">${stepIndex} / ${totalSteps}</span>
-            </div>
-
-            <div class="ai-kv">
-              <span class="muted">项目类型</span>
-              <span>${this.projectTypeLabel()}</span>
-            </div>
-            <div class="ai-kv">
-              <span class="muted">项目名称</span>
-              <strong class="truncate" style="max-width:160px;">${resolvedName || '待填写'}</strong>
-            </div>
-            <div class="ai-kv">
-              <span class="muted">源码存储</span>
-              <span class="badge ${this.sourceMode === 'platform' ? 'badge-primary' : 'badge-neutral'}">
-                ${this.sourceTargetLabel()}
-              </span>
-            </div>
-            <div class="ai-kv">
-              <span class="muted">默认分支</span>
-              <span class="mono">${this.sourceMode === 'platform' ? 'main' : this.defaultBranch || '待获取 / 选择'}</span>
-            </div>
-            <div class="ai-kv">
-              <span class="muted">数据存储</span>
-              <span class="tnum">${enabledStorageCount} 项 · ${this.storageTargetLabel()}</span>
-            </div>
-            ${this.isHostedType()
-              ? html`
-                  <div class="ai-kv">
-                    <span class="muted">部署平台</span>
-                    <span class="badge ${this.deployProvider === 'docker_local' ? 'badge-primary' : 'badge-neutral'}">
-                      ${this.deployTargetLabel()}
-                    </span>
-                  </div>
-                `
-              : this.projectType
-                ? html`
-                    <div class="ai-kv">
-                      <span class="muted">交付方式</span>
-                      <span class="badge badge-neutral">构建产物下载</span>
-                    </div>
-                  `
-                : null}
-            ${this.sourceMode === 'external'
-              ? html`
-                  <div class="ai-kv">
-                    <span class="muted">技术栈识别</span>
-                    <span>
-                      ${this.repoStatus.techStack?.length
-                        ? this.repoStatus.techStack.join(' / ')
-                        : html`<span style="color:var(--pine-ai);">AI 自动识别</span>`}
-                    </span>
-                  </div>
-                `
-              : null}
-          </div>
-        </aside>
-      </div>
-
-      <div class="bottom-bar">
-        <div class="bottom-inner">
-          <div style="flex:1;display:flex;align-items:center;gap:10px;font-size:12.5px;color:var(--pine-text-muted);">
-            <span class="tnum">第 ${stepIndex} 步，共 ${totalSteps} 步</span>
-            <div style="width:120px;height:4px;border-radius:9999px;background:var(--pine-surface-muted);overflow:hidden;">
-              <div
-                style="height:100%;width:${Math.round((stepIndex / totalSteps) * 100)}%;background:linear-gradient(90deg,var(--pine-primary),var(--pine-ai));transition:width 200ms;"
-              ></div>
-            </div>
-          </div>
-          ${this.step > 1
-            ? html`
-                <button
-                  type="button"
-                  class="btn btn-outline"
-                  @click=${() => {
-                    const idx = steps.findIndex((s) => s.n === this.step);
-                    this.step = (steps[Math.max(0, idx - 1)]?.n ?? 1) as WizardStep;
-                  }}
-                >
-                  上一步
-                </button>
-              `
-            : null}
-          ${stepIndex < totalSteps
-            ? html`
-                <button
-                  type="button"
-                  class="btn btn-primary"
-                  @click=${this.goNextStep}
-                >
-                  下一步 ${pineIcon('arrow-right', 14)}
-                </button>
-              `
-            : html`
-                <button
-                  type="button"
-                  class="btn btn-primary"
-                  ?disabled=${this.submitting || this.projectType === ''}
-                  @click=${this.create}
-                >
-                  ${pineIcon('sparkles', 14)} ${this.submitting ? '正在创建项目...' : '完成创建'}
-                </button>
-              `}
-        </div>
-      </div>
+        ${this.step > 1
+          ? html`
+              <button
+                slot="footer-actions"
+                type="button"
+                class="btn btn-outline"
+                @click=${() => {
+                  const idx = steps.findIndex((s) => s.n === this.step);
+                  this.step = (steps[Math.max(0, idx - 1)]?.n ?? 1) as WizardStep;
+                }}
+              >
+                上一步
+              </button>
+            `
+          : null}
+        ${stepIndex < totalSteps
+          ? html`
+              <button slot="footer-actions" type="button" class="btn btn-primary" @click=${this.goNextStep}>
+                下一步 ${pineIcon('arrow-right', 14)}
+              </button>
+            `
+          : html`
+              <button
+                slot="footer-actions"
+                type="button"
+                class="btn btn-primary"
+                ?disabled=${this.submitting || this.projectType === ''}
+                @click=${this.create}
+              >
+                ${pineIcon('sparkles', 14)} ${this.submitting ? '正在创建项目...' : '完成创建'}
+              </button>
+            `}
+      </pine-wizard-layout>
     `;
   }
 }

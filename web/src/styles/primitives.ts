@@ -1,7 +1,7 @@
 import { css } from 'lit';
 
 /**
- * 共享基础样式：1:1 对齐 design/assets/base.css 排版、流光边框、光标、点阵与布局工具类。
+ * 共享基础样式：对齐 Pine 六维 Token 的排版、网格、流光态与布局原语。
  */
 export const pineBaseStyles = css`
   *,
@@ -43,36 +43,36 @@ export const pineBaseStyles = css`
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 16px;
-    padding-bottom: 14px;
+    gap: var(--pine-space-4);
+    padding-bottom: 12px;
     border-bottom: 1px solid var(--pine-border);
-    margin-bottom: 18px;
+    margin-bottom: var(--pine-space-5);
     flex-wrap: wrap;
   }
 
   .page-title {
     margin: 0;
-    font-size: 22px;
+    font-size: var(--pine-text-xl);
     font-weight: 600;
-    letter-spacing: -0.025em;
+    letter-spacing: -0.02em;
     color: var(--pine-text);
     line-height: 1.25;
   }
 
   .page-subtitle {
     margin: 4px 0 0;
-    font-size: 13.5px;
+    font-size: var(--pine-text-sm);
     color: var(--pine-text-muted);
   }
 
   .section-title {
     margin: 0;
-    font-size: 14.5px;
+    font-size: var(--pine-text-lg);
     font-weight: 600;
     color: var(--pine-text);
     display: flex;
     align-items: center;
-    gap: 8px;
+    gap: var(--pine-space-2);
   }
 
   .grid-2 {
@@ -485,47 +485,13 @@ export const pineCardStyles = css`
   .brand-tile {
     display: grid;
     place-items: center;
-    width: 40px;
-    height: 40px;
-    border-radius: 10px;
+    width: 38px;
+    height: 38px;
+    border-radius: var(--pine-radius-md);
     border: 1px solid var(--pine-border);
     background: linear-gradient(180deg, var(--pine-surface), var(--pine-bg));
     box-shadow: var(--pine-shadow-control);
     flex-shrink: 0;
-  }
-
-  /* 可选卡片（2px 边框 + 品牌柔光） */
-  .select-card {
-    position: relative;
-    background: var(--pine-surface);
-    border: 1px solid var(--pine-border);
-    border-radius: 12px;
-    padding: 16px;
-    cursor: pointer;
-    transition: border-color 150ms ease, box-shadow 150ms ease, transform 150ms ease;
-  }
-
-  .select-card:hover {
-    border-color: var(--pine-primary-border);
-    transform: translateY(-1px);
-  }
-
-  .select-card.selected {
-    border: 2px solid var(--pine-primary);
-    box-shadow: 0 0 0 4px var(--pine-primary-soft);
-  }
-
-  .select-card .check-mark {
-    position: absolute;
-    right: 12px;
-    top: 12px;
-    width: 20px;
-    height: 20px;
-    border-radius: 9999px;
-    background: var(--pine-primary);
-    color: var(--pine-on-primary);
-    display: grid;
-    place-items: center;
   }
 
   /* 项目渐变头像 */
@@ -564,15 +530,15 @@ export const pineButtonStyles = css`
     align-items: center;
     justify-content: center;
     gap: 6px;
-    height: 34px;
+    height: var(--pine-control-md);
     padding: 0 14px;
     font-family: var(--pine-font-sans);
     font-size: 13px;
     font-weight: 500;
-    border-radius: 8px;
+    border-radius: var(--pine-radius-md);
     border: 1px solid transparent;
     cursor: pointer;
-    transition: background 150ms ease-out, box-shadow 150ms ease-out, border-color 150ms ease-out;
+    transition: background var(--pine-dur-fast) var(--pine-ease), box-shadow var(--pine-dur-fast) var(--pine-ease), border-color var(--pine-dur-fast) var(--pine-ease);
     white-space: nowrap;
     text-decoration: none;
   }
@@ -583,15 +549,15 @@ export const pineButtonStyles = css`
   }
 
   .btn-sm {
-    height: 30px;
+    height: var(--pine-control-sm);
     padding: 0 10px;
-    font-size: 12px;
+    font-size: var(--pine-text-sm);
   }
 
   .btn-lg {
-    height: 40px;
+    height: var(--pine-control-lg);
     padding: 0 18px;
-    font-size: 14px;
+    font-size: var(--pine-text-md);
   }
 
   .btn-primary {
@@ -926,7 +892,19 @@ export const pineFormStyles = css`
     display: flex;
     flex-direction: column;
     gap: 6px;
-    margin-bottom: 16px;
+    margin-bottom: var(--pine-space-4);
+  }
+
+  .field-sm {
+    max-width: var(--pine-field-sm);
+  }
+
+  .field-md {
+    max-width: var(--pine-field-md);
+  }
+
+  .field-lg {
+    max-width: var(--pine-field-lg);
   }
 
   .field-label,
@@ -937,12 +915,19 @@ export const pineFormStyles = css`
     display: flex;
     align-items: center;
     justify-content: space-between;
+    gap: 8px;
   }
 
   .hint {
-    margin: 4px 0 0;
-    font-size: 12px;
+    margin: 2px 0 0;
+    font-size: var(--pine-text-sm);
     color: var(--pine-text-muted);
+  }
+
+  .field-error {
+    margin: 2px 0 0;
+    font-size: var(--pine-text-sm);
+    color: var(--pine-danger);
   }
 
   .input,
@@ -952,23 +937,29 @@ export const pineFormStyles = css`
     background: var(--pine-surface);
     color: var(--pine-text);
     border: 1px solid var(--pine-border);
-    border-radius: 8px;
+    border-radius: var(--pine-radius-md);
     font-family: var(--pine-font-sans);
     font-size: 13px;
-    padding: 8px 11px;
+    padding: 7px 11px;
     box-shadow: var(--pine-shadow-xs);
-    transition: border-color 150ms ease-out, box-shadow 150ms ease-out;
+    transition: border-color var(--pine-dur-fast) var(--pine-ease), box-shadow var(--pine-dur-fast) var(--pine-ease);
   }
 
   .input,
   .select {
-    height: 36px;
+    height: var(--pine-control-md);
   }
 
   .textarea {
-    min-height: 88px;
+    min-height: 84px;
     resize: vertical;
-    line-height: 1.5;
+    line-height: 1.55;
+  }
+
+  .input:hover:not(:disabled):not(:read-only),
+  .select:hover:not(:disabled),
+  .textarea:hover:not(:disabled):not(:read-only) {
+    border-color: var(--pine-border-strong);
   }
 
   .input:focus,
@@ -979,6 +970,28 @@ export const pineFormStyles = css`
     box-shadow: 0 0 0 3px var(--pine-focus-ring);
   }
 
+  .input.invalid,
+  .select.invalid,
+  .textarea.invalid {
+    border-color: var(--pine-danger);
+    box-shadow: 0 0 0 3px var(--pine-danger-soft);
+  }
+
+  .input:disabled,
+  .select:disabled,
+  .textarea:disabled {
+    background: var(--pine-surface-muted);
+    color: var(--pine-text-muted);
+    cursor: not-allowed;
+    opacity: 0.78;
+  }
+
+  .input:read-only,
+  .textarea:read-only {
+    background: var(--pine-surface-subtle);
+    color: var(--pine-text-secondary);
+  }
+
   .table-wrap {
     width: 100%;
     overflow-x: auto;
@@ -987,21 +1000,22 @@ export const pineFormStyles = css`
   table.pine-table {
     width: 100%;
     border-collapse: collapse;
-    font-size: 13.5px;
+    font-size: 13px;
   }
 
   table.pine-table th {
     text-align: left;
-    font-size: 12px;
+    font-size: var(--pine-text-sm);
     font-weight: 500;
     color: var(--pine-text-muted);
-    padding: 10px 16px;
-    border-bottom: 1px solid var(--pine-border-subtle);
+    padding: 9px 14px;
+    border-bottom: 1px solid var(--pine-border);
     background: var(--pine-table-head-bg);
+    white-space: nowrap;
   }
 
   table.pine-table td {
-    padding: 12px 16px;
+    padding: 10px 14px;
     border-bottom: 1px solid var(--pine-border-subtle);
     color: var(--pine-text);
     vertical-align: middle;
@@ -1012,31 +1026,31 @@ export const pineFormStyles = css`
   }
 
   table.pine-table tbody tr:hover td {
-    background: var(--pine-surface-subtle);
+    background: var(--pine-surface-hover);
   }
 
   .code-block {
     background: var(--pine-surface-subtle);
     border: 1px solid var(--pine-border);
-    border-radius: 8px;
+    border-radius: var(--pine-radius-md);
     font-family: var(--pine-font-mono);
-    font-size: 12px;
+    font-size: var(--pine-text-sm);
     line-height: 20px;
-    padding: 14px;
+    padding: 12px 14px;
     overflow-x: auto;
   }
 
   .sticky-save-bar {
     position: fixed;
-    bottom: 24px;
-    left: calc(50% + 120px);
+    bottom: 20px;
+    left: calc(50% + 116px);
     transform: translateX(-50%);
-    z-index: 40;
+    z-index: var(--pine-z-sticky);
     background: var(--pine-sticky-bar-bg);
     backdrop-filter: blur(10px);
     border: 1px solid var(--pine-border);
     box-shadow: var(--pine-shadow-lg);
-    border-radius: 12px;
+    border-radius: var(--pine-radius-lg);
     padding: 8px 10px 8px 16px;
     display: flex;
     align-items: center;

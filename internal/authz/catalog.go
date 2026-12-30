@@ -34,7 +34,7 @@ func Catalog() []domain.AuthzPermission {
 		{Code: string(PermProjectWrite), Module: "project", Label: "协作与需求变更", Description: "创建/编辑项目、提交需求、澄清、附件、标注、风格与 AI 协作", Risk: "normal", SortOrder: 30},
 		{Code: string(PermMemberAccount), Module: "organization", Label: "成员开户与激活", Description: "按邮箱为本组织新增成员（新邮箱自动开户并发送激活邮件，已有邮箱直接加入本组织），以及重新发送激活邮件；不能修改账号凭证、资料或删除账号", Risk: "high", SortOrder: 45},
 		{Code: string(PermRequirementAccept), Module: "project", Label: "验收通过与上线", Description: "将需求推进到验收通过或上线状态（会合并分支并打版本标签）", Risk: "high", SortOrder: 50},
-		{Code: string(PermProjectManage), Module: "project", Label: "管理资源与交付配置", Description: "管理资源、环境变量、部署目标、仓库、域名、记忆与源码导出", Risk: "normal", SortOrder: 70},
+		{Code: string(PermProjectManage), Module: "project", Label: "管理资源与交付配置", Description: "管理资源、环境变量、部署目标、仓库、域名、记忆与项目导出", Risk: "normal", SortOrder: 70},
 		{Code: string(PermProjectDeploy), Module: "project", Label: "发布与回滚", Description: "触发生产部署、合并发布 PR、续跑部署会话", Risk: "high", SortOrder: 80},
 		{Code: string(PermOrgManage), Module: "organization", Label: "管理组织设置与集成", Description: "修改组织设置、LLM 提供商、通知渠道与 MCP 服务", Risk: "normal", SortOrder: 90},
 		{Code: string(PermSecretManage), Module: "organization", Label: "管理密钥", Description: "查看元数据与创建组织/项目密钥", Risk: "high", SortOrder: 100},

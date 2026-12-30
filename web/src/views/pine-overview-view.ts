@@ -9,9 +9,11 @@ import {
   pineCardStyles,
 } from '../styles/primitives';
 import { pineIcon, type PineIconName } from '../components/pine-icons';
-import { projectAvatarClass } from '../components/pine-app-shell';
 import '../components/pine-charts';
 import '../components/pine-empty-state';
+import '../components/ui';
+import type { PineKvItem } from '../components/ui';
+import '../components/templates';
 import './pine-project-ops-panel';
 
 /**
@@ -313,95 +315,84 @@ export class PineOverviewView extends LitElement {
       ...reqs.filter((r) => ['developing', 'testing', 'plan_review', 'planning', 'draft'].includes(r.status)),
     ].slice(0, 8);
 
+    const techKv: PineKvItem[] = [
+      {
+        label: '代码来源',
+        value: p.managed_mode || p.repo_provider === 'managed' ? '平台托管仓库' : primaryRepoDisplay(p),
+        mono: true,
+      },
+      { label: '默认分支', value: p.default_branch || 'main', mono: true },
+      { label: '项目类型', value: projectTypeLabel(p.project_type) },
+      { label: '托管环境', value: `${envs.length} 个环境 · ${res.length} 项存储资源` },
+      { label: '累计发布次数', value: `${deps.length} 次` },
+      { label: '创建时间', value: p.created_at ? p.created_at.slice(0, 10) : '—', tone: 'muted' },
+    ];
+
     return html`
-      <div class="proj-hero">
-        <div class="proj-hero-left">
-          <span class="avatar proj-av-lg ${projectAvatarClass(p, 0)}">
-            ${p.name.slice(0, 1).toUpperCase()}
-          </span>
-          <div style="min-width:0;">
-            <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
-              <h1 class="page-title">${p.name}</h1>
-              ${hasDeployed
-                ? html`<span class="badge st-ai"><span class="dot"></span>已上线运行</span>`
-                : html`<span class="badge st-neutral"><span class="dot"></span>构建中</span>`}
-              ${reviewCount > 0 ? html`<span class="badge st-gold">${reviewCount} 项待验收</span>` : null}
-            </div>
-            ${p.description ? html`<p class="page-subtitle">${p.description}</p>` : null}
-          </div>
-        </div>
+      <pine-dashboard-layout heading=${p.name}>
+        <span slot="header-meta" class="badge ${hasDeployed ? 'st-ai' : 'st-neutral'}">
+          <span class="dot"></span>${hasDeployed ? '已上线运行' : '构建中'}
+        </span>
+        ${reviewCount > 0 ? html`<span slot="header-meta" class="badge st-gold">${reviewCount} 项待验收</span>` : null}
+        ${p.description ? html`<p slot="header-sub" class="page-subtitle">${p.description}</p>` : null}
+        ${liveUrl
+          ? html`
+              <a slot="header-actions" class="btn btn-outline" href=${liveUrl} target="_blank" rel="noopener noreferrer">
+                ${pineIcon('external', 14)} 打开已上线应用
+              </a>
+            `
+          : null}
+        <button
+          slot="header-actions"
+          type="button"
+          class="btn btn-primary"
+          @click=${() => appState.navigate(`/projects/${p.id}/requirements`)}
+        >
+          ${pineIcon('plus', 14)} 进入需求与验收
+        </button>
 
-        <div style="display:flex;gap:8px;flex-wrap:wrap;">
-          ${liveUrl
-            ? html`
-                <a class="btn btn-outline" href=${liveUrl} target="_blank" rel="noopener noreferrer">
-                  ${pineIcon('external', 14)} 打开已上线应用
-                </a>
-              `
-            : null}
-          <button
-            type="button"
-            class="btn btn-primary"
+        <div slot="kpis" class="grid-4">
+          <pine-stat-card
+            compact
+            interactive
+            ?accent=${reviewCount > 0}
+            label="待验收"
+            value=${String(reviewCount)}
+            icon="eye"
+            tone="gold"
             @click=${() => appState.navigate(`/projects/${p.id}/requirements`)}
-          >
-            ${pineIcon('plus', 14)} 进入需求与验收
-          </button>
+          ></pine-stat-card>
+          <pine-stat-card
+            compact
+            interactive
+            label="构建中"
+            value=${String(activeCount)}
+            icon="sparkles"
+            tone="ai"
+            @click=${() => appState.navigate(`/projects/${p.id}/requirements`)}
+          ></pine-stat-card>
+          <pine-stat-card
+            compact
+            interactive
+            label="需求对齐"
+            value=${String(alignCount)}
+            icon="list"
+            tone="primary"
+            @click=${() => appState.navigate(`/projects/${p.id}/requirements`)}
+          ></pine-stat-card>
+          <pine-stat-card
+            compact
+            interactive
+            label=${isHostedProject ? '已验收与上线' : '已验收交付'}
+            value=${String(doneCount)}
+            icon="check"
+            tone="ok"
+            @click=${() =>
+              appState.navigate(isHostedProject ? `/projects/${p.id}/deployments` : `/projects/${p.id}/requirements`)}
+          ></pine-stat-card>
         </div>
-      </div>
 
-      <div class="grid-4">
-        <div
-          class="card card-hover stat-card"
-          role="button"
-          tabindex="0"
-          @click=${() => appState.navigate(`/projects/${p.id}/requirements`)}
-        >
-          <span class="tile tile-amber">${pineIcon('eye', 16)}</span>
-          <div>
-            <div class="stat-val tnum">${reviewCount}</div>
-            <div class="stat-label">待验收</div>
-          </div>
-        </div>
-        <div
-          class="card card-hover stat-card"
-          role="button"
-          tabindex="0"
-          @click=${() => appState.navigate(`/projects/${p.id}/requirements`)}
-        >
-          <span class="tile tile-violet">${pineIcon('sparkles', 16)}</span>
-          <div>
-            <div class="stat-val tnum">${activeCount}</div>
-            <div class="stat-label">构建中</div>
-          </div>
-        </div>
-        <div
-          class="card card-hover stat-card"
-          role="button"
-          tabindex="0"
-          @click=${() => appState.navigate(`/projects/${p.id}/requirements`)}
-        >
-          <span class="tile tile-indigo">${pineIcon('list', 16)}</span>
-          <div>
-            <div class="stat-val tnum">${alignCount}</div>
-            <div class="stat-label">需求对齐</div>
-          </div>
-        </div>
-        <div
-          class="card card-hover stat-card"
-          role="button"
-          tabindex="0"
-          @click=${() =>
-            appState.navigate(isHostedProject ? `/projects/${p.id}/deployments` : `/projects/${p.id}/requirements`)}
-        >
-          <span class="tile tile-emerald">${pineIcon('check', 16)}</span>
-          <div>
-            <div class="stat-val tnum">${doneCount}</div>
-            <div class="stat-label">${isHostedProject ? '已验收与上线' : '已验收交付'}</div>
-          </div>
-        </div>
-      </div>
-
-      <div class="charts-row">
+        <div class="charts-row" style="margin-top:0;">
         <section class="card">
           <div class="section-head">
             <h2>需求状态分布</h2>
@@ -550,44 +541,16 @@ export class PineOverviewView extends LitElement {
         </div>
       </div>
 
-      <details class="tech-fold">
+      <details class="tech-fold" style="margin-top:0;">
         <summary>
           <span>研发与运维信息</span>
         </summary>
         <div class="tech-fold-body">
-          <div class="grid-2">
-            <div>
-              <div class="kv-row">
-                <span class="muted">代码来源</span>
-                <span class="mono">${p.managed_mode || p.repo_provider === 'managed' ? '平台托管仓库' : primaryRepoDisplay(p)}</span>
-              </div>
-              <div class="kv-row">
-                <span class="muted">默认分支</span>
-                <span class="mono">${p.default_branch || 'main'}</span>
-              </div>
-              <div class="kv-row">
-                <span class="muted">项目类型</span>
-                <span>${projectTypeLabel(p.project_type)}</span>
-              </div>
-            </div>
-            <div>
-              <div class="kv-row">
-                <span class="muted">托管环境</span>
-                <span>${envs.length} 个环境 · ${res.length} 项存储资源</span>
-              </div>
-              <div class="kv-row">
-                <span class="muted">累计发布次数</span>
-                <span class="tnum">${deps.length} 次</span>
-              </div>
-              <div class="kv-row">
-                <span class="muted">创建时间</span>
-                <span class="tnum">${p.created_at ? p.created_at.slice(0, 10) : '—'}</span>
-              </div>
-            </div>
-          </div>
+          <pine-kv-list .columns=${2} .items=${techKv}></pine-kv-list>
           <pine-project-ops-panel .projectId=${this.projectId}></pine-project-ops-panel>
         </div>
       </details>
+      </pine-dashboard-layout>
     `;
   }
 }

@@ -1,6 +1,7 @@
 package testgate
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
@@ -8,9 +9,10 @@ import (
 	"maps"
 	"os"
 	"path"
-	"path/filepath"
 	"slices"
 	"strings"
+
+	"pine/internal/sandbox"
 )
 
 // baselineCheckResult 汇总基线保护检查的违规明细与哈希校验统计。
@@ -63,8 +65,8 @@ func baselinePathHit(raw string) bool {
 
 // evaluateBaselineCheck 同时执行路径规则与可选的内容哈希校验：
 // 路径规则拦截 tests/baseline/ 下任何改动（含移出与改名）；
-// 提供 BaselineHashes 时进一步读取工作目录中的实际文件计算 SHA-256，防止只改内容不改路径的篡改。
-func evaluateBaselineCheck(spec GateSpec) baselineCheckResult {
+// 提供 BaselineHashes 时进一步读取工作目录（支持宿主机与 Docker 容器沙箱）中的实际文件计算 SHA-256。
+func evaluateBaselineCheck(ctx context.Context, sbx sandbox.Provider, spec GateSpec) baselineCheckResult {
 	var res baselineCheckResult
 	for _, fc := range spec.Changed {
 		if !baselinePathHit(fc.Path) {
@@ -80,19 +82,20 @@ func evaluateBaselineCheck(spec GateSpec) baselineCheckResult {
 			break
 		}
 	}
-	hashViolations, checked := verifyBaselineHashes(spec.WorkDir, spec.BaselineHashes)
+	wfs := newWorkspaceFS(ctx, spec.WorkDir, sbx, spec.SandboxID)
+	hashViolations, checked := verifyBaselineHashes(wfs, spec.BaselineHashes)
 	res.hashChecked = checked
 	res.violations = append(res.violations, hashViolations...)
 	return res
 }
 
-// verifyBaselineHashes 按 BaselineHashes（相对路径 → 期望 SHA-256 十六进制摘要）逐个校验工作目录中的文件内容。
-func verifyBaselineHashes(workDir string, hashes map[string]string) ([]string, int) {
+// verifyBaselineHashes 按 BaselineHashes（相对路径 → 期望 SHA-256 十六进制摘要）逐个校验工作区中的文件内容。
+func verifyBaselineHashes(wfs *workspaceFS, hashes map[string]string) ([]string, int) {
 	if len(hashes) == 0 {
 		return nil, 0
 	}
-	if strings.TrimSpace(workDir) == "" {
-		return []string{"已配置基线文件哈希但未提供工作目录，无法校验基线内容"}, 0
+	if wfs == nil || !wfs.available() {
+		return []string{"已配置基线文件哈希但未提供可读工作目录或沙箱，无法校验基线内容"}, 0
 	}
 	var violations []string
 	checked := 0
@@ -103,7 +106,7 @@ func verifyBaselineHashes(workDir string, hashes map[string]string) ([]string, i
 			continue
 		}
 		expected := strings.ToLower(strings.TrimSpace(hashes[rawPath]))
-		got, err := fileSHA256(filepath.Join(workDir, filepath.FromSlash(rel)))
+		got, err := wfs.fileSHA256(rel)
 		checked++
 		if err != nil {
 			violations = append(violations, fmt.Sprintf("受保护基线文件缺失或不可读: %s（%v）", rel, err))

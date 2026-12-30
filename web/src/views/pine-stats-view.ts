@@ -12,6 +12,8 @@ import {
 import { pineIcon } from '../components/pine-icons';
 import '../components/pine-charts';
 import '../components/pine-empty-state';
+import '../components/ui';
+import '../components/templates';
 
 /**
  * 用量统计视图：集中呈现当前组织的 Token 消耗概览、近 7 天趋势、平均任务耗时、阶段分布与调用明细。
@@ -247,224 +249,205 @@ export class PineStatsView extends LitElement {
     const phaseTotalTokens = (summary?.by_phase ?? []).reduce((s, p) => s + p.token_total, 0) || 1;
 
     return html`
-      <div class="page-header">
-        <div>
-          <h1 class="page-title">用量统计</h1>
-        </div>
-        <div style="display:flex;align-items:center;gap:10px;">
-          ${summary
-            ? html`<span class="badge st-info tnum">${summary.period_start} 至 ${summary.period_end}</span>`
-            : null}
-          <button class="btn btn-outline btn-sm" ?disabled=${this.loading} @click=${() => this.load()}>
-            ${pineIcon('refresh', 14)} 刷新
-          </button>
-        </div>
-      </div>
+      <pine-dashboard-layout heading="用量统计">
+        ${summary
+          ? html`<span slot="header-meta" class="badge st-info tnum">${summary.period_start} 至 ${summary.period_end}</span>`
+          : null}
+        <button
+          slot="header-actions"
+          type="button"
+          class="btn btn-outline btn-sm"
+          ?disabled=${this.loading}
+          @click=${() => this.load()}
+        >
+          ${pineIcon('refresh', 14)} 刷新
+        </button>
 
-      ${!canTokenStats
-        ? html`
-            <div class="card card-pad">
-              <pine-empty-state compact icon="trending-up" title="当前角色无权查看组织用量统计"></pine-empty-state>
-            </div>
-          `
-        : this.loading && !summary
-          ? html`<div class="card card-pad muted">正在加载用量统计...</div>`
-          : html`
-              <div class="stats-stack">
+        ${!canTokenStats
+          ? html`
+              <div class="card card-pad">
+                <pine-empty-state compact icon="trending-up" title="当前角色无权查看组织用量统计"></pine-empty-state>
+              </div>
+            `
+          : this.loading && !summary
+            ? html`
                 <div class="kpi-grid">
-                  <section class="card kpi-card">
-                    <div class="kpi-body">
-                      <div class="kpi-head">
-                        <span class="tile tile-sm tile-indigo">${pineIcon('trending-up', 15)}</span>
-                        <span class="kpi-title">累计 Token 总量</span>
-                      </div>
-                      <div class="kpi-val tnum">
-                        ${summary ? formatTokens(summary.total_tokens) : '—'}
-                      </div>
-                      <div class="kpi-sub tnum">
-                        ${summary
-                          ? `输入 ${formatTokens(summary.total_input)} · 输出 ${formatTokens(summary.total_output)}`
-                          : '—'}
-                      </div>
-                    </div>
-                    <div class="kpi-spark">
-                      <pine-sparkline .values=${tokenSpark} color="var(--pine-primary)" .height=${38}></pine-sparkline>
-                    </div>
-                  </section>
+                  ${[1, 2, 3].map(() => html`<div class="card card-pad"><div class="skeleton" style="height:96px;"></div></div>`)}
+                </div>
+              `
+            : html`
+                <div slot="kpis" class="kpi-grid">
+                  <pine-stat-card
+                    label="累计 Token 总量"
+                    value=${summary ? formatTokens(summary.total_tokens) : '—'}
+                    sub=${summary
+                      ? `输入 ${formatTokens(summary.total_input)} · 输出 ${formatTokens(summary.total_output)}`
+                      : '—'}
+                    icon="trending-up"
+                    tone="primary"
+                  >
+                    <pine-sparkline .values=${tokenSpark} color="var(--pine-primary)" .height=${34}></pine-sparkline>
+                  </pine-stat-card>
 
-                  <section class="card kpi-card">
-                    <div class="kpi-body">
-                      <div class="kpi-head">
-                        <span class="tile tile-sm tile-violet">${pineIcon('sparkles', 15)}</span>
-                        <span class="kpi-title">累计 AI 调用次数</span>
-                      </div>
-                      <div class="kpi-val tnum">
-                        ${summary ? `${summary.call_count.toLocaleString('zh-CN')} 次` : '—'}
-                      </div>
-                      <div class="kpi-sub tnum">
-                        近 7 天 ${weekCalls.toLocaleString('zh-CN')} 次 · ${formatTokens(weekTokens)} Token
-                      </div>
-                    </div>
-                    <div class="kpi-spark">
-                      <pine-sparkline .values=${callSpark} color="var(--pine-ai)" .height=${38}></pine-sparkline>
-                    </div>
-                  </section>
+                  <pine-stat-card
+                    label="累计 AI 调用次数"
+                    value=${summary ? `${summary.call_count.toLocaleString('zh-CN')} 次` : '—'}
+                    sub=${`近 7 天 ${weekCalls.toLocaleString('zh-CN')} 次 · ${formatTokens(weekTokens)} Token`}
+                    icon="sparkles"
+                    tone="ai"
+                  >
+                    <pine-sparkline .values=${callSpark} color="var(--pine-ai)" .height=${34}></pine-sparkline>
+                  </pine-stat-card>
 
-                  <section class="card kpi-card">
-                    <div class="kpi-body">
-                      <div class="kpi-head">
-                        <span class="tile tile-sm tile-emerald">${pineIcon('jobs', 15)}</span>
-                        <span class="kpi-title">近 7 天平均耗时</span>
-                      </div>
-                      <div class="kpi-val tnum">${avgLabel}</div>
-                      <div class="kpi-sub tnum">
-                        近 7 天完成 ${recentDurs.length} 次任务
-                      </div>
-                    </div>
-                    <div class="kpi-spark">
-                      <pine-sparkline .values=${durSpark} color="var(--pine-success)" .height=${38}></pine-sparkline>
-                    </div>
-                  </section>
+                  <pine-stat-card
+                    label="近 7 天平均耗时"
+                    value=${avgLabel}
+                    sub=${`近 7 天完成 ${recentDurs.length} 次任务`}
+                    icon="jobs"
+                    tone="ok"
+                  >
+                    <pine-sparkline .values=${durSpark} color="var(--pine-success)" .height=${34}></pine-sparkline>
+                  </pine-stat-card>
                 </div>
 
                 <div class="grid-2" style="align-items:start;">
-                  <section class="card">
-                    <div class="section-head">
+                  <pine-data-table ?empty=${trend.length === 0} emptyIcon="trending-up" emptyTitle="暂无趋势数据">
+                    <div slot="header" class="section-head">
                       <h2>近 7 天 Token 趋势</h2>
                       <span class="header-meta tnum">合计 ${formatTokens(weekTokens)}</span>
                     </div>
-                    <div class="table-wrap">
-                      <table class="pine-table">
-                        <thead>
-                          <tr>
-                            <th>日期</th>
-                            <th class="num-col">调用</th>
-                            <th class="num-col">输入</th>
-                            <th class="num-col">输出</th>
-                            <th class="num-col">合计</th>
-                            <th class="bar-cell">趋势</th>
-                          </tr>
-                        </thead>
-                        <tbody>
-                          ${trend.length === 0
-                            ? html`<tr><td colspan="6" class="muted" style="text-align:center;padding:24px;">暂无趋势数据</td></tr>`
-                            : trend.map((d) => {
-                                const pct = d.token_total > 0 ? Math.max(4, Math.round((d.token_total / maxDailyTokens) * 100)) : 0;
-                                return html`
-                                  <tr>
-                                    <td class="mono tnum" style="font-size:12.5px;">${d.date}</td>
-                                    <td class="num-col tnum muted">${d.calls ?? 0}</td>
-                                    <td class="num-col tnum muted">${formatTokens(d.token_input)}</td>
-                                    <td class="num-col tnum muted">${formatTokens(d.token_output)}</td>
-                                    <td class="num-col tnum" style="font-weight:600;">${formatTokens(d.token_total)}</td>
-                                    <td class="bar-cell">
-                                      <div class="bar-track">
-                                        <div class="bar-fill" style="width:${pct}%;"></div>
-                                      </div>
-                                    </td>
-                                  </tr>
-                                `;
-                              })}
-                        </tbody>
-                      </table>
-                    </div>
-                  </section>
-
-                  <section class="card">
-                    <div class="section-head">
-                      <h2>按执行阶段分布</h2>
-                      <span class="header-meta tnum">共 ${(summary?.by_phase ?? []).length} 个阶段</span>
-                    </div>
-                    <div class="table-wrap">
-                      <table class="pine-table">
-                        <thead>
-                          <tr>
-                            <th>阶段</th>
-                            <th class="num-col">调用</th>
-                            <th class="num-col">输入 / 输出</th>
-                            <th class="num-col">合计</th>
-                            <th class="bar-cell">占比</th>
-                          </tr>
-                        </thead>
-                        <tbody>
-                          ${(summary?.by_phase ?? []).length === 0
-                            ? html`<tr><td colspan="5" class="muted" style="text-align:center;padding:24px;">暂无阶段统计</td></tr>`
-                            : (summary?.by_phase ?? []).map((p) => {
-                                const pct = Math.round((p.token_total / phaseTotalTokens) * 1000) / 10;
-                                const barW = p.token_total > 0 ? Math.max(4, Math.round((p.token_total / phaseTotalTokens) * 100)) : 0;
-                                return html`
-                                  <tr>
-                                    <td><span class="badge st-muted">${this.phaseLabel(p.phase)}</span></td>
-                                    <td class="num-col tnum">${p.calls}</td>
-                                    <td class="num-col tnum muted" style="font-size:12.5px;">
-                                      ${formatTokens(p.token_input)} / ${formatTokens(p.token_output)}
-                                    </td>
-                                    <td class="num-col tnum" style="font-weight:600;">${formatTokens(p.token_total)}</td>
-                                    <td class="bar-cell">
-                                      <div class="share-wrap">
-                                        <div class="bar-track" style="flex:1;">
-                                          <div class="bar-fill ai" style="width:${barW}%;"></div>
-                                        </div>
-                                        <span class="share-pct tnum">${pct}%</span>
-                                      </div>
-                                    </td>
-                                  </tr>
-                                `;
-                              })}
-                        </tbody>
-                      </table>
-                    </div>
-                  </section>
-                </div>
-
-                <section class="card">
-                  <div class="section-head">
-                    <h2>Token 统计明细</h2>
-                    <span class="header-meta tnum">近 ${(summary?.events ?? []).length} 条</span>
-                  </div>
-                  <div class="table-wrap">
                     <table class="pine-table">
                       <thead>
                         <tr>
-                          <th>时间</th>
-                          <th>阶段</th>
-                          <th>模型</th>
+                          <th>日期</th>
+                          <th class="num-col">调用</th>
                           <th class="num-col">输入</th>
                           <th class="num-col">输出</th>
                           <th class="num-col">合计</th>
-                          <th class="num-col">耗时</th>
+                          <th class="bar-cell">趋势</th>
                         </tr>
                       </thead>
                       <tbody>
-                        ${(summary?.events ?? []).length === 0
-                          ? html`<tr><td colspan="7" class="muted" style="text-align:center;padding:28px;">暂无 AI 调用记录</td></tr>`
-                          : (summary?.events ?? []).map((ev) => {
-                              const total = (ev.token_input ?? 0) + (ev.token_output ?? 0);
-                              return html`
-                                <tr>
-                                  <td class="muted tnum" style="white-space:nowrap;" title=${formatLocalTime(ev.created_at)}>
-                                    ${formatRelativeTime(ev.created_at)}
-                                  </td>
-                                  <td><span class="badge st-muted">${this.phaseLabel(ev.phase)}</span></td>
-                                  <td>
-                                    <div class="model-cell">
-                                      ${ev.provider ? html`<span class="provider-tag mono">${ev.provider}</span>` : null}
-                                      <span class="model-name mono truncate">${ev.model || '—'}</span>
-                                    </div>
-                                  </td>
-                                  <td class="num-col tnum muted">${ev.token_input.toLocaleString('zh-CN')}</td>
-                                  <td class="num-col tnum muted">${ev.token_output.toLocaleString('zh-CN')}</td>
-                                  <td class="num-col tnum" style="font-weight:600;">${total.toLocaleString('zh-CN')}</td>
-                                  <td class="num-col tnum muted">${ev.duration_ms > 0 ? `${(ev.duration_ms / 1000).toFixed(1)}s` : '—'}</td>
-                                </tr>
-                              `;
-                            })}
+                        ${trend.map((d) => {
+                          const pct =
+                            d.token_total > 0 ? Math.max(4, Math.round((d.token_total / maxDailyTokens) * 100)) : 0;
+                          return html`
+                            <tr>
+                              <td class="mono tnum" style="font-size:12.5px;">${d.date}</td>
+                              <td class="num-col tnum muted">${d.calls ?? 0}</td>
+                              <td class="num-col tnum muted">${formatTokens(d.token_input)}</td>
+                              <td class="num-col tnum muted">${formatTokens(d.token_output)}</td>
+                              <td class="num-col tnum" style="font-weight:600;">${formatTokens(d.token_total)}</td>
+                              <td class="bar-cell">
+                                <div class="bar-track">
+                                  <div class="bar-fill" style="width:${pct}%;"></div>
+                                </div>
+                              </td>
+                            </tr>
+                          `;
+                        })}
                       </tbody>
                     </table>
+                  </pine-data-table>
+
+                  <pine-data-table
+                    ?empty=${(summary?.by_phase ?? []).length === 0}
+                    emptyIcon="layers"
+                    emptyTitle="暂无阶段统计"
+                  >
+                    <div slot="header" class="section-head">
+                      <h2>按执行阶段分布</h2>
+                      <span class="header-meta tnum">共 ${(summary?.by_phase ?? []).length} 个阶段</span>
+                    </div>
+                    <table class="pine-table">
+                      <thead>
+                        <tr>
+                          <th>阶段</th>
+                          <th class="num-col">调用</th>
+                          <th class="num-col">输入 / 输出</th>
+                          <th class="num-col">合计</th>
+                          <th class="bar-cell">占比</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        ${(summary?.by_phase ?? []).map((p) => {
+                          const pct = Math.round((p.token_total / phaseTotalTokens) * 1000) / 10;
+                          const barW =
+                            p.token_total > 0 ? Math.max(4, Math.round((p.token_total / phaseTotalTokens) * 100)) : 0;
+                          return html`
+                            <tr>
+                              <td><span class="badge st-neutral">${this.phaseLabel(p.phase)}</span></td>
+                              <td class="num-col tnum">${p.calls}</td>
+                              <td class="num-col tnum muted" style="font-size:12.5px;">
+                                ${formatTokens(p.token_input)} / ${formatTokens(p.token_output)}
+                              </td>
+                              <td class="num-col tnum" style="font-weight:600;">${formatTokens(p.token_total)}</td>
+                              <td class="bar-cell">
+                                <div class="share-wrap">
+                                  <div class="bar-track" style="flex:1;">
+                                    <div class="bar-fill ai" style="width:${barW}%;"></div>
+                                  </div>
+                                  <span class="share-pct tnum">${pct}%</span>
+                                </div>
+                              </td>
+                            </tr>
+                          `;
+                        })}
+                      </tbody>
+                    </table>
+                  </pine-data-table>
+                </div>
+
+                <pine-data-table
+                  ?empty=${(summary?.events ?? []).length === 0}
+                  emptyIcon="file-text"
+                  emptyTitle="暂无 AI 调用记录"
+                >
+                  <div slot="header" class="section-head">
+                    <h2>Token 统计明细</h2>
+                    <span class="header-meta tnum">近 ${(summary?.events ?? []).length} 条</span>
                   </div>
-                </section>
-              </div>
-            `}
+                  <table class="pine-table">
+                    <thead>
+                      <tr>
+                        <th>时间</th>
+                        <th>阶段</th>
+                        <th>模型</th>
+                        <th class="num-col">输入</th>
+                        <th class="num-col">输出</th>
+                        <th class="num-col">合计</th>
+                        <th class="num-col">耗时</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      ${(summary?.events ?? []).map((ev) => {
+                        const total = (ev.token_input ?? 0) + (ev.token_output ?? 0);
+                        return html`
+                          <tr>
+                            <td class="muted tnum" style="white-space:nowrap;" title=${formatLocalTime(ev.created_at)}>
+                              ${formatRelativeTime(ev.created_at)}
+                            </td>
+                            <td><span class="badge st-neutral">${this.phaseLabel(ev.phase)}</span></td>
+                            <td>
+                              <div class="model-cell">
+                                ${ev.provider ? html`<span class="provider-tag mono">${ev.provider}</span>` : null}
+                                <span class="model-name mono truncate">${ev.model || '—'}</span>
+                              </div>
+                            </td>
+                            <td class="num-col tnum muted">${ev.token_input.toLocaleString('zh-CN')}</td>
+                            <td class="num-col tnum muted">${ev.token_output.toLocaleString('zh-CN')}</td>
+                            <td class="num-col tnum" style="font-weight:600;">${total.toLocaleString('zh-CN')}</td>
+                            <td class="num-col tnum muted">
+                              ${ev.duration_ms > 0 ? `${(ev.duration_ms / 1000).toFixed(1)}s` : '—'}
+                            </td>
+                          </tr>
+                        `;
+                      })}
+                    </tbody>
+                  </table>
+                </pine-data-table>
+              `}
+      </pine-dashboard-layout>
     `;
   }
 }

@@ -90,7 +90,7 @@ export class PineAuthView extends LitElement {
         --pine-surface: var(--pine-light-surface);
         --pine-surface-subtle: var(--pine-light-surface-subtle);
         --pine-surface-muted: var(--pine-light-surface-muted);
-        --pine-bg-subtle: var(--pine-light-bg-subtle);
+        --pine-surface-subtle: var(--pine-light-surface-subtle);
         --pine-border: var(--pine-light-border);
         --pine-border-strong: var(--pine-light-border-strong);
         --pine-border-subtle: var(--pine-light-border-subtle);
@@ -398,7 +398,7 @@ export class PineAuthView extends LitElement {
 
       .auth-alert.info {
         border: 1px solid var(--pine-auth-info-border);
-        background: var(--pine-bg-subtle);
+        background: var(--pine-surface-subtle);
         color: var(--pine-auth-info-text);
       }
 
@@ -449,7 +449,7 @@ export class PineAuthView extends LitElement {
 
       .auth-org:hover:not(:disabled) {
         border-color: var(--pine-brand);
-        background: var(--pine-bg-subtle);
+        background: var(--pine-surface-subtle);
       }
 
       .auth-org:disabled {

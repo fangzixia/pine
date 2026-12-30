@@ -7,6 +7,14 @@ import { pineIcon } from '../components/pine-icons';
 import { projectAvatarClass } from '../components/pine-app-shell';
 import '../components/pine-charts';
 import '../components/pine-empty-state';
+import '../components/ui';
+import type { PineSegmentedOption } from '../components/ui';
+import '../components/templates';
+
+const VIEW_MODE_OPTIONS: readonly PineSegmentedOption[] = [
+  { value: 'grid', label: '卡片', icon: 'dashboard' },
+  { value: 'list', label: '列表', icon: 'list' },
+];
 
 /**
  * 1:1 对齐 design/projects.html 的项目管理视图：
@@ -26,58 +34,20 @@ export class PineProjectsView extends LitElement {
     pineBadgeStyles,
     pineFormStyles,
     css`
-      .summary-tile {
-        display: flex;
-        align-items: center;
-        gap: 12px;
-        padding: 12px 16px;
-      }
-
-      .toolbar {
-        display: flex;
-        align-items: center;
-        gap: 10px;
-        margin-bottom: 20px;
-        flex-wrap: wrap;
-      }
-
-      .search-box {
-        position: relative;
-        width: 280px;
-      }
-
-      .search-box .search-ic {
-        position: absolute;
-        left: 11px;
-        top: 50%;
-        transform: translateY(-50%);
-        color: var(--pine-text-faint);
-        pointer-events: none;
-      }
-
-      .repo-strip {
-        margin-top: 14px;
-        display: flex;
-        align-items: flex-end;
-        justify-content: space-between;
-        gap: 12px;
-        border-radius: 8px;
-        background: var(--pine-surface-subtle);
-        padding: 10px 12px;
-      }
-
       .dashed-new {
         display: flex;
         flex-direction: column;
         align-items: center;
         justify-content: center;
-        border-radius: 12px;
-        border: 2px dashed var(--pine-border-strong);
+        border-radius: var(--pine-radius-lg);
+        border: 1.5px dashed var(--pine-border-strong);
         background: var(--pine-surface-subtle);
         padding: 24px;
         text-align: center;
         cursor: pointer;
-        transition: border-color 150ms, background 150ms;
+        transition:
+          border-color var(--pine-dur-fast) var(--pine-ease),
+          background var(--pine-dur-fast) var(--pine-ease);
       }
 
       .dashed-new:hover {
@@ -143,217 +113,183 @@ export class PineProjectsView extends LitElement {
         (p.repositories ?? []).some((r) => r.repo_url.toLowerCase().includes(kw) || r.mount_path.toLowerCase().includes(kw))
     );
 
+    const managedCount = this.projects.filter((p) => p.managed_mode || p.repo_provider === 'managed').length;
+    const externalCount = this.projects.length - managedCount;
+    const totalTokens = formatTokens(this.projects.reduce((acc, p) => acc + (p.token_total ?? 0), 0));
+
     return html`
-      <div class="page-header">
-        <div>
-          <h1 class="page-title">项目</h1>
-        </div>
-        <button class="btn btn-primary" @click=${() => appState.navigate('/projects/new')}>
+      <pine-list-layout heading="项目">
+        <button slot="header-actions" type="button" class="btn btn-primary" @click=${() => appState.navigate('/projects/new')}>
           ${pineIcon('plus', 15)} 新建项目
         </button>
-      </div>
 
-      <!-- 4 张产品视角汇总条 -->
-      <div class="grid-4" style="margin-bottom:20px;">
-        <div class="card summary-tile">
-          <span class="tile tile-indigo">${pineIcon('projects', 16)}</span>
-          <div>
-            <div style="font-size:12px;color:var(--pine-text-muted);">全部项目</div>
-            <div style="font-size:18px;font-weight:600;" class="tnum">${this.projects.length}</div>
-          </div>
+        <div slot="summary" class="grid-4">
+          <pine-stat-card compact label="全部项目" value=${String(this.projects.length)} icon="projects" tone="primary"></pine-stat-card>
+          <pine-stat-card compact label="平台托管源码" value=${String(managedCount)} icon="sparkles" tone="ok"></pine-stat-card>
+          <pine-stat-card compact label="外部仓库接入" value=${String(externalCount)} icon="globe" tone="ai"></pine-stat-card>
+          <pine-stat-card compact label="累计 AI 协作" value=${totalTokens} icon="check" tone="gold"></pine-stat-card>
         </div>
-        <div class="card summary-tile">
-          <span class="tile tile-emerald">${pineIcon('sparkles', 16)}</span>
-          <div>
-            <div style="font-size:12px;color:var(--pine-text-muted);">平台托管源码</div>
-            <div style="font-size:18px;font-weight:600;" class="tnum">
-              ${this.projects.filter((p) => p.managed_mode || p.repo_provider === 'managed').length}
-            </div>
-          </div>
-        </div>
-        <div class="card summary-tile">
-          <span class="tile tile-violet">${pineIcon('globe', 16)}</span>
-          <div>
-            <div style="font-size:12px;color:var(--pine-text-muted);">外部仓库接入</div>
-            <div style="font-size:18px;font-weight:600;" class="tnum">
-              ${this.projects.filter((p) => !p.managed_mode && p.repo_provider !== 'managed').length}
-            </div>
-          </div>
-        </div>
-        <div class="card summary-tile">
-          <span class="tile tile-amber">${pineIcon('check', 16)}</span>
-          <div>
-            <div style="font-size:12px;color:var(--pine-text-muted);">累计 AI 协作</div>
-            <div style="font-size:18px;font-weight:600;" class="tnum">
-              ${formatTokens(this.projects.reduce((acc, p) => acc + (p.token_total ?? 0), 0))}
-            </div>
-          </div>
-        </div>
-      </div>
 
-      <!-- 筛选与视图切换栏 -->
-      <div class="toolbar">
-        <div class="search-box">
-          <span class="search-ic">${pineIcon('search', 15)}</span>
-          <input
-            class="input"
-            style="padding-left:34px;"
-            placeholder="搜索项目名称或仓库"
-            .value=${this.keyword}
-            @input=${(e: Event) => {
-              this.keyword = (e.target as HTMLInputElement).value;
+        <pine-filter-bar
+          slot="toolbar"
+          placeholder="搜索项目名称或仓库"
+          .search=${this.keyword}
+          @search-change=${(e: CustomEvent<{ value: string }>) => {
+            this.keyword = e.detail.value;
+          }}
+        >
+          <pine-segmented
+            slot="actions"
+            size="sm"
+            ariaLabel="视图模式"
+            .options=${VIEW_MODE_OPTIONS}
+            .value=${this.viewMode}
+            @change=${(e: CustomEvent<{ value: string }>) => {
+              this.viewMode = e.detail.value as 'grid' | 'list';
             }}
-          />
-        </div>
-        <div style="margin-left:auto;display:flex;align-items:center;gap:10px;">
-          <div class="seg">
-            <button
-              class=${this.viewMode === 'grid' ? 'on' : ''}
-              @click=${() => {
-                this.viewMode = 'grid';
-              }}
-            >
-              ${pineIcon('dashboard', 14)} 卡片
-            </button>
-            <button
-              class=${this.viewMode === 'list' ? 'on' : ''}
-              @click=${() => {
-                this.viewMode = 'list';
-              }}
-            >
-              ${pineIcon('list', 14)} 列表
-            </button>
-          </div>
-        </div>
-      </div>
+          ></pine-segmented>
+        </pine-filter-bar>
 
-      ${this.loading && this.projects.length === 0
-        ? html`<div class="card card-pad muted">正在加载项目...</div>`
-        : list.length === 0
+        ${this.viewMode === 'list'
           ? html`
-              <pine-empty-state
-                icon="projects"
-                title=${this.keyword.trim() ? '没有匹配的项目' : '暂无项目'}
-                actionLabel=${this.keyword.trim() ? '' : '新建项目'}
-                @action=${() => appState.navigate('/projects/new')}
-              ></pine-empty-state>
-            `
-          : this.viewMode === 'list'
-          ? html`
-              <div class="card">
-                <div class="table-wrap">
-                  <table class="pine-table">
-                    <thead>
-                      <tr>
-                        <th>项目</th>
-                        <th>技术栈</th>
-                        <th>仓库地址</th>
-                        <th>Token 用量</th>
-                        <th>AI 引擎</th>
-                        <th>更新时间</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      ${list.map(
-                        (p, idx) => html`
-                          <tr
-                            tabindex="0"
-                            style="cursor:pointer;"
-                            @click=${() => appState.navigate(`/projects/${p.id}/overview`)}
-                            @keydown=${(e: KeyboardEvent) => {
-                              if (e.key === 'Enter' || e.key === ' ') {
-                                e.preventDefault();
-                                appState.navigate(`/projects/${p.id}/overview`);
-                              }
-                            }}
-                          >
-                            <td>
-                              <div style="display:flex;align-items:center;gap:10px;">
-                                <span class="avatar ${projectAvatarClass(p, idx)}" style="width:32px;height:32px;border-radius:8px;font-size:13px;">
-                                  ${p.name.slice(0, 1)}
-                                </span>
-                                <div>
-                                  <div style="font-weight:600;">${p.name}</div>
-                                  <div class="mono muted" style="font-size:11.5px;">${p.slug}</div>
-                                </div>
-                              </div>
-                            </td>
-                            <td>
-                              <div style="display:flex;gap:4px;flex-wrap:wrap;">
-                                ${(p.tech_stack ?? []).map((t) => html`<span class="tag">${t}</span>`)}
-                              </div>
-                            </td>
-                            <td class="mono muted" style="font-size:12px;">${primaryRepoDisplay(p)}</td>
-                            <td
-                              class="mono tnum muted"
-                              style="font-size:12px;"
-                              title=${`输入 ${formatTokens(p.token_input)} / 输出 ${formatTokens(p.token_output)}`}
-                            >
-                              ${formatTokens(p.token_total)}
-                            </td>
-                            <td><span class="badge badge-primary">${p.agent_mode}</span></td>
-                            <td class="muted">${formatRelativeTime(p.updated_at)}</td>
-                          </tr>
-                        `
-                      )}
-                    </tbody>
-                  </table>
-                </div>
-              </div>
-            `
-          : html`
-              <div class="grid-3">
-                ${list.map(
-                  (p, idx) => html`
-                    <button
-                      type="button"
-                      class="card card-hover project-card"
-                      style="padding:20px;"
-                      @click=${() => appState.navigate(`/projects/${p.id}/requirements`)}
-                    >
-                      <div style="display:flex;align-items:flex-start;gap:12px;">
-                        <span
-                          class="avatar ${projectAvatarClass(p, idx)}"
-                          style="width:44px;height:44px;border-radius:12px;font-size:16px;"
+              <pine-data-table
+                ?loading=${this.loading && this.projects.length === 0}
+                ?empty=${list.length === 0}
+                emptyIcon="projects"
+                emptyTitle=${this.keyword.trim() ? '没有匹配的项目' : '暂无项目'}
+                emptyActionLabel=${this.keyword.trim() ? '' : '新建项目'}
+                @empty-action=${() => appState.navigate('/projects/new')}
+              >
+                <table class="pine-table">
+                  <thead>
+                    <tr>
+                      <th>项目</th>
+                      <th>技术栈</th>
+                      <th>仓库地址</th>
+                      <th>Token 用量</th>
+                      <th>AI 引擎</th>
+                      <th style="text-align:right;">更新时间</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    ${list.map(
+                      (p, idx) => html`
+                        <tr
+                          tabindex="0"
+                          style="cursor:pointer;"
+                          @click=${() => appState.navigate(`/projects/${p.id}/overview`)}
+                          @keydown=${(e: KeyboardEvent) => {
+                            if (e.key === 'Enter' || e.key === ' ') {
+                              e.preventDefault();
+                              appState.navigate(`/projects/${p.id}/overview`);
+                            }
+                          }}
                         >
-                          ${p.name.slice(0, 1)}
-                        </span>
-                        <div style="min-width:0;flex:1;">
-                          <div style="font-weight:600;font-size:15px;" class="truncate">${p.name}</div>
-                          <div class="muted" style="font-size:12px;margin-top:2px;">
-                            ${p.managed_mode || p.repo_provider === 'managed' ? '平台托管仓库' : primaryRepoDisplay(p).replace(/^https?:\/\//, '')}
+                          <td>
+                            <div class="row-gap">
+                              <span class="avatar ${projectAvatarClass(p, idx)}" style="width:30px;height:30px;border-radius:8px;font-size:12.5px;">
+                                ${p.name.slice(0, 1)}
+                              </span>
+                              <div>
+                                <div style="font-weight:600;">${p.name}</div>
+                                <div class="mono muted" style="font-size:11.5px;">${p.slug}</div>
+                              </div>
+                            </div>
+                          </td>
+                          <td>
+                            <div class="row-gap" style="gap:4px;">
+                              ${(p.tech_stack ?? []).map((t) => html`<span class="tag">${t}</span>`)}
+                            </div>
+                          </td>
+                          <td class="mono muted" style="font-size:12px;">${primaryRepoDisplay(p)}</td>
+                          <td
+                            class="mono tnum muted"
+                            style="font-size:12px;"
+                            title=${`输入 ${formatTokens(p.token_input)} / 输出 ${formatTokens(p.token_output)}`}
+                          >
+                            ${formatTokens(p.token_total)}
+                          </td>
+                          <td><span class="badge badge-primary">${p.agent_mode}</span></td>
+                          <td class="muted tnum" style="text-align:right;">${formatRelativeTime(p.updated_at)}</td>
+                        </tr>
+                      `
+                    )}
+                  </tbody>
+                </table>
+              </pine-data-table>
+            `
+          : this.loading && this.projects.length === 0
+            ? html`
+                <div class="grid-3">
+                  ${[1, 2, 3].map(() => html`<div class="card card-pad"><div class="skeleton" style="height:128px;"></div></div>`)}
+                </div>
+              `
+            : list.length === 0
+              ? html`
+                  <pine-empty-state
+                    icon="projects"
+                    title=${this.keyword.trim() ? '没有匹配的项目' : '暂无项目'}
+                    actionLabel=${this.keyword.trim() ? '' : '新建项目'}
+                    @action=${() => appState.navigate('/projects/new')}
+                  ></pine-empty-state>
+                `
+              : html`
+                  <div class="grid-3">
+                    ${list.map(
+                      (p, idx) => html`
+                        <button
+                          type="button"
+                          class="card card-hover project-card"
+                          style="padding:18px 20px;"
+                          @click=${() => appState.navigate(`/projects/${p.id}/requirements`)}
+                        >
+                          <div style="display:flex;align-items:flex-start;gap:12px;">
+                            <span
+                              class="avatar ${projectAvatarClass(p, idx)}"
+                              style="width:40px;height:40px;border-radius:10px;font-size:15px;"
+                            >
+                              ${p.name.slice(0, 1)}
+                            </span>
+                            <div style="min-width:0;flex:1;">
+                              <div style="font-weight:600;font-size:14.5px;" class="truncate">${p.name}</div>
+                              <div class="muted truncate" style="font-size:12px;margin-top:2px;">
+                                ${p.managed_mode || p.repo_provider === 'managed'
+                                  ? '平台托管仓库'
+                                  : primaryRepoDisplay(p).replace(/^https?:\/\//, '')}
+                              </div>
+                            </div>
+                            <span class="badge ${p.managed_mode || p.repo_provider === 'managed' ? 'st-ok' : 'st-info'}">
+                              ${p.managed_mode || p.repo_provider === 'managed' ? '托管' : '外部'}
+                            </span>
                           </div>
-                        </div>
-                        <span class="badge ${p.managed_mode || p.repo_provider === 'managed' ? 'st-ok' : 'st-info'}">
-                          ${p.managed_mode || p.repo_provider === 'managed' ? '平台托管仓库' : '外部仓库'}
-                        </span>
-                      </div>
 
-                      ${p.description
-                        ? html`<p class="line-clamp-2" style="margin:12px 0 0;font-size:13.5px;color:var(--pine-text-secondary);min-height:40px;">
-                            ${p.description}
-                          </p>`
-                        : html`<div style="min-height:40px;margin-top:12px;"></div>`}
+                          ${p.description
+                            ? html`<p class="line-clamp-2" style="margin:12px 0 0;font-size:13px;color:var(--pine-text-secondary);min-height:38px;">
+                                ${p.description}
+                              </p>`
+                            : html`<div style="min-height:38px;margin-top:12px;"></div>`}
 
-                      <div style="margin-top:14px;padding-top:12px;border-top:1px solid var(--pine-border-subtle);display:flex;align-items:center;justify-content:space-between;font-size:12px;">
-                        <span style="color:var(--pine-text-faint);">更新于 ${formatRelativeTime(p.updated_at)}</span>
-                        <span style="color:var(--pine-primary);font-weight:500;">需求与验收 →</span>
+                          <div
+                            style="margin-top:12px;padding-top:10px;border-top:1px solid var(--pine-border-subtle);display:flex;align-items:center;justify-content:space-between;font-size:12px;"
+                          >
+                            <span style="color:var(--pine-text-faint);" class="tnum">更新于 ${formatRelativeTime(p.updated_at)}</span>
+                            <span style="color:var(--pine-primary);font-weight:500;">需求与验收 →</span>
+                          </div>
+                        </button>
+                      `
+                    )}
+
+                    <button type="button" class="dashed-new" @click=${() => appState.navigate('/projects/new')}>
+                      <span class="tile tile-indigo">${pineIcon('plus', 18)}</span>
+                      <div style="margin-top:12px;font-weight:600;font-size:14px;">新建项目</div>
+                      <div style="margin-top:10px;display:flex;gap:8px;">
+                        <span class="btn btn-outline btn-sm">${pineIcon('git', 13)} 接入仓库</span>
+                        <span class="btn btn-outline btn-sm">${pineIcon('sparkles', 13)} AI 创建</span>
                       </div>
                     </button>
-                  `
-                )}
-
-                <!-- 1:1 虚线新建项目卡 -->
-                <button type="button" class="dashed-new" @click=${() => appState.navigate('/projects/new')}>
-                  <span class="tile tile-indigo tile-lg">${pineIcon('plus', 20)}</span>
-                  <div style="margin-top:14px;font-weight:600;font-size:15px;">新建项目</div>
-                  <div style="margin-top:14px;display:flex;gap:8px;">
-                    <span class="btn btn-outline btn-sm">${pineIcon('git', 13)} 接入仓库</span>
-                    <span class="btn btn-outline btn-sm">${pineIcon('sparkles', 13)} AI 创建</span>
                   </div>
-                </button>
-              </div>
-            `}
+                `}
+      </pine-list-layout>
     `;
   }
 }

@@ -137,7 +137,7 @@ class AppState extends EventTarget {
   }
 
   parsePath(pathname: string): RouteMatch {
-    const clean = pathname.replace(/\/+$/, '') || '/';
+    const clean = (pathname.split('#')[0] ?? '').replace(/\/+$/, '') || '/';
     if (clean === '/auth' || clean === '/login') {
       return { view: 'auth' };
     }
@@ -212,7 +212,7 @@ class AppState extends EventTarget {
 
   navigate(path: string): void {
     const normalized = path.startsWith('/') ? path : `/${path}`;
-    if (window.location.pathname !== normalized) {
+    if (`${window.location.pathname}${window.location.hash}` !== normalized) {
       window.history.pushState({}, '', normalized);
     }
     this.route = this.parsePath(normalized);

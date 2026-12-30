@@ -71,7 +71,6 @@ func (o *OrgContext) IsSystemAdmin() bool {
 
 // Store 定义认证与密钥库所需的消费侧持久化接口。
 type Store interface {
-	RegisterUserWithDefaultOrg(ctx context.Context, email, passwordHash, displayName, orgName, orgSlug string) (userID, orgID string, err error)
 	FindUserByEmail(ctx context.Context, email string) (userID, passwordHash, displayName string, err error)
 	CreateSession(ctx context.Context, userID, orgID string, tokenHash []byte, userAgent, ip string, expiresAt time.Time) (sessionID string, err error)
 	ResolveSession(ctx context.Context, tokenHash []byte) (*OrgContext, error)
@@ -217,57 +216,6 @@ func (s *Service) resetLoginFailures(email, ip string) {
 	s.loginMu.Lock()
 	delete(s.loginAttempts, loginAttemptKey(email, ip))
 	s.loginMu.Unlock()
-}
-
-// Register 注册新用户并自动初始化默认个人组织。
-func (s *Service) Register(ctx context.Context, email, password, displayName string) (*OrgContext, string, error) {
-	email = strings.ToLower(strings.TrimSpace(email))
-	if email == "" || !strings.Contains(email, "@") {
-		return nil, "", apperr.Validation("请输入有效的邮箱地址", map[string]string{"email": "邮箱格式无效"})
-	}
-	if len(password) < 8 {
-		return nil, "", apperr.Validation("密码长度不能少于 8 位", map[string]string{"password": "至少 8 位字符"})
-	}
-	if strings.TrimSpace(displayName) == "" {
-		displayName, _, _ = strings.Cut(email, "@")
-	}
-
-	hash, err := HashPassword(password)
-	if err != nil {
-		return nil, "", fmt.Errorf("密码哈希失败: %w", err)
-	}
-
-	orgName := displayName + " Workspace"
-	orgSlug := sanitizeSlug(displayName) + "-" + randomSuffix(4)
-	userID, orgID, err := s.store.RegisterUserWithDefaultOrg(ctx, email, hash, displayName, orgName, orgSlug)
-	if err != nil {
-		return nil, "", err
-	}
-	platformRole := ""
-	if s.isBootstrapAdminEmail(email) {
-		if grantErr := s.store.SetUserPlatformRoleByEmail(ctx, email, "system_admin"); grantErr == nil {
-			platformRole = "system_admin"
-		}
-	}
-
-	rawToken, tokenHash, err := generateSessionToken()
-	if err != nil {
-		return nil, "", err
-	}
-	if _, err := s.store.CreateSession(ctx, userID, orgID, tokenHash, "", "", time.Now().Add(7*24*time.Hour)); err != nil {
-		return nil, "", fmt.Errorf("创建登录会话失败: %w", err)
-	}
-
-	return &OrgContext{
-		UserID:         userID,
-		Email:          email,
-		DisplayName:    displayName,
-		OrganizationID: orgID,
-		OrgName:        orgName,
-		Role:           "owner",
-		PlatformRole:   platformRole,
-		OrgStatus:      "active",
-	}, rawToken, nil
 }
 
 // OrgOption 表示登录时供用户选择的所属组织。
@@ -636,26 +584,4 @@ func generateSessionToken() (raw string, hash []byte, err error) {
 	}
 	raw = base64.RawURLEncoding.EncodeToString(buf)
 	return raw, crypto.HashToken(raw), nil
-}
-
-func sanitizeSlug(s string) string {
-	var b strings.Builder
-	for _, r := range strings.ToLower(s) {
-		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') {
-			b.WriteRune(r)
-		} else if b.Len() > 0 {
-			b.WriteByte('-')
-		}
-	}
-	out := strings.Trim(b.String(), "-")
-	if out == "" {
-		return "org"
-	}
-	return out
-}
-
-func randomSuffix(n int) string {
-	buf := make([]byte, n)
-	_, _ = rand.Read(buf)
-	return base64.RawURLEncoding.EncodeToString(buf)[:n]
 }

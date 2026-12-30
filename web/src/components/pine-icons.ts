@@ -58,6 +58,13 @@ export type PineIconName =
   | 'panel-left'
   | 'paperclip'
   | 'log-out'
+  | 'x'
+  | 'info'
+  | 'chevron-left'
+  | 'shield'
+  | 'trash'
+  | 'edit'
+  | 'copy'
   | 'brand-github'
   | 'brand-gitlab'
   | 'brand-gitee'
@@ -255,6 +262,13 @@ export function pineIcon(name: PineIconName, size = 16): TemplateResult {
     'panel-left': svg`<rect x="3" y="4" width="18" height="16" rx="2" /><line x1="9" y1="4" x2="9" y2="20" />`,
     paperclip: svg`<path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48" />`,
     'log-out': svg`<path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4" /><polyline points="16 17 21 12 16 7" /><line x1="21" y1="12" x2="9" y2="12" />`,
+    x: svg`<path d="M18 6 6 18M6 6l12 12" />`,
+    info: svg`<circle cx="12" cy="12" r="9" /><path d="M12 16v-4M12 8h.01" />`,
+    'chevron-left': svg`<path d="m15 18-6-6 6-6" />`,
+    shield: svg`<path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />`,
+    trash: svg`<path d="M3 6h18M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" />`,
+    edit: svg`<path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7" /><path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z" />`,
+    copy: svg`<rect x="9" y="9" width="13" height="13" rx="2" /><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />`,
   };
 
   return html`

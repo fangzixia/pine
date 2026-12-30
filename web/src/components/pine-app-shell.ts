@@ -41,8 +41,8 @@ function projectTypeShort(type: Project['project_type'] | undefined): string {
 
 /**
  * 应用统一外壳：
- * 232px ↔ 62px 可折叠稳定侧边栏（工作区主航道 + 常用项目直达 + 左下角用户菜单）、
- * 54px 贴地毛玻璃顶栏（面包屑 + Ctrl K 搜索 + 通知铃铛 + 明暗切换）、
+ * 232px ↔ 62px 可折叠稳定侧边栏（工作区主航道 + 常用项目直达，底部自然留白）、
+ * 54px 贴地毛玻璃顶栏（面包屑 + Ctrl K 搜索 + 通知铃铛 + 明暗切换 + 右上角用户信息与菜单）、
  * 项目顶部横向 Sticky 子导航条（按项目类型自动显隐上线发布）以及纯净柔光通栏主工作区。
  */
 @customElement('pine-app-shell')
@@ -177,9 +177,7 @@ export class PineAppShell extends LitElement {
       .shell.collapsed .collapse-btn,
       .shell.collapsed .nav-label,
       .shell.collapsed .nav-count,
-      .shell.collapsed .nav-group-label,
-      .shell.collapsed .user-meta,
-      .shell.collapsed .user-chevron {
+      .shell.collapsed .nav-group-label {
         display: none;
       }
 
@@ -269,68 +267,112 @@ export class PineAppShell extends LitElement {
         color: var(--pine-primary);
       }
 
-      .sidebar-foot {
-        padding: 10px;
-        border-top: 1px solid var(--pine-border-subtle);
+      .top-sep {
+        width: 1px;
+        height: 18px;
+        background: var(--pine-border);
+        margin: 0 2px;
+        flex-shrink: 0;
+      }
+
+      .user-anchor {
         position: relative;
+        display: flex;
+        align-items: center;
       }
 
       .user-trigger {
-        display: flex;
+        display: inline-flex;
         align-items: center;
-        gap: 10px;
-        width: 100%;
-        padding: 7px 8px;
-        border: 1px solid transparent;
+        gap: 8px;
+        height: 32px;
+        max-width: 180px;
+        padding: 0 9px 0 4px;
+        border: 1px solid var(--pine-border);
         border-radius: var(--pine-radius-md);
-        background: transparent;
-        color: inherit;
-        font-family: inherit;
-        text-align: left;
-        cursor: pointer;
-        transition: background-color 140ms ease, border-color 140ms ease;
-      }
-
-      .shell.collapsed .user-trigger {
-        justify-content: center;
-        padding: 7px 0;
-      }
-
-      .user-trigger:hover {
         background: var(--pine-surface);
-        border-color: var(--pine-border);
+        color: var(--pine-text);
+        font-family: inherit;
+        font-size: 12.5px;
+        font-weight: 500;
+        cursor: pointer;
+        transition:
+          background-color var(--pine-dur-fast) var(--pine-ease),
+          border-color var(--pine-dur-fast) var(--pine-ease);
+      }
+
+      .user-trigger:hover,
+      .user-trigger.open {
+        background: var(--pine-surface-subtle);
+        border-color: var(--pine-primary-border);
       }
 
       .user-avatar {
-        width: 30px;
-        height: 30px;
-        border-radius: 9999px;
+        width: 24px;
+        height: 24px;
+        border-radius: var(--pine-radius-full);
         background: linear-gradient(135deg, var(--pine-brand-deep), var(--pine-primary));
         color: var(--pine-gold-vivid);
         border: 1px solid var(--pine-gold-border);
-        font-size: 12px;
+        font-size: 11px;
         font-weight: 600;
         display: grid;
         place-items: center;
         flex-shrink: 0;
       }
 
+      .user-avatar-lg {
+        width: 32px;
+        height: 32px;
+        font-size: 13px;
+      }
+
+      .user-name {
+        min-width: 0;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+        line-height: 1.2;
+      }
+
       .user-chevron {
-        margin-left: auto;
         color: var(--pine-text-faint);
+        display: inline-flex;
+        flex-shrink: 0;
       }
 
       .user-menu {
         position: absolute;
-        left: 10px;
-        bottom: calc(100% + 6px);
-        width: 212px;
+        right: 0;
+        top: calc(100% + 8px);
+        width: 236px;
         background: var(--pine-surface);
         border: 1px solid var(--pine-border);
         border-radius: var(--pine-radius-lg);
         box-shadow: var(--pine-shadow-lg);
         padding: 6px;
-        z-index: 60;
+        z-index: var(--pine-z-popover);
+      }
+
+      .user-menu-head {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        padding: 8px 10px;
+      }
+
+      .user-menu-name {
+        font-size: 13px;
+        font-weight: 600;
+        color: var(--pine-text);
+        line-height: 1.3;
+      }
+
+      .user-menu-sub {
+        font-size: 11.5px;
+        color: var(--pine-text-muted);
+        line-height: 1.3;
+        margin-top: 1px;
       }
 
       .menu-item {
@@ -653,6 +695,16 @@ export class PineAppShell extends LitElement {
           padding: 0 16px;
         }
       }
+
+      @media (max-width: 680px) {
+        .user-trigger {
+          padding: 0 4px;
+        }
+        .user-name,
+        .user-chevron {
+          display: none;
+        }
+      }
     `,
   ];
 
@@ -789,79 +841,6 @@ export class PineAppShell extends LitElement {
                 `
               : null}
           </nav>
-
-          <div class="sidebar-foot" @click=${(e: Event) => e.stopPropagation()}>
-            ${this.userMenuOpen
-              ? html`
-                  <div class="user-menu">
-                    <button
-                      type="button"
-                      class="menu-item"
-                      @click=${() => {
-                        this.userMenuOpen = false;
-                        appState.navigate('/account');
-                      }}
-                    >
-                      ${pineIcon('users', 14)}<span>账号管理</span>
-                    </button>
-                    <button
-                      type="button"
-                      class="menu-item"
-                      @click=${() => {
-                        this.userMenuOpen = false;
-                        appState.navigate('/settings');
-                      }}
-                    >
-                      ${pineIcon('settings', 14)}<span>组织与系统设置</span>
-                    </button>
-                    <button
-                      type="button"
-                      class="menu-item"
-                      @click=${() => {
-                        appState.toggleTheme();
-                        this.userMenuOpen = false;
-                      }}
-                    >
-                      ${appState.theme === 'light' ? pineIcon('moon', 14) : pineIcon('sun', 14)}
-                      <span>${appState.theme === 'light' ? '切换暗色模式' : '切换明亮模式'}</span>
-                    </button>
-                    <div class="menu-sep"></div>
-                    <button
-                      type="button"
-                      class="menu-item danger"
-                      @click=${async () => {
-                        this.userMenuOpen = false;
-                        await appState.logout();
-                      }}
-                    >
-                      ${pineIcon('log-out', 14)}<span>退出登录</span>
-                    </button>
-                  </div>
-                `
-              : null}
-            <button
-              type="button"
-              class="user-trigger"
-              title="账号与系统菜单"
-              @click=${() => {
-                this.userMenuOpen = !this.userMenuOpen;
-                if (this.userMenuOpen) this.notifOpen = false;
-              }}
-            >
-              <span class="user-avatar">
-                ${(appState.user?.display_name ?? 'M').slice(0, 1).toUpperCase()}
-              </span>
-              <div class="user-meta truncate" style="min-width:0;flex:1;">
-                <div style="font-size:12.5px;font-weight:600;line-height:1.25;" class="truncate">
-                  ${appState.user?.display_name ?? '团队成员'}
-                </div>
-                <div style="font-size:11px;color:var(--pine-text-faint);line-height:1.25;" class="truncate">
-                  ${appState.user?.org_name ?? '工作区'} · ${orgRoleLabel(appState.user?.role)}
-                </div>
-              </div>
-              <span class="user-chevron">${pineIcon('chevrons-up-down', 14)}</span>
-            </button>
-          </div>
         </aside>
 
         <div class="main-col">
@@ -951,6 +930,83 @@ export class PineAppShell extends LitElement {
               >
                 ${appState.theme === 'light' ? pineIcon('moon', 15) : pineIcon('sun', 15)}
               </button>
+
+              <span class="top-sep" aria-hidden="true"></span>
+
+              <div class="user-anchor" @click=${(e: Event) => e.stopPropagation()}>
+                <button
+                  type="button"
+                  class="user-trigger ${this.userMenuOpen ? 'open' : ''}"
+                  aria-haspopup="menu"
+                  aria-expanded=${String(this.userMenuOpen)}
+                  title="账号与系统菜单"
+                  @click=${() => {
+                    this.userMenuOpen = !this.userMenuOpen;
+                    if (this.userMenuOpen) this.notifOpen = false;
+                  }}
+                >
+                  <span class="user-avatar">
+                    ${(appState.user?.display_name ?? 'M').slice(0, 1).toUpperCase()}
+                  </span>
+                  <span class="user-name">${appState.user?.display_name ?? '团队成员'}</span>
+                  <span class="user-chevron">${pineIcon('chevron-down', 13)}</span>
+                </button>
+
+                ${this.userMenuOpen
+                  ? html`
+                      <div class="user-menu" role="menu">
+                        <div class="user-menu-head">
+                          <span class="user-avatar user-avatar-lg">
+                            ${(appState.user?.display_name ?? 'M').slice(0, 1).toUpperCase()}
+                          </span>
+                          <div style="min-width:0;flex:1;">
+                            <div class="user-menu-name truncate">
+                              ${appState.user?.display_name ?? '团队成员'}
+                            </div>
+                            <div class="user-menu-sub truncate">
+                              ${appState.user?.org_name ?? '工作区'} · ${orgRoleLabel(appState.user?.role)}
+                            </div>
+                          </div>
+                        </div>
+                        <div class="menu-sep"></div>
+                        <button
+                          type="button"
+                          role="menuitem"
+                          class="menu-item"
+                          @click=${() => {
+                            this.userMenuOpen = false;
+                            appState.navigate('/account');
+                          }}
+                        >
+                          ${pineIcon('users', 14)}<span>账号管理</span>
+                        </button>
+                        <button
+                          type="button"
+                          role="menuitem"
+                          class="menu-item"
+                          @click=${() => {
+                            this.userMenuOpen = false;
+                            appState.navigate('/settings');
+                          }}
+                        >
+                          ${pineIcon('settings', 14)}<span>组织与系统设置</span>
+                        </button>
+                        <div class="menu-sep"></div>
+                        <button
+                          type="button"
+                          role="menuitem"
+                          class="menu-item danger"
+                          @click=${async () => {
+                            this.userMenuOpen = false;
+                            await appState.logout();
+                          }}
+                        >
+                          ${pineIcon('log-out', 14)}<span>退出登录</span>
+                        </button>
+                      </div>
+                    `
+                  : null}
+              </div>
             </div>
           </header>
 

@@ -258,8 +258,13 @@ func (d *Driver) ListFiles(_ context.Context, id, relDir string) ([]sandbox.File
 	return entries, err
 }
 
-// StartApp 分配本机空闲端口并启动目标预览服务。
+// StartApp 分配本机空闲端口并启动常驻预览服务。
+// 预览进程生命周期独立于单次启动调用的短超时 ctx（与 Docker 驱动 Detach 语义保持一致），
+// 由 Destroy 或下次 StartApp 显式终止，避免调用方 cancelRun 后立即误杀刚启动的服务。
 func (d *Driver) StartApp(ctx context.Context, id string, spec sandbox.StartAppSpec) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	inst, err := d.get(id)
 	if err != nil {
 		return "", err
@@ -271,9 +276,9 @@ func (d *Driver) StartApp(ctx context.Context, id string, spec sandbox.StartAppS
 
 	var cmd *exec.Cmd
 	if runtime.GOOS == "windows" {
-		cmd = exec.CommandContext(ctx, "powershell", "-NoProfile", "-Command", spec.StartCmd)
+		cmd = exec.Command("powershell", "-NoProfile", "-Command", spec.StartCmd)
 	} else {
-		cmd = exec.CommandContext(ctx, "sh", "-c", spec.StartCmd)
+		cmd = exec.Command("sh", "-c", spec.StartCmd)
 	}
 	cmd.Dir = inst.meta.WorkDir
 	env := append(os.Environ(), fmt.Sprintf("PORT=%d", port))
@@ -285,13 +290,18 @@ func (d *Driver) StartApp(ctx context.Context, id string, spec sandbox.StartAppS
 	if err := cmd.Start(); err != nil {
 		return "", fmt.Errorf("启动预览应用失败: %w", err)
 	}
+	go func() { _ = cmd.Wait() }()
 
 	endpoint := fmt.Sprintf("http://127.0.0.1:%d", port)
 	d.mu.Lock()
+	prevCmd := inst.appCmd
 	inst.appCmd = cmd
 	inst.appPort = port
 	inst.meta.InternalEndpoint = endpoint
 	d.mu.Unlock()
+	if prevCmd != nil && prevCmd.Process != nil {
+		_ = prevCmd.Process.Kill()
+	}
 	return endpoint, nil
 }
 

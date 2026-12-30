@@ -3,6 +3,7 @@ import { customElement, property, state } from 'lit/decorators.js';
 import {
   api,
   ApiClientError,
+  type DomainDNSInstructions,
   type PreviewShareLink,
   type ProjectDomain,
 } from '../api/client';
@@ -20,7 +21,7 @@ import './pine-project-style-panel';
 
 /**
  * 项目级托管与资产面板（对齐 Studio Light/Dark 设计系统）：
- * - overview 模式：项目约束与参考规范、免登录外部分享链接、一键导出源码 ZIP；
+ * - overview 模式：项目约束与参考规范、免登录外部分享链接；
  * - deploy 模式：自定义域名与自动 HTTPS、线上容器日志与 AI 一键诊断修复。
  */
 @customElement('pine-project-ops-panel')
@@ -36,6 +37,8 @@ export class PineProjectOpsPanel extends LitElement {
 
   @state() private domainHost = '';
   @state() private caddySnippet = '';
+  @state() private dnsInstructions: DomainDNSInstructions | null = null;
+  @state() private verifyingDomainId = '';
 
   @state() private shareLabel = '';
   @state() private runtimeLogs = '';
@@ -79,7 +82,7 @@ export class PineProjectOpsPanel extends LitElement {
         padding: 12px 14px;
         border: 1px solid var(--pine-border);
         border-radius: 10px;
-        background: var(--pine-bg-subtle);
+        background: var(--pine-surface-subtle);
       }
       .empty-box {
         padding: 28px 16px;
@@ -105,7 +108,7 @@ export class PineProjectOpsPanel extends LitElement {
       .diag-box {
         padding: 14px;
         border-radius: 10px;
-        background: var(--pine-accent-soft);
+        background: var(--pine-primary-soft);
         border: 1px solid var(--pine-border);
         font-size: 13px;
         line-height: 1.65;
@@ -149,6 +152,10 @@ export class PineProjectOpsPanel extends LitElement {
   }
 
   private async handleAddDomain(): Promise<void> {
+    if (!appState.can('project:manage')) {
+      appState.showToast('当前角色无权管理项目域名', 'warning');
+      return;
+    }
     if (!this.domainHost.trim()) return;
     this.busy = true;
     try {
@@ -158,7 +165,8 @@ export class PineProjectOpsPanel extends LitElement {
       });
       this.domainHost = '';
       this.caddySnippet = res.caddy_snippet;
-      appState.showToast('域名已绑定并生成自动 HTTPS 反代配置', 'success');
+      this.dnsInstructions = res.dns_instructions ?? null;
+      appState.showToast('域名已登记，请按指引添加 DNS TXT 记录后点击「验证归属」激活 HTTPS', 'info');
       await this.loadAll();
     } catch (e) {
       appState.showToast(e instanceof ApiClientError ? e.message : '绑定域名失败', 'danger');
@@ -167,7 +175,34 @@ export class PineProjectOpsPanel extends LitElement {
     }
   }
 
+  private async handleVerifyDomain(d: ProjectDomain): Promise<void> {
+    if (!appState.can('project:manage')) {
+      appState.showToast('当前角色无权验证项目域名', 'warning');
+      return;
+    }
+    this.verifyingDomainId = d.id;
+    try {
+      const res = await api.verifyProjectDomain(this.projectId, d.id);
+      this.caddySnippet = res.caddy_snippet;
+      appState.showToast(
+        res.caddy_synced
+          ? `域名 ${d.hostname} 验证通过，自动 HTTPS 路由已生效`
+          : `域名 ${d.hostname} 归属验证已通过（未配置边缘网关自动同步，可复制下方反代配置）`,
+        'success'
+      );
+      await this.loadAll();
+    } catch (e) {
+      appState.showToast(e instanceof ApiClientError ? e.message : '域名验证失败，请确认 DNS TXT 已生效', 'danger');
+    } finally {
+      this.verifyingDomainId = '';
+    }
+  }
+
   private async handleDeleteDomain(d: ProjectDomain): Promise<void> {
+    if (!appState.can('project:manage')) {
+      appState.showToast('当前角色无权解绑项目域名', 'warning');
+      return;
+    }
     const ok = await appState.confirm({
       title: `解绑域名「${d.hostname}」？`,
       message: '解绑后该域名将不再指向本项目线上环境。',
@@ -288,17 +323,6 @@ export class PineProjectOpsPanel extends LitElement {
                   </button>
                 `}
           </div>
-          ${!isDeployMode
-            ? html`
-                <a
-                  class="btn btn-outline btn-sm"
-                  href="/api/v1/projects/${encodeURIComponent(this.projectId)}/export.zip"
-                  download
-                >
-                  一键导出源码 ZIP
-                </a>
-              `
-            : null}
         </div>
 
         ${this.busy && this.tab === 'diagnose'
@@ -340,7 +364,7 @@ export class PineProjectOpsPanel extends LitElement {
                           <div class="row">
                             <div>
                               <strong style="font-size:13.5px;">${l.label || '外部预览链接'}</strong>
-                              <div class="mono" style="font-size:12px; color:var(--pine-accent); margin-top:2px;">
+                              <div class="mono" style="font-size:12px; color:var(--pine-primary); margin-top:2px;">
                                 <a href="/share/${l.token}" target="_blank" rel="noopener">${fullUrl}</a>
                               </div>
                             </div>
@@ -362,20 +386,33 @@ export class PineProjectOpsPanel extends LitElement {
 
         ${this.tab === 'domain'
           ? html`
-              <div style="display:flex; gap:8px; margin-bottom:12px; flex-wrap:wrap;">
-                <input
-                  class="input"
-                  style="flex:1; min-width:220px;"
-                  placeholder="输入子域名或自定义域名，例如 app.example.com"
-                  .value=${this.domainHost}
-                  @input=${(e: Event) => {
-                    this.domainHost = (e.target as HTMLInputElement).value;
-                  }}
-                />
-                <button class="btn btn-primary btn-sm" ?disabled=${this.busy} @click=${this.handleAddDomain}>
-                  绑定并开启自动 HTTPS
-                </button>
-              </div>
+              ${appState.can('project:manage')
+                ? html`
+                    <div style="display:flex; gap:8px; margin-bottom:12px; flex-wrap:wrap;">
+                      <input
+                        class="input"
+                        style="flex:1; min-width:220px;"
+                        placeholder="输入子域名或自定义域名，例如 app.example.com"
+                        .value=${this.domainHost}
+                        @input=${(e: Event) => {
+                          this.domainHost = (e.target as HTMLInputElement).value;
+                        }}
+                      />
+                      <button class="btn btn-primary btn-sm" ?disabled=${this.busy} @click=${this.handleAddDomain}>
+                        登记自定义域名
+                      </button>
+                    </div>
+                  `
+                : null}
+              ${this.dnsInstructions
+                ? html`
+                    <div class="mono-box" style="margin-bottom:12px;">
+                      <div>TXT 记录名：${this.dnsInstructions.verify_txt_name}</div>
+                      <div>TXT 记录值：${this.dnsInstructions.verify_txt_value}</div>
+                      <div>CNAME 指向：${this.dnsInstructions.cname_name} -> ${this.dnsInstructions.cname_target}</div>
+                    </div>
+                  `
+                : null}
               ${this.caddySnippet
                 ? html`
                     <div style="display:flex; justify-content:space-between; align-items:center; margin-top:8px;">
@@ -392,20 +429,55 @@ export class PineProjectOpsPanel extends LitElement {
                   ? html`<pine-empty-state compact icon="globe" title="暂未绑定自定义域名"></pine-empty-state>`
                   : html`
                       <div class="list">
-                        ${this.domains.map(
-                          (d) => html`
-                            <div class="row">
-                              <div>
-                                <strong class="mono" style="font-size:13px;">https://${d.hostname}</strong>
-                                <span class="badge st-ok" style="margin-left:8px;">自动 HTTPS</span>
+                        ${this.domains.map((d) => {
+                          const isActive = d.status === 'active';
+                          const isPending = d.status === 'pending_dns';
+                          const txtName = `_pine-verify.${d.hostname}`;
+                          const canManage = appState.can('project:manage');
+                          return html`
+                            <div class="row" style="align-items:flex-start;">
+                              <div style="min-width:0;flex:1;">
+                                <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                                  <strong class="mono" style="font-size:13px;">https://${d.hostname}</strong>
+                                  <span class="badge ${isActive ? 'st-ok' : isPending ? 'st-warn' : 'st-err'}">
+                                    ${isActive ? '自动 HTTPS 已生效' : isPending ? '待 DNS 验证' : d.status}
+                                  </span>
+                                </div>
                                 <div class="muted" style="font-size:12px; margin-top:3px;">
                                   转发上游：<span class="mono">${d.target_upstream}</span>
                                 </div>
+                                ${!isActive && d.verification_token
+                                  ? html`
+                                      <div class="muted" style="font-size:11.5px; margin-top:4px; word-break:break-all;">
+                                        TXT：<span class="mono">${txtName}</span> =
+                                        <span class="mono">${d.verification_token}</span>
+                                      </div>
+                                    `
+                                  : null}
                               </div>
-                              <button class="btn btn-ghost btn-sm" @click=${() => this.handleDeleteDomain(d)}>解绑</button>
+                              ${canManage
+                                ? html`
+                                    <div style="display:flex;gap:6px;flex-shrink:0;">
+                                      ${!isActive
+                                        ? html`
+                                            <button
+                                              class="btn btn-primary btn-sm"
+                                              ?disabled=${this.verifyingDomainId === d.id}
+                                              @click=${() => void this.handleVerifyDomain(d)}
+                                            >
+                                              ${this.verifyingDomainId === d.id ? '验证中...' : '验证归属'}
+                                            </button>
+                                          `
+                                        : null}
+                                      <button class="btn btn-ghost btn-sm" @click=${() => this.handleDeleteDomain(d)}>
+                                        解绑
+                                      </button>
+                                    </div>
+                                  `
+                                : null}
                             </div>
-                          `
-                        )}
+                          `;
+                        })}
                       </div>
                     `}
               </div>
@@ -426,7 +498,7 @@ export class PineProjectOpsPanel extends LitElement {
                 </button>
               </div>
               <textarea
-                class="input mono"
+                class="textarea mono"
                 rows="4"
                 placeholder="粘贴业务报错信息..."
                 .value=${this.runtimeLogs}

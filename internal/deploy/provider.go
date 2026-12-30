@@ -33,10 +33,12 @@ type Request struct {
 	ContextDir   string `json:"context_dir,omitempty"`
 	AppPort      int    `json:"app_port,omitempty"`
 	HealthPath   string `json:"health_path"`
-	BuildCmd     string `json:"build_cmd"`
-	StartCmd     string `json:"start_cmd"`
-	SSHPort      string `json:"ssh_port,omitempty"`
-	SSHKey       string `json:"-"`
+	BuildCmd     string            `json:"build_cmd"`
+	StartCmd     string            `json:"start_cmd"`
+	Network      string            `json:"network,omitempty"`
+	EnvVars      map[string]string `json:"-"`
+	SSHPort      string            `json:"ssh_port,omitempty"`
+	SSHKey       string            `json:"-"`
 }
 
 // Result 记录部署适配器执行结果。
@@ -113,7 +115,17 @@ func (d *DockerSSHProvider) Deploy(ctx context.Context, req Request) (*Result, e
 		}
 	}
 	_, _ = runCmd(ctx, "docker", "rm", "-f", containerName)
-	if out, err := runCmd(ctx, "docker", "run", "-d", "--restart=unless-stopped", "--name", containerName, "-p", fmt.Sprintf("%d:%d", port, port), image); err != nil {
+	runArgs := []string{"run", "-d", "--restart=unless-stopped", "--name", containerName, "-p", fmt.Sprintf("%d:%d", port, port)}
+	if netName := strings.TrimSpace(req.Network); netName != "" {
+		runArgs = append(runArgs, "--network", netName)
+	}
+	for k, v := range req.EnvVars {
+		if strings.TrimSpace(k) != "" {
+			runArgs = append(runArgs, "-e", k+"="+v)
+		}
+	}
+	runArgs = append(runArgs, image)
+	if out, err := runCmd(ctx, "docker", runArgs...); err != nil {
 		return &Result{Status: "failed", Message: out, DurationMS: time.Since(start).Milliseconds()}, fmt.Errorf("启动本地 Docker 容器失败: %w", err)
 	}
 

@@ -37,6 +37,7 @@ import (
 	"pine/internal/preview"
 	"pine/internal/queue"
 	"pine/internal/sandbox"
+	"pine/internal/sandbox/docker"
 	"pine/internal/storage"
 	"pine/internal/store"
 	"pine/internal/testgate"
@@ -79,6 +80,8 @@ type Worker struct {
 	sbxRequirement map[string]string    // sandboxID -> requirementID（回收时清理绑定该沙箱的需求预览路由）
 	retainedSbx    map[string]time.Time // sandboxID -> 验收期保活截止时间（人工验收观察期内不回收）
 	processing     map[string]struct{}  // jobID 去重，避免同一进程内并发重复执行同一任务
+	orgRunning     map[string]int       // organizationID -> 当前并发执行任务数（落实组织 max_concurrency）
+	orgSlotCh      chan struct{}        // 组织并发槽位释放唤醒通知
 	controls       *harness.ControlHub
 }
 
@@ -121,6 +124,8 @@ func New(deps Deps) *Worker {
 		sbxRequirement: make(map[string]string),
 		retainedSbx:    make(map[string]time.Time),
 		processing:     make(map[string]struct{}),
+		orgRunning:     make(map[string]int),
+		orgSlotCh:      make(chan struct{}, 1),
 		controls:       harness.NewControlHub(),
 	}
 }
@@ -146,6 +151,7 @@ func (w *Worker) Start(ctx context.Context) {
 		go w.loop(ctx, i)
 	}
 	go w.sandboxGCLoop(ctx)
+	go w.exportCleanupLoop(ctx)
 }
 
 func (w *Worker) touchSandbox(sbxID string) {
@@ -650,24 +656,36 @@ func (w *Worker) processByID(ctx context.Context, jobID string) {
 		_ = w.deps.Repo.UpdateJobState(ctx, jobID, "running", max(job.Progress, 10), "")
 	}
 
+	// 按组织 max_concurrency 配置限制单组织并发槽位，避免并发设置形同虚设。
+	if !w.acquireOrgSlot(ctx, job.OrganizationID) {
+		return
+	}
+	defer w.releaseOrgSlot(job.OrganizationID)
+
+	// 按组织 task_timeout_min 配置为单轮任务设置总超时上下文。
+	jobCtx, cancelJob := context.WithTimeout(ctx, w.orgTaskTimeout(ctx, job.OrganizationID))
+	defer cancelJob()
+
 	// 任务执行期间为需求沙箱续期心跳，避免长耗时任务被空闲 GC 回收。
 	if sbxID := w.sandboxForRequirement(job.RequirementID); sbxID != "" {
-		hbCtx, stopHB := context.WithCancel(ctx)
+		hbCtx, stopHB := context.WithCancel(jobCtx)
 		defer stopHB()
 		go w.heartbeatSandbox(hbCtx, sbxID)
 	}
 
 	switch job.Kind {
 	case "analyze":
-		w.runAnalyze(ctx, job)
+		w.runAnalyze(jobCtx, job)
 	case "develop", "build":
-		w.runDevelop(ctx, job)
+		w.runDevelop(jobCtx, job)
 	case "test", "preview":
-		w.runTest(ctx, job)
+		w.runTest(jobCtx, job)
 	case "deploy":
-		w.runDeploy(ctx, job)
+		w.runDeploy(jobCtx, job)
 	case "learn":
-		w.runLearn(ctx, job)
+		w.runLearn(jobCtx, job)
+	case "export":
+		w.runExport(jobCtx, job)
 	default:
 		_ = w.deps.Repo.UpdateJobState(ctx, jobID, "failed", 100, "未知任务类型: "+job.Kind)
 	}
@@ -858,6 +876,7 @@ func (w *Worker) runDevelop(ctx context.Context, job domain.Job) {
 		BuildCmd:           projDet.Project.BuildCmd,
 		TestCmd:            projDet.Project.TestCmd,
 		SandboxDriver:      inst.Driver,
+		Timeout:            w.orgTaskTimeout(ctx, job.OrganizationID),
 		ResumeMessages:     resumeMsgs,
 		OrganizationID:     job.OrganizationID,
 		ProjectID:          job.ProjectID,
@@ -1483,7 +1502,8 @@ func (w *Worker) runTest(ctx context.Context, job domain.Job) {
 	previewURL := ""
 	staticRoot := ""
 	previewServiceURL := ""
-	if w.deps.Preview != nil && profile.SupportsWebPreview {
+	autoPreview := w.shouldAutoPreview(ctx, job.OrganizationID)
+	if autoPreview && w.deps.Preview != nil && profile.SupportsWebPreview {
 		if strings.HasPrefix(report.PreviewURL, "http") {
 			if rerr := w.deps.Preview.Register(ctx, job.OrganizationID, job.RequirementID, report.PreviewURL); rerr != nil {
 				logFn("err", "✗ 持久化需求预览路由失败: "+rerr.Error())
@@ -1503,9 +1523,9 @@ func (w *Worker) runTest(ctx context.Context, job domain.Job) {
 			logFn("ok", "✓ 检测到可预览静态页面目录，已自动挂载预览: "+staticRoot)
 		}
 	}
-	// 动态 Web / 后端服务：没有静态入口时，按工作区实际清单启动真实应用进程，
-	// 返回可达地址用于无头体检、人工预览与服务试跑。静态项目无需额外进程。
-	if staticRoot == "" && sbx != nil && sbxID != "" && (profile.SupportsWebPreview || profile.Type == "backend") {
+	// 动态 Web / 后端服务：按组织 auto_preview 配置在验收阶段自动启动真实应用进程，
+	// 返回可达地址用于无头体检、人工预览与服务试跑；静态项目无需额外进程。
+	if autoPreview && staticRoot == "" && sbx != nil && sbxID != "" && (profile.SupportsWebPreview || profile.Type == "backend") {
 		startCmd, appPort, healthPath := detectRuntimeStartSpec(ctx, sbx, sbxID, projDet, profile)
 		if startCmd != "" {
 			envMap := make(map[string]string)
@@ -1586,7 +1606,7 @@ func (w *Worker) runTest(ctx context.Context, job domain.Job) {
 					logFn("err", "⚠️ "+cliRes.Check.Summary)
 				}
 			}
-			deliverables, derr := w.persistBuildDeliverables(ctx, job.OrganizationID, job.RequirementID, workDir, "cli", nil)
+			deliverables, derr := w.persistBuildDeliverables(ctx, sbx, sbxID, job.OrganizationID, job.RequirementID, workDir, "cli", nil)
 			if derr != nil {
 				logFn("err", "✗ 保存 CLI 构建产物失败: "+derr.Error())
 			} else if len(deliverables) > 0 {
@@ -1597,7 +1617,7 @@ func (w *Worker) runTest(ctx context.Context, job domain.Job) {
 			// 仅传入真实可达的 http(s) 服务地址；优先使用沙箱 StartApp 返回的内部地址，
 			// 避免把 /preview/... 相对路由或未启动服务的空地址误当探测目标。
 			probeBaseURL := backendProbeBaseURL(previewServiceURL, report.PreviewURL)
-			beRes := testgate.RunBackendProbeCheck(ctx, workDir, probeBaseURL, report.TestOK)
+			beRes := testgate.RunBackendProbeCheck(ctx, sbx, sbxID, workDir, probeBaseURL, report.TestOK)
 			backendVerification = &beRes
 			if beRes.Check.Title != "" {
 				report.Checks = append(report.Checks, beRes.Check)
@@ -1611,13 +1631,13 @@ func (w *Worker) runTest(ctx context.Context, job domain.Job) {
 				}
 			}
 		case "desktop":
-			dtRes := testgate.RunDesktopArtifactCheck(workDir)
+			dtRes := testgate.RunDesktopArtifactCheck(ctx, sbx, sbxID, workDir)
 			desktopVerification = &dtRes
 			if dtRes.Check.Title != "" {
 				report.Checks = append(report.Checks, dtRes.Check)
 				logFn("ok", "✓ "+dtRes.Check.Summary)
 			}
-			deliverables, derr := w.persistBuildDeliverables(ctx, job.OrganizationID, job.RequirementID, workDir, "desktop", dtRes.Artifacts)
+			deliverables, derr := w.persistBuildDeliverables(ctx, sbx, sbxID, job.OrganizationID, job.RequirementID, workDir, "desktop", dtRes.Artifacts)
 			if derr != nil {
 				logFn("err", "✗ 保存桌面端安装包失败: "+derr.Error())
 			} else if len(deliverables) > 0 {
@@ -2012,7 +2032,7 @@ func (w *Worker) runDeploy(ctx context.Context, job domain.Job) {
 		logFn("ok", "✓ "+res.Message)
 		if depID != "" {
 			_ = w.deps.Repo.UpdateDeploymentStatus(ctx, depID, "active", res.Slot, []domain.DeploymentStep{
-				{Name: "历史镜像回滚", Status: "done", DurationMS: res.DurationMS},
+				{Name: "历史镜像回滚", Status: "succeeded", DurationMS: res.DurationMS},
 			}, time.Since(start).Milliseconds())
 		}
 		_ = w.deps.Repo.UpdateJobState(ctx, job.ID, "succeeded", 100, "")
@@ -2073,11 +2093,13 @@ func (w *Worker) runDeploy(ctx context.Context, job domain.Job) {
 		}
 	}
 
-	// 2. 若为纯静态 Web 应用（存在 index.html 且无自定义 Dockerfile/StartCmd）且部署到本平台托管，直接发布到持久化托管目录 /apps/{slug}/。
-	staticRoot := findStaticPreviewDir(deployDir)
-	_, hasDockerfile := os.Stat(filepath.Join(deployDir, "Dockerfile"))
+	// 2. 若为纯静态 Web 应用（存在 index.html 且无自定义 Dockerfile）且部署到本平台托管，直接发布到持久化托管目录 /apps/{slug}/。
+	// 同时检查根目录与各仓库 mount_path 子目录，避免多仓库/挂载子目录结构下漏判静态入口或 Dockerfile。
+	staticRoot := findWorkspaceStaticPreviewDir(deployDir, projDet.Project.Repositories)
+	dockerfileDir := findWorkspaceDockerfileDir(deployDir, projDet.Project.Repositories)
+	hasDockerfile := dockerfileDir != ""
 	isPlatformTarget := providerName == "" || providerName == "docker_local"
-	if staticRoot != "" && hasDockerfile != nil && isPlatformTarget {
+	if staticRoot != "" && !hasDockerfile && isPlatformTarget {
 		slug := projDet.Project.Slug
 		if !isSafeStaticSlug(slug) {
 			failDeploy("项目标识（slug）不合法，拒绝发布静态产物")
@@ -2186,6 +2208,35 @@ func (w *Worker) runDeploy(ctx context.Context, job domain.Job) {
 	if notes, _, nerr := w.deps.Repo.GetProjectEnvVarRaw(ctx, job.OrganizationID, job.ProjectID, "DEPLOY_NOTES"); nerr == nil && strings.TrimSpace(notes) != "" {
 		deployNotes = strings.TrimSpace(notes)
 		logFn("info", "已加载项目部署说明（供 AI 自主部署参考）")
+	}
+
+	// 若部署到本平台容器（docker_local）且项目配置了平台托管存储（PG/Redis/MinIO），
+	// 先确保项目级持久化托管服务与专属网络就绪，并将网络名与连接变量透传给容器部署与 AI 部署代理。
+	var managedDeploySvc docker.ManagedServicesResult
+	if isPlatformTarget && len(projDet.Resources) > 0 && w.deps.Sandbox != nil {
+		if drv, derr := w.deps.Sandbox.Driver("docker"); derr == nil {
+			if dockerDrv, ok := drv.(*docker.Driver); ok {
+				if svcRes, serr := dockerDrv.EnsureProjectServices(ctx, job.OrganizationID, job.ProjectID, projDet.Resources, logFn); serr != nil {
+					failDeploy("准备项目持久化托管存储失败: " + serr.Error())
+					return
+				} else {
+					managedDeploySvc = svcRes
+				}
+			}
+		}
+	}
+	if managedDeploySvc.NetworkName != "" {
+		var hintLines []string
+		hintLines = append(hintLines, fmt.Sprintf("平台持久化托管存储网络：%s（本地 docker run 请加入 --network %s）", managedDeploySvc.NetworkName, managedDeploySvc.NetworkName))
+		for k, v := range managedDeploySvc.EnvVars {
+			hintLines = append(hintLines, fmt.Sprintf("托管存储环境变量：%s=%s", k, v))
+		}
+		managedHint := strings.Join(hintLines, "\n")
+		if deployNotes != "" {
+			deployNotes += "\n\n" + managedHint
+		} else {
+			deployNotes = managedHint
+		}
 	}
 
 	llmReq := w.resolveLLMRequest(ctx, job.OrganizationID, projDet.Project)
@@ -2327,6 +2378,10 @@ func (w *Worker) runDeploy(ctx context.Context, job domain.Job) {
 	if pr, ok := projDet.Project.PrimaryRepository(); ok {
 		primaryRepoURL = pr.RepoURL
 	}
+	deployContextDir := deployDir
+	if dockerfileDir != "" {
+		deployContextDir = dockerfileDir
+	}
 	res, err := prov.Deploy(ctx, deploy.Request{
 		DeploymentID: depID,
 		ProjectSlug:  projDet.Project.Slug,
@@ -2335,10 +2390,12 @@ func (w *Worker) runDeploy(ctx context.Context, job domain.Job) {
 		VersionTag:   versionTag,
 		Environment:  envKind,
 		TargetURL:    targetURL,
-		ContextDir:   deployDir,
+		ContextDir:   deployContextDir,
 		AppPort:      8080,
 		HealthPath:   "/api/health",
 		BuildCmd:     projDet.Project.BuildCmd,
+		Network:      managedDeploySvc.NetworkName,
+		EnvVars:      managedDeploySvc.EnvVars,
 		SSHPort:      sshPort,
 		SSHKey:       sshKey,
 	})
@@ -2478,7 +2535,8 @@ func (w *Worker) resolveLLMRequestTier(ctx context.Context, orgID string, proj d
 			}
 		}
 	}
-	if apiKey == "" {
+	baseURL := llm.RewriteLocalEndpointForContainer(chosen.BaseURL)
+	if strings.TrimSpace(apiKey) == "" && !llm.IsLocalEndpoint(baseURL) {
 		return req
 	}
 	model := chosen.DefaultModel
@@ -2487,7 +2545,7 @@ func (w *Worker) resolveLLMRequestTier(ctx context.Context, orgID string, proj d
 	}
 	return llm.ChatRequest{
 		ProviderType: chosen.ProviderType,
-		BaseURL:      chosen.BaseURL,
+		BaseURL:      baseURL,
 		Model:        model,
 		APIKey:       apiKey,
 	}
@@ -2579,6 +2637,102 @@ func (w *Worker) shouldAutoFix(ctx context.Context, orgID string) bool {
 		return v
 	}
 	return true
+}
+
+func (w *Worker) shouldAutoPreview(ctx context.Context, orgID string) bool {
+	settings, err := w.deps.Repo.GetOrgSettings(ctx, orgID)
+	if err != nil {
+		return true
+	}
+	if v, ok := settings["auto_preview"].(bool); ok {
+		return v
+	}
+	return true
+}
+
+func (w *Worker) orgTaskTimeout(ctx context.Context, orgID string) time.Duration {
+	const defaultTimeout = 20 * time.Minute
+	settings, err := w.deps.Repo.GetOrgSettings(ctx, orgID)
+	if err != nil {
+		return defaultTimeout
+	}
+	if raw, ok := settings["task_timeout_min"]; ok {
+		switch v := raw.(type) {
+		case float64:
+			if v >= 5 && v <= 60 {
+				return time.Duration(v) * time.Minute
+			}
+		case int:
+			if v >= 5 && v <= 60 {
+				return time.Duration(v) * time.Minute
+			}
+		}
+	}
+	return defaultTimeout
+}
+
+func (w *Worker) orgMaxConcurrency(ctx context.Context, orgID string) int {
+	limit := max(1, w.deps.Workers)
+	settings, err := w.deps.Repo.GetOrgSettings(ctx, orgID)
+	if err != nil {
+		return limit
+	}
+	if raw, ok := settings["max_concurrency"]; ok {
+		switch v := raw.(type) {
+		case float64:
+			if n := int(v); n >= 1 && n <= 5 {
+				return min(n, limit)
+			}
+		case int:
+			if v >= 1 && v <= 5 {
+				return min(v, limit)
+			}
+		}
+	}
+	return limit
+}
+
+// acquireOrgSlot 按组织 max_concurrency 申请执行槽位，超限时等待同组织任务释放或上下文取消。
+func (w *Worker) acquireOrgSlot(ctx context.Context, orgID string) bool {
+	if strings.TrimSpace(orgID) == "" {
+		return true
+	}
+	for {
+		limit := w.orgMaxConcurrency(ctx, orgID)
+		w.mu.Lock()
+		if w.orgRunning[orgID] < limit {
+			w.orgRunning[orgID]++
+			w.mu.Unlock()
+			return true
+		}
+		w.mu.Unlock()
+		timer := time.NewTimer(500 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return false
+		case <-w.orgSlotCh:
+			timer.Stop()
+		case <-timer.C:
+		}
+	}
+}
+
+func (w *Worker) releaseOrgSlot(orgID string) {
+	if strings.TrimSpace(orgID) == "" {
+		return
+	}
+	w.mu.Lock()
+	if cur := w.orgRunning[orgID]; cur <= 1 {
+		delete(w.orgRunning, orgID)
+	} else {
+		w.orgRunning[orgID] = cur - 1
+	}
+	w.mu.Unlock()
+	select {
+	case w.orgSlotCh <- struct{}{}:
+	default:
+	}
 }
 
 // detectRuntimeStartSpec 根据项目显式配置与沙箱工作区（含多仓库 mount_path 子目录）的真实清单推断可执行的启动命令、端口与健康检查路径，
@@ -2733,6 +2887,27 @@ func findWorkspaceStaticPreviewDir(workDir string, repos []domain.ProjectReposit
 		}
 		if dir := findStaticPreviewDir(filepath.Join(workDir, filepath.FromSlash(mp))); dir != "" {
 			return dir
+		}
+	}
+	return ""
+}
+
+// findWorkspaceDockerfileDir 在发布根目录及各仓库 mount_path 子目录中查找 Dockerfile 所在目录。
+func findWorkspaceDockerfileDir(workDir string, repos []domain.ProjectRepository) string {
+	if strings.TrimSpace(workDir) == "" {
+		return ""
+	}
+	if info, err := os.Stat(filepath.Join(workDir, "Dockerfile")); err == nil && !info.IsDir() {
+		return workDir
+	}
+	for _, repo := range repos {
+		mp := domain.NormalizeMountPath(repo.MountPath)
+		if mp == "" {
+			mp = domain.DeriveRepoMountPath(repo.RepoURL, repo.Name)
+		}
+		subDir := filepath.Join(workDir, filepath.FromSlash(mp))
+		if info, err := os.Stat(filepath.Join(subDir, "Dockerfile")); err == nil && !info.IsDir() {
+			return subDir
 		}
 	}
 	return ""
@@ -3269,12 +3444,12 @@ func truncateLogText(text string, limit int) string {
 const maxDeliverableArtifactBytes = 300 << 20
 
 // persistBuildDeliverables 将 CLI 构建产物或桌面端安装包复制到租户隔离的持久化产物目录，
-// 返回可写入验收报告的产物记录（Kind=deliverable），供用户在验收台直接下载安装或运行。
-func (w *Worker) persistBuildDeliverables(ctx context.Context, orgID, requirementID, workDir, projectType string, desktopArtifacts []testgate.DesktopDeliverable) ([]domain.AcceptanceArtifact, error) {
+// 同时兼容本地宿主机目录与 Docker 容器内工作区，返回可写入验收报告的产物记录（Kind=deliverable）。
+func (w *Worker) persistBuildDeliverables(ctx context.Context, sbx sandbox.Provider, sbxID, orgID, requirementID, workDir, projectType string, desktopArtifacts []testgate.DesktopDeliverable) ([]domain.AcceptanceArtifact, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if strings.TrimSpace(workDir) == "" {
+	if strings.TrimSpace(workDir) == "" && (sbx == nil || strings.TrimSpace(sbxID) == "") {
 		return nil, nil
 	}
 	type deliverableCandidate struct {
@@ -3289,7 +3464,7 @@ func (w *Worker) persistBuildDeliverables(ctx context.Context, orgID, requiremen
 			candidates = append(candidates, deliverableCandidate{relPath: a.RelPath, sizeBytes: a.SizeBytes, valid: a.Valid})
 		}
 	case "cli":
-		for _, d := range testgate.DiscoverCLIDeliverables(workDir) {
+		for _, d := range testgate.DiscoverCLIDeliverables(ctx, sbx, sbxID, workDir) {
 			candidates = append(candidates, deliverableCandidate{relPath: d.RelPath, sizeBytes: d.SizeBytes, valid: true})
 		}
 	default:
@@ -3305,6 +3480,12 @@ func (w *Worker) persistBuildDeliverables(ctx context.Context, orgID, requiremen
 	if err := os.MkdirAll(artifactDir, 0o755); err != nil {
 		return nil, fmt.Errorf("创建验收产物目录失败: %w", err)
 	}
+	hostReadable := false
+	if strings.TrimSpace(workDir) != "" {
+		if st, serr := os.Stat(workDir); serr == nil && st.IsDir() {
+			hostReadable = true
+		}
+	}
 	cleanWorkDir := filepath.Clean(workDir)
 	ts := time.Now().Format("20060102-150405")
 	var out []domain.AcceptanceArtifact
@@ -3312,37 +3493,67 @@ func (w *Worker) persistBuildDeliverables(ctx context.Context, orgID, requiremen
 		if !c.valid || len(out) >= 8 {
 			continue
 		}
-		rel := filepath.FromSlash(strings.TrimSpace(c.relPath))
-		if rel == "" {
+		relSlash := strings.TrimPrefix(strings.ReplaceAll(strings.TrimSpace(c.relPath), "\\", "/"), "./")
+		if relSlash == "" {
 			continue
 		}
-		srcPath := filepath.Clean(filepath.Join(cleanWorkDir, rel))
-		relCheck, relErr := filepath.Rel(cleanWorkDir, srcPath)
-		if relErr != nil || relCheck == ".." || strings.HasPrefix(relCheck, ".."+string(filepath.Separator)) {
-			continue
-		}
-		// 使用 Lstat 拒绝符号链接并确认是常规文件，避免产物链接指向工作目录之外的敏感文件后被复制并开放下载。
-		info, statErr := os.Lstat(srcPath)
-		if statErr != nil || !info.Mode().IsRegular() {
-			if w.deps.Logger != nil {
-				w.deps.Logger.WarnContext(ctx, "跳过非常规构建产物", "requirement_id", requirementID, "path", c.relPath, "error", statErr)
-			}
-			continue
-		}
-		if info.Size() <= 0 || info.Size() > maxDeliverableArtifactBytes {
-			if w.deps.Logger != nil {
-				w.deps.Logger.WarnContext(ctx, "跳过体积超限或为空的构建产物", "requirement_id", requirementID, "path", c.relPath, "size", info.Size())
-			}
-			continue
-		}
-		baseName := sanitizeArtifactFileName(filepath.Base(srcPath))
+		baseName := sanitizeArtifactFileName(path.Base(relSlash))
 		fname := fmt.Sprintf("%s-%s-%d-%s", requirementID, ts, idx+1, baseName)
-		if err := copyFileForArtifact(srcPath, filepath.Join(artifactDir, fname)); err != nil {
-			if w.deps.Logger != nil {
-				w.deps.Logger.WarnContext(ctx, "复制构建产物失败", "requirement_id", requirementID, "path", c.relPath, "error", err)
+		dstPath := filepath.Join(artifactDir, fname)
+		var sizeBytes int64
+
+		if hostReadable {
+			srcPath := filepath.Clean(filepath.Join(cleanWorkDir, filepath.FromSlash(relSlash)))
+			relCheck, relErr := filepath.Rel(cleanWorkDir, srcPath)
+			if relErr != nil || relCheck == ".." || strings.HasPrefix(relCheck, ".."+string(filepath.Separator)) {
+				continue
 			}
+			// 使用 Lstat 拒绝符号链接并确认是常规文件，避免产物链接指向工作目录之外的敏感文件后被复制并开放下载。
+			info, statErr := os.Lstat(srcPath)
+			if statErr != nil || !info.Mode().IsRegular() {
+				if w.deps.Logger != nil {
+					w.deps.Logger.WarnContext(ctx, "跳过非常规构建产物", "requirement_id", requirementID, "path", c.relPath, "error", statErr)
+				}
+				continue
+			}
+			if info.Size() <= 0 || info.Size() > maxDeliverableArtifactBytes {
+				if w.deps.Logger != nil {
+					w.deps.Logger.WarnContext(ctx, "跳过体积超限或为空的构建产物", "requirement_id", requirementID, "path", c.relPath, "size", info.Size())
+				}
+				continue
+			}
+			if err := copyFileForArtifact(srcPath, dstPath); err != nil {
+				if w.deps.Logger != nil {
+					w.deps.Logger.WarnContext(ctx, "复制构建产物失败", "requirement_id", requirementID, "path", c.relPath, "error", err)
+				}
+				continue
+			}
+			sizeBytes = info.Size()
+		} else if sbx != nil && strings.TrimSpace(sbxID) != "" {
+			if c.sizeBytes > maxDeliverableArtifactBytes {
+				if w.deps.Logger != nil {
+					w.deps.Logger.WarnContext(ctx, "跳过体积超限的容器构建产物", "requirement_id", requirementID, "path", c.relPath, "size", c.sizeBytes)
+				}
+				continue
+			}
+			raw, rerr := sbx.ReadFile(ctx, sbxID, relSlash)
+			if rerr != nil || len(raw) == 0 || int64(len(raw)) > maxDeliverableArtifactBytes {
+				if w.deps.Logger != nil {
+					w.deps.Logger.WarnContext(ctx, "读取容器构建产物失败或体积非法", "requirement_id", requirementID, "path", c.relPath, "error", rerr)
+				}
+				continue
+			}
+			if werr := os.WriteFile(dstPath, raw, 0o644); werr != nil {
+				if w.deps.Logger != nil {
+					w.deps.Logger.WarnContext(ctx, "写入容器构建产物失败", "requirement_id", requirementID, "path", c.relPath, "error", werr)
+				}
+				continue
+			}
+			sizeBytes = int64(len(raw))
+		} else {
 			continue
 		}
+
 		mimeType := mime.TypeByExtension(strings.ToLower(filepath.Ext(baseName)))
 		if mimeType == "" {
 			mimeType = "application/octet-stream"
@@ -3352,7 +3563,7 @@ func (w *Worker) persistBuildDeliverables(ctx context.Context, orgID, requiremen
 			Name:         fname,
 			RouteOrLabel: strings.TrimSpace(c.relPath),
 			MimeType:     mimeType,
-			SizeBytes:    info.Size(),
+			SizeBytes:    sizeBytes,
 			StoragePath:  "/api/v1/artifacts/file/" + fname,
 		})
 	}

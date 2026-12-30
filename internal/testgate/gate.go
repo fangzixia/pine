@@ -122,8 +122,8 @@ func (g *Gate) Run(ctx context.Context, sbx sandbox.Provider, spec GateSpec, onL
 	}
 
 	// 1. 基线保护：拦截 tests/baseline/ 下（含多仓库挂载子目录、改名与大小写变体）的任何改动，
-	// 并在提供 BaselineHashes 时比对工作目录中基线文件的实际 SHA-256，防止只改内容不改路径的篡改。
-	baseline := evaluateBaselineCheck(spec)
+	// 并在提供 BaselineHashes 时比对工作目录（含 Docker 容器内工作区）中基线文件的实际 SHA-256，防止只改内容不改路径的篡改。
+	baseline := evaluateBaselineCheck(ctx, sbx, spec)
 	report.Details["baseline"] = map[string]any{
 		"hash_checked": baseline.hashChecked,
 		"violations":   len(baseline.violations),

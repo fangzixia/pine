@@ -27,7 +27,7 @@
 
 ## 5. 前端与产品边界
 - **Lit 3 + TypeScript**：严禁 `any`；组件统一 `pine-` 前缀；`components/` 不得直接调用 `api/`。
-- **设计系统与交互**：遵守根目录 `design-system.md`，复用 `web/src/styles/primitives.ts`（`.card`/`.btn`/`.input`/`.select`/`.textarea`/`.badge`/`.tabs-bar`）与 `--pine-*` 变量，禁臆造类名、硬编码色值或原生 `window.confirm`/`alert`；面向业务用户默认展示业务语言与可视化预览（技术细节折叠）；删除/撤销/回滚走 `appState.confirm(...)`，空列表用 `<pine-empty-state>`。
+- **设计系统与交互**：遵守根目录 `design-system.md`，优先复用 `web/src/components/ui/` 底层组件（`<pine-page-header>`/`<pine-tabs>`/`<pine-segmented>`/`<pine-option-group>`/`<pine-form-field>`/`<pine-switch>`/`<pine-checkbox>`/`<pine-modal>`/`<pine-drawer>`/`<pine-alert>`/`<pine-stat-card>`/`<pine-filter-bar>`/`<pine-data-table>`/`<pine-pagination>`/`<pine-kv-list>`）与 `web/src/components/templates/` 五套页面模板（`<pine-dashboard-layout>`/`<pine-list-layout>`/`<pine-settings-layout>`/`<pine-wizard-layout>`/`<pine-detail-layout>`），配合 `web/src/styles/primitives.ts` 与 `--pine-*` 六维变量，禁臆造类名、巨型通栏选择卡、裸原生 checkbox、硬编码色值或原生 `window.confirm`/`alert`；多字描述/备注/原因强制 `<textarea>`；面向业务用户默认展示业务语言与可视化预览（技术细节折叠）；删除/撤销/回滚走 `appState.confirm(...)`，空列表用 `<pine-empty-state>`。
 - **禁止无意义说明文案**：页面不得出现解释产品理念、教用户怎么用、重复标题含义的副标题、宽慰式提示或冗余引导长句，界面必须靠结构、控件标签与真实数据自解释。
 - **多形态建模与 AI 自治**：保持多形态软件研发平台建模，项目类型必须显式为 `web` / `backend` / `desktop` / `cli` 四类之一，不设通用兜底类型（见 `docs/roadmap.md`）；按类型分流验收与交付通道（Web 真实页面预览、后端 HTTP 接口试调、CLI 命令集与构建产物下载、桌面端安装包下载；仅 Web 与后端服务支持服务器部署），不硬编码 Web 专属端口/预览/UI 假设；平台沉淀背景、约束、需求、验收标准与安全护栏，具体落盘与验证交由 AI 自主决策；不集成 Vercel / Cloudflare。
 - **目标驱动 Agent，禁止限制具体行为与编造假场景**：非必要安全红线外，禁止在 Prompt 或工具层硬性规定死板的工作步骤、手把手操作清单或不必要的行为/命令限制；提示词与任务上下文必须以目标为驱动，只陈述**客观现实与期望达成的最终结果**，严禁编造虚构或假设的具体业务场景举例，由智能体自主选择达成目标的路径。

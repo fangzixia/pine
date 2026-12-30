@@ -223,6 +223,7 @@ export function formatTokens(n?: number): string {
 
 /** 获取项目主仓库展示地址 */
 export function primaryRepoDisplay(p: Project): string {
+  if (p.managed_mode || p.repo_provider === 'managed') return '平台托管仓库';
   const repos = p.repositories ?? [];
   const primary = repos.find((r) => r.is_primary) ?? repos[0];
   if (!primary) return p.slug;
@@ -543,7 +544,7 @@ export interface Job {
   organization_id: string;
   project_id?: string;
   requirement_id?: string;
-  kind: 'analyze' | 'develop' | 'test' | 'preview' | 'deploy' | 'build' | 'learn';
+  kind: 'analyze' | 'develop' | 'test' | 'preview' | 'deploy' | 'build' | 'learn' | 'export';
   title: string;
   status: 'queued' | 'running' | 'succeeded' | 'failed' | 'canceled' | 'dead';
   progress: number;
@@ -785,6 +786,10 @@ export interface NotificationChannel {
   created_at: string;
 }
 
+export function projectSupportsDeployment(projectType?: string): boolean {
+  return projectType === 'web' || projectType === 'backend';
+}
+
 export interface ProjectDomain {
   id: string;
   organization_id: string;
@@ -794,7 +799,17 @@ export interface ProjectDomain {
   tls_mode: 'auto_https' | 'manual' | 'http';
   status: string;
   target_upstream: string;
+  verification_token?: string;
+  verified_at?: string | null;
   created_at: string;
+}
+
+export interface DomainDNSInstructions {
+  verify_txt_name: string;
+  verify_txt_value: string;
+  cname_name: string;
+  cname_target: string;
+  steps: string;
 }
 
 export interface AuditLogItem {
@@ -967,6 +982,76 @@ export interface TokenSummary {
   daily_trend: TokenDailyStat[];
   by_phase: TokenPhaseStat[];
   events: TokenUsageEvent[];
+}
+
+export interface ExportResourceSummary {
+  id: string;
+  name: string;
+  engine: string;
+  provision_mode: string;
+}
+
+export interface ProjectExportCapabilities {
+  source_managed: boolean;
+  external_repo_count: number;
+  requirement_count: number;
+  managed_resources: ExportResourceSummary[];
+  external_resources: ExportResourceSummary[];
+}
+
+export interface ProjectExportOptions {
+  include_source: boolean;
+  include_requirements: boolean;
+  include_data: boolean;
+}
+
+export interface ProjectExportItemStatus {
+  requested: boolean;
+  status: 'included' | 'skipped' | 'failed';
+  reason?: string;
+  details?: Record<string, unknown>;
+}
+
+export interface ProjectExportDataResult {
+  resource_id: string;
+  name: string;
+  engine: string;
+  provision_mode: string;
+  status: 'included' | 'skipped' | 'failed';
+  reason?: string;
+  archive_path?: string;
+  file_count?: number;
+  size_bytes?: number;
+}
+
+export interface ProjectExportManifest {
+  schema_version?: string;
+  exported_at?: string;
+  source?: ProjectExportItemStatus;
+  requirements?: ProjectExportItemStatus;
+  data?: ProjectExportDataResult[];
+}
+
+export interface ProjectExport {
+  id: string;
+  organization_id: string;
+  project_id: string;
+  job_id?: string;
+  created_by?: string;
+  status: 'queued' | 'running' | 'succeeded' | 'failed' | 'expired';
+  options: ProjectExportOptions;
+  manifest?: ProjectExportManifest;
+  filename?: string;
+  size_bytes: number;
+  error_message?: string;
+  expires_at?: string;
+  created_at: string;
+  finished_at?: string;
+}
+
+export interface ProjectExportsResponse {
+  exports: ProjectExport[];
+  capabilities: ProjectExportCapabilities;
 }
 
 export interface SSHTestResult {
@@ -1253,6 +1338,18 @@ export const api = {
     ),
 
   listJobs: () => request<Job[]>('/api/v1/jobs'),
+  listProjectExports: (projectId: string) =>
+    request<ProjectExportsResponse>(`/api/v1/projects/${encodeURIComponent(projectId)}/exports`),
+  createProjectExport: (projectId: string, options: ProjectExportOptions) =>
+    request<{ export: ProjectExport; job_id: string }>(
+      `/api/v1/projects/${encodeURIComponent(projectId)}/exports`,
+      {
+        method: 'POST',
+        body: JSON.stringify(options),
+      }
+    ),
+  projectExportDownloadUrl: (projectId: string, exportId: string): string =>
+    `/api/v1/projects/${encodeURIComponent(projectId)}/exports/${encodeURIComponent(exportId)}/download`,
   getJob: (id: string, since = 0) =>
     request<{ job: Job; logs: JobLog[] }>(`/api/v1/jobs/${encodeURIComponent(id)}?since=${since}`),
   cancelJob: (id: string) =>
@@ -1585,14 +1682,35 @@ export const api = {
   listProjectDomains: (projectId: string) =>
     request<ProjectDomain[]>(`/api/v1/projects/${encodeURIComponent(projectId)}/domains`),
 
-  /** 绑定项目自定义域名并生成自动 HTTPS 配置 */
+  /** 绑定项目自定义域名（登记后需完成 DNS TXT 归属验证才会激活自动 HTTPS） */
   createProjectDomain: (
     projectId: string,
     payload: { hostname: string; tls_mode?: 'auto_https' | 'manual' | 'http'; target_upstream?: string }
   ) =>
-    request<{ domain: ProjectDomain; caddy_snippet: string }>(
-      `/api/v1/projects/${encodeURIComponent(projectId)}/domains`,
-      { method: 'POST', body: JSON.stringify(payload) }
+    request<{
+      domain: ProjectDomain;
+      caddy_snippet: string;
+      caddy_synced: boolean;
+      dns_instructions?: DomainDNSInstructions;
+      verification_endpoint?: string;
+    }>(`/api/v1/projects/${encodeURIComponent(projectId)}/domains`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  /** 校验项目自定义域名的 DNS TXT 归属记录并激活自动 HTTPS 路由 */
+  verifyProjectDomain: (projectId: string, domainId: string) =>
+    request<{
+      domain_id: string;
+      status: string;
+      verified: boolean;
+      caddy_synced: boolean;
+      dns_txt_name: string;
+      dns_txt_value: string;
+      caddy_snippet: string;
+    }>(
+      `/api/v1/projects/${encodeURIComponent(projectId)}/domains/${encodeURIComponent(domainId)}/verify`,
+      { method: 'POST' }
     ),
 
   /** 解绑项目自定义域名 */
@@ -1629,6 +1747,12 @@ export const api = {
     request<{ ok: boolean }>(`/api/v1/org/members/${encodeURIComponent(userId)}/role`, {
       method: 'PATCH',
       body: JSON.stringify({ role }),
+    }),
+
+  /** 将成员移出当前组织 */
+  removeOrgMember: (userId: string) =>
+    request<{ removed: boolean }>(`/api/v1/org/members/${encodeURIComponent(userId)}`, {
+      method: 'DELETE',
     }),
 
   /** 获取组织操作审计日志 */

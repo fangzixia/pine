@@ -36,6 +36,9 @@ import type { SelfTestCheckView } from '../components/pine-self-test-card';
 import '../components/pine-nonweb-acceptance';
 import '../components/pine-empty-state';
 import '../components/pine-ai-composer';
+import '../components/ui';
+import type { PineTabItem } from '../components/ui';
+import '../components/templates';
 import type { AIComposerAttachment, AIComposerSubmitDetail } from '../components/pine-ai-composer';
 import type {
   AcceptanceTrialEventDetail,
@@ -175,8 +178,8 @@ export class PineRequirementDetailView extends LitElement {
         min-height: 280px;
       }
       .diff-files {
-        border-right: 1px solid var(--pine-line);
-        background: var(--pine-bg-subtle);
+        border-right: 1px solid var(--pine-border);
+        background: var(--pine-surface-subtle);
         overflow-y: auto;
         max-height: 400px;
       }
@@ -188,7 +191,7 @@ export class PineRequirementDetailView extends LitElement {
         gap: 8px;
         padding: 9px 12px;
         border: none;
-        border-bottom: 1px solid var(--pine-line-soft);
+        border-bottom: 1px solid var(--pine-border-subtle);
         background: transparent;
         text-align: left;
         cursor: pointer;
@@ -266,14 +269,14 @@ export class PineRequirementDetailView extends LitElement {
       .diff-ln {
         width: 38px;
         flex-shrink: 0;
-        color: var(--pine-text-subtle);
+        color: var(--pine-text-faint);
         user-select: none;
       }
       .stat-box {
         padding: 12px;
         border-radius: var(--pine-radius-md);
-        background: var(--pine-bg-subtle);
-        border: 1px solid var(--pine-line);
+        background: var(--pine-surface-subtle);
+        border: 1px solid var(--pine-border);
       }
       .tabs {
         flex-wrap: wrap;
@@ -406,7 +409,7 @@ export class PineRequirementDetailView extends LitElement {
         }
         .diff-files {
           border-right: none;
-          border-bottom: 1px solid var(--pine-line);
+          border-bottom: 1px solid var(--pine-border);
         }
       }
       /* 窄屏验收台：底部操作条随内容流式排列，避免与页签、验收标准按钮和右下角助手重叠 */
@@ -1074,7 +1077,7 @@ export class PineRequirementDetailView extends LitElement {
 
   private handleExportSource(): void {
     if (!this.projectId) return;
-    window.open(`/api/v1/projects/${encodeURIComponent(this.projectId)}/export.zip`, '_blank', 'noopener');
+    appState.navigate(`/projects/${encodeURIComponent(this.projectId)}/resources#export`);
   }
 
   private extractBackendEndpoints(): APIEndpointItem[] {
@@ -1608,6 +1611,8 @@ export class PineRequirementDetailView extends LitElement {
         return '自动门禁';
       case 'deploy':
         return '发布上线';
+      case 'export':
+        return '项目导出';
       default:
         return '任务执行';
     }
@@ -1687,7 +1692,7 @@ export class PineRequirementDetailView extends LitElement {
                 <div style="display:flex;flex-direction:column;gap:8px;">
                   ${review.issues.map(
                     (iss) => html`
-                      <div style="padding:10px 12px;border-radius:8px;border:1px solid var(--pine-border);background:var(--pine-bg-subtle);">
+                      <div style="padding:10px 12px;border-radius:8px;border:1px solid var(--pine-border);background:var(--pine-surface-subtle);">
                         <div style="display:flex;align-items:center;gap:8px;margin-bottom:4px;">
                           <span class="badge ${iss.severity === 'high' ? 'st-err' : iss.severity === 'medium' ? 'st-warn' : 'st-neutral'}">
                             ${iss.area}
@@ -1752,11 +1757,18 @@ export class PineRequirementDetailView extends LitElement {
     const projectType = this.resolveProjectType();
     // 上线发布仅适用于 Web 与后端服务；CLI / 桌面端通过下载构建产物交付，不提供部署动作。
     const canHostedDeploy = projectType === 'web' || projectType === 'backend';
+    const canWriteProject = appState.can('project:write');
+    const canAcceptRequirement = appState.can('requirement:accept');
+    const canDeployProject = appState.can('project:deploy');
     // AI 分析优化与 AI 编码运行中时，「停止」收口到对应进度框下方，避免在页面顶部重复展示。
     const hideHeaderStop = r.status === 'planning' || r.status === 'developing';
-    const actions = (d.actions ?? []).filter(
-      (act) => !(act.action === 'deploy' && !canHostedDeploy) && !(hideHeaderStop && act.action === 'stop')
-    );
+    const actions = (d.actions ?? []).filter((act) => {
+      if (act.action === 'deploy' && (!canHostedDeploy || !canDeployProject)) return false;
+      if (act.action === 'approve' && !canAcceptRequirement) return false;
+      if (act.action !== 'deploy' && act.action !== 'approve' && !canWriteProject) return false;
+      if (hideHeaderStop && act.action === 'stop') return false;
+      return true;
+    });
     // 验收通道由项目类型严格决定：仅 Web 项目展示页面预览，其余形态走各自的非 Web 验收台。
     const isWebProject = projectType === 'web';
     const cliSamples = this.extractCLISamples();
@@ -1786,91 +1798,80 @@ export class PineRequirementDetailView extends LitElement {
     const criteriaTierLabel = criteriaVerification ? this.verifyTierLabel(criteriaVerification.tier) : '';
     const uiReview = this.extractUIReview(reports[0]);
 
+    const detailTabs: PineTabItem[] = [
+      { id: 'acceptance', label: '人工验收', count: openAnnotations.length || undefined },
+      { id: 'align', label: '需求说明', count: attachments.length || undefined },
+      { id: 'progress', label: '构建与测试', count: testRuns.length || undefined },
+    ];
+
     return html`
-      <div class="page-header">
-        <div>
-          <div class="page-back" style="margin-bottom:8px;">
+      <pine-detail-layout
+        heading=${r.title}
+        backLabel="返回需求列表"
+        @back=${() => appState.navigate(`/projects/${this.projectId}/requirements`)}
+      >
+        <span slot="header-meta" class="mono muted">#${r.seq_number}</span>
+        <span slot="header-meta" class="badge st-neutral">${projectTypeLabel(projectType)}</span>
+        <span
+          slot="header-meta"
+          class="badge ${meta.tone === 'ai'
+            ? 'st-ai'
+            : meta.tone === 'success'
+              ? 'st-ok'
+              : meta.tone === 'warning'
+                ? 'st-warn'
+                : meta.tone === 'danger'
+                  ? 'st-err'
+                  : 'st-info'}"
+        >
+          <span class="dot ${meta.tone === 'ai' ? 'pulse' : ''}"></span>${meta.label}
+        </span>
+
+        ${actions.map(
+          (act) => html`
             <button
-              class="btn btn-ghost btn-sm"
-              @click=${() => appState.navigate(`/projects/${this.projectId}/requirements`)}
+              slot="header-actions"
+              type="button"
+              class="btn ${act.style === 'danger'
+                ? 'btn-danger'
+                : act.style === 'outline'
+                  ? 'btn-secondary'
+                  : 'btn-primary'}"
+              ?disabled=${this.busyAction}
+              @click=${() => this.handleAction(act)}
             >
-              ${pineIcon('arrow-left', 14)} 返回需求列表
+              ${act.label}
             </button>
-          </div>
-          <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
-            <span class="mono muted">#${r.seq_number}</span>
-            <h1 class="page-title">${r.title}</h1>
-            <span class="badge st-neutral">${projectTypeLabel(projectType)}</span>
-            <span class="badge ${meta.tone === 'ai' ? 'st-ai' : meta.tone === 'success' ? 'st-ok' : meta.tone === 'warning' ? 'st-warn' : meta.tone === 'danger' ? 'st-err' : 'st-info'}">
-              <span class="dot ${meta.tone === 'ai' ? 'pulse' : ''}"></span>${meta.label}
-            </span>
-          </div>
-        </div>
-
-        <div style="display:flex;gap:8px;flex-wrap:wrap;">
-          ${actions.map(
-            (act) => html`
-              <button
-                class="btn ${act.style === 'danger'
-                  ? 'btn-danger'
-                  : act.style === 'outline'
-                    ? 'btn-secondary'
-                    : 'btn-primary'}"
-                ?disabled=${this.busyAction}
-                @click=${() => this.handleAction(act)}
-              >
-                ${act.label}
-              </button>
-            `
-          )}
-        </div>
-      </div>
-
-      <div style="margin-bottom:16px;">
-        <pine-status-stepper .status=${r.status} .failedPhase=${d.latest_job_kind ?? ''}></pine-status-stepper>
-      </div>
-
-      ${r.status === 'failed' && (d.latest_job_error || this.logs.some((l) => l.kind === 'err' || l.kind === 'error'))
-        ? html`
-            <div class="failure-banner" role="alert">
-              <div class="failure-banner-head">
-                <span>${this.jobKindLabel(d.latest_job_kind)}阶段失败</span>
-              </div>
-              <div class="failure-banner-msg">
-                ${d.latest_job_error ||
-                  [...this.logs].reverse().find((l) => l.kind === 'err' || l.kind === 'error')?.text ||
-                  '执行失败，请展开构建日志排查原因后重试。'}
-              </div>
-            </div>
           `
-        : null}
+        )}
 
-      <div style="display:flex;align-items:center;justify-content:space-between;border-bottom:1px solid var(--pine-border);margin-bottom:20px;flex-wrap:wrap;gap:12px;">
-        <div class="tabs" style="border-bottom:none;">
-          ${(
-            [
-              { k: 'acceptance', l: '人工验收', c: openAnnotations.length || null },
-              { k: 'align', l: '需求说明', c: attachments.length || null },
-              { k: 'progress', l: '构建与测试', c: testRuns.length || null },
-            ] as const
-          ).map(
-            (t) => html`
-              <button
-                class="tab ${this.tab === t.k ? 'active' : ''}"
-                @click=${() => {
-                  this.tab = t.k;
-                }}
-              >
-                ${t.l}
-                ${t.c !== null ? html`<span class="count">${t.c}</span>` : null}
-              </button>
-            `
-          )}
+        <div slot="banner" class="stack-sm">
+          <pine-status-stepper .status=${r.status} .failedPhase=${d.latest_job_kind ?? ''}></pine-status-stepper>
+          ${r.status === 'failed' &&
+          (d.latest_job_error || this.logs.some((l) => l.kind === 'err' || l.kind === 'error'))
+            ? html`
+                <pine-alert tone="danger" heading="${this.jobKindLabel(d.latest_job_kind)}阶段失败">
+                  ${d.latest_job_error ||
+                    [...this.logs].reverse().find((l) => l.kind === 'err' || l.kind === 'error')?.text ||
+                    '执行失败，请展开构建日志排查原因后重试。'}
+                </pine-alert>
+              `
+            : null}
         </div>
-        <div class="muted tnum" style="font-size:12px;padding-bottom:8px;">
-          第 ${Math.max(1, r.current_round)} 轮迭代 · 更新于 ${formatRelativeTime(r.updated_at)}
+
+        <div slot="tabs" class="row-between" style="border-bottom:1px solid var(--pine-border);">
+          <pine-tabs
+            style="border-bottom:none;"
+            .items=${detailTabs}
+            .value=${this.tab}
+            @change=${(e: CustomEvent<{ value: string }>) => {
+              this.tab = e.detail.value as DetailTab;
+            }}
+          ></pine-tabs>
+          <span class="muted tnum" style="font-size:12px;">
+            第 ${Math.max(1, r.current_round)} 轮迭代 · 更新于 ${formatRelativeTime(r.updated_at)}
+          </span>
         </div>
-      </div>
 
       ${this.tab === 'acceptance'
         ? html`
@@ -2116,7 +2117,7 @@ export class PineRequirementDetailView extends LitElement {
                           </button>
                         `
                       : html`
-                          ${['reviewing', 'accepted', 'deployed', 'failed'].includes(r.status)
+                          ${canWriteProject && ['reviewing', 'accepted', 'deployed', 'failed'].includes(r.status)
                             ? html`
                                 <button
                                   type="button"
@@ -2128,7 +2129,7 @@ export class PineRequirementDetailView extends LitElement {
                                 </button>
                               `
                             : null}
-                          ${r.status === 'reviewing'
+                          ${canAcceptRequirement && r.status === 'reviewing'
                             ? html`
                                 <button
                                   type="button"
@@ -2439,8 +2440,8 @@ export class PineRequirementDetailView extends LitElement {
                     <div class="stat-box">
                       <div class="muted" style="font-size:11.5px;">代码变更行</div>
                       <div class="tnum" style="font-size:13px;font-weight:600;margin-top:4px;">
-                        <span style="color:var(--pine-ok);">+${Math.max(latestRun?.additions ?? fileChanges.reduce((a, b) => a + b.additions, 0), this.liveStats.additions)}</span>
-                        <span style="color:var(--pine-err);margin-left:6px;">-${Math.max(latestRun?.deletions ?? fileChanges.reduce((a, b) => a + b.deletions, 0), this.liveStats.deletions)}</span>
+                        <span style="color:var(--pine-success);">+${Math.max(latestRun?.additions ?? fileChanges.reduce((a, b) => a + b.additions, 0), this.liveStats.additions)}</span>
+                        <span style="color:var(--pine-danger);margin-left:6px;">-${Math.max(latestRun?.deletions ?? fileChanges.reduce((a, b) => a + b.deletions, 0), this.liveStats.deletions)}</span>
                       </div>
                     </div>
                     <div class="stat-box">
@@ -2467,8 +2468,8 @@ export class PineRequirementDetailView extends LitElement {
                                 >
                                   <span class="mono truncate">${fc.path}</span>
                                   <span class="tnum" style="font-size:11px;flex-shrink:0;">
-                                    <span style="color:var(--pine-ok);">+${fc.additions}</span>
-                                    <span style="color:var(--pine-err);margin-left:3px;">-${fc.deletions}</span>
+                                    <span style="color:var(--pine-success);">+${fc.additions}</span>
+                                    <span style="color:var(--pine-danger);margin-left:3px;">-${fc.deletions}</span>
                                   </span>
                                 </button>
                               `
@@ -2524,17 +2525,19 @@ export class PineRequirementDetailView extends LitElement {
       ${this.lightboxUrl
         ? html`
             <div
-              style="position:fixed;inset:0;z-index:120;background:var(--pine-overlay-strong);display:grid;place-items:center;padding:24px;cursor:zoom-out;"
+              slot="overlays"
+              style="position:fixed;inset:0;z-index:var(--pine-z-modal);background:var(--pine-overlay-strong);display:grid;place-items:center;padding:24px;cursor:zoom-out;"
               @click=${() => (this.lightboxUrl = '')}
             >
               <img
                 src=${this.lightboxUrl}
                 alt="验收截图大图"
-                style="max-width:92vw;max-height:88vh;border-radius:12px;box-shadow:var(--pine-shadow-lightbox);background:var(--pine-surface);"
+                style="max-width:92vw;max-height:88vh;border-radius:var(--pine-radius-lg);box-shadow:var(--pine-shadow-lightbox);background:var(--pine-surface);"
               />
             </div>
           `
         : null}
+      </pine-detail-layout>
     `;
   }
 }

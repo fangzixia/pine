@@ -117,6 +117,7 @@ type Repository interface {
 
 	ListDeployments(ctx context.Context, orgID, projectID string) ([]domain.Deployment, error)
 	TriggerDeployment(ctx context.Context, orgID, projectID, envID, versionTag string, reqIDs []string, rollbackOf string) (domain.Deployment, error)
+	BindDeploymentJob(ctx context.Context, depID, jobID string) error
 	UpdateDeploymentStatus(ctx context.Context, depID, status, slot string, steps []domain.DeploymentStep, durationMS int64) error
 
 	ListLLMProviders(ctx context.Context, orgID string) ([]domain.OrgLLMProvider, error)
@@ -220,4 +221,12 @@ type Repository interface {
 	UpsertSandboxLease(ctx context.Context, lease domain.SandboxLease) error
 	ListSandboxLeases(ctx context.Context) ([]domain.SandboxLease, error)
 	DeleteSandboxLease(ctx context.Context, sandboxID string) error
+
+	// 项目异步导出任务与临时归档元数据管理
+	CreateProjectExport(ctx context.Context, exp domain.ProjectExport, jobTitle string) (domain.ProjectExport, string, error)
+	GetProjectExport(ctx context.Context, orgID, exportID string) (domain.ProjectExport, error)
+	ListProjectExports(ctx context.Context, orgID, projectID string, limit int) ([]domain.ProjectExport, error)
+	UpdateProjectExportState(ctx context.Context, exportID, status string, manifest domain.ProjectExportManifest, filename, storagePath string, sizeBytes int64, errMsg string, expiresAt *time.Time) error
+	ListExpiredProjectExports(ctx context.Context, now time.Time) ([]domain.ProjectExport, error)
+	MarkProjectExportExpired(ctx context.Context, exportID string) error
 }

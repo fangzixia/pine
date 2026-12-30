@@ -14,6 +14,9 @@ import {
   pineCardStyles,
   pineFormStyles,
 } from '../styles/primitives';
+import '../components/ui';
+import '../components/templates';
+import type { PineSettingsNavItem } from '../components/templates';
 
 type AccountTab = 'profile' | 'members';
 
@@ -139,66 +142,10 @@ export class PineAccountView extends LitElement {
     pineBadgeStyles,
     pineFormStyles,
     css`
-      .account-tabs {
-        margin-bottom: 20px;
-      }
-
-      .account-wrap {
-        display: grid;
-        grid-template-columns: repeat(2, minmax(0, 1fr));
-        gap: 20px;
-        align-items: start;
-        width: 100%;
-        padding-bottom: 48px;
-      }
-
-      .account-wrap .span-full {
-        grid-column: 1 / -1;
-      }
-
-      .members-stack {
-        display: flex;
-        flex-direction: column;
-        gap: 16px;
-        padding-bottom: 48px;
-      }
-
-      @media (max-width: 980px) {
-        .account-wrap {
-          grid-template-columns: 1fr;
-        }
-      }
-
       .section-title {
-        font-size: 15px;
+        font-size: var(--pine-text-lg);
         font-weight: 600;
         margin-bottom: 14px;
-      }
-
-      .form-grid {
-        display: grid;
-        grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
-        gap: 14px;
-      }
-
-      .edit-panel {
-        padding: 18px;
-        border: 1px solid var(--pine-primary-border);
-        background: var(--pine-bg-subtle);
-      }
-
-      .edit-panel .grid {
-        display: grid;
-        grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
-        gap: 12px;
-        margin-bottom: 12px;
-      }
-
-      .inline-row {
-        display: flex;
-        gap: 8px;
-        align-items: center;
-        flex-wrap: wrap;
       }
 
       .org-row {
@@ -206,17 +153,27 @@ export class PineAccountView extends LitElement {
         align-items: center;
         justify-content: space-between;
         gap: 12px;
-        padding: 12px 14px;
+        padding: 11px 14px;
         border: 1px solid var(--pine-border);
-        border-radius: 10px;
-        margin-bottom: 10px;
+        border-radius: var(--pine-radius-md);
+        margin-bottom: 8px;
         background: var(--pine-surface);
         font-size: 13px;
       }
 
+      .org-row:last-child {
+        margin-bottom: 0;
+      }
+
       .org-row.current {
-        border-color: var(--pine-primary);
-        background: var(--pine-bg-subtle);
+        border-color: var(--pine-primary-border);
+        background: var(--pine-primary-soft);
+      }
+
+      .perm-tags {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 6px;
       }
     `,
   ];
@@ -426,21 +383,44 @@ export class PineAccountView extends LitElement {
     }
   }
 
-  private renderMemberCreatePanel() {
-    if (!this.memberCreating) return null;
+  private async removeMember(m: OrgMember): Promise<void> {
+    if (!appState.can('member:manage')) {
+      appState.showToast('当前角色无权移除组织成员', 'warning');
+      return;
+    }
+    const ok = await appState.confirm({
+      title: `移除成员「${m.display_name || m.email}」？`,
+      message: '移除后该成员将立即失去本组织的访问权限，可由管理员后续重新加入。',
+      confirmText: '确认移除',
+      tone: 'danger',
+    });
+    if (!ok) return;
+    this.memberBusy = true;
+    try {
+      await api.removeOrgMember(m.user_id);
+      appState.showToast(`已将 ${m.display_name || m.email} 移出当前组织`, 'success');
+      await this.refreshMembers();
+    } catch (err) {
+      appState.showToast(err instanceof ApiClientError ? err.message : '移除成员失败', 'danger');
+    } finally {
+      this.memberBusy = false;
+    }
+  }
+
+  private renderMemberCreateModal() {
     const busy = this.memberBusy;
     const roleOptions = this.memberRoleOptions();
     const activeRole = roleOptions.includes(this.newMemberRole) ? this.newMemberRole : (roleOptions[0] ?? 'member');
     const permLabels = this.rolePermissionLabels(activeRole);
     return html`
-      <div class="card edit-panel">
-        <div class="section-head" style="margin-bottom:12px;">
-          <h2 style="font-size:15px;">新建成员账号</h2>
-          <button class="btn btn-ghost btn-sm" @click=${() => this.resetMemberForms()}>关闭</button>
-        </div>
-        <div class="grid">
-          <div class="field">
-            <label class="field-label">登录邮箱</label>
+      <pine-modal
+        ?open=${this.memberCreating}
+        heading="新建成员账号"
+        size="md"
+        @close=${() => this.resetMemberForms()}
+      >
+        <div class="grid-2" style="gap:12px;">
+          <pine-form-field label="登录邮箱" required flush>
             <input
               class="input"
               type="email"
@@ -450,9 +430,8 @@ export class PineAccountView extends LitElement {
                 this.newMemberEmail = (e.target as HTMLInputElement).value;
               }}
             />
-          </div>
-          <div class="field">
-            <label class="field-label">显示名（可选）</label>
+          </pine-form-field>
+          <pine-form-field label="显示名（可选）" flush>
             <input
               class="input"
               placeholder="例如：李四"
@@ -461,52 +440,60 @@ export class PineAccountView extends LitElement {
                 this.newMemberName = (e.target as HTMLInputElement).value;
               }}
             />
-          </div>
-          <div class="field">
-            <label class="field-label">组织角色</label>
-            <select
-              class="select"
-              .value=${activeRole}
-              @change=${(e: Event) => {
-                this.newMemberRole = (e.target as HTMLSelectElement).value as 'admin' | 'member';
-              }}
-            >
-              ${roleOptions.map(
-                (r) => html`<option value=${r} ?selected=${r === activeRole}>
-                  ${r === 'admin' ? '管理员 (admin)' : '成员 (member)'}
-                </option>`
-              )}
-            </select>
-          </div>
-          <div class="field">
-            <label class="field-label">创建原因（可选）</label>
-            <input
-              class="input"
-              placeholder="例如：新员工入职"
-              .value=${this.newMemberReason}
-              @input=${(e: Event) => {
-                this.newMemberReason = (e.target as HTMLInputElement).value;
-              }}
-            />
-          </div>
+          </pine-form-field>
         </div>
+
+        <pine-form-field label="组织角色" width="md" style="margin-top:14px;">
+          <select
+            class="select"
+            .value=${activeRole}
+            @change=${(e: Event) => {
+              this.newMemberRole = (e.target as HTMLSelectElement).value as 'admin' | 'member';
+            }}
+          >
+            ${roleOptions.map(
+              (r) => html`<option value=${r} ?selected=${r === activeRole}>
+                ${r === 'admin' ? '管理员 (admin)' : '成员 (member)'}
+              </option>`
+            )}
+          </select>
+        </pine-form-field>
+
+        <pine-form-field label="创建原因（可选）" flush>
+          <textarea
+            class="textarea"
+            rows="2"
+            placeholder="例如：新员工入职"
+            .value=${this.newMemberReason}
+            @input=${(e: Event) => {
+              this.newMemberReason = (e.target as HTMLTextAreaElement).value;
+            }}
+          ></textarea>
+        </pine-form-field>
+
         ${permLabels.length > 0
           ? html`
-              <div class="field" style="margin-bottom:12px;">
-                <label class="field-label">角色权限</label>
-                <div style="display:flex;flex-wrap:wrap;gap:6px;">
+              <pine-form-field label="角色权限范围" style="margin-top:14px;" flush>
+                <div class="perm-tags">
                   ${permLabels.map((label) => html`<span class="badge st-info">${label}</span>`)}
                 </div>
-              </div>
+              </pine-form-field>
             `
           : null}
-        <div class="inline-row">
-          <button class="btn btn-primary btn-sm" ?disabled=${busy} @click=${() => this.createMemberAccount()}>
-            ${busy ? '创建中...' : '创建账号'}
-          </button>
-          <button class="btn btn-ghost btn-sm" @click=${() => this.resetMemberForms()}>取消</button>
-        </div>
-      </div>
+
+        <button slot="footer" type="button" class="btn btn-outline" @click=${() => this.resetMemberForms()}>
+          取消
+        </button>
+        <button
+          slot="footer"
+          type="button"
+          class="btn btn-primary"
+          ?disabled=${busy}
+          @click=${() => this.createMemberAccount()}
+        >
+          ${busy ? '创建中...' : '创建账号'}
+        </button>
+      </pine-modal>
     `;
   }
 
@@ -514,147 +501,139 @@ export class PineAccountView extends LitElement {
     const currentOrgId = appState.user?.organization_id ?? '';
     const orgs = this.orgs;
     return html`
-      <div class="account-wrap">
-        <div class="card card-pad">
-          <div class="section-title">账号信息</div>
-          <form @submit=${this.saveProfile}>
-            <div class="form-grid">
-              <div class="field">
-                <label class="field-label">显示名称</label>
-                <input
-                  class="input"
-                  .value=${this.displayName}
-                  @input=${(e: Event) => {
-                    this.displayName = (e.target as HTMLInputElement).value;
-                  }}
-                />
-              </div>
-              <div class="field">
-                <label class="field-label">登录邮箱</label>
-                <input
-                  class="input"
-                  type="email"
-                  .value=${this.email}
-                  @input=${(e: Event) => {
-                    this.email = (e.target as HTMLInputElement).value;
-                  }}
-                />
-              </div>
-            </div>
-            ${this.email.trim().toLowerCase() !== (appState.user?.email ?? '')
-              ? html`
-                  <div class="field" style="margin-top:12px;max-width:320px;">
-                    <label class="field-label">当前密码</label>
-                    <input
-                      class="input"
-                      type="password"
-                      autocomplete="current-password"
-                      .value=${this.profilePassword}
-                      @input=${(e: Event) => {
-                        this.profilePassword = (e.target as HTMLInputElement).value;
-                      }}
-                    />
-                  </div>
-                `
-              : null}
-            <div style="margin-top:14px;">
-              <button class="btn btn-primary" ?disabled=${this.savingProfile}>
-                ${this.savingProfile ? '正在保存...' : '保存账号信息'}
-              </button>
-            </div>
-          </form>
+      <div class="card card-pad">
+        <div class="section-head">
+          <h2>账号信息</h2>
         </div>
-
-        <div class="card card-pad">
-          <div class="section-title">修改密码</div>
-          <form @submit=${this.savePassword}>
-            <div class="form-grid">
-              <div class="field">
-                <label class="field-label">当前密码</label>
-                <input
-                  class="input"
-                  type="password"
-                  autocomplete="current-password"
-                  .value=${this.currentPassword}
-                  @input=${(e: Event) => {
-                    this.currentPassword = (e.target as HTMLInputElement).value;
-                  }}
-                />
-              </div>
-              <div class="field">
-                <label class="field-label">新密码（至少 8 位）</label>
-                <input
-                  class="input"
-                  type="password"
-                  autocomplete="new-password"
-                  .value=${this.newPassword}
-                  @input=${(e: Event) => {
-                    this.newPassword = (e.target as HTMLInputElement).value;
-                  }}
-                />
-              </div>
-              <div class="field">
-                <label class="field-label">确认新密码</label>
-                <input
-                  class="input"
-                  type="password"
-                  autocomplete="new-password"
-                  .value=${this.confirmPassword}
-                  @input=${(e: Event) => {
-                    this.confirmPassword = (e.target as HTMLInputElement).value;
-                  }}
-                />
-              </div>
-            </div>
-            <div style="margin-top:14px;">
-              <button class="btn btn-primary" ?disabled=${this.savingPassword}>
-                ${this.savingPassword ? '正在保存...' : '更新密码'}
-              </button>
-            </div>
-          </form>
-        </div>
-
-        <div class="card card-pad span-full">
-          <div class="section-title">所属组织</div>
-          ${orgs.length === 0
-            ? html`<div style="font-size:13px;color:var(--pine-text-muted);">尚未加入任何组织</div>`
-            : orgs.map(
-                (o) => html`
-                  <div class="org-row ${o.id === currentOrgId ? 'current' : ''}">
-                    <div style="min-width:0;">
-                      <div style="font-size:13.5px;font-weight:600;">
-                        ${o.name}
-                        ${o.id === currentOrgId
-                          ? html`<span style="font-size:11px;color:var(--pine-primary);margin-left:6px;">当前组织</span>`
-                          : null}
-                      </div>
-                      <div style="font-size:11.5px;color:var(--pine-text-muted);" class="mono">${o.slug}</div>
-                    </div>
-                    <div style="display:flex;align-items:center;gap:8px;">
-                      ${o.id === currentOrgId
-                        ? html`<span style="font-size:12px;color:var(--pine-text-muted);">${orgRoleLabel(appState.user?.role)}</span>`
-                        : html`<button
-                            class="btn btn-outline btn-sm"
-                            ?disabled=${this.switchingOrgId === o.id}
-                            @click=${() => this.switchOrg(o.id)}
-                          >
-                            ${this.switchingOrgId === o.id ? '切换中...' : '切换到此组织'}
-                          </button>`}
-                    </div>
-                  </div>
-                `
-              )}
-        </div>
-
-        <div
-          class="card card-pad span-full"
-          style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;"
-        >
-          <div>
-            <div style="font-size:13.5px;font-weight:600;">退出当前账号</div>
+        <form @submit=${this.saveProfile}>
+          <div class="grid-2" style="gap:14px;">
+            <pine-form-field label="显示名称" required flush>
+              <input
+                class="input"
+                .value=${this.displayName}
+                @input=${(e: Event) => {
+                  this.displayName = (e.target as HTMLInputElement).value;
+                }}
+              />
+            </pine-form-field>
+            <pine-form-field label="登录邮箱" required flush>
+              <input
+                class="input"
+                type="email"
+                .value=${this.email}
+                @input=${(e: Event) => {
+                  this.email = (e.target as HTMLInputElement).value;
+                }}
+              />
+            </pine-form-field>
           </div>
-          <button class="btn btn-outline" @click=${() => this.logout()}>退出登录</button>
+          ${this.email.trim().toLowerCase() !== (appState.user?.email ?? '')
+            ? html`
+                <pine-form-field label="当前密码（修改邮箱需校验）" required width="md" style="margin-top:14px;" flush>
+                  <input
+                    class="input"
+                    type="password"
+                    autocomplete="current-password"
+                    .value=${this.profilePassword}
+                    @input=${(e: Event) => {
+                      this.profilePassword = (e.target as HTMLInputElement).value;
+                    }}
+                  />
+                </pine-form-field>
+              `
+            : null}
+          <div class="form-actions">
+            <button type="submit" class="btn btn-primary" ?disabled=${this.savingProfile}>
+              ${this.savingProfile ? '正在保存...' : '保存账号信息'}
+            </button>
+          </div>
+        </form>
+      </div>
+
+      <div class="card card-pad">
+        <div class="section-head">
+          <h2>修改密码</h2>
         </div>
+        <form @submit=${this.savePassword}>
+          <div class="grid-3" style="gap:14px;">
+            <pine-form-field label="当前密码" required flush>
+              <input
+                class="input"
+                type="password"
+                autocomplete="current-password"
+                .value=${this.currentPassword}
+                @input=${(e: Event) => {
+                  this.currentPassword = (e.target as HTMLInputElement).value;
+                }}
+              />
+            </pine-form-field>
+            <pine-form-field label="新密码（至少 8 位）" required flush>
+              <input
+                class="input"
+                type="password"
+                autocomplete="new-password"
+                .value=${this.newPassword}
+                @input=${(e: Event) => {
+                  this.newPassword = (e.target as HTMLInputElement).value;
+                }}
+              />
+            </pine-form-field>
+            <pine-form-field label="确认新密码" required flush>
+              <input
+                class="input"
+                type="password"
+                autocomplete="new-password"
+                .value=${this.confirmPassword}
+                @input=${(e: Event) => {
+                  this.confirmPassword = (e.target as HTMLInputElement).value;
+                }}
+              />
+            </pine-form-field>
+          </div>
+          <div class="form-actions">
+            <button type="submit" class="btn btn-primary" ?disabled=${this.savingPassword}>
+              ${this.savingPassword ? '正在保存...' : '更新密码'}
+            </button>
+          </div>
+        </form>
+      </div>
+
+      <div class="card card-pad">
+        <div class="section-head">
+          <h2>所属组织</h2>
+        </div>
+        ${orgs.length === 0
+          ? html`<div class="muted" style="font-size:13px;">尚未加入任何组织</div>`
+          : orgs.map(
+              (o) => html`
+                <div class="org-row ${o.id === currentOrgId ? 'current' : ''}">
+                  <div style="min-width:0;">
+                    <div class="row-gap">
+                      <span style="font-weight:600;">${o.name}</span>
+                      ${o.id === currentOrgId ? html`<span class="badge st-info">当前组织</span>` : null}
+                    </div>
+                    <div class="mono muted" style="font-size:11.5px;margin-top:2px;">${o.slug}</div>
+                  </div>
+                  <div class="row-gap">
+                    ${o.id === currentOrgId
+                      ? html`<span class="muted" style="font-size:12px;">${orgRoleLabel(appState.user?.role)}</span>`
+                      : html`<button
+                          type="button"
+                          class="btn btn-outline btn-sm"
+                          ?disabled=${this.switchingOrgId === o.id}
+                          @click=${() => this.switchOrg(o.id)}
+                        >
+                          ${this.switchingOrgId === o.id ? '切换中...' : '切换到此组织'}
+                        </button>`}
+                  </div>
+                </div>
+              `
+            )}
+      </div>
+
+      <div class="card card-pad row-between">
+        <span style="font-size:13.5px;font-weight:600;">退出当前账号</span>
+        <button type="button" class="btn btn-outline btn-sm" @click=${() => this.logout()}>退出登录</button>
       </div>
     `;
   }
@@ -664,145 +643,143 @@ export class PineAccountView extends LitElement {
     const canMemberAccount = appState.can('member:account');
 
     return html`
-      <div class="members-stack">
-        ${this.renderMemberCreatePanel()}
-
-        <div class="card">
-          <div class="card-header">
-            <div style="display:flex;align-items:center;gap:10px;">
-              <span style="font-weight:600;">组织成员</span>
-              <span class="muted" style="font-size:12px;">${this.members.length} 名成员</span>
-            </div>
-            ${canMemberAccount
-              ? html`
-                  <button class="btn btn-primary btn-sm" @click=${() => this.openMemberCreate()}>
-                    + 新建成员账号
-                  </button>
-                `
-              : null}
+      <pine-data-table
+        ?empty=${this.members.length === 0}
+        emptyIcon="users"
+        emptyTitle="暂无组织成员"
+      >
+        <div slot="header" class="card-header">
+          <div class="row-gap">
+            <span style="font-weight:600;">组织成员</span>
+            <span class="badge st-neutral tnum">${this.members.length} 名</span>
           </div>
-          <div class="table-wrap">
-            <table class="pine-table">
-              <thead>
+          ${canMemberAccount
+            ? html`
+                <button type="button" class="btn btn-primary btn-sm" @click=${() => this.openMemberCreate()}>
+                  + 新建成员账号
+                </button>
+              `
+            : null}
+        </div>
+        <table class="pine-table">
+          <thead>
+            <tr>
+              <th>成员</th>
+              <th>邮箱</th>
+              <th>角色</th>
+              <th>加入时间</th>
+              ${canMemberAccount || canMemberManage ? html`<th style="text-align:right;">操作</th>` : null}
+            </tr>
+          </thead>
+          <tbody>
+            ${this.members.map(
+              (m, idx) => html`
                 <tr>
-                  <th>成员</th>
-                  <th>邮箱</th>
-                  <th>角色</th>
-                  <th>加入时间</th>
-                  ${canMemberAccount ? html`<th style="text-align:right;">状态</th>` : null}
-                </tr>
-              </thead>
-              <tbody>
-                ${this.members.length === 0
-                  ? html`<tr><td colspan=${canMemberAccount ? 5 : 4} class="muted" style="text-align:center;padding:24px;">暂无成员</td></tr>`
-                  : this.members.map(
-                      (m, idx) => html`
-                        <tr>
-                          <td>
-                            <div style="display:flex;align-items:center;gap:10px;">
-                              <span class="avatar av-${(idx % 5) + 1}" style="width:28px;height:28px;font-size:12px;">
-                                ${(m.display_name || m.email).slice(0, 1).toUpperCase()}
-                              </span>
-                              <span style="font-weight:600;">${m.display_name}</span>
-                            </div>
-                          </td>
-                          <td class="mono">${m.email}</td>
-                          <td>
+                  <td>
+                    <div class="row-gap">
+                      <span class="avatar av-${(idx % 5) + 1}" style="width:28px;height:28px;font-size:12px;">
+                        ${(m.display_name || m.email).slice(0, 1).toUpperCase()}
+                      </span>
+                      <span style="font-weight:600;">${m.display_name}</span>
+                    </div>
+                  </td>
+                  <td class="mono">${m.email}</td>
+                  <td>
+                    ${canMemberManage &&
+                    m.user_id !== appState.user?.user_id &&
+                    this.assignableRoles(m.role).length > 0
+                      ? html`
+                          <select
+                            class="select"
+                            style="height:28px;padding:0 8px;font-size:12px;width:auto;"
+                            .value=${m.role}
+                            @change=${async (e: Event) => {
+                              const nextRole = (e.target as HTMLSelectElement).value as
+                                | 'owner'
+                                | 'admin'
+                                | 'member';
+                              try {
+                                await api.updateOrgMemberRole(m.user_id, nextRole);
+                                appState.showToast(`已将 ${m.display_name || m.email} 调整为 ${nextRole}`, 'success');
+                                await this.refreshMembers();
+                              } catch (err) {
+                                appState.showToast(
+                                  err instanceof ApiClientError ? err.message : '调整角色失败',
+                                  'danger'
+                                );
+                                await this.refreshMembers();
+                              }
+                            }}
+                          >
+                            ${this.assignableRoles(m.role).map(
+                              (r) => html`<option value=${r} ?selected=${r === m.role}>${r}</option>`
+                            )}
+                          </select>
+                        `
+                      : html`<span class="badge st-info">${m.role}</span>`}
+                  </td>
+                  <td class="muted tnum">${formatRelativeTime(m.joined_at)}</td>
+                  ${canMemberAccount || canMemberManage
+                    ? html`
+                        <td style="text-align:right;">
+                          <div class="row-gap" style="justify-content:flex-end;">
+                            ${canMemberAccount && m.pending_activation
+                              ? html`
+                                  <span class="badge st-warn">待激活</span>
+                                  <button
+                                    type="button"
+                                    class="btn btn-outline btn-sm"
+                                    ?disabled=${this.memberBusy}
+                                    @click=${() => this.resendMemberActivation(m)}
+                                  >
+                                    重发激活
+                                  </button>
+                                `
+                              : null}
                             ${canMemberManage &&
                             m.user_id !== appState.user?.user_id &&
-                            this.assignableRoles(m.role).length > 0
+                            m.role !== 'owner'
                               ? html`
-                                  <select
-                                    class="select"
-                                    style="height:28px;padding:0 8px;font-size:12px;width:auto;"
-                                    .value=${m.role}
-                                    @change=${async (e: Event) => {
-                                      const nextRole = (e.target as HTMLSelectElement).value as
-                                        | 'owner'
-                                        | 'admin'
-                                        | 'member';
-                                      try {
-                                        await api.updateOrgMemberRole(m.user_id, nextRole);
-                                        appState.showToast(`已将 ${m.display_name || m.email} 调整为 ${nextRole}`, 'success');
-                                        await this.refreshMembers();
-                                      } catch (err) {
-                                        appState.showToast(
-                                          err instanceof ApiClientError ? err.message : '调整角色失败',
-                                          'danger'
-                                        );
-                                        await this.refreshMembers();
-                                      }
-                                    }}
+                                  <button
+                                    type="button"
+                                    class="btn btn-ghost btn-sm"
+                                    style="color:var(--pine-danger);"
+                                    ?disabled=${this.memberBusy}
+                                    @click=${() => void this.removeMember(m)}
                                   >
-                                    ${this.assignableRoles(m.role).map(
-                                      (r) => html`<option value=${r} ?selected=${r === m.role}>${r}</option>`
-                                    )}
-                                  </select>
+                                    移除
+                                  </button>
                                 `
-                              : html`<span class="badge st-info">${m.role}</span>`}
-                          </td>
-                          <td class="muted">${formatRelativeTime(m.joined_at)}</td>
-                          ${canMemberAccount
-                            ? html`
-                                <td style="text-align:right;">
-                                  ${m.pending_activation
-                                    ? html`
-                                        <div style="display:flex;gap:6px;justify-content:flex-end;align-items:center;">
-                                          <span class="badge st-warn">待激活</span>
-                                          <button
-                                            class="btn btn-outline btn-sm"
-                                            ?disabled=${this.memberBusy}
-                                            @click=${() => this.resendMemberActivation(m)}
-                                          >
-                                            重发激活
-                                          </button>
-                                        </div>
-                                      `
-                                    : null}
-                                </td>
-                              `
-                            : null}
-                        </tr>
+                              : null}
+                          </div>
+                        </td>
                       `
-                    )}
-              </tbody>
-            </table>
-          </div>
-        </div>
-      </div>
+                    : null}
+                </tr>
+              `
+            )}
+          </tbody>
+        </table>
+      </pine-data-table>
     `;
   }
 
   override render() {
+    const navItems: PineSettingsNavItem[] = [
+      { id: 'profile', label: '个人账号', icon: 'shield' },
+      { id: 'members', label: '组织成员', icon: 'users', badge: this.membersLoaded ? String(this.members.length) : undefined },
+    ];
+
     return html`
-      <div class="page-header">
-        <div>
-          <h1 class="page-title">账号管理</h1>
-        </div>
-      </div>
-
-      <div class="tabs account-tabs" role="tablist" aria-label="账号管理分类">
-        <button
-          type="button"
-          role="tab"
-          aria-selected=${this.tab === 'profile'}
-          class="tab ${this.tab === 'profile' ? 'active' : ''}"
-          @click=${() => this.selectTab('profile')}
-        >
-          个人账号
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected=${this.tab === 'members'}
-          class="tab ${this.tab === 'members' ? 'active' : ''}"
-          @click=${() => this.selectTab('members')}
-        >
-          组织成员
-        </button>
-      </div>
-
-      ${this.tab === 'profile' ? this.renderProfileTab() : this.renderMembersTab()}
+      <pine-settings-layout
+        heading="账号管理"
+        .navItems=${navItems}
+        .activeId=${this.tab}
+        @nav-change=${(e: CustomEvent<{ id: string }>) => this.selectTab(e.detail.id as AccountTab)}
+      >
+        ${this.tab === 'profile' ? this.renderProfileTab() : this.renderMembersTab()}
+        <div slot="overlays">${this.renderMemberCreateModal()}</div>
+      </pine-settings-layout>
     `;
   }
 }

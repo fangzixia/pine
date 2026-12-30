@@ -53,7 +53,7 @@ export class PineProjectStylePanel extends LitElement {
         padding: 14px 16px;
         border-radius: 12px;
         border: 1px solid var(--pine-border);
-        background: var(--pine-bg-subtle);
+        background: var(--pine-surface-subtle);
         margin-bottom: 18px;
       }
       .summary-left {
@@ -80,7 +80,7 @@ export class PineProjectStylePanel extends LitElement {
         border: 1px solid var(--pine-border);
         border-radius: 10px;
         overflow: hidden;
-        background: var(--pine-bg-subtle);
+        background: var(--pine-surface-subtle);
       }
       .ref-item img {
         width: 100%;
@@ -127,7 +127,7 @@ export class PineProjectStylePanel extends LitElement {
         border: 1px solid var(--pine-border);
         border-radius: 10px;
         padding: 10px 14px;
-        background: var(--pine-bg-subtle);
+        background: var(--pine-surface-subtle);
       }
       details.spec-details summary {
         cursor: pointer;

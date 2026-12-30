@@ -38,7 +38,7 @@ export class PineDevicePreview extends LitElement {
         align-items: center;
         gap: 10px;
         padding: 8px 12px;
-        background: var(--pine-bg-subtle);
+        background: var(--pine-surface-subtle);
         border-bottom: 1px solid var(--pine-border-subtle);
         flex-wrap: wrap;
       }

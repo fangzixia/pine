@@ -14,6 +14,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"pine/internal/sandbox"
 )
 
 // APIEndpointSample 表示后端服务项目自动识别或验证的单个业务接口摘要。
@@ -90,19 +92,19 @@ func isStaticAssetPath(p string) bool {
 // RunBackendSmokeCheck 兼容旧调用：仅静态识别接口清单并记录单测状态，不发送任何真实请求。
 // 由于未提供运行中的服务地址，所有接口 Passed 均为 false 且结论为 skipped，不会复制 testOK 作为接口通过。
 func RunBackendSmokeCheck(workDir string, testOK bool) BackendVerifyResult {
-	return RunBackendProbeCheck(context.Background(), workDir, "", testOK)
+	return RunBackendProbeCheck(context.Background(), nil, "", workDir, "", testOK)
 }
 
-// RunBackendProbeCheck 扫描后端项目路由声明，并在提供运行中服务地址时对 GET 路由发起真实 HTTP 探测：
+// RunBackendProbeCheck 扫描后端项目路由声明（兼容本地与 Docker 容器工作区），并在提供运行中服务地址时对 GET 路由发起真实 HTTP 探测：
 //   - 状态码小于 500 且非连接失败视为可达（2xx/3xx/400/401/403/405 等说明路由真实存在）；
 //   - 404 记为不可达/未通过，5xx 记为服务端错误/未通过；
 //   - 非 GET 路由不自动探测，Passed 保持 false 并标注需人工或专项验证；
 //   - baseURL 为空时不发请求，所有接口 Passed=false，结论为 skipped 并明确说明未执行真实接口探测。
 //
 // testOK 仅作为自动化测试背景记录在 Output 中，绝不作为接口可达或契约正确的替代证据。
-func RunBackendProbeCheck(ctx context.Context, workDir, baseURL string, testOK bool) BackendVerifyResult {
+func RunBackendProbeCheck(ctx context.Context, sbx sandbox.Provider, sbxID, workDir, baseURL string, testOK bool) BackendVerifyResult {
 	started := time.Now()
-	endpoints := discoverBackendEndpoints(workDir)
+	endpoints := discoverBackendEndpoints(newWorkspaceFS(ctx, workDir, sbx, sbxID))
 	for i := range endpoints {
 		if strings.EqualFold(endpoints[i].Method, http.MethodGet) {
 			continue
@@ -402,39 +404,71 @@ func isBackendSourceFile(name string) bool {
 }
 
 // discoverBackendEndpoints 静态扫描后端源码，识别 Gin、Go mux、Express、FastAPI、Flask 等框架的路由声明。
-// 会跳过注释行、字符串示例、测试文件与静态资源路径，并按方法与路径去重，最多返回 12 条。
-func discoverBackendEndpoints(workDir string) []APIEndpointSample {
-	if strings.TrimSpace(workDir) == "" {
+// 会跳过注释行、字符串示例、测试文件与静态资源路径，并按方法与路径去重，最多返回 12 条；兼容本地与 Docker 容器工作区。
+func discoverBackendEndpoints(wfs *workspaceFS) []APIEndpointSample {
+	if wfs == nil || !wfs.available() {
 		return nil
 	}
 	collector := &endpointCollector{seen: map[string]struct{}{}}
-	_ = filepath.WalkDir(workDir, func(p string, d os.DirEntry, err error) error {
-		if err != nil {
-			return nil
-		}
-		if collector.full() {
-			return filepath.SkipAll
-		}
-		if d.IsDir() {
-			if p != workDir && skipBackendDir(d.Name()) {
-				return filepath.SkipDir
+	if wfs.hostReadable {
+		_ = filepath.WalkDir(wfs.workDir, func(p string, d os.DirEntry, err error) error {
+			if err != nil {
+				return nil
 			}
+			if collector.full() {
+				return filepath.SkipAll
+			}
+			if d.IsDir() {
+				if p != wfs.workDir && skipBackendDir(d.Name()) {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+			if !isBackendSourceFile(d.Name()) {
+				return nil
+			}
+			info, infoErr := d.Info()
+			if infoErr != nil || info.Size() > 256*1024 {
+				return nil
+			}
+			raw, readErr := os.ReadFile(p)
+			if readErr != nil {
+				return nil
+			}
+			collectEndpointsFromSource(collector, string(raw), strings.ToLower(filepath.Ext(d.Name())))
 			return nil
+		})
+		return collector.out
+	}
+
+	for _, e := range wfs.listContainerEntries() {
+		if collector.full() {
+			break
 		}
-		if !isBackendSourceFile(d.Name()) {
-			return nil
+		if e.IsDir || e.Size > 256*1024 {
+			continue
 		}
-		info, infoErr := d.Info()
-		if infoErr != nil || info.Size() > 256*1024 {
-			return nil
+		relSlash := strings.TrimPrefix(strings.ReplaceAll(e.Path, "\\", "/"), "./")
+		skip := false
+		for seg := range strings.SplitSeq(relSlash, "/") {
+			if skipBackendDir(seg) {
+				skip = true
+				break
+			}
 		}
-		raw, readErr := os.ReadFile(p)
-		if readErr != nil {
-			return nil
+		if skip {
+			continue
 		}
-		collectEndpointsFromSource(collector, string(raw), strings.ToLower(filepath.Ext(d.Name())))
-		return nil
-	})
+		base := filepath.Base(relSlash)
+		if !isBackendSourceFile(base) {
+			continue
+		}
+		raw, readErr := wfs.readFile(relSlash)
+		if readErr != nil || len(raw) > 256*1024 {
+			continue
+		}
+		collectEndpointsFromSource(collector, string(raw), strings.ToLower(filepath.Ext(base)))
+	}
 	return collector.out
 }
 

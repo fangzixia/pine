@@ -53,7 +53,7 @@ export class PineMarkdown extends LitElement {
     h1 {
       font-size: 1.25em;
       padding-bottom: 4px;
-      border-bottom: 1px solid var(--pine-line);
+      border-bottom: 1px solid var(--pine-border);
     }
     h2 {
       font-size: 1.12em;
@@ -98,7 +98,7 @@ export class PineMarkdown extends LitElement {
       width: 14px;
       height: 14px;
       border-radius: 3px;
-      border: 1px solid var(--pine-line-strong);
+      border: 1px solid var(--pine-border-strong);
       font-size: 10px;
       flex-shrink: 0;
       color: var(--pine-text-muted);
@@ -114,21 +114,21 @@ export class PineMarkdown extends LitElement {
       margin: 0;
       padding: 6px 12px;
       border-left: 3px solid var(--pine-primary);
-      background: var(--pine-bg-subtle);
+      background: var(--pine-surface-subtle);
       border-radius: 0 var(--pine-radius-sm) var(--pine-radius-sm) 0;
       color: var(--pine-text-secondary);
     }
 
     hr {
       border: none;
-      border-top: 1px solid var(--pine-line);
+      border-top: 1px solid var(--pine-border);
       margin: 4px 0;
     }
 
     .code-wrap {
-      border: 1px solid var(--pine-line);
+      border: 1px solid var(--pine-border);
       border-radius: var(--pine-radius-md);
-      background: var(--pine-bg-subtle);
+      background: var(--pine-surface-subtle);
       overflow: hidden;
     }
 
@@ -137,7 +137,7 @@ export class PineMarkdown extends LitElement {
       font-size: 10.5px;
       color: var(--pine-text-muted);
       padding: 4px 10px;
-      border-bottom: 1px solid var(--pine-line);
+      border-bottom: 1px solid var(--pine-border);
       background: var(--pine-surface);
       text-transform: lowercase;
     }
@@ -157,14 +157,14 @@ export class PineMarkdown extends LitElement {
       font-size: 0.9em;
       padding: 1px 5px;
       border-radius: 4px;
-      background: var(--pine-bg-subtle);
-      border: 1px solid var(--pine-line);
+      background: var(--pine-surface-subtle);
+      border: 1px solid var(--pine-border);
       color: var(--pine-primary);
     }
 
     .table-scroll {
       overflow-x: auto;
-      border: 1px solid var(--pine-line);
+      border: 1px solid var(--pine-border);
       border-radius: var(--pine-radius-md);
     }
 
@@ -178,8 +178,8 @@ export class PineMarkdown extends LitElement {
     td {
       padding: 7px 10px;
       text-align: left;
-      border-bottom: 1px solid var(--pine-line);
-      border-right: 1px solid var(--pine-line);
+      border-bottom: 1px solid var(--pine-border);
+      border-right: 1px solid var(--pine-border);
     }
 
     th:last-child,
@@ -192,7 +192,7 @@ export class PineMarkdown extends LitElement {
     }
 
     th {
-      background: var(--pine-bg-subtle);
+      background: var(--pine-surface-subtle);
       font-weight: 600;
       color: var(--pine-text);
       white-space: nowrap;

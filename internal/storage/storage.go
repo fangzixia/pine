@@ -23,6 +23,7 @@ const (
 	dirRepositories = "repositories"
 	dirLiveApps     = "live-apps"
 	dirArtifacts    = "artifacts"
+	dirExports      = "exports"
 	dirWork         = "work"
 	dirSandboxes    = "sandboxes"
 	dirPreviews     = "previews"
@@ -121,6 +122,11 @@ func ArtifactsDir() string {
 	return filepath.Join(rootDir(), dirArtifacts)
 }
 
+// ExportsDir 返回项目临时导出归档根目录：<root>/exports。
+func ExportsDir() string {
+	return filepath.Join(rootDir(), dirExports)
+}
+
 // WorkDir 返回沙箱工作区、预览检出与发布暂存根目录：<root>/work。
 func WorkDir() string {
 	return filepath.Join(rootDir(), dirWork)
@@ -145,6 +151,7 @@ func Ensure(ctx context.Context) error {
 		filepath.Join(root, dirRepositories),
 		filepath.Join(root, dirLiveApps),
 		filepath.Join(root, dirArtifacts),
+		filepath.Join(root, dirExports),
 		filepath.Join(root, dirWork),
 		filepath.Join(root, dirWork, dirSandboxes),
 	}
@@ -233,6 +240,11 @@ func LiveAppDir(orgID, slug string) (string, bool) {
 // ArtifactDir 返回按租户隔离的验收产物目录：<root>/artifacts/<orgID>。
 func ArtifactDir(orgID string) (string, error) {
 	return OrgDir(ArtifactsDir(), orgID)
+}
+
+// ExportDir 返回按租户隔离的项目临时导出归档目录：<root>/exports/<orgID>。
+func ExportDir(orgID string) (string, error) {
+	return OrgDir(ExportsDir(), orgID)
 }
 
 // SandboxDir 返回指定沙箱的工作目录：<root>/work/sandboxes/<sandboxID>，与预览、发布目录使用独立命名空间避免重叠。

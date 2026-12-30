@@ -79,6 +79,21 @@ func (s *Server) checkCSRF(w http.ResponseWriter, r *http.Request) error {
 	return nil
 }
 
+// isSuspendedOrgAllowedPath 判断组织被停用时仍应放行的个人账号与切组织自服务接口路径。
+func isSuspendedOrgAllowedPath(fullPath string) bool {
+	switch fullPath {
+	case "/api/v1/auth/me",
+		"/api/v1/auth/orgs",
+		"/api/v1/auth/switch-org",
+		"/api/v1/auth/logout",
+		"/api/v1/auth/profile",
+		"/api/v1/auth/password/change":
+		return true
+	default:
+		return false
+	}
+}
+
 func (s *Server) ginRequireAuth() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		reqID := c.GetString(ctxReqIDKey)
@@ -88,8 +103,9 @@ func (s *Server) ginRequireAuth() gin.HandlerFunc {
 			c.Abort()
 			return
 		}
-		// 组织被停用后拒绝所有租户业务接口，但放行 /auth/me 让前端识别停用状态并展示平台管理入口。
-		if org.OrgStatus != "" && org.OrgStatus != "active" && c.FullPath() != "/api/v1/auth/me" {
+		// 组织被停用后拒绝所有租户业务接口，但放行个人账号与组织切换等自服务接口，
+		// 避免多组织成员被锁死在停用组织内无法切换到其他正常组织或修改个人密码。
+		if org.OrgStatus != "" && org.OrgStatus != "active" && !isSuspendedOrgAllowedPath(c.FullPath()) {
 			s.writeError(c.Writer, c.Request, apperr.New(http.StatusForbidden, "ORG_SUSPENDED", "当前组织已被平台管理员停用，请联系平台管理员恢复"), reqID)
 			c.Abort()
 			return

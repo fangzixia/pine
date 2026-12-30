@@ -16,6 +16,7 @@ import {
   pineFormStyles,
 } from '../styles/primitives';
 import '../components/pine-empty-state';
+import '../components/ui/pine-alert';
 
 /**
  * 组织级设置扩展面板（对齐 Studio Light/Dark 设计系统）：
@@ -67,7 +68,7 @@ export class PineSettingsIntegrationsPanel extends LitElement {
         padding: 11px 14px;
         border: 1px solid var(--pine-border);
         border-radius: 10px;
-        background: var(--pine-bg-subtle);
+        background: var(--pine-surface-subtle);
         margin-bottom: 8px;
         font-size: 13px;
       }
@@ -321,7 +322,7 @@ export class PineSettingsIntegrationsPanel extends LitElement {
         <div class="card section-card">
           <h3 style="margin:0 0 12px;">操作审计日志</h3>
           ${!canAudit
-            ? html`<div class="empty-box">当前角色缺少 audit:read 权限，无法查看组织操作审计日志。</div>`
+            ? html`<pine-alert tone="warning" compact>当前角色缺少 <code class="mono">audit:read</code> 权限，无法查看组织操作审计日志。</pine-alert>`
             : this.auditLogs.length === 0
             ? html`<pine-empty-state compact icon="file-text" title="暂无操作审计记录"></pine-empty-state>`
             : this.auditLogs.slice(0, 20).map(
@@ -408,9 +409,9 @@ export class PineSettingsIntegrationsPanel extends LitElement {
               </button>
             `
           : html`
-              <div class="sub" style="margin-bottom:12px;">
-                当前角色缺少 <code>org:manage</code> 权限，仅可查看已接入的 MCP 外部连接。
-              </div>
+              <pine-alert tone="warning" compact style="margin-bottom:12px;">
+                当前角色缺少 <code class="mono">org:manage</code> 权限，仅可查看已接入的 MCP 外部连接。
+              </pine-alert>
             `}
         <div style="margin-top:14px;">
           ${this.mcpServers.length === 0

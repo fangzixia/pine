@@ -142,9 +142,8 @@ func (s *Server) Handler() http.Handler {
 }
 
 func (s *Server) registerRoutes() {
-	// 健康检查与认证入口
+	// 健康检查与认证入口（平台统一由管理员开户，不开放公开自助注册）
 	s.raw("GET /api/health", s.handleHealth)
-	s.public("POST /api/v1/auth/register", s.handleRegister)
 	s.public("POST /api/v1/auth/login", s.handleLogin)
 	s.public("POST /api/v1/auth/logout", s.handleLogout)
 	s.public("POST /api/v1/auth/password/forgot", s.handleForgotPassword)
@@ -230,24 +229,6 @@ func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
 		"go_version": runtime.Version(),
 		"db":         "postgres",
 	}, "")
-}
-
-func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request, reqID string) error {
-	var body struct {
-		Email       string `json:"email"`
-		Password    string `json:"password"`
-		DisplayName string `json:"display_name"`
-	}
-	if err := decodeJSON(r, &body); err != nil {
-		return err
-	}
-	orgCtx, rawToken, err := s.authSvc.Register(r.Context(), body.Email, body.Password, body.DisplayName)
-	if err != nil {
-		return err
-	}
-	setSessionCookie(w, r, rawToken)
-	writeJSON(w, http.StatusCreated, orgCtx, reqID)
-	return nil
 }
 
 func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request, reqID string) error {
@@ -838,6 +819,7 @@ func (s *Server) handleGetProject(w http.ResponseWriter, r *http.Request, org *a
 }
 
 func (s *Server) handleUpdateProject(w http.ResponseWriter, r *http.Request, org *auth.OrgContext, reqID string) error {
+	projectID := r.PathValue("id")
 	var patch map[string]any
 	if err := decodeJSON(r, &patch); err != nil {
 		return err
@@ -864,21 +846,141 @@ func (s *Server) handleUpdateProject(w http.ResponseWriter, r *http.Request, org
 		newRepoCred = strings.TrimSpace(cred)
 		delete(patch, "repo_credential")
 	}
+	var parsedRepos []domain.ProjectRepository
+	hasReposPatch := false
 	if rawRepos, ok := patch["repositories"]; ok {
+		delete(patch, "repositories")
 		b, _ := json.Marshal(rawRepos)
 		var parsed []domain.ProjectRepository
 		if json.Unmarshal(b, &parsed) == nil {
-			patch["repositories"] = parsed
-		} else {
-			delete(patch, "repositories")
+			parsedRepos = parsed
+			hasReposPatch = true
 		}
 	}
-	updated, err := s.repo.UpdateProject(r.Context(), org.OrganizationID, r.PathValue("id"), patch)
+
+	_, hasManagedPatch := patch["managed_mode"]
+	rawProvider, hasProviderPatch := patch["repo_provider"].(string)
+	_, hasRepoURLPatch := patch["repo_url"]
+	_, hasAuthTypePatch := patch["repo_auth_type"]
+	touchesRepoConfig := hasManagedPatch || hasProviderPatch || hasReposPatch || hasRepoURLPatch || hasAuthTypePatch || newRepoCred != ""
+
+	var reposToReplace []domain.ProjectRepository
+	if touchesRepoConfig {
+		if !s.authz.Can(org.Role, org.OrganizationID, authz.PermProjectManage) {
+			return apperr.Forbidden("修改代码仓库配置需要 project:manage 权限")
+		}
+		curDet, cerr := s.repo.GetProjectDetail(r.Context(), org.OrganizationID, projectID)
+		if cerr != nil {
+			return cerr
+		}
+		curProj := curDet.Project
+		provider := strings.TrimSpace(rawProvider)
+		wantManaged := curProj.ManagedMode || curProj.RepoProvider == "managed"
+		if mm, ok := patch["managed_mode"].(bool); ok {
+			wantManaged = mm
+		} else if hasProviderPatch {
+			wantManaged = provider == "managed"
+		} else if hasReposPatch && len(parsedRepos) > 0 {
+			wantManaged = false
+		}
+
+		if wantManaged {
+			targetName := curProj.Name
+			if n, ok := patch["name"].(string); ok && strings.TrimSpace(n) != "" {
+				targetName = strings.TrimSpace(n)
+			}
+			targetDesc := curProj.Description
+			if d, ok := patch["description"].(string); ok {
+				targetDesc = d
+			}
+			targetType := curProj.ProjectType
+			if pt, ok := patch["project_type"].(string); ok && pt != "" {
+				targetType = pt
+			}
+			localRepo, initErr := onboarding.InitManagedRepository(r.Context(), org.OrganizationID, "", curProj.Slug, targetName, targetDesc, targetType)
+			if initErr != nil {
+				return fmt.Errorf("初始化平台托管仓库失败: %w", initErr)
+			}
+			patch["managed_mode"] = true
+			patch["repo_provider"] = "managed"
+			patch["repo_auth_type"] = "none"
+			patch["repo_url"] = localRepo
+			if branch, ok := patch["default_branch"].(string); !ok || branch == "" {
+				patch["default_branch"] = "main"
+			}
+			newRepoCred = ""
+			reposToReplace = []domain.ProjectRepository{{
+				Name:      curProj.Slug,
+				RepoURL:   localRepo,
+				MountPath: curProj.Slug,
+				IsPrimary: true,
+			}}
+		} else {
+			if provider == "" {
+				provider = curProj.RepoProvider
+			}
+			if provider == "" || provider == "managed" {
+				provider = "github"
+			}
+			switch provider {
+			case "github", "gitlab", "gitee", "gitea", "generic":
+			default:
+				return apperr.Validation("不支持的外部代码托管平台", map[string]string{"repo_provider": "无效值"})
+			}
+			patch["managed_mode"] = false
+			patch["repo_provider"] = provider
+
+			if hasReposPatch {
+				cleanRepos := make([]domain.ProjectRepository, 0, len(parsedRepos))
+				for _, item := range parsedRepos {
+					u := strings.TrimSpace(item.RepoURL)
+					if u == "" {
+						continue
+					}
+					if !isRemoteRepoURL(u) {
+						return apperr.Validation("外部 Git 仓库地址必须是有效的远端地址（http/https/ssh/git@）", map[string]string{"repositories": "无效的仓库地址"})
+					}
+					mp := domain.NormalizeMountPath(item.MountPath)
+					if mp == "" {
+						mp = domain.DeriveRepoMountPath(u, item.Name)
+					}
+					cleanRepos = append(cleanRepos, domain.ProjectRepository{
+						Name:      strings.TrimSpace(item.Name),
+						RepoURL:   u,
+						MountPath: mp,
+						IsPrimary: item.IsPrimary,
+					})
+				}
+				if len(cleanRepos) == 0 {
+					return apperr.Validation("接入外部 Git 仓库时至少需要填写一个有效仓库地址", map[string]string{"repositories": "至少填写 1 个仓库"})
+				}
+				reposToReplace = cleanRepos
+				patch["repo_url"] = cleanRepos[0].RepoURL
+			} else if curProj.ManagedMode || curProj.RepoProvider == "managed" {
+				return apperr.Validation("切换为外部 Git 仓库时请填写至少一个外部仓库地址", map[string]string{"repositories": "必填"})
+			}
+		}
+	}
+
+	if newRepoCred != "" && s.authSvc != nil {
+		curDet, cerr := s.repo.GetProjectDetail(r.Context(), org.OrganizationID, projectID)
+		if cerr != nil {
+			return cerr
+		}
+		meta, serr := s.authSvc.StoreSecret(r.Context(), org, curDet.Project.ID, "project", "git_credential", "GIT_CRED_"+curDet.Project.Slug, newRepoCred, nil)
+		if serr != nil {
+			return fmt.Errorf("保存仓库凭证失败: %w", serr)
+		}
+		patch["git_secret_id"] = meta.ID
+	}
+	if len(reposToReplace) > 0 {
+		if _, rerr := s.repo.ReplaceProjectRepositories(r.Context(), org.OrganizationID, projectID, reposToReplace); rerr != nil {
+			return fmt.Errorf("更新项目仓库列表失败: %w", rerr)
+		}
+	}
+	updated, err := s.repo.UpdateProject(r.Context(), org.OrganizationID, projectID, patch)
 	if err != nil {
 		return err
-	}
-	if newRepoCred != "" && s.authSvc != nil {
-		_, _ = s.authSvc.StoreSecret(r.Context(), org, updated.ID, "project", "git_credential", "GIT_CRED_"+updated.Slug, newRepoCred, nil)
 	}
 	writeJSON(w, http.StatusOK, updated, reqID)
 	return nil
@@ -1352,6 +1454,7 @@ func (s *Server) handleTransitionRequirement(w http.ResponseWriter, r *http.Requ
 					},
 				}); jerr == nil {
 					jobID = j.ID
+					_ = s.repo.BindDeploymentJob(r.Context(), dep.ID, j.ID)
 				}
 			}
 		}
@@ -1490,6 +1593,7 @@ func (s *Server) handleTriggerDeployment(w http.ResponseWriter, r *http.Request,
 				"rollback_of":   body.RollbackOf,
 			},
 		}); jerr == nil {
+			_ = s.repo.BindDeploymentJob(r.Context(), dep.ID, j.ID)
 			s.worker.Enqueue(r.Context(), j.ID)
 		}
 	}
@@ -1497,18 +1601,17 @@ func (s *Server) handleTriggerDeployment(w http.ResponseWriter, r *http.Request,
 	return nil
 }
 
-// allowedOrgSettingKeys 定义租户管理员可自行修改的组织设置白名单。
+// allowedOrgSettingKeys 定义租户管理员可自行修改且在执行链路真实生效的组织设置白名单。
 // 沙箱隔离级别（sandbox_mode）等平台级安全配置只能由部署环境变量 PINE_SANDBOX_DRIVER 决定，
-// 不允许通过组织设置接口覆盖，避免租户将任务降级到宿主机本地沙箱执行。
+// 编码引擎当前统一使用内置 Thin Harness（builtin），不暴露未实现的占位引擎选项。
 var allowedOrgSettingKeys = map[string]struct{}{
-	"ai_engine":        {},
 	"auto_fix_tests":   {},
 	"auto_preview":     {},
 	"task_timeout_min": {},
 	"max_concurrency":  {},
 }
 
-// filterOrgSettings 仅保留白名单内的设置项（GET 返回时剔除历史遗留的 sandbox_mode 等平台级字段）。
+// filterOrgSettings 仅保留白名单内的设置项（GET 返回时剔除历史遗留的 sandbox_mode / ai_engine 等字段）。
 func filterOrgSettings(in map[string]any) map[string]any {
 	out := make(map[string]any, len(allowedOrgSettingKeys))
 	for k, v := range in {
@@ -1527,24 +1630,19 @@ func validateOrgSettings(in map[string]any) (map[string]any, error) {
 			return nil, apperr.Validation("包含不支持的组织设置项："+k, map[string]string{"settings": "不允许设置字段 " + k})
 		}
 		switch k {
-		case "ai_engine":
-			sv, ok := v.(string)
-			if !ok || (sv != "builtin" && sv != "cli" && sv != "hybrid") {
-				return nil, apperr.Validation("ai_engine 取值不合法", map[string]string{"ai_engine": "仅支持 builtin / cli / hybrid"})
-			}
 		case "auto_fix_tests", "auto_preview":
 			if _, ok := v.(bool); !ok {
 				return nil, apperr.Validation(k+" 必须为布尔值", map[string]string{k: "类型不合法"})
 			}
 		case "task_timeout_min":
 			n, ok := v.(float64)
-			if !ok || n < 5 || n > 120 {
-				return nil, apperr.Validation("task_timeout_min 取值范围为 5-120", map[string]string{k: "超出范围"})
+			if !ok || n < 5 || n > 60 {
+				return nil, apperr.Validation("task_timeout_min 取值范围为 5-60", map[string]string{k: "超出范围"})
 			}
 		case "max_concurrency":
 			n, ok := v.(float64)
-			if !ok || n < 1 || n > 16 || n != float64(int(n)) {
-				return nil, apperr.Validation("max_concurrency 取值范围为 1-16 的整数", map[string]string{k: "超出范围"})
+			if !ok || n < 1 || n > 5 || n != float64(int(n)) {
+				return nil, apperr.Validation("max_concurrency 取值范围为 1-5 的整数", map[string]string{k: "超出范围"})
 			}
 		}
 		out[k] = v
@@ -1604,9 +1702,13 @@ func (s *Server) handleCreateLLMProvider(w http.ResponseWriter, r *http.Request,
 	if body.ProviderType == "" {
 		body.ProviderType = "openai_compat"
 	}
+	trimmedKey := strings.TrimSpace(body.APIKey)
+	if trimmedKey == "" && !llm.IsLocalEndpoint(body.BaseURL) {
+		return apperr.Validation("远端模型渠道必须填写 API Key（仅本地 Ollama 等回环端点允许留空）", map[string]string{"api_key": "必填"})
+	}
 	var secretID string
-	if strings.TrimSpace(body.APIKey) != "" {
-		meta, err := s.authSvc.StoreSecret(r.Context(), org, "", "org", "llm_byok", body.DisplayName+" Key", body.APIKey, nil)
+	if trimmedKey != "" {
+		meta, err := s.authSvc.StoreSecret(r.Context(), org, "", "org", "llm_byok", body.DisplayName+" Key", trimmedKey, nil)
 		if err != nil {
 			return err
 		}
@@ -1696,7 +1798,7 @@ func (s *Server) handleTestLLMProvider(w http.ResponseWriter, r *http.Request, o
 	if model == "" {
 		return apperr.Validation("默认模型不能为空", map[string]string{"default_model": "必填"})
 	}
-	if apiKey == "" && !strings.Contains(strings.ToLower(baseURL), "localhost") && !strings.Contains(strings.ToLower(baseURL), "127.0.0.1") && !strings.Contains(strings.ToLower(baseURL), "host.docker.internal") {
+	if apiKey == "" && !llm.IsLocalEndpoint(baseURL) {
 		writeJSON(w, http.StatusOK, map[string]any{
 			"ok":         false,
 			"latency_ms": 0,
@@ -1707,9 +1809,7 @@ func (s *Server) handleTestLLMProvider(w http.ResponseWriter, r *http.Request, o
 	}
 
 	// 容器内部访问宿主机 Ollama / 本地兼容网关时自动回退 host.docker.internal
-	if strings.Contains(baseURL, "://localhost") || strings.Contains(baseURL, "://127.0.0.1") {
-		baseURL = strings.Replace(strings.Replace(baseURL, "://localhost", "://host.docker.internal", 1), "://127.0.0.1", "://host.docker.internal", 1)
-	}
+	baseURL = llm.RewriteLocalEndpointForContainer(baseURL)
 
 	testCtx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()

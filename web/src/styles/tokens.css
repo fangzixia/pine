@@ -1,23 +1,24 @@
 :root {
-  /* 品牌基色（以登录页深海蓝、暖金、松针绿为基准） */
+  /* ==========================================================================
+   * 1. 品牌基色（深海蓝、暖金、松青）
+   * ========================================================================== */
   --pine-brand-deep: #0d2237;
   --pine-brand: #1f5a8a;
   --pine-brand-hover: #184a73;
   --pine-brand-gold: #d3bf9a;
   --pine-brand-sage: #73a078;
 
-  /* 固定浅色色板：不随 [data-theme='dark'] 覆盖，供登录卡片等固定浅色作用域重映射语义 Token */
+  /* 固定浅色色板：不随 [data-theme='dark'] 覆盖，供登录卡片等固定浅色作用域使用 */
   --pine-light-surface: #ffffff;
   --pine-light-surface-subtle: #f2f6fa;
   --pine-light-surface-muted: #eaf0f6;
-  --pine-light-bg-subtle: #f2f6fa;
   --pine-light-border: #d9e0e8;
   --pine-light-border-strong: #c2ccd7;
   --pine-light-border-subtle: #eaf0f5;
   --pine-light-text: #161a22;
   --pine-light-text-secondary: #4e5969;
   --pine-light-text-muted: #6b7480;
-  --pine-light-text-faint: #9aa3af;
+  --pine-light-text-faint: #8c96a4;
   --pine-light-primary: #1f5a8a;
   --pine-light-primary-solid: #1f5a8a;
   --pine-light-primary-solid-hover: #184a73;
@@ -41,31 +42,29 @@
   --pine-light-shadow-hover: 0 4px 12px -4px rgba(10, 28, 48, 0.12), 0 1px 3px rgba(10, 28, 48, 0.06);
   --pine-light-shadow-md: 0 4px 12px rgba(10, 28, 48, 0.08);
 
-  /* 表面与工作区通栏素底（明亮模式） */
+  /* ==========================================================================
+   * 2. 表面、边框与文字语义色（明亮模式）
+   * ========================================================================== */
   --pine-bg: #f4f6f9;
   --pine-sidebar-bg: #fafbfd;
-  --pine-topbar-bg: rgba(250, 251, 253, 0.86);
+  --pine-topbar-bg: rgba(250, 251, 253, 0.88);
   --pine-sticky-bar-bg: rgba(255, 255, 255, 0.94);
 
   --pine-surface: var(--pine-light-surface);
   --pine-surface-subtle: #f5f7fa;
   --pine-surface-muted: #ebeef4;
   --pine-surface-hover: #f0f4f9;
-  --pine-table-head-bg: #f5f7fa;
-  --pine-border: #e3e8f0;
-  --pine-border-strong: #c8d3e1;
-  --pine-border-subtle: #eef2f7;
-  --pine-line: var(--pine-border);
-  --pine-line-soft: var(--pine-border-subtle);
-  --pine-line-strong: var(--pine-border-strong);
-  --pine-bg-subtle: var(--pine-surface-subtle);
-  --pine-text-subtle: var(--pine-text-faint);
+  --pine-table-head-bg: #f6f8fb;
 
-  /* 文字层级 */
+  --pine-border: #e2e8f0;
+  --pine-border-strong: #c8d3e1;
+  --pine-border-subtle: #edf1f7;
+
+  /* 文字对比阶梯：严格由深到浅，满足 WCAG AA */
   --pine-text: #0d1b2a;
   --pine-text-secondary: #38495c;
-  --pine-text-muted: #5b6d80;
-  --pine-text-faint: #58697c;
+  --pine-text-muted: #55677a;
+  --pine-text-faint: #6c7f93;
 
   /* 主品牌交互色与暖金/AI 语义色 */
   --pine-primary: #1a5282;
@@ -75,9 +74,6 @@
   --pine-primary-soft: #eaf3fb;
   --pine-primary-border: #bfd8ee;
   --pine-focus-ring: rgba(26, 82, 130, 0.18);
-  --pine-accent: var(--pine-primary);
-  --pine-accent-soft: var(--pine-primary-soft);
-  --pine-accent-border: var(--pine-primary-border);
 
   --pine-gold: #8c651c;
   --pine-gold-vivid: #c89d4c;
@@ -90,9 +86,9 @@
   --pine-ai-border: #b5e2d9;
 
   /* 顶部纯净氛围柔光与图表辅助色 */
-  --pine-hero-glow-1: rgba(26, 82, 130, 0.11);
-  --pine-hero-glow-2: rgba(200, 157, 76, 0.11);
-  --pine-hero-glow-3: rgba(27, 153, 135, 0.08);
+  --pine-hero-glow-1: rgba(26, 82, 130, 0.09);
+  --pine-hero-glow-2: rgba(200, 157, 76, 0.09);
+  --pine-hero-glow-3: rgba(27, 153, 135, 0.07);
   --pine-chart-grid: #edf1f6;
 
   /* 语义状态 */
@@ -112,18 +108,55 @@
   --pine-danger-soft: var(--pine-light-danger-soft);
   --pine-danger-border: var(--pine-light-danger-border);
 
-  --pine-ok: var(--pine-success);
-  --pine-warn: var(--pine-warning);
-  --pine-err: var(--pine-danger);
+  /* ==========================================================================
+   * 3. 空间、尺寸与容器宽度标尺（4px 网格）
+   * ========================================================================== */
+  --pine-space-1: 4px;
+  --pine-space-2: 8px;
+  --pine-space-3: 12px;
+  --pine-space-4: 16px;
+  --pine-space-5: 20px;
+  --pine-space-6: 24px;
+  --pine-space-8: 32px;
+  --pine-space-10: 40px;
 
-  /* 终端日志表面（深海蓝黑基底） */
-  --pine-terminal-bg: #081523;
-  --pine-terminal-border: #172d44;
-  --pine-terminal-text: #dce6f0;
+  --pine-control-sm: 28px;
+  --pine-control-md: 34px;
+  --pine-control-lg: 40px;
 
-  /* 字体、阴影与圆角 */
+  --pine-field-sm: 200px;
+  --pine-field-md: 420px;
+  --pine-field-lg: 640px;
+  --pine-content-narrow: 840px;
+  --pine-content-medium: 980px;
+
+  --pine-sidebar-w: 232px;
+  --pine-sidebar-collapsed-w: 62px;
+  --pine-topbar-h: 54px;
+
+  /* ==========================================================================
+   * 4. 字体与字阶标尺
+   * ========================================================================== */
   --pine-font-sans: 'Inter', -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Microsoft YaHei', sans-serif;
   --pine-font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+
+  --pine-text-xs: 11px;
+  --pine-text-sm: 12px;
+  --pine-text-base: 13.5px;
+  --pine-text-md: 14px;
+  --pine-text-lg: 15px;
+  --pine-text-xl: 20px;
+  --pine-text-2xl: 24px;
+
+  /* ==========================================================================
+   * 5. 圆角、阴影、层级阶梯与动效
+   * ========================================================================== */
+  --pine-radius-xs: 4px;
+  --pine-radius-sm: 6px;
+  --pine-radius-md: 8px;
+  --pine-radius-lg: 12px;
+  --pine-radius-xl: 14px;
+  --pine-radius-full: 9999px;
 
   --pine-shadow-card: var(--pine-light-shadow-card);
   --pine-shadow-hover: var(--pine-light-shadow-hover);
@@ -131,18 +164,43 @@
   --pine-shadow-md: var(--pine-light-shadow-md);
   --pine-shadow-lg: 0 14px 34px rgba(10, 28, 48, 0.14);
 
-  --pine-radius-md: 8px;
-  --pine-radius-lg: 12px;
-  --pine-radius-xl: 14px;
+  --pine-z-base: 0;
+  --pine-z-sticky: 20;
+  --pine-z-sidebar: 30;
+  --pine-z-popover: 50;
+  --pine-z-drawer: 60;
+  --pine-z-modal: 70;
+  --pine-z-toast: 80;
 
-  --pine-sidebar-w: 232px;
-  --pine-sidebar-collapsed-w: 62px;
-  --pine-topbar-h: 54px;
+  --pine-ease: cubic-bezier(0.2, 0.8, 0.2, 1);
+  --pine-dur-fast: 140ms;
+  --pine-dur-base: 180ms;
+  --pine-dur-slow: 240ms;
 
-  /* 高对比主色上的文字、遮罩与登录页品牌画面专用 Token */
+  /* ==========================================================================
+   * 6. 专用表面与复合阴影（终端、认证页、设备预览）
+   * ========================================================================== */
+  --pine-terminal-bg: #081523;
+  --pine-terminal-border: #172d44;
+  --pine-terminal-text: #dce6f0;
+  --pine-terminal-bg-elevated: #1f1f27;
+  --pine-terminal-bg-input: #1b1b22;
+  --pine-terminal-border-strong: #2e2e3a;
+  --pine-terminal-muted: #a1a1aa;
+  --pine-terminal-dim: #71717a;
+  --pine-terminal-faint: #52525b;
+  --pine-terminal-text-bright: #f4f4f5;
+  --pine-terminal-flag: #fbbf24;
+  --pine-terminal-ok: #34d399;
+  --pine-terminal-info: #38bdf8;
+  --pine-terminal-err: #fb7185;
+  --pine-terminal-tool: #c4b5fd;
+  --pine-terminal-row-hover: rgba(255, 255, 255, 0.04);
+  --pine-terminal-shadow: 0 4px 12px rgba(0, 0, 0, 0.45);
+
   --pine-on-primary: #ffffff;
-  --pine-overlay: rgba(15, 23, 42, 0.56);
-  --pine-overlay-strong: rgba(15, 23, 42, 0.78);
+  --pine-overlay: rgba(10, 22, 38, 0.48);
+  --pine-overlay-strong: rgba(10, 22, 38, 0.72);
   --pine-auth-text: #eaf1f8;
   --pine-auth-text-soft: rgba(232, 240, 250, 0.92);
   --pine-auth-text-muted: rgba(226, 236, 246, 0.78);
@@ -167,23 +225,6 @@
     0 4px 14px rgba(2, 10, 22, 0.28);
   --pine-auth-btn-shadow: 0 6px 16px rgba(10, 28, 48, 0.34);
 
-  /* 终端日志专用高对比色板（明暗主题均保持深色可读） */
-  --pine-terminal-bg-elevated: #1f1f27;
-  --pine-terminal-bg-input: #1b1b22;
-  --pine-terminal-border-strong: #2e2e3a;
-  --pine-terminal-muted: #a1a1aa;
-  --pine-terminal-dim: #71717a;
-  --pine-terminal-faint: #52525b;
-  --pine-terminal-text-bright: #f4f4f5;
-  --pine-terminal-flag: #fbbf24;
-  --pine-terminal-ok: #34d399;
-  --pine-terminal-info: #38bdf8;
-  --pine-terminal-err: #fb7185;
-  --pine-terminal-tool: #c4b5fd;
-  --pine-terminal-row-hover: rgba(255, 255, 255, 0.04);
-  --pine-terminal-shadow: 0 4px 12px rgba(0, 0, 0, 0.45);
-
-  /* 设备预览框与交通灯 */
   --pine-device-surface: #ffffff;
   --pine-device-frame: #18181b;
   --pine-device-shadow: 0 20px 40px -12px rgba(24, 24, 27, 0.25);
@@ -192,12 +233,11 @@
   --pine-traffic-yellow: #febc2e;
   --pine-traffic-green: #28c840;
 
-  /* 复合阴影：按钮、头像与悬浮层 */
   --pine-shadow-nav-active: 0 1px 2px rgba(16, 24, 40, 0.06), 0 0 0 1px var(--pine-border);
   --pine-shadow-brand: 0 0 0 1px var(--pine-gold-border), 0 2px 6px -1px rgba(6, 18, 31, 0.25);
   --pine-shadow-avatar: inset 0 1px 0 rgba(255, 255, 255, 0.25), 0 1px 2px rgba(16, 24, 40, 0.12);
-  --pine-shadow-btn-primary: inset 0 1px 0 rgba(255, 255, 255, 0.14), 0 4px 12px -2px rgba(10, 28, 48, 0.28);
-  --pine-shadow-btn-ai: inset 0 1px 0 rgba(255, 255, 255, 0.16), 0 4px 12px -2px rgba(10, 28, 48, 0.3);
+  --pine-shadow-btn-primary: inset 0 1px 0 rgba(255, 255, 255, 0.14), 0 2px 6px -1px rgba(10, 28, 48, 0.22);
+  --pine-shadow-btn-ai: inset 0 1px 0 rgba(255, 255, 255, 0.16), 0 3px 10px -2px rgba(10, 28, 48, 0.26);
   --pine-shadow-seg-active: 0 1px 2px rgba(16, 24, 40, 0.08), 0 0 0 1px var(--pine-border);
   --pine-shadow-control: 0 1px 2px rgba(16, 24, 40, 0.05);
   --pine-shadow-switch: 0 1px 2px rgba(0, 0, 0, 0.2);
@@ -208,7 +248,7 @@
   /* 表面与工作区通栏素底（暗色模式：沉稳深海蓝素底） */
   --pine-bg: #07111c;
   --pine-sidebar-bg: #0a1726;
-  --pine-topbar-bg: rgba(10, 23, 38, 0.86);
+  --pine-topbar-bg: rgba(10, 23, 38, 0.88);
   --pine-sticky-bar-bg: rgba(14, 30, 48, 0.94);
 
   --pine-surface: #0e1e30;
@@ -216,14 +256,10 @@
   --pine-surface-muted: #172e47;
   --pine-surface-hover: #152a41;
   --pine-table-head-bg: rgba(18, 37, 58, 0.88);
+
   --pine-border: #1d3652;
   --pine-border-strong: #2c4c70;
   --pine-border-subtle: #162b42;
-  --pine-line: var(--pine-border);
-  --pine-line-soft: var(--pine-border-subtle);
-  --pine-line-strong: var(--pine-border-strong);
-  --pine-bg-subtle: var(--pine-surface-subtle);
-  --pine-text-subtle: var(--pine-text-faint);
 
   --pine-shadow-card: 0 1px 2px rgba(2, 8, 16, 0.42), 0 4px 14px -6px rgba(2, 8, 16, 0.45);
   --pine-shadow-hover: 0 12px 28px -10px rgba(2, 8, 16, 0.72), 0 0 0 1px rgba(96, 174, 240, 0.28);
@@ -231,11 +267,11 @@
   --pine-shadow-md: 0 6px 16px rgba(2, 10, 22, 0.5);
   --pine-shadow-lg: 0 18px 44px rgba(2, 10, 22, 0.65);
 
-  /* 文字层级 */
+  /* 文字对比阶梯（暗色模式） */
   --pine-text: #eef4fa;
   --pine-text-secondary: #bed0e2;
   --pine-text-muted: #8fa6be;
-  --pine-text-faint: #849cb5;
+  --pine-text-faint: #738da8;
 
   /* 主品牌交互色与暖金/AI 语义色 */
   --pine-primary: #60aef0;
@@ -245,9 +281,6 @@
   --pine-primary-soft: rgba(96, 174, 240, 0.14);
   --pine-primary-border: rgba(96, 174, 240, 0.34);
   --pine-focus-ring: rgba(96, 174, 240, 0.24);
-  --pine-accent: var(--pine-primary);
-  --pine-accent-soft: var(--pine-primary-soft);
-  --pine-accent-border: var(--pine-primary-border);
 
   --pine-gold: #e0c794;
   --pine-gold-vivid: #d8b878;
@@ -259,9 +292,9 @@
   --pine-ai-soft: rgba(79, 209, 188, 0.14);
   --pine-ai-border: rgba(79, 209, 188, 0.34);
 
-  --pine-hero-glow-1: rgba(45, 118, 184, 0.2);
-  --pine-hero-glow-2: rgba(216, 184, 120, 0.12);
-  --pine-hero-glow-3: rgba(56, 191, 169, 0.12);
+  --pine-hero-glow-1: rgba(45, 118, 184, 0.18);
+  --pine-hero-glow-2: rgba(216, 184, 120, 0.1);
+  --pine-hero-glow-3: rgba(56, 191, 169, 0.1);
   --pine-chart-grid: rgba(143, 166, 190, 0.12);
 
   /* 语义状态 */
@@ -281,9 +314,8 @@
   --pine-danger-soft: rgba(240, 106, 106, 0.15);
   --pine-danger-border: rgba(240, 106, 106, 0.34);
 
-  --pine-ok: var(--pine-success);
-  --pine-warn: var(--pine-warning);
-  --pine-err: var(--pine-danger);
+  --pine-overlay: rgba(2, 8, 18, 0.64);
+  --pine-overlay-strong: rgba(2, 8, 18, 0.82);
 
   /* 终端日志表面 */
   --pine-terminal-bg: #06101b;
@@ -310,11 +342,21 @@ body {
   background-color: var(--pine-bg);
   color: var(--pine-text);
   font-family: var(--pine-font-sans);
-  font-size: 14px;
+  font-size: var(--pine-text-base);
   font-variant-numeric: tabular-nums;
   line-height: 1.5;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
 }
 
 ::-webkit-scrollbar {

@@ -3,7 +3,6 @@ package store
 import (
 	"context"
 	"encoding/json"
-	"fmt"
 	"net"
 	"sync"
 	"time"
@@ -30,38 +29,6 @@ type PGStore struct {
 // NewPGStore 创建 PostgreSQL 仓储实例。
 func NewPGStore(pool *pgxpool.Pool) *PGStore {
 	return &PGStore{pool: pool}
-}
-
-func (p *PGStore) RegisterUserWithDefaultOrg(ctx context.Context, email, passwordHash, displayName, orgName, orgSlug string) (string, string, error) {
-	tx, err := p.pool.Begin(ctx)
-	if err != nil {
-		return "", "", fmt.Errorf("开启注册事务失败: %w", err)
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
-
-	userID := db.NewUUIDv7()
-	orgID := db.NewUUIDv7()
-
-	if _, err := tx.Exec(ctx, `
-		INSERT INTO users (id, email, password_hash, display_name) VALUES ($1, $2, $3, $4)
-	`, userID, email, passwordHash, displayName); err != nil {
-		return "", "", apperr.Conflict("EMAIL_EXISTS", "该邮箱已注册")
-	}
-	if _, err := tx.Exec(ctx, `
-		INSERT INTO organizations (id, slug, name, created_by, is_personal) VALUES ($1, $2, $3, $4, TRUE)
-	`, orgID, orgSlug, orgName, userID); err != nil {
-		return "", "", fmt.Errorf("初始化默认组织失败: %w", err)
-	}
-	if _, err := tx.Exec(ctx, `
-		INSERT INTO organization_members (organization_id, user_id, role) VALUES ($1, $2, 'owner')
-	`, orgID, userID); err != nil {
-		return "", "", fmt.Errorf("绑定组织成员失败: %w", err)
-	}
-
-	if err := tx.Commit(ctx); err != nil {
-		return "", "", fmt.Errorf("提交注册事务失败: %w", err)
-	}
-	return userID, orgID, nil
 }
 
 func (p *PGStore) FindUserByEmail(ctx context.Context, email string) (string, string, string, error) {
@@ -183,14 +150,19 @@ func (p *PGStore) ListOrgMembers(ctx context.Context, orgID string) ([]auth.OrgM
 func (p *PGStore) SaveSecret(ctx context.Context, orgID, projectID, scope, kind, name string, ciphertext, nonce []byte, expiresAt *time.Time, createdBy string) (domain.SecretMeta, error) {
 	id := db.NewUUIDv7()
 	now := time.Now()
-	_, err := p.pool.Exec(ctx, `
+	var savedID string
+	err := p.pool.QueryRow(ctx, `
 		INSERT INTO secrets (id, organization_id, project_id, scope, kind, name, ciphertext, nonce, expires_at, created_by)
 		VALUES ($1, $2::uuid, NULLIF($3, '')::uuid, $4, $5, $6, $7, $8, $9, NULLIF($10, '')::uuid)
-	`, id, orgID, projectID, scope, kind, name, ciphertext, nonce, expiresAt, createdBy)
+		ON CONFLICT (organization_id, COALESCE(project_id, '00000000-0000-0000-0000-000000000000'::uuid), kind, name)
+		WHERE deleted_at IS NULL
+		DO UPDATE SET ciphertext = EXCLUDED.ciphertext, nonce = EXCLUDED.nonce, expires_at = EXCLUDED.expires_at, updated_at = NOW()
+		RETURNING id::text
+	`, id, orgID, projectID, scope, kind, name, ciphertext, nonce, expiresAt, createdBy).Scan(&savedID)
 	if err != nil {
 		return domain.SecretMeta{}, err
 	}
-	return domain.SecretMeta{ID: id, OrganizationID: orgID, ProjectID: projectID, Scope: scope, Kind: kind, Name: name, ExpiresAt: expiresAt, CreatedAt: now}, nil
+	return domain.SecretMeta{ID: savedID, OrganizationID: orgID, ProjectID: projectID, Scope: scope, Kind: kind, Name: name, ExpiresAt: expiresAt, CreatedAt: now}, nil
 }
 
 func (p *PGStore) ListSecrets(ctx context.Context, orgID string) ([]domain.SecretMeta, error) {
@@ -242,7 +214,7 @@ func (p *PGStore) UpdateOrgSettings(ctx context.Context, orgID string, settings 
 
 func (p *PGStore) ListLLMProviders(ctx context.Context, orgID string) ([]domain.OrgLLMProvider, error) {
 	rows, err := p.pool.Query(ctx, `
-		SELECT id::text, organization_id::text, provider_type, display_name, base_url, default_model, secret_id::text, is_default, enabled, created_at
+		SELECT id::text, organization_id::text, provider_type, display_name, base_url, default_model, COALESCE(secret_id::text, ''), is_default, enabled, created_at
 		FROM org_llm_providers WHERE organization_id = $1::uuid AND deleted_at IS NULL ORDER BY created_at DESC
 	`, orgID)
 	if err != nil {
@@ -278,7 +250,7 @@ func (p *PGStore) CreateLLMProvider(ctx context.Context, item domain.OrgLLMProvi
 	}
 	if _, err := tx.Exec(ctx, `
 		INSERT INTO org_llm_providers (id, organization_id, provider_type, display_name, base_url, default_model, secret_id, is_default, enabled)
-		VALUES ($1, $2::uuid, $3, $4, $5, $6, $7::uuid, $8, $9)
+		VALUES ($1, $2::uuid, $3, $4, $5, $6, NULLIF($7, '')::uuid, $8, $9)
 	`, item.ID, item.OrganizationID, item.ProviderType, item.DisplayName, item.BaseURL, item.DefaultModel, item.SecretID, item.IsDefault, item.Enabled); err != nil {
 		return domain.OrgLLMProvider{}, err
 	}

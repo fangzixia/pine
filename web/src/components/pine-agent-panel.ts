@@ -61,8 +61,8 @@ export class PinePlanReviewCard extends LitElement {
         gap: 8px;
       }
       .plan-body {
-        background: var(--pine-bg-subtle);
-        border: 1px solid var(--pine-line);
+        background: var(--pine-surface-subtle);
+        border: 1px solid var(--pine-border);
         border-radius: var(--pine-radius-md);
         padding: 12px 14px;
         max-height: 360px;
@@ -294,7 +294,7 @@ export class PineTodoPanel extends LitElement {
       }
       .todo-wrap {
         background: var(--pine-surface);
-        border: 1px solid var(--pine-line);
+        border: 1px solid var(--pine-border);
         border-radius: var(--pine-radius-lg);
         padding: 12px 14px;
         display: flex;
@@ -312,7 +312,7 @@ export class PineTodoPanel extends LitElement {
       .progress-track {
         height: 5px;
         border-radius: 9999px;
-        background: var(--pine-bg-subtle);
+        background: var(--pine-surface-subtle);
         overflow: hidden;
       }
       .progress-fill {
@@ -427,7 +427,7 @@ export class PineSubagentTree extends LitElement {
         gap: 8px;
       }
       .branch {
-        border: 1px solid var(--pine-line);
+        border: 1px solid var(--pine-border);
         border-radius: var(--pine-radius-md);
         background: var(--pine-surface);
         overflow: hidden;
@@ -440,7 +440,7 @@ export class PineSubagentTree extends LitElement {
         gap: 8px;
         padding: 9px 12px;
         border: none;
-        background: var(--pine-bg-subtle);
+        background: var(--pine-surface-subtle);
         color: var(--pine-text);
         font-size: 12px;
         font-weight: 600;

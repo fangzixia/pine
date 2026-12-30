@@ -46,10 +46,10 @@ func (s *Server) registerProjectGovernanceAndPRRoutes() {
 	s.api("POST /api/v1/org/members/{userId}/activation", authz.PermMemberAccount, s.handleResendOrgMemberActivation)
 	s.api("GET /api/v1/org/audit-logs", authz.PermAuditRead, s.handleListAuditLogs)
 
-	// P1.8 Git PR 闭环与一键源码导出
+	// P1.8 Git PR 闭环与异步项目导出
 	s.api("POST /api/v1/requirements/{id}/pr", authz.PermProjectWrite, s.handleCreateRequirementPR)
 	s.api("POST /api/v1/requirements/{id}/pr/merge", authz.PermProjectDeploy, s.handleMergeRequirementPR)
-	s.api("GET /api/v1/projects/{id}/export.zip", authz.PermProjectManage, s.handleExportProjectZip)
+	s.registerProjectExportRoutes()
 
 	// P2.9 MCP 外部工具与数据源连接 & 门禁截图产物访问
 	s.api("GET /api/v1/mcp-servers", authz.PermProjectRead, s.handleListMCPServers)
@@ -416,11 +416,11 @@ func (s *Server) handleSwitchOrg(w http.ResponseWriter, r *http.Request, org *au
 	if err := decodeJSON(r, &body); err != nil {
 		return err
 	}
-	c, err := r.Cookie(auth.SessionCookieName)
-	if err != nil || c.Value == "" {
-		return apperr.Unauthorized("缺少有效会话 Cookie")
+	rawToken := auth.SessionTokenFromRequest(r)
+	if rawToken == "" {
+		return apperr.Unauthorized("缺少有效会话令牌")
 	}
-	if err := s.authSvc.SwitchOrg(r.Context(), c.Value, body.OrganizationID); err != nil {
+	if err := s.authSvc.SwitchOrg(r.Context(), rawToken, body.OrganizationID); err != nil {
 		return err
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "organization_id": body.OrganizationID}, reqID)
@@ -633,50 +633,6 @@ func (s *Server) handleMergeRequirementPR(w http.ResponseWriter, r *http.Request
 	s.recordAudit(r.Context(), org, "requirement.pr_merge", "requirement", reqIDPath, fmt.Sprintf("合并 PR #%d 至主分支", det.Requirement.PRNumber), nil)
 	writeJSON(w, http.StatusOK, map[string]bool{"merged": true}, reqID)
 	return nil
-}
-
-func (s *Server) handleExportProjectZip(w http.ResponseWriter, r *http.Request, org *auth.OrgContext, _ string) error {
-	projID := r.PathValue("id")
-	det, err := s.repo.GetProjectDetail(r.Context(), org.OrganizationID, projID)
-	if err != nil {
-		return err
-	}
-	srcDir := ""
-	// 仅允许导出平台受管仓库目录，或把受信任的远端仓库临时克隆后打包；
-	// 禁止把项目仓库地址当作本机任意目录直接打包，避免越权读取服务器文件。
-	// 托管仓库按租户分目录隔离持久化在 <root>/repositories/<orgID>/<slug>。
-	managedRoot := storage.RepositoriesDir()
-	if repoDir, rerr := storage.RepositoryDir(org.OrganizationID, det.Project.Slug); rerr == nil {
-		if st, serr := os.Stat(repoDir); serr == nil && st.IsDir() {
-			if rel, relErr := filepath.Rel(managedRoot, repoDir); relErr == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-				srcDir = repoDir
-			}
-		}
-	}
-	var cleanupDir string
-	if srcDir == "" {
-		if primary, ok := det.Project.PrimaryRepository(); ok && isRemoteRepoURL(primary.RepoURL) {
-			tmpDir, terr := os.MkdirTemp("", "pine-export-*")
-			if terr != nil {
-				return terr
-			}
-			cleanupDir = tmpDir
-			defer func() { _ = os.RemoveAll(cleanupDir) }()
-			token := s.resolveProjectGitToken(r.Context(), org.OrganizationID, projID)
-			if cerr := gitops.NewClient().Clone(r.Context(), primary.RepoURL, det.Project.DefaultBranch, tmpDir, token); cerr != nil {
-				return apperr.BadRequest("EXPORT_CLONE_FAILED", "拉取项目源码失败: "+cerr.Error())
-			}
-			srcDir = tmpDir
-		}
-	}
-	if srcDir == "" {
-		return apperr.NotFound("当前项目尚无可供导出的源码目录")
-	}
-
-	filename := fmt.Sprintf("%s-source.zip", det.Project.Slug)
-	w.Header().Set("Content-Type", "application/zip")
-	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", filename))
-	return gitops.ExportDirectoryZip(srcDir, w)
 }
 
 // isRemoteRepoURL 判断仓库地址是否为可克隆的远端 URL（拒绝本地路径与 file:// 协议）。

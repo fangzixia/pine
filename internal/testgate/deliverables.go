@@ -1,12 +1,16 @@
 package testgate
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 	"time"
+
+	"pine/internal/sandbox"
 )
 
 // DesktopDeliverable 表示桌面端项目产出的单个安装包或可执行产物信息。
@@ -35,13 +39,14 @@ type BuildDeliverable struct {
 }
 
 // RunDesktopArtifactCheck 识别桌面端框架（Electron/Tauri/Wails/通用），校验项目入口结构完整性，
-// 并检查构建安装包与可执行产物的大小及文件头（PE "MZ"、ELF 等）。
+// 并检查构建安装包与可执行产物的大小及文件头（PE "MZ"、ELF 等）；同时兼容本地与 Docker 容器工作区。
 // 通过仅代表产物静态结构核验通过，实际安装与启动仍需在目标桌面系统上验证。
-func RunDesktopArtifactCheck(workDir string) DesktopVerifyResult {
+func RunDesktopArtifactCheck(ctx context.Context, sbx sandbox.Provider, sbxID, workDir string) DesktopVerifyResult {
 	started := time.Now()
-	framework := detectDesktopFramework(workDir)
-	structureOK, structureDetail := verifyDesktopStructure(workDir, framework)
-	artifacts := discoverDesktopDeliverables(workDir)
+	wfs := newWorkspaceFS(ctx, workDir, sbx, sbxID)
+	framework := detectDesktopFramework(wfs)
+	structureOK, structureDetail := verifyDesktopStructure(wfs, framework)
+	artifacts := discoverDesktopDeliverables(wfs)
 	dur := time.Since(started).Milliseconds()
 
 	if len(artifacts) == 0 {
@@ -129,13 +134,13 @@ func describeDesktopArtifacts(artifacts []DesktopDeliverable) string {
 
 // verifyDesktopStructure 校验桌面框架入口结构：Electron 需 main 入口文件存在且非空，
 // Tauri 需 src-tauri 下的 tauri.conf.json 配置存在且非空，Wails 需 wails.json 存在且非空。
-func verifyDesktopStructure(workDir, framework string) (bool, string) {
-	if strings.TrimSpace(workDir) == "" {
+func verifyDesktopStructure(wfs *workspaceFS, framework string) (bool, string) {
+	if wfs == nil || !wfs.available() {
 		return false, "未提供项目工作目录，无法核验桌面端入口结构"
 	}
 	switch framework {
 	case "Electron":
-		raw, err := os.ReadFile(filepath.Join(workDir, "package.json"))
+		raw, err := wfs.readFile("package.json")
 		if err != nil {
 			return false, "Electron 项目缺少 package.json"
 		}
@@ -153,23 +158,21 @@ func verifyDesktopStructure(workDir, framework string) (bool, string) {
 		if strings.HasPrefix(mainRel, "/") || strings.Contains(mainRel, "..") {
 			return false, "Electron 项目 main 入口路径非法: " + pkg.Main
 		}
-		full := filepath.Join(workDir, filepath.FromSlash(mainRel))
-		info, statErr := os.Stat(full)
-		if statErr != nil || info.IsDir() {
+		size, ok := wfs.fileSize(mainRel)
+		if !ok {
 			return false, "Electron 项目 main 入口文件不存在: " + mainRel
 		}
-		if info.Size() == 0 {
+		if size == 0 {
 			return false, "Electron 项目 main 入口文件为空: " + mainRel
 		}
 		return true, "Electron main 入口存在且非空（" + mainRel + "）"
 	case "Tauri":
-		if info, err := os.Stat(filepath.Join(workDir, "src-tauri")); err != nil || !info.IsDir() {
+		if !wfs.dirExists("src-tauri") {
 			return false, "Tauri 项目缺少 src-tauri 目录"
 		}
 		for _, rel := range []string{"src-tauri/tauri.conf.json", "src-tauri/tauri.conf.json5"} {
-			p := filepath.Join(workDir, filepath.FromSlash(rel))
-			if info, err := os.Stat(p); err == nil && !info.IsDir() {
-				if info.Size() == 0 {
+			if size, ok := wfs.fileSize(rel); ok {
+				if size == 0 {
 					return false, "Tauri 配置文件为空: " + rel
 				}
 				return true, "Tauri 配置存在且非空（" + rel + "）"
@@ -177,25 +180,24 @@ func verifyDesktopStructure(workDir, framework string) (bool, string) {
 		}
 		return false, "Tauri 项目缺少 src-tauri/tauri.conf.json 配置"
 	case "Wails":
-		p := filepath.Join(workDir, "wails.json")
-		info, err := os.Stat(p)
-		if err != nil || info.IsDir() {
+		size, ok := wfs.fileSize("wails.json")
+		if !ok {
 			return false, "Wails 项目缺少 wails.json 配置"
 		}
-		if info.Size() == 0 {
+		if size == 0 {
 			return false, "Wails 配置文件 wails.json 为空"
 		}
 		return true, "Wails 配置存在且非空（wails.json）"
 	default:
 		// 未识别出主流框架时，尝试用通用入口（package.json main、Go main.go、Rust src/main.rs、.csproj）证明项目结构。
-		if raw, err := os.ReadFile(filepath.Join(workDir, "package.json")); err == nil {
+		if raw, err := wfs.readFile("package.json"); err == nil {
 			var pkg struct {
 				Main string `json:"main"`
 			}
 			if json.Unmarshal(raw, &pkg) == nil {
 				mainRel := strings.TrimPrefix(strings.TrimSpace(strings.ReplaceAll(pkg.Main, "\\", "/")), "./")
 				if mainRel != "" && !strings.Contains(mainRel, "..") {
-					if ok, detail := nonEmptyFile(filepath.Join(workDir, filepath.FromSlash(mainRel))); ok {
+					if ok, detail := nonEmptyWorkspaceFile(wfs, mainRel); ok {
 						return true, "通用桌面入口存在且非空（" + mainRel + "）"
 					} else {
 						return false, "桌面入口文件无效: " + detail
@@ -204,43 +206,42 @@ func verifyDesktopStructure(workDir, framework string) (bool, string) {
 			}
 		}
 		for _, rel := range []string{"main.go", "src/main.rs"} {
-			if _, err := os.Stat(filepath.Join(workDir, filepath.FromSlash(rel))); err == nil {
-				if ok, detail := nonEmptyFile(filepath.Join(workDir, filepath.FromSlash(rel))); ok {
+			if size, ok := wfs.fileSize(rel); ok {
+				if size > 0 {
 					return true, "通用桌面入口存在且非空（" + rel + "）"
-				} else {
-					return false, "桌面入口文件无效: " + detail
 				}
+				return false, "桌面入口文件无效: " + path.Base(rel) + " 为空文件"
 			}
 		}
-		if hasFileWithSuffix(workDir, ".csproj") {
+		if wfs.hasFileWithSuffix(".csproj") {
 			return true, "检测到 .NET 桌面项目文件（.csproj）"
 		}
 		return false, "未识别到可用的桌面应用入口结构（需提供 Electron main、Tauri src-tauri/tauri.conf.json、Wails wails.json 或可执行入口）"
 	}
 }
 
-func nonEmptyFile(fullPath string) (bool, string) {
-	info, err := os.Stat(fullPath)
-	if err != nil || info.IsDir() {
-		return false, filepath.Base(fullPath) + " 不存在"
+func nonEmptyWorkspaceFile(wfs *workspaceFS, rel string) (bool, string) {
+	size, ok := wfs.fileSize(rel)
+	if !ok {
+		return false, path.Base(rel) + " 不存在"
 	}
-	if info.Size() == 0 {
-		return false, filepath.Base(fullPath) + " 为空文件"
+	if size == 0 {
+		return false, path.Base(rel) + " 为空文件"
 	}
-	return true, filepath.Base(fullPath)
+	return true, path.Base(rel)
 }
 
-func detectDesktopFramework(workDir string) string {
-	if strings.TrimSpace(workDir) == "" {
+func detectDesktopFramework(wfs *workspaceFS) string {
+	if wfs == nil || !wfs.available() {
 		return "桌面端应用"
 	}
-	if info, err := os.Stat(filepath.Join(workDir, "src-tauri")); err == nil && info.IsDir() {
+	if wfs.dirExists("src-tauri") {
 		return "Tauri"
 	}
-	if info, err := os.Stat(filepath.Join(workDir, "wails.json")); err == nil && !info.IsDir() {
+	if _, ok := wfs.fileSize("wails.json"); ok {
 		return "Wails"
 	}
-	if raw, err := os.ReadFile(filepath.Join(workDir, "package.json")); err == nil {
+	if raw, err := wfs.readFile("package.json"); err == nil {
 		if strings.Contains(strings.ToLower(string(raw)), "electron") {
 			return "Electron"
 		}
@@ -248,8 +249,8 @@ func detectDesktopFramework(workDir string) string {
 	return "桌面端应用"
 }
 
-func discoverDesktopDeliverables(workDir string) []DesktopDeliverable {
-	if strings.TrimSpace(workDir) == "" {
+func discoverDesktopDeliverables(wfs *workspaceFS) []DesktopDeliverable {
+	if wfs == nil || !wfs.available() {
 		return nil
 	}
 	platformByExt := map[string]string{
@@ -260,47 +261,73 @@ func discoverDesktopDeliverables(workDir string) []DesktopDeliverable {
 		".deb":      "Linux",
 	}
 	var out []DesktopDeliverable
-	_ = filepath.WalkDir(workDir, func(p string, d os.DirEntry, err error) error {
-		if err != nil || len(out) >= 8 {
-			return nil
-		}
-		if d.IsDir() {
-			name := d.Name()
-			if name == ".git" || name == "node_modules" {
-				return filepath.SkipDir
+	if wfs.hostReadable {
+		_ = filepath.WalkDir(wfs.workDir, func(p string, d os.DirEntry, err error) error {
+			if err != nil || len(out) >= 8 {
+				return nil
 			}
+			if d.IsDir() {
+				name := d.Name()
+				if name == ".git" || name == "node_modules" {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+			ext := strings.ToLower(filepath.Ext(d.Name()))
+			plat, ok := platformByExt[ext]
+			if !ok || !d.Type().IsRegular() {
+				return nil
+			}
+			info, infoErr := d.Info()
+			if infoErr != nil {
+				return nil
+			}
+			rel, _ := filepath.Rel(wfs.workDir, p)
+			relSlash := filepath.ToSlash(rel)
+			valid, issue := validateDesktopArtifact(wfs, relSlash, ext, info.Size())
+			out = append(out, DesktopDeliverable{
+				Name:      d.Name(),
+				RelPath:   relSlash,
+				SizeBytes: info.Size(),
+				Platform:  plat,
+				Valid:     valid,
+				Issue:     issue,
+			})
 			return nil
+		})
+		return out
+	}
+
+	for _, e := range wfs.listContainerEntries() {
+		if len(out) >= 8 || e.IsDir {
+			continue
 		}
-		ext := strings.ToLower(filepath.Ext(d.Name()))
+		relSlash := strings.TrimPrefix(strings.ReplaceAll(e.Path, "\\", "/"), "./")
+		name := path.Base(relSlash)
+		ext := strings.ToLower(path.Ext(name))
 		plat, ok := platformByExt[ext]
 		if !ok {
-			return nil
+			continue
 		}
-		// 仅接受常规文件：符号链接等特殊文件可能指向工作目录之外，不能作为可下载安装包产物。
-		if !d.Type().IsRegular() {
-			return nil
+		size := e.Size
+		if size <= 0 {
+			size = wfs.statContainerFileSize(relSlash)
 		}
-		info, infoErr := d.Info()
-		if infoErr != nil {
-			return nil
-		}
-		rel, _ := filepath.Rel(workDir, p)
-		valid, issue := validateDesktopArtifact(p, ext, info.Size())
+		valid, issue := validateDesktopArtifact(wfs, relSlash, ext, size)
 		out = append(out, DesktopDeliverable{
-			Name:      d.Name(),
-			RelPath:   filepath.ToSlash(rel),
-			SizeBytes: info.Size(),
+			Name:      name,
+			RelPath:   relSlash,
+			SizeBytes: size,
 			Platform:  plat,
 			Valid:     valid,
 			Issue:     issue,
 		})
-		return nil
-	})
+	}
 	return out
 }
 
 // validateDesktopArtifact 校验安装包文件大小与可执行文件头，拦截空文件或伪造扩展名的产物。
-func validateDesktopArtifact(fullPath, ext string, size int64) (bool, string) {
+func validateDesktopArtifact(wfs *workspaceFS, relPath, ext string, size int64) (bool, string) {
 	if size <= 0 {
 		return false, "文件大小为 0 字节"
 	}
@@ -315,14 +342,11 @@ func validateDesktopArtifact(fullPath, ext string, size int64) (bool, string) {
 	default:
 		return true, ""
 	}
-	f, err := os.Open(fullPath)
-	if err != nil {
-		return false, "无法读取文件头: " + err.Error()
+	head, readErr := wfs.readHead(relPath, len(magic))
+	if readErr != nil {
+		return false, "无法读取文件头: " + readErr.Error()
 	}
-	defer func() { _ = f.Close() }()
-	head := make([]byte, len(magic))
-	n, readErr := f.Read(head)
-	if readErr != nil || n < len(magic) {
+	if len(head) < len(magic) {
 		return false, "文件过短，缺少有效文件头"
 	}
 	for i := range magic {
@@ -343,49 +367,87 @@ func validateDesktopArtifact(fullPath, ext string, size int64) (bool, string) {
 }
 
 // DiscoverCLIDeliverables 扫描 CLI 项目常见构建输出目录（bin / dist / build / out / release），
-// 收集可直接分发的构建产物（可执行文件、压缩包、安装包等），最多返回 8 个，按路径排序保证结果稳定。
-func DiscoverCLIDeliverables(workDir string) []BuildDeliverable {
-	if strings.TrimSpace(workDir) == "" {
+// 收集可直接分发的构建产物（可执行文件、压缩包、安装包等），最多返回 8 个，兼容本地与 Docker 容器工作区。
+func DiscoverCLIDeliverables(ctx context.Context, sbx sandbox.Provider, sbxID, workDir string) []BuildDeliverable {
+	wfs := newWorkspaceFS(ctx, workDir, sbx, sbxID)
+	if !wfs.available() {
 		return nil
 	}
 	outputDirs := []string{"bin", "dist", "build", "out", "release"}
 	var out []BuildDeliverable
-	for _, dir := range outputDirs {
-		root := filepath.Join(workDir, dir)
-		if info, err := os.Stat(root); err != nil || !info.IsDir() {
+	if wfs.hostReadable {
+		for _, dir := range outputDirs {
+			root := filepath.Join(workDir, dir)
+			if info, err := os.Stat(root); err != nil || !info.IsDir() {
+				continue
+			}
+			_ = filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
+				if err != nil || len(out) >= 8 {
+					return nil
+				}
+				if d.IsDir() {
+					if name := d.Name(); name == "node_modules" || strings.HasPrefix(name, ".") {
+						return filepath.SkipDir
+					}
+					return nil
+				}
+				if !d.Type().IsRegular() {
+					return nil
+				}
+				info, infoErr := d.Info()
+				if infoErr != nil || info.Size() <= 0 {
+					return nil
+				}
+				rel, relErr := filepath.Rel(workDir, p)
+				if relErr != nil {
+					return nil
+				}
+				out = append(out, BuildDeliverable{
+					Name:      d.Name(),
+					RelPath:   filepath.ToSlash(rel),
+					SizeBytes: info.Size(),
+				})
+				return nil
+			})
+			if len(out) >= 8 {
+				break
+			}
+		}
+		return out
+	}
+
+	isOutputPath := func(rel string) bool {
+		parts := strings.Split(rel, "/")
+		if len(parts) < 2 {
+			return false
+		}
+		for _, d := range outputDirs {
+			if parts[0] == d || (len(parts) >= 3 && parts[1] == d) {
+				return true
+			}
+		}
+		return false
+	}
+	for _, e := range wfs.listContainerEntries() {
+		if len(out) >= 8 || e.IsDir {
 			continue
 		}
-		_ = filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
-			if err != nil || len(out) >= 8 {
-				return nil
-			}
-			if d.IsDir() {
-				if name := d.Name(); name == "node_modules" || strings.HasPrefix(name, ".") {
-					return filepath.SkipDir
-				}
-				return nil
-			}
-			if !d.Type().IsRegular() {
-				return nil
-			}
-			info, infoErr := d.Info()
-			if infoErr != nil || info.Size() <= 0 {
-				return nil
-			}
-			rel, relErr := filepath.Rel(workDir, p)
-			if relErr != nil {
-				return nil
-			}
-			out = append(out, BuildDeliverable{
-				Name:      d.Name(),
-				RelPath:   filepath.ToSlash(rel),
-				SizeBytes: info.Size(),
-			})
-			return nil
-		})
-		if len(out) >= 8 {
-			break
+		relSlash := strings.TrimPrefix(strings.ReplaceAll(e.Path, "\\", "/"), "./")
+		if !isOutputPath(relSlash) {
+			continue
 		}
+		size := e.Size
+		if size <= 0 {
+			size = wfs.statContainerFileSize(relSlash)
+		}
+		if size <= 0 {
+			continue
+		}
+		out = append(out, BuildDeliverable{
+			Name:      path.Base(relSlash),
+			RelPath:   relSlash,
+			SizeBytes: size,
+		})
 	}
 	return out
 }

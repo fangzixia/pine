@@ -71,7 +71,7 @@ export interface AcceptanceTrialEventDetail {
  * 面向 CLI / 后端服务 / 桌面端的差异化真实验收体验台：
  * - cli     : 命令集试跑台（预设样例命令 + 自定义命令）+ 构建产物下载
  * - backend : 业务接口清单（点选填充）+ HTTP 接口试调台（方法/路径/JSON 请求体）
- * - desktop : 桌面框架标识 + 安装包/可执行产物下载 + 导出源码包
+ * - desktop : 桌面框架标识 + 安装包/可执行产物下载 + 项目导出入口
  * 严禁直接调用 `api/`，通过 `run-trial` / `export-source` 事件交由视图层处理。
  */
 @customElement('pine-nonweb-acceptance')
@@ -282,7 +282,7 @@ export class PineNonWebAcceptance extends LitElement {
             <span class="badge st-info">命令行工具</span>
           </div>
           <button type="button" class="btn btn-outline btn-sm" @click=${this.emitExport}>
-            ${pineIcon('external', 13)} 导出源码包
+            ${pineIcon('external', 13)} 项目导出
           </button>
         </div>
 
@@ -426,7 +426,7 @@ export class PineNonWebAcceptance extends LitElement {
               : null}
           </div>
           <button type="button" class="btn btn-outline btn-sm" @click=${this.emitExport}>
-            ${pineIcon('external', 13)} 导出源码包
+            ${pineIcon('external', 13)} 项目导出
           </button>
         </div>
 
@@ -536,7 +536,7 @@ export class PineNonWebAcceptance extends LitElement {
             <span class="badge st-ai">${this.desktopFramework || '桌面端应用'}</span>
           </div>
           <button type="button" class="btn btn-outline btn-sm" @click=${this.emitExport}>
-            ${pineIcon('external', 13)} 导出完整源码
+            ${pineIcon('external', 13)} 项目导出
           </button>
         </div>
 

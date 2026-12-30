@@ -3,6 +3,7 @@ import { customElement, property, state } from 'lit/decorators.js';
 import {
   api,
   ApiClientError,
+  projectSupportsDeployment,
   type AgentSession,
   type Deployment,
   type Job,
@@ -21,6 +22,8 @@ import {
 import { pineIcon } from '../components/pine-icons';
 import '../components/pine-agent-panel';
 import '../components/pine-empty-state';
+import '../components/ui';
+import '../components/templates';
 import './pine-project-ops-panel';
 
 /**
@@ -85,7 +88,7 @@ export class PineDeploymentsView extends LitElement {
       }
       .expand-row td {
         padding: 0 !important;
-        background: var(--pine-bg-subtle);
+        background: var(--pine-surface-subtle);
       }
       .expand-inner {
         display: grid;
@@ -100,29 +103,9 @@ export class PineDeploymentsView extends LitElement {
         padding: 7px 10px;
         border-radius: 7px;
         background: var(--pine-surface);
-        border: 1px solid var(--pine-line);
+        border: 1px solid var(--pine-border);
         font-size: 12.5px;
         margin-bottom: 6px;
-      }
-      .modal-backdrop {
-        position: fixed;
-        inset: 0;
-        z-index: 80;
-        background: var(--pine-overlay);
-        backdrop-filter: blur(4px);
-        display: flex;
-        align-items: center;
-        justify-content: center;
-        padding: 16px;
-      }
-      .modal {
-        width: 440px;
-        max-width: 100%;
-        background: var(--pine-surface);
-        border: 1px solid var(--pine-line);
-        border-radius: var(--pine-radius-xl);
-        box-shadow: var(--pine-shadow-lg);
-        padding: 24px;
       }
       @media (max-width: 900px) {
         .expand-inner {
@@ -359,6 +342,21 @@ export class PineDeploymentsView extends LitElement {
   override render() {
     const d = this.detail;
     if (!d) return html`<div class="card card-pad muted">正在加载部署记录...</div>`;
+    if (!projectSupportsDeployment(d.project.project_type)) {
+      return html`
+        <pine-list-layout heading="上线发布">
+          <div class="card card-pad">
+            <pine-empty-state
+              icon="box"
+              title="该项目类型无需服务器部署"
+              actionLabel="前往需求与验收"
+              @action=${() => appState.navigate(`/projects/${this.projectId}/requirements`)}
+            ></pine-empty-state>
+          </div>
+        </pine-list-layout>
+      `;
+    }
+    const canDeploy = appState.can('project:deploy');
     const activeTarget = d.deploy_targets?.find((t) => t.is_active) ?? d.deploy_targets?.[0];
     const provider = activeTarget?.provider ?? 'docker_local';
     const deps = d.deployments ?? [];
@@ -374,33 +372,35 @@ export class PineDeploymentsView extends LitElement {
         : `/apps/${d.project.slug}/`;
 
     return html`
-      <div class="page-header">
-        <div>
-          <h1 class="page-title">上线发布</h1>
-        </div>
-        <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
-          ${appState.can('project:manage')
-            ? html`
-                <button
-                  class="btn btn-outline"
-                  @click=${() => appState.navigate(`/projects/${this.projectId}/resources`)}
-                >
-                  ${pineIcon('sliders', 14)} 高级设置
-                </button>
-              `
-            : null}
-          <button
-            class="btn btn-primary"
-            @click=${() => {
-              this.showDeployModal = true;
-            }}
-          >
-            ${pineIcon('rocket', 15)} 发布新版本
-          </button>
-        </div>
-      </div>
+      <pine-list-layout heading="上线发布">
+        ${appState.can('project:manage')
+          ? html`
+              <button
+                slot="header-actions"
+                type="button"
+                class="btn btn-outline"
+                @click=${() => appState.navigate(`/projects/${this.projectId}/resources`)}
+              >
+                ${pineIcon('sliders', 14)} 高级设置
+              </button>
+            `
+          : null}
+        ${canDeploy
+          ? html`
+              <button
+                slot="header-actions"
+                type="button"
+                class="btn btn-primary"
+                @click=${() => {
+                  this.showDeployModal = true;
+                }}
+              >
+                ${pineIcon('rocket', 15)} 发布新版本
+              </button>
+            `
+          : null}
 
-      <div class="card card-pad summary-card">
+        <div slot="summary" class="card card-pad summary-card" style="margin-bottom:0;">
         <div class="summary-meta">
           <div class="tile ${provider === 'docker_ssh' ? 'tile-indigo' : 'tile-sky'}">
             ${pineIcon(provider === 'docker_ssh' ? 'server' : 'box', 18)}
@@ -509,24 +509,17 @@ export class PineDeploymentsView extends LitElement {
                         <td class="mono muted tnum">${this.formatDuration(dep.duration_ms)}</td>
                         <td class="muted">${formatRelativeTime(dep.created_at)}</td>
                         <td style="text-align:right;">
-                          <button
-                            class="btn btn-secondary btn-sm"
-                            ?disabled=${this.deploying}
-                            @click=${async (e: Event) => {
-                              e.stopPropagation();
-                              const ok = await appState.confirm({
-                                title: `确认回退至 ${dep.version_tag}？`,
-                                message: '当前线上应用将切换回该历史版本，切换过程约需数秒。',
-                                confirmText: '确认回退',
-                                tone: 'danger',
-                              });
-                              if (ok) {
-                                await this.rollback(e, dep);
-                              }
-                            }}
-                          >
-                            回退到此版本
-                          </button>
+                          ${canDeploy
+                            ? html`
+                                <button
+                                  class="btn btn-secondary btn-sm"
+                                  ?disabled=${this.deploying}
+                                  @click=${(e: Event) => void this.rollback(e, dep)}
+                                >
+                                  回退到此版本
+                                </button>
+                              `
+                            : null}
                         </td>
                       </tr>
                       ${isExpanded
@@ -553,13 +546,13 @@ export class PineDeploymentsView extends LitElement {
                                             <div class="pipe-step">
                                               <span style="display:flex;align-items:center;gap:6px;">
                                                 <span
-                                                  style="color:${st.status === 'succeeded'
-                                                    ? 'var(--pine-ok)'
+                                                  style="color:${st.status === 'succeeded' || st.status === 'done'
+                                                    ? 'var(--pine-success)'
                                                     : st.status === 'failed'
                                                       ? 'var(--pine-danger)'
-                                                      : 'var(--pine-text-subtle)'};"
+                                                      : 'var(--pine-text-faint)'};"
                                                 >
-                                                  ${st.status === 'succeeded'
+                                                  ${st.status === 'succeeded' || st.status === 'done'
                                                     ? '✓'
                                                     : st.status === 'failed'
                                                       ? '✕'
@@ -634,7 +627,7 @@ export class PineDeploymentsView extends LitElement {
         </div>
       </div>
 
-      <details style="margin-top:20px;border:1px solid var(--pine-border);border-radius:12px;background:var(--pine-surface);overflow:hidden;">
+      <details style="border:1px solid var(--pine-border);border-radius:var(--pine-radius-lg);background:var(--pine-surface);overflow:hidden;">
         <summary style="padding:14px 18px;cursor:pointer;font-size:13.5px;font-weight:600;color:var(--pine-text-secondary);user-select:none;">
           域名与运维
         </summary>
@@ -643,50 +636,45 @@ export class PineDeploymentsView extends LitElement {
         </div>
       </details>
 
-      ${this.showDeployModal
-        ? html`
-            <div
-              class="modal-backdrop"
-              @click=${(e: Event) => {
-                if (e.target === e.currentTarget) this.showDeployModal = false;
+      <pine-modal
+        slot="overlays"
+        ?open=${this.showDeployModal}
+        heading="发起新版本部署"
+        size="sm"
+        @close=${() => {
+          this.showDeployModal = false;
+        }}
+      >
+        <pine-alert tone="info" compact style="margin-bottom:14px;">
+          目标：${provider === 'docker_ssh' ? `远程 SSH (${sshUser}@${sshHost || '未配置'})` : '本平台 Docker 本地托管'}
+        </pine-alert>
+        <form id="deploy-submit-form" @submit=${this.deploy}>
+          <pine-form-field label="发布版本标签" required flush>
+            <input
+              class="input mono"
+              required
+              .value=${this.versionTag}
+              @input=${(e: Event) => {
+                this.versionTag = (e.target as HTMLInputElement).value;
               }}
-            >
-              <form class="modal" @submit=${this.deploy}>
-                <h2 style="margin:0 0 14px;font-size:16px;display:flex;align-items:center;gap:8px;">
-                  ${pineIcon('rocket', 16)} 发起新版本部署
-                </h2>
-                <div class="muted" style="font-size:12.5px;margin-bottom:14px;">
-                  目标：${provider === 'docker_ssh' ? `远程 SSH (${sshUser}@${sshHost || '未配置'})` : '本平台 Docker 本地托管'}
-                </div>
-                <div class="field">
-                  <label class="field-label">发布版本标签 *</label>
-                  <input
-                    class="input mono"
-                    required
-                    .value=${this.versionTag}
-                    @input=${(e: Event) => {
-                      this.versionTag = (e.target as HTMLInputElement).value;
-                    }}
-                  />
-                </div>
-                <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:16px;">
-                  <button
-                    type="button"
-                    class="btn btn-secondary"
-                    @click=${() => {
-                      this.showDeployModal = false;
-                    }}
-                  >
-                    取消
-                  </button>
-                  <button class="btn btn-primary" ?disabled=${this.deploying}>
-                    ${this.deploying ? '正在提交...' : '确认发布'}
-                  </button>
-                </div>
-              </form>
-            </div>
-          `
-        : null}
+            />
+          </pine-form-field>
+        </form>
+        <button
+          slot="footer"
+          type="button"
+          class="btn btn-outline"
+          @click=${() => {
+            this.showDeployModal = false;
+          }}
+        >
+          取消
+        </button>
+        <button slot="footer" type="submit" form="deploy-submit-form" class="btn btn-primary" ?disabled=${this.deploying}>
+          ${this.deploying ? '正在提交...' : '确认发布'}
+        </button>
+      </pine-modal>
+      </pine-list-layout>
     `;
   }
 }

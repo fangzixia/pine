@@ -20,6 +20,14 @@ import { pineIcon } from '../components/pine-icons';
 import '../components/pine-empty-state';
 import '../components/pine-ai-composer';
 import type { AIComposerAttachment, AIComposerSubmitDetail } from '../components/pine-ai-composer';
+import '../components/ui';
+import type { PineSegmentedOption } from '../components/ui';
+import '../components/templates';
+
+const REQ_VIEW_OPTIONS: readonly PineSegmentedOption[] = [
+  { value: 'kanban', label: '看板', icon: 'kanban' },
+  { value: 'list', label: '列表', icon: 'list' },
+];
 
 interface KanbanColumn {
   key: string;
@@ -149,7 +157,7 @@ export class PineRequirementsView extends LitElement {
         left: 10px;
         top: 50%;
         transform: translateY(-50%);
-        color: var(--pine-text-subtle);
+        color: var(--pine-text-faint);
       }
       .search-box .input {
         padding-left: 32px;
@@ -164,8 +172,8 @@ export class PineRequirementsView extends LitElement {
         align-items: start;
       }
       .kanban-col {
-        background: var(--pine-bg-subtle);
-        border: 1px solid var(--pine-line);
+        background: var(--pine-surface-subtle);
+        border: 1px solid var(--pine-border);
         border-radius: var(--pine-radius-lg);
         padding: 12px;
         min-height: 420px;
@@ -196,12 +204,12 @@ export class PineRequirementsView extends LitElement {
         padding: 1px 7px;
         border-radius: 999px;
         background: var(--pine-surface);
-        border: 1px solid var(--pine-line);
+        border: 1px solid var(--pine-border);
         color: var(--pine-text-muted);
       }
       .k-card {
         background: var(--pine-surface);
-        border: 1px solid var(--pine-line);
+        border: 1px solid var(--pine-border);
         border-radius: var(--pine-radius-md);
         padding: 13px;
         margin-bottom: 10px;
@@ -212,7 +220,7 @@ export class PineRequirementsView extends LitElement {
       .k-card:hover {
         transform: translateY(-1px);
         box-shadow: var(--pine-shadow-hover);
-        border-color: var(--pine-line-strong);
+        border-color: var(--pine-border-strong);
       }
       .k-card:focus-visible,
       .pine-table tbody tr:focus-visible {
@@ -259,36 +267,14 @@ export class PineRequirementsView extends LitElement {
       .k-mini-preview {
         padding: 7px 9px;
         border-radius: 7px;
-        background: var(--pine-bg-subtle);
-        border: 1px solid var(--pine-line);
+        background: var(--pine-surface-subtle);
+        border: 1px solid var(--pine-border);
         font-size: 11.5px;
         color: var(--pine-text-muted);
         display: flex;
         align-items: center;
         justify-content: space-between;
         margin-top: 6px;
-      }
-      .modal-backdrop {
-        position: fixed;
-        inset: 0;
-        z-index: 80;
-        background: var(--pine-overlay);
-        backdrop-filter: blur(4px);
-        display: flex;
-        align-items: center;
-        justify-content: center;
-        padding: 16px;
-      }
-      .modal {
-        width: 660px;
-        max-width: 100%;
-        max-height: 88vh;
-        overflow: auto;
-        background: var(--pine-surface);
-        border: 1px solid var(--pine-line);
-        border-radius: var(--pine-radius-xl);
-        box-shadow: var(--pine-shadow-lg);
-        padding: 20px 22px 22px;
       }
       .composer-title-row {
         display: flex;
@@ -488,59 +474,38 @@ export class PineRequirementsView extends LitElement {
     });
 
     return html`
-      <div class="page-header">
-        <div>
-          <h1 class="page-title">需求看板</h1>
-        </div>
-        <div style="display:flex;gap:10px;flex-wrap:wrap;">
-          <button
-            class="btn btn-primary"
-            @click=${() => {
-              this.showModal = true;
+      <pine-list-layout heading="需求看板">
+        <button
+          slot="header-actions"
+          type="button"
+          class="btn btn-primary"
+          @click=${() => {
+            this.showModal = true;
+          }}
+        >
+          ${pineIcon('plus', 15)} 新建需求
+        </button>
+
+        <pine-filter-bar
+          slot="toolbar"
+          placeholder="搜索需求标题、编号或描述..."
+          .search=${this.search}
+          @search-change=${(e: CustomEvent<{ value: string }>) => {
+            this.search = e.detail.value;
+          }}
+        >
+          <span slot="actions" class="muted tnum" style="font-size:12.5px;">共 ${filtered.length} 条</span>
+          <pine-segmented
+            slot="actions"
+            size="sm"
+            ariaLabel="视图模式"
+            .options=${REQ_VIEW_OPTIONS}
+            .value=${this.viewMode}
+            @change=${(e: CustomEvent<{ value: string }>) => {
+              this.viewMode = e.detail.value as 'kanban' | 'list';
             }}
-          >
-            ${pineIcon('plus', 15)} 新建需求
-          </button>
-        </div>
-      </div>
-
-      <div class="toolbar">
-        <div class="toolbar-left">
-          <div class="search-box">
-            ${pineIcon('search', 14)}
-            <input
-              class="input"
-              placeholder="搜索需求标题、编号或描述..."
-              .value=${this.search}
-              @input=${(e: Event) => {
-                this.search = (e.target as HTMLInputElement).value;
-              }}
-            />
-          </div>
-        </div>
-
-        <div style="display:flex;align-items:center;gap:12px;">
-          <span class="muted" style="font-size:12.5px;">共 ${filtered.length} 条</span>
-          <div class="seg">
-            <button
-              class="${this.viewMode === 'kanban' ? 'active' : ''}"
-              @click=${() => {
-                this.viewMode = 'kanban';
-              }}
-            >
-              ${pineIcon('kanban', 13)} 看板
-            </button>
-            <button
-              class="${this.viewMode === 'list' ? 'active' : ''}"
-              @click=${() => {
-                this.viewMode = 'list';
-              }}
-            >
-              ${pineIcon('list', 13)} 列表
-            </button>
-          </div>
-        </div>
-      </div>
+          ></pine-segmented>
+        </pine-filter-bar>
 
       ${this.viewMode === 'kanban'
         ? html`
@@ -648,175 +613,150 @@ export class PineRequirementsView extends LitElement {
             </div>
           `
         : html`
-            <div class="card">
-              <div class="table-wrap">
-                <table class="pine-table">
-                  <thead>
-                    <tr>
-                      <th>编号</th>
-                      <th>需求标题</th>
-                      <th>当前阶段</th>
-                      <th>验收轮次</th>
-                      <th style="text-align:right;">更新时间</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    ${filtered.length === 0
-                      ? html`
-                          <tr>
-                            <td colspan="5" style="padding:16px;">
-                              <pine-empty-state compact icon="list" title="暂无需求记录"></pine-empty-state>
-                            </td>
-                          </tr>
-                        `
-                      : filtered.map((r) => {
-                          const meta = requirementStatusMeta(r.status);
-                          const isAiRunning =
-                            r.status === 'planning' ||
-                            r.status === 'developing' ||
-                            r.status === 'testing' ||
-                            r.status === 'deploying';
-                          const liveText = isAiRunning ? this.liveMessage(r, meta.label) : '';
-                          return html`
-                            <tr
-                              tabindex="0"
-                              style="cursor:pointer;"
-                              aria-label=${`查看需求：${r.title}`}
-                              @click=${() => appState.navigate(`/projects/${this.projectId}/requirements/${r.id}`)}
-                              @keydown=${(e: KeyboardEvent) => {
-                                if (e.key === 'Enter' || e.key === ' ') {
-                                  e.preventDefault();
-                                  appState.navigate(`/projects/${this.projectId}/requirements/${r.id}`);
-                                }
-                              }}
-                            >
-                              <td class="mono muted">#${r.seq_number}</td>
-                              <td>
-                                <div style="font-weight:600;">${r.title}</div>
-                                ${isAiRunning
-                                  ? html`
-                                      <div class="k-live-row mono" style="max-width:460px;margin-top:2px;" title=${liveText}>
-                                        <span class="live-msg-line">
-                                          <span class="live-msg-text">${liveText}</span>
-                                          <span class="live-caret" aria-hidden="true"></span>
-                                        </span>
-                                      </div>
-                                    `
-                                  : html`
-                                      <div class="muted truncate" style="font-size:12px;max-width:460px;">
-                                        ${r.description}
-                                      </div>
-                                    `}
-                              </td>
-                              <td>
-                                <span class="badge ${this.statusBadgeClass(meta.tone)}">
-                                  <span class="dot ${meta.tone === 'ai' ? 'pulse' : ''}"></span>${meta.label}
-                                </span>
-                              </td>
-                              <td class="tnum muted" style="font-size:12.5px;">
-                                第 ${Math.max(1, r.current_round)} 轮
-                              </td>
-                              <td class="muted" style="text-align:right;">${formatRelativeTime(r.updated_at)}</td>
-                            </tr>
-                          `;
-                        })}
-                  </tbody>
-                </table>
-              </div>
-            </div>
+            <pine-data-table ?empty=${filtered.length === 0} emptyIcon="list" emptyTitle="暂无需求记录">
+              <table class="pine-table">
+                <thead>
+                  <tr>
+                    <th>编号</th>
+                    <th>需求标题</th>
+                    <th>当前阶段</th>
+                    <th>验收轮次</th>
+                    <th style="text-align:right;">更新时间</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  ${filtered.map((r) => {
+                    const meta = requirementStatusMeta(r.status);
+                    const isAiRunning =
+                      r.status === 'planning' ||
+                      r.status === 'developing' ||
+                      r.status === 'testing' ||
+                      r.status === 'deploying';
+                    const liveText = isAiRunning ? this.liveMessage(r, meta.label) : '';
+                    return html`
+                      <tr
+                        tabindex="0"
+                        style="cursor:pointer;"
+                        aria-label=${`查看需求：${r.title}`}
+                        @click=${() => appState.navigate(`/projects/${this.projectId}/requirements/${r.id}`)}
+                        @keydown=${(e: KeyboardEvent) => {
+                          if (e.key === 'Enter' || e.key === ' ') {
+                            e.preventDefault();
+                            appState.navigate(`/projects/${this.projectId}/requirements/${r.id}`);
+                          }
+                        }}
+                      >
+                        <td class="mono muted">#${r.seq_number}</td>
+                        <td>
+                          <div style="font-weight:600;">${r.title}</div>
+                          ${isAiRunning
+                            ? html`
+                                <div class="k-live-row mono" style="max-width:460px;margin-top:2px;" title=${liveText}>
+                                  <span class="live-msg-line">
+                                    <span class="live-msg-text">${liveText}</span>
+                                    <span class="live-caret" aria-hidden="true"></span>
+                                  </span>
+                                </div>
+                              `
+                            : html`
+                                <div class="muted truncate" style="font-size:12px;max-width:460px;">
+                                  ${r.description}
+                                </div>
+                              `}
+                        </td>
+                        <td>
+                          <span class="badge ${this.statusBadgeClass(meta.tone)}">
+                            <span class="dot ${meta.tone === 'ai' ? 'pulse' : ''}"></span>${meta.label}
+                          </span>
+                        </td>
+                        <td class="tnum muted" style="font-size:12.5px;">
+                          第 ${Math.max(1, r.current_round)} 轮
+                        </td>
+                        <td class="muted tnum" style="text-align:right;">${formatRelativeTime(r.updated_at)}</td>
+                      </tr>
+                    `;
+                  })}
+                </tbody>
+              </table>
+            </pine-data-table>
           `}
 
-      ${this.showModal
-        ? html`
-            <div
-              class="modal-backdrop"
-              @click=${(e: Event) => {
-                if (e.target === e.currentTarget && !this.creating) this.resetModal();
+      <pine-modal
+        slot="overlays"
+        ?open=${this.showModal}
+        heading="新建研发需求"
+        size="lg"
+        ?closeOnBackdrop=${!this.creating}
+        hideFooter
+        @close=${() => {
+          if (!this.creating) this.resetModal();
+        }}
+      >
+        <pine-ai-composer
+          size="hero"
+          .value=${this.description}
+          .attachments=${this.draftAttachments}
+          .busy=${this.creating}
+          .allowEmptySubmit=${Boolean(this.reqTitle.trim())}
+          placeholder="描述期望效果、业务范围或排查目标，可直接拖入文件或 Ctrl+V 粘贴截图..."
+          attachLabel="附件"
+          hint="Enter 提交 · Shift+Enter 换行"
+          submitLabel=${this.creating ? '提交中...' : this.startNow ? '创建并分析' : '保存草稿'}
+          @value-change=${(e: CustomEvent<{ value: string }>) => {
+            this.description = e.detail.value;
+          }}
+          @attachments-change=${(e: CustomEvent<{ attachments: AIComposerAttachment[] }>) => {
+            this.draftAttachments = e.detail.attachments;
+          }}
+          @composer-warning=${(e: CustomEvent<{ message: string }>) => {
+            appState.showToast(e.detail.message, 'warning');
+          }}
+          @composer-submit=${(e: CustomEvent<AIComposerSubmitDetail>) => {
+            void this.submitCreateReq(e.detail);
+          }}
+        >
+          <div slot="top" class="composer-title-row">
+            <input
+              class="composer-title-input"
+              placeholder="需求标题（可选，留空自动从首句提炼）"
+              .value=${this.reqTitle}
+              ?disabled=${this.creating}
+              @input=${(e: Event) => {
+                this.reqTitle = (e.target as HTMLInputElement).value;
+              }}
+              @keydown=${(e: KeyboardEvent) => {
+                if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229) {
+                  e.preventDefault();
+                  void this.submitCreateReq();
+                }
+              }}
+            />
+          </div>
+          <div slot="toolbar-left" class="mode-pill-group" role="group" aria-label="创建后处理方式">
+            <button
+              type="button"
+              class="mode-pill ${this.startNow ? 'active' : ''}"
+              ?disabled=${this.creating}
+              @click=${() => {
+                this.startNow = true;
               }}
             >
-              <div class="modal" role="dialog" aria-modal="true" aria-label="新建研发需求">
-                <div class="row-between" style="margin-bottom:14px;">
-                  <h2 style="margin:0;font-size:15.5px;font-weight:600;display:flex;align-items:center;gap:8px;">
-                    ${pineIcon('sparkles', 16)} 新建研发需求
-                  </h2>
-                  <button
-                    type="button"
-                    class="btn btn-ghost btn-sm"
-                    aria-label="关闭弹窗"
-                    ?disabled=${this.creating}
-                    @click=${() => this.resetModal()}
-                  >
-                    ×
-                  </button>
-                </div>
-
-                <pine-ai-composer
-                  size="hero"
-                  .value=${this.description}
-                  .attachments=${this.draftAttachments}
-                  .busy=${this.creating}
-                  .allowEmptySubmit=${Boolean(this.reqTitle.trim())}
-                  placeholder="描述期望效果、业务范围或排查目标，可直接拖入文件或 Ctrl+V 粘贴截图..."
-                  attachLabel="附件"
-                  hint="Enter 提交 · Shift+Enter 换行"
-                  submitLabel=${this.creating ? '提交中...' : this.startNow ? '创建并分析' : '保存草稿'}
-                  @value-change=${(e: CustomEvent<{ value: string }>) => {
-                    this.description = e.detail.value;
-                  }}
-                  @attachments-change=${(e: CustomEvent<{ attachments: AIComposerAttachment[] }>) => {
-                    this.draftAttachments = e.detail.attachments;
-                  }}
-                  @composer-warning=${(e: CustomEvent<{ message: string }>) => {
-                    appState.showToast(e.detail.message, 'warning');
-                  }}
-                  @composer-submit=${(e: CustomEvent<AIComposerSubmitDetail>) => {
-                    void this.submitCreateReq(e.detail);
-                  }}
-                >
-                  <div slot="top" class="composer-title-row">
-                    <input
-                      class="composer-title-input"
-                      placeholder="需求标题（可选，留空自动从首句提炼）"
-                      .value=${this.reqTitle}
-                      ?disabled=${this.creating}
-                      @input=${(e: Event) => {
-                        this.reqTitle = (e.target as HTMLInputElement).value;
-                      }}
-                      @keydown=${(e: KeyboardEvent) => {
-                        if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229) {
-                          e.preventDefault();
-                          void this.submitCreateReq();
-                        }
-                      }}
-                    />
-                  </div>
-                  <div slot="toolbar-left" class="mode-pill-group" role="group" aria-label="创建后处理方式">
-                    <button
-                      type="button"
-                      class="mode-pill ${this.startNow ? 'active' : ''}"
-                      ?disabled=${this.creating}
-                      @click=${() => {
-                        this.startNow = true;
-                      }}
-                    >
-                      立即 AI 分析
-                    </button>
-                    <button
-                      type="button"
-                      class="mode-pill ${!this.startNow ? 'active' : ''}"
-                      ?disabled=${this.creating}
-                      @click=${() => {
-                        this.startNow = false;
-                      }}
-                    >
-                      仅存草稿
-                    </button>
-                  </div>
-                </pine-ai-composer>
-              </div>
-            </div>
-          `
-        : null}
+              立即 AI 分析
+            </button>
+            <button
+              type="button"
+              class="mode-pill ${!this.startNow ? 'active' : ''}"
+              ?disabled=${this.creating}
+              @click=${() => {
+                this.startNow = false;
+              }}
+            >
+              仅存草稿
+            </button>
+          </div>
+        </pine-ai-composer>
+      </pine-modal>
+      </pine-list-layout>
     `;
   }
 }

@@ -61,14 +61,14 @@ export class PineNotificationsPopover extends LitElement {
         transition: background 0.12s ease;
       }
       .pop-item:hover {
-        background: var(--pine-bg-subtle);
+        background: var(--pine-surface-subtle);
       }
       .pop-item:focus-visible {
         outline: 2px solid var(--pine-primary);
         outline-offset: -2px;
       }
       .pop-item.unread {
-        background: var(--pine-accent-soft);
+        background: var(--pine-primary-soft);
       }
       .pop-title {
         font-size: 13px;

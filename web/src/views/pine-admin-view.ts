@@ -22,15 +22,18 @@ import {
   pineFormStyles,
 } from '../styles/primitives';
 import '../components/pine-empty-state';
+import '../components/ui';
+import type { PineKvItem, PineTabItem } from '../components/ui';
+import '../components/templates';
 
 type AdminTab = 'overview' | 'orgs' | 'users' | 'authz' | 'audit';
 
-const ADMIN_TABS: Array<{ key: AdminTab; label: string }> = [
-  { key: 'overview', label: '平台概览' },
-  { key: 'orgs', label: '组织管理' },
-  { key: 'users', label: '管理员账号' },
-  { key: 'authz', label: '角色与权限' },
-  { key: 'audit', label: '平台审计' },
+const ADMIN_TABS: readonly PineTabItem[] = [
+  { id: 'overview', label: '平台概览' },
+  { id: 'orgs', label: '组织管理' },
+  { id: 'users', label: '管理员账号' },
+  { id: 'authz', label: '角色与权限' },
+  { id: 'audit', label: '平台审计' },
 ];
 
 function cloneDirect(input: Record<string, string[]> | undefined): Record<string, string[]> {
@@ -106,73 +109,10 @@ export class PineAdminView extends LitElement {
     pineBadgeStyles,
     pineFormStyles,
     css`
-      .admin-tabs {
-        display: flex;
-        gap: 6px;
-        flex-wrap: wrap;
-        margin-bottom: 18px;
-        border-bottom: 1px solid var(--pine-border);
-        padding-bottom: 10px;
-      }
-      .admin-tab {
-        border: 1px solid transparent;
-        background: transparent;
-        color: var(--pine-text-muted);
-        font-size: 13px;
-        font-weight: 500;
-        padding: 7px 14px;
-        border-radius: 8px;
-        cursor: pointer;
-      }
-      .admin-tab:hover {
-        background: var(--pine-bg-subtle);
-        color: var(--pine-text);
-      }
-      .admin-tab.active {
-        background: var(--pine-primary-soft);
-        color: var(--pine-primary);
-        border-color: var(--pine-primary-border);
-      }
       .stat-grid {
         display: grid;
-        grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
-        gap: 12px;
-        margin-bottom: 16px;
-      }
-      .stat-card {
-        padding: 16px 18px;
-      }
-      .stat-label {
-        font-size: 12px;
-        color: var(--pine-text-muted);
-      }
-      .stat-value {
-        font-size: 26px;
-        font-weight: 700;
-        letter-spacing: -0.02em;
-        margin-top: 6px;
-      }
-      .toolbar {
-        display: flex;
-        gap: 8px;
-        align-items: center;
-        flex-wrap: wrap;
-        margin-bottom: 14px;
-      }
-      .toolbar .input {
-        max-width: 280px;
-      }
-      .edit-panel {
-        padding: 18px;
-        margin-bottom: 16px;
-        border: 1px solid var(--pine-primary-border);
-        background: var(--pine-bg-subtle);
-      }
-      .edit-panel .grid {
-        display: grid;
-        grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
-        gap: 10px;
-        margin-bottom: 10px;
+        grid-template-columns: repeat(auto-fit, minmax(176px, 1fr));
+        gap: 14px;
       }
       .inline-row {
         display: flex;
@@ -180,41 +120,33 @@ export class PineAdminView extends LitElement {
         align-items: center;
         flex-wrap: wrap;
       }
-      .error-card {
-        padding: 24px;
-        text-align: center;
-        color: var(--pine-text-muted);
+      .drawer-section {
+        margin-top: 18px;
+        padding-top: 16px;
+        border-top: 1px dashed var(--pine-border);
       }
       .perm-cell {
-        min-width: 130px;
+        min-width: 140px;
       }
       .perm-code {
-        font-family: var(--pine-font-mono, monospace);
+        font-family: var(--pine-font-mono);
         font-size: 11px;
         color: var(--pine-text-muted);
       }
-      .check-label {
+      .perm-check {
         display: inline-flex;
         align-items: center;
-        gap: 6px;
-        font-size: 12px;
+        gap: 8px;
       }
-      .check-label input {
-        width: 15px;
-        height: 15px;
-        accent-color: var(--pine-primary);
-      }
-      .matrix-note {
-        font-size: 12px;
-        color: var(--pine-text-muted);
-        line-height: 1.7;
-        margin-bottom: 12px;
-      }
-      @media (max-width: 760px) {
-        .toolbar .input {
-          max-width: none;
-          width: 100%;
-        }
+      .reason-bar {
+        margin-top: 16px;
+        padding: 14px 16px;
+        border-radius: var(--pine-radius-md);
+        border: 1px solid var(--pine-border);
+        background: var(--pine-surface-subtle);
+        display: flex;
+        flex-direction: column;
+        gap: 10px;
       }
     `,
   ];
@@ -802,41 +734,37 @@ export class PineAdminView extends LitElement {
   private renderOverview() {
     const o = this.overview;
     if (!o) return html`<pine-empty-state compact icon="layers" title="暂无平台统计数据"></pine-empty-state>`;
-    const stats: Array<{ label: string; value: number | string; tone?: string }> = [
-      { label: '组织总数', value: o.organization_count },
-      { label: '活跃组织', value: o.active_orgs },
-      { label: '已停用组织', value: o.suspended_orgs },
-      { label: '用户总数', value: o.user_count },
-      { label: '系统管理员', value: o.system_admin_count },
-      { label: '项目总数', value: o.project_count },
-      { label: '累计 Token', value: formatTokens(o.token_total) },
+    const stats = [
+      { label: '组织总数', value: String(o.organization_count), tone: 'primary' as const },
+      { label: '活跃组织', value: String(o.active_orgs), tone: 'ok' as const },
+      { label: '已停用组织', value: String(o.suspended_orgs), tone: o.suspended_orgs > 0 ? ('warn' as const) : ('neutral' as const) },
+      { label: '用户总数', value: String(o.user_count), tone: 'info' as const },
+      { label: '系统管理员', value: String(o.system_admin_count), tone: 'ai' as const },
+      { label: '项目总数', value: String(o.project_count), tone: 'primary' as const },
+      { label: '累计 Token', value: formatTokens(o.token_total), tone: 'gold' as const },
     ];
     return html`
       <div class="stat-grid">
         ${stats.map(
-          (s) => html`
-            <div class="card stat-card">
-              <div class="stat-label">${s.label}</div>
-              <div class="stat-value">${s.value}</div>
-            </div>
-          `
+          (s) => html`<pine-stat-card label=${s.label} value=${s.value} tone=${s.tone}></pine-stat-card>`
         )}
       </div>
     `;
   }
 
-  private renderOrgCreatePanel() {
-    if (!this.orgCreating) return null;
+  private renderOrgCreateModal() {
     const busy = this.busyId === '__create__';
     return html`
-      <div class="card edit-panel">
-        <div class="section-head" style="margin-bottom:10px;">
-          <h2 style="font-size:15px;">新建组织</h2>
-          <button class="btn btn-ghost btn-sm" @click=${() => (this.orgCreating = false)}>关闭</button>
-        </div>
-        <div class="grid">
-          <div class="field">
-            <label class="field-label">组织名称</label>
+      <pine-modal
+        ?open=${this.orgCreating}
+        heading="新建组织"
+        size="md"
+        @close=${() => {
+          this.orgCreating = false;
+        }}
+      >
+        <div class="grid-2" style="gap:12px;">
+          <pine-form-field label="组织名称" required flush>
             <input
               class="input"
               placeholder="例如：星海科技"
@@ -845,9 +773,8 @@ export class PineAdminView extends LitElement {
                 this.newOrgName = (e.target as HTMLInputElement).value;
               }}
             />
-          </div>
-          <div class="field">
-            <label class="field-label">组织标识 slug</label>
+          </pine-form-field>
+          <pine-form-field label="组织标识 slug" required flush>
             <input
               class="input mono"
               placeholder="例如：xinghai-tech"
@@ -856,186 +783,219 @@ export class PineAdminView extends LitElement {
                 this.newOrgSlug = (e.target as HTMLInputElement).value;
               }}
             />
-          </div>
-          <div class="field">
-            <label class="field-label">所有者邮箱（可选）</label>
-            <input
-              class="input"
-              type="email"
-              placeholder="owner@example.com"
-              .value=${this.newOrgOwnerEmail}
-              @input=${(e: Event) => {
-                this.newOrgOwnerEmail = (e.target as HTMLInputElement).value;
-              }}
-            />
-          </div>
-          <div class="field">
-            <label class="field-label">创建原因（可选）</label>
-            <input
-              class="input"
-              placeholder="例如：签约客户开通"
-              .value=${this.newOrgReason}
-              @input=${(e: Event) => {
-                this.newOrgReason = (e.target as HTMLInputElement).value;
-              }}
-            />
-          </div>
+          </pine-form-field>
         </div>
-        <div class="inline-row">
-          <button class="btn btn-primary btn-sm" ?disabled=${busy} @click=${() => this.createOrg()}>
-            ${busy ? '创建中...' : '创建组织'}
-          </button>
-          <button class="btn btn-ghost btn-sm" @click=${() => (this.orgCreating = false)}>取消</button>
-        </div>
-      </div>
+
+        <pine-form-field label="所有者邮箱（可选）" width="md" style="margin-top:14px;">
+          <input
+            class="input"
+            type="email"
+            placeholder="owner@example.com"
+            .value=${this.newOrgOwnerEmail}
+            @input=${(e: Event) => {
+              this.newOrgOwnerEmail = (e.target as HTMLInputElement).value;
+            }}
+          />
+        </pine-form-field>
+
+        <pine-form-field label="创建原因（可选）" flush>
+          <textarea
+            class="textarea"
+            rows="2"
+            placeholder="例如：签约客户开通"
+            .value=${this.newOrgReason}
+            @input=${(e: Event) => {
+              this.newOrgReason = (e.target as HTMLTextAreaElement).value;
+            }}
+          ></textarea>
+        </pine-form-field>
+
+        <button slot="footer" type="button" class="btn btn-outline" @click=${() => (this.orgCreating = false)}>
+          取消
+        </button>
+        <button slot="footer" type="button" class="btn btn-primary" ?disabled=${busy} @click=${() => this.createOrg()}>
+          ${busy ? '创建中...' : '创建组织'}
+        </button>
+      </pine-modal>
     `;
   }
 
-  private renderOrgEditPanel() {
+  private renderOrgEditDrawer() {
     const org = this.orgs.find((o) => o.id === this.orgEditId);
-    if (!org) return null;
     const suspending = this.orgEditStatus === 'suspended';
+    const kvItems: PineKvItem[] = org
+      ? [
+          { label: '组织 ID', value: org.id, mono: true },
+          { label: '成员数', value: String(org.member_count) },
+          { label: '项目数', value: String(org.project_count) },
+          { label: '创建时间', value: formatRelativeTime(org.created_at), tone: 'muted' },
+        ]
+      : [];
+
     return html`
-      <div class="card edit-panel">
-        <div class="section-head" style="margin-bottom:10px;">
-          <h2 style="font-size:15px;">调整组织：${org.name}</h2>
-          <button class="btn btn-ghost btn-sm" @click=${() => (this.orgEditId = '')}>关闭</button>
-        </div>
-        <div class="grid">
-          <div class="field">
-            <label class="field-label">组织名称</label>
-            <input
-              class="input"
-              .value=${this.orgEditName}
-              @input=${(e: Event) => {
-                this.orgEditName = (e.target as HTMLInputElement).value;
-              }}
-            />
-          </div>
-          <div class="field">
-            <label class="field-label">组织标识 slug</label>
-            <input
-              class="input mono"
-              .value=${this.orgEditSlug}
-              @input=${(e: Event) => {
-                this.orgEditSlug = (e.target as HTMLInputElement).value;
-              }}
-            />
-          </div>
-          <div class="field">
-            <label class="field-label">组织状态</label>
-            <select
-              class="select"
-              .value=${this.orgEditStatus}
-              @change=${(e: Event) => {
-                this.orgEditStatus = (e.target as HTMLSelectElement).value as 'active' | 'suspended';
-              }}
-            >
-              <option value="active">正常 (active)</option>
-              <option value="suspended">停用 (suspended)</option>
-            </select>
-          </div>
-          <div class="field">
-            <label class="field-label">变更原因（必填）</label>
-            <input
-              class="input"
-              placeholder=${suspending ? '例如：安全合规核查' : '例如：组织信息调整'}
-              .value=${this.orgEditReason}
-              @input=${(e: Event) => {
-                this.orgEditReason = (e.target as HTMLInputElement).value;
-              }}
-            />
-          </div>
-        </div>
-        <div class="inline-row">
-          <button
-            class="btn btn-primary btn-sm"
-            ?disabled=${this.busyId === org.id || this.saving}
-            @click=${() => this.saveOrgEdit(org)}
-          >
-            ${this.busyId === org.id ? '保存中...' : '保存变更'}
-          </button>
-          <button class="btn btn-ghost btn-sm" @click=${() => (this.orgEditId = '')}>取消</button>
-        </div>
-        <div style="border-top:1px dashed var(--pine-border);margin-top:14px;padding-top:12px;">
-          ${!this.orgDeleteMode
-            ? html`
-                <div class="inline-row" style="justify-content:space-between;">
-                  <button
-                    class="btn btn-danger btn-sm"
-                    ?disabled=${this.busyId === org.id}
-                    @click=${() => {
-                      this.orgDeleteMode = true;
-                      this.orgDeleteReason = '';
-                    }}
-                  >
-                    删除组织
-                  </button>
-                </div>
-              `
-            : html`
-                <div class="field" style="margin-bottom:10px;">
-                  <label class="field-label" style="color:var(--pine-danger);">删除原因（必填）</label>
-                  <input
-                    class="input"
-                    placeholder="例如：测试数据清理 / 客户退订归档"
-                    .value=${this.orgDeleteReason}
-                    @input=${(e: Event) => {
-                      this.orgDeleteReason = (e.target as HTMLInputElement).value;
-                    }}
-                  />
-                </div>
-                <div class="inline-row">
-                  <button
-                    class="btn btn-danger btn-sm"
-                    ?disabled=${this.busyId === org.id}
-                    @click=${() => this.deleteOrg(org)}
-                  >
-                    ${this.busyId === org.id ? '删除中...' : '确认删除组织'}
-                  </button>
-                  <button
-                    class="btn btn-ghost btn-sm"
-                    @click=${() => {
-                      this.orgDeleteMode = false;
-                      this.orgDeleteReason = '';
-                    }}
-                  >
-                    取消
-                  </button>
-                </div>
-              `}
-        </div>
-      </div>
+      <pine-drawer
+        ?open=${Boolean(org)}
+        heading=${org ? `调整组织 · ${org.name}` : '调整组织'}
+        subheading=${org ? org.slug : ''}
+        size="md"
+        @close=${() => {
+          this.orgEditId = '';
+        }}
+      >
+        ${org
+          ? html`
+              <pine-kv-list compact .items=${kvItems} style="margin-bottom:18px;"></pine-kv-list>
+
+              <pine-form-field label="组织名称" required>
+                <input
+                  class="input"
+                  .value=${this.orgEditName}
+                  @input=${(e: Event) => {
+                    this.orgEditName = (e.target as HTMLInputElement).value;
+                  }}
+                />
+              </pine-form-field>
+
+              <pine-form-field label="组织标识 slug" required>
+                <input
+                  class="input mono"
+                  .value=${this.orgEditSlug}
+                  @input=${(e: Event) => {
+                    this.orgEditSlug = (e.target as HTMLInputElement).value;
+                  }}
+                />
+              </pine-form-field>
+
+              <pine-form-field label="组织状态" width="md">
+                <select
+                  class="select"
+                  .value=${this.orgEditStatus}
+                  @change=${(e: Event) => {
+                    this.orgEditStatus = (e.target as HTMLSelectElement).value as 'active' | 'suspended';
+                  }}
+                >
+                  <option value="active">正常 (active)</option>
+                  <option value="suspended">停用 (suspended)</option>
+                </select>
+              </pine-form-field>
+
+              <pine-form-field label="变更原因" required flush>
+                <textarea
+                  class="textarea"
+                  rows="3"
+                  placeholder=${suspending ? '例如：安全合规核查' : '例如：组织信息调整'}
+                  .value=${this.orgEditReason}
+                  @input=${(e: Event) => {
+                    this.orgEditReason = (e.target as HTMLTextAreaElement).value;
+                  }}
+                ></textarea>
+              </pine-form-field>
+
+              ${this.orgDeleteMode
+                ? html`
+                    <div class="drawer-section">
+                      <pine-alert tone="danger" compact style="margin-bottom:12px;">
+                        删除组织不可恢复，请填写审计原因后确认。
+                      </pine-alert>
+                      <pine-form-field label="删除原因" required flush>
+                        <textarea
+                          class="textarea"
+                          rows="2"
+                          placeholder="例如：测试数据清理 / 客户退订归档"
+                          .value=${this.orgDeleteReason}
+                          @input=${(e: Event) => {
+                            this.orgDeleteReason = (e.target as HTMLTextAreaElement).value;
+                          }}
+                        ></textarea>
+                      </pine-form-field>
+                      <div class="inline-row" style="margin-top:10px;">
+                        <button
+                          type="button"
+                          class="btn btn-danger btn-sm"
+                          ?disabled=${this.busyId === org.id}
+                          @click=${() => this.deleteOrg(org)}
+                        >
+                          ${this.busyId === org.id ? '删除中...' : '确认删除组织'}
+                        </button>
+                        <button
+                          type="button"
+                          class="btn btn-ghost btn-sm"
+                          @click=${() => {
+                            this.orgDeleteMode = false;
+                            this.orgDeleteReason = '';
+                          }}
+                        >
+                          取消删除
+                        </button>
+                      </div>
+                    </div>
+                  `
+                : null}
+
+              ${!this.orgDeleteMode
+                ? html`
+                    <button
+                      slot="footer-left"
+                      type="button"
+                      class="btn btn-danger btn-sm"
+                      ?disabled=${this.busyId === org.id}
+                      @click=${() => {
+                        this.orgDeleteMode = true;
+                        this.orgDeleteReason = '';
+                      }}
+                    >
+                      删除组织
+                    </button>
+                  `
+                : null}
+              <button slot="footer" type="button" class="btn btn-outline" @click=${() => (this.orgEditId = '')}>
+                关闭
+              </button>
+              <button
+                slot="footer"
+                type="button"
+                class="btn btn-primary"
+                ?disabled=${this.busyId === org.id || this.saving}
+                @click=${() => this.saveOrgEdit(org)}
+              >
+                ${this.busyId === org.id ? '保存中...' : '保存变更'}
+              </button>
+            `
+          : null}
+      </pine-drawer>
     `;
   }
 
   private renderOrgs() {
     return html`
-      ${this.renderOrgCreatePanel()}
-      ${this.renderOrgEditPanel()}
-      <div class="card card-pad">
-        <div class="section-head">
-          <h2>组织管理</h2>
-        </div>
-        <div class="toolbar">
-          <input
-            class="input"
-            placeholder="按组织名称或 slug 搜索..."
-            .value=${this.orgQuery}
-            @input=${(e: Event) => {
-              this.orgQuery = (e.target as HTMLInputElement).value;
+      <div>
+        <pine-filter-bar
+          placeholder="按组织名称或 slug 搜索..."
+          .search=${this.orgQuery}
+          @search-change=${(e: CustomEvent<{ value: string }>) => {
+            this.orgQuery = e.detail.value;
+          }}
+        >
+          <button slot="filters" type="button" class="btn btn-outline btn-sm" @click=${() => this.searchOrgs()}>
+            搜索
+          </button>
+          <button
+            slot="filters"
+            type="button"
+            class="btn btn-ghost btn-sm"
+            @click=${() => {
+              this.orgQuery = '';
+              void this.searchOrgs();
             }}
-            @keydown=${(e: KeyboardEvent) => {
-              if (e.key === 'Enter') void this.searchOrgs();
-            }}
-          />
-          <button class="btn btn-outline btn-sm" @click=${() => this.searchOrgs()}>搜索</button>
-          <button class="btn btn-ghost btn-sm" @click=${() => { this.orgQuery = ''; void this.searchOrgs(); }}>重置</button>
-          <button class="btn btn-primary btn-sm" style="margin-left:auto;" @click=${() => this.openOrgCreate()}>
+          >
+            重置
+          </button>
+          <button slot="actions" type="button" class="btn btn-primary btn-sm" @click=${() => this.openOrgCreate()}>
             + 新建组织
           </button>
-        </div>
-        <div class="table-wrap">
+        </pine-filter-bar>
+
+        <pine-data-table ?empty=${this.orgs.length === 0} emptyIcon="layers" emptyTitle="未找到匹配的组织">
           <table class="pine-table">
             <thead>
               <tr>
@@ -1048,80 +1008,84 @@ export class PineAdminView extends LitElement {
               </tr>
             </thead>
             <tbody>
-              ${this.orgs.length === 0
-                ? html`<tr><td colspan="6" class="muted" style="text-align:center;padding:24px;">未找到匹配的组织</td></tr>`
-                : this.orgs.map(
-                    (o) => html`
-                      <tr>
-                        <td>
-                          <div style="font-weight:600;">${o.name}</div>
-                          <div class="mono muted" style="font-size:11px;">${o.slug} · ${o.id}</div>
-                        </td>
-                        <td>
-                          <span class="badge ${o.status === 'suspended' ? 'st-danger' : 'st-ok'}">
-                            ${o.status === 'suspended' ? '已停用' : '正常'}
-                          </span>
-                          ${o.status === 'suspended' && o.suspended_reason
-                            ? html`<div class="muted" style="font-size:11px;margin-top:2px;">${o.suspended_reason}</div>`
-                            : null}
-                        </td>
-                        <td>${o.member_count}</td>
-                        <td>${o.project_count}</td>
-                        <td class="muted">${formatRelativeTime(o.created_at)}</td>
-                        <td style="text-align:right;">
-                          <div class="inline-row" style="justify-content:flex-end;">
-                            ${o.status === 'suspended'
-                              ? html`
-                                  <button
-                                    class="btn btn-outline btn-sm"
-                                    ?disabled=${this.busyId === o.id}
-                                    @click=${() => this.openOrgEdit(o, 'active')}
-                                  >
-                                    恢复
-                                  </button>
-                                `
-                              : html`
-                                  <button
-                                    class="btn btn-ghost btn-sm"
-                                    ?disabled=${this.busyId === o.id}
-                                    @click=${() => this.openOrgEdit(o, 'suspended')}
-                                  >
-                                    停用
-                                  </button>
-                                `}
-                            <button class="btn btn-outline btn-sm" @click=${() => this.openOrgEdit(o)}>编辑</button>
-                            <button
-                              class="btn btn-ghost btn-sm"
-                              style="color:var(--pine-danger);"
-                              @click=${() => this.openOrgEdit(o, undefined, true)}
-                            >
-                              删除
-                            </button>
-                          </div>
-                        </td>
-                      </tr>
-                    `
-                  )}
+              ${this.orgs.map(
+                (o) => html`
+                  <tr>
+                    <td>
+                      <div style="font-weight:600;">${o.name}</div>
+                      <div class="mono muted" style="font-size:11px;">${o.slug} · ${o.id}</div>
+                    </td>
+                    <td>
+                      <span class="badge ${o.status === 'suspended' ? 'st-err' : 'st-ok'}">
+                        ${o.status === 'suspended' ? '已停用' : '正常'}
+                      </span>
+                      ${o.status === 'suspended' && o.suspended_reason
+                        ? html`<div class="muted" style="font-size:11px;margin-top:2px;">${o.suspended_reason}</div>`
+                        : null}
+                    </td>
+                    <td class="tnum">${o.member_count}</td>
+                    <td class="tnum">${o.project_count}</td>
+                    <td class="muted tnum">${formatRelativeTime(o.created_at)}</td>
+                    <td style="text-align:right;">
+                      <div class="inline-row" style="justify-content:flex-end;">
+                        ${o.status === 'suspended'
+                          ? html`
+                              <button
+                                type="button"
+                                class="btn btn-outline btn-sm"
+                                ?disabled=${this.busyId === o.id}
+                                @click=${() => this.openOrgEdit(o, 'active')}
+                              >
+                                恢复
+                              </button>
+                            `
+                          : html`
+                              <button
+                                type="button"
+                                class="btn btn-ghost btn-sm"
+                                ?disabled=${this.busyId === o.id}
+                                @click=${() => this.openOrgEdit(o, 'suspended')}
+                              >
+                                停用
+                              </button>
+                            `}
+                        <button type="button" class="btn btn-outline btn-sm" @click=${() => this.openOrgEdit(o)}>
+                          编辑
+                        </button>
+                        <button
+                          type="button"
+                          class="btn btn-ghost btn-sm"
+                          style="color:var(--pine-danger);"
+                          @click=${() => this.openOrgEdit(o, undefined, true)}
+                        >
+                          删除
+                        </button>
+                      </div>
+                    </td>
+                  </tr>
+                `
+              )}
             </tbody>
           </table>
-        </div>
+        </pine-data-table>
       </div>
     `;
   }
 
-  private renderUserCreatePanel() {
-    if (!this.userCreating) return null;
+  private renderUserCreateModal() {
     const busy = this.busyId === '__create_user__';
     const hasOrg = Boolean(this.newUserOrgId);
     return html`
-      <div class="card edit-panel">
-        <div class="section-head" style="margin-bottom:10px;">
-          <h2 style="font-size:15px;">新建管理员账号</h2>
-          <button class="btn btn-ghost btn-sm" @click=${() => (this.userCreating = false)}>关闭</button>
-        </div>
-        <div class="grid">
-          <div class="field">
-            <label class="field-label">登录邮箱</label>
+      <pine-modal
+        ?open=${this.userCreating}
+        heading="新建管理员账号"
+        size="md"
+        @close=${() => {
+          this.userCreating = false;
+        }}
+      >
+        <div class="grid-2" style="gap:12px;">
+          <pine-form-field label="登录邮箱" required flush>
             <input
               class="input"
               type="email"
@@ -1131,9 +1095,8 @@ export class PineAdminView extends LitElement {
                 this.newUserEmail = (e.target as HTMLInputElement).value;
               }}
             />
-          </div>
-          <div class="field">
-            <label class="field-label">显示名（可选）</label>
+          </pine-form-field>
+          <pine-form-field label="显示名（可选）" flush>
             <input
               class="input"
               placeholder="例如：张三"
@@ -1142,228 +1105,266 @@ export class PineAdminView extends LitElement {
                 this.newUserName = (e.target as HTMLInputElement).value;
               }}
             />
-          </div>
-          <div class="field">
-            <label class="field-label">加入组织（必填，担任所有者）</label>
-            <select
-              class="select"
-              .value=${this.newUserOrgId}
-              @change=${(e: Event) => {
-                this.newUserOrgId = (e.target as HTMLSelectElement).value;
-              }}
-            >
-              <option value="" ?selected=${!hasOrg}>请选择组织</option>
-              ${this.orgs.map(
-                (o) => html`<option value=${o.id} ?selected=${o.id === this.newUserOrgId}>${o.name}（${o.slug}）</option>`
-              )}
-            </select>
-          </div>
-          <div class="field">
-            <label class="field-label">创建原因（可选）</label>
-            <input
-              class="input"
-              placeholder="例如：客户所有者开通"
-              .value=${this.newUserReason}
-              @input=${(e: Event) => {
-                this.newUserReason = (e.target as HTMLInputElement).value;
-              }}
-            />
-          </div>
+          </pine-form-field>
         </div>
-        <div class="inline-row">
-          <button class="btn btn-primary btn-sm" ?disabled=${busy} @click=${() => this.createUser()}>
-            ${busy ? '创建中...' : '创建账号'}
-          </button>
-          <button class="btn btn-ghost btn-sm" @click=${() => (this.userCreating = false)}>取消</button>
-        </div>
-      </div>
+
+        <pine-form-field label="加入组织（担任所有者）" required style="margin-top:14px;">
+          <select
+            class="select"
+            .value=${this.newUserOrgId}
+            @change=${(e: Event) => {
+              this.newUserOrgId = (e.target as HTMLSelectElement).value;
+            }}
+          >
+            <option value="" ?selected=${!hasOrg}>请选择组织</option>
+            ${this.orgs.map(
+              (o) => html`<option value=${o.id} ?selected=${o.id === this.newUserOrgId}>${o.name}（${o.slug}）</option>`
+            )}
+          </select>
+        </pine-form-field>
+
+        <pine-form-field label="创建原因（可选）" flush>
+          <textarea
+            class="textarea"
+            rows="2"
+            placeholder="例如：客户所有者开通"
+            .value=${this.newUserReason}
+            @input=${(e: Event) => {
+              this.newUserReason = (e.target as HTMLTextAreaElement).value;
+            }}
+          ></textarea>
+        </pine-form-field>
+
+        <button slot="footer" type="button" class="btn btn-outline" @click=${() => (this.userCreating = false)}>
+          取消
+        </button>
+        <button slot="footer" type="button" class="btn btn-primary" ?disabled=${busy} @click=${() => this.createUser()}>
+          ${busy ? '创建中...' : '创建账号'}
+        </button>
+      </pine-modal>
     `;
   }
 
-  private renderUserEditPanel() {
+  private renderUserEditDrawer() {
     const u = this.users.find((x) => x.id === this.userEditId);
-    if (!u) return null;
-    const isSelf = u.id === appState.user?.user_id;
-    const demoting = u.platform_role === 'system_admin' && this.userEditPlatformRole === 'none';
-    const orgless = !u.admin_account;
+    const isSelf = Boolean(u && u.id === appState.user?.user_id);
+    const demoting = Boolean(u && u.platform_role === 'system_admin' && this.userEditPlatformRole === 'none');
+    const orgless = Boolean(u && !u.admin_account);
+    const kvItems: PineKvItem[] = u
+      ? [
+          { label: '邮箱', value: u.email, mono: true },
+          { label: '显示名', value: u.display_name || '—' },
+          { label: '所属组织数', value: String(u.org_count) },
+          { label: '注册时间', value: formatRelativeTime(u.created_at), tone: 'muted' },
+        ]
+      : [];
+
     return html`
-      <div class="card edit-panel">
-        <div class="section-head" style="margin-bottom:10px;">
-          <h2 style="font-size:15px;">${orgless ? `清理无组织账号：${u.email}` : `调整管理员账号：${u.email}`}</h2>
-          <button class="btn btn-ghost btn-sm" @click=${() => (this.userEditId = '')}>关闭</button>
-        </div>
-        ${orgless
+      <pine-drawer
+        ?open=${Boolean(u)}
+        heading=${u ? (orgless ? '清理无组织账号' : '调整管理员账号') : '调整账号'}
+        subheading=${u ? u.email : ''}
+        size="md"
+        @close=${() => {
+          this.userEditId = '';
+        }}
+      >
+        ${u
           ? html`
-            `
-          : html`
-              <div class="grid">
-                <div class="field">
-                  <label class="field-label">平台角色</label>
-                  <select
-                    class="select"
-                    .value=${this.userEditPlatformRole}
-                    @change=${(e: Event) => {
-                      this.userEditPlatformRole = (e.target as HTMLSelectElement).value as 'none' | 'system_admin';
-                    }}
-                  >
-                    <option value="none" ?selected=${this.userEditPlatformRole === 'none'}>非系统管理员</option>
-                    <option value="system_admin" ?selected=${this.userEditPlatformRole === 'system_admin'}>系统管理员</option>
-                  </select>
-                </div>
-                <div class="field">
-                  <label class="field-label">变更原因（必填）</label>
-                  <input
-                    class="input"
-                    placeholder=${demoting ? '回收系统管理员必须填写原因，例如：岗位调整' : '例如：岗位调整 / 客户管理员授权'}
-                    .value=${this.userEditReason}
-                    @input=${(e: Event) => {
-                      this.userEditReason = (e.target as HTMLInputElement).value;
-                    }}
-                  />
-                </div>
-              </div>
-              <div class="inline-row">
-                <button
-                  class="btn btn-primary btn-sm"
-                  ?disabled=${this.busyId === u.id || this.saving}
-                  @click=${() => this.saveUserEdit(u)}
-                >
-                  ${this.busyId === u.id ? '保存中...' : '保存变更'}
-                </button>
-                <button class="btn btn-ghost btn-sm" @click=${() => (this.userEditId = '')}>取消</button>
-              </div>
-            `}
-        ${orgless
-          ? null
-          : html`
-              <div style="border-top:1px dashed var(--pine-border);margin-top:14px;padding-top:12px;">
-                ${!this.userResetMode
-                  ? html`
-                      <div class="inline-row" style="justify-content:flex-end;">
-                        <button
-                          class="btn btn-outline btn-sm"
-                          ?disabled=${this.busyId === u.id}
-                          @click=${() => {
-                            this.userResetMode = true;
-                            this.userResetReason = '';
-                          }}
-                        >
-                          发送重置密码邮件
-                        </button>
-                      </div>
-                    `
-                  : html`
-                      <div class="field" style="margin-bottom:10px;">
-                        <label class="field-label">发送重置密码邮件的原因（必填）</label>
-                        <input
-                          class="input"
-                          placeholder="例如：用户遗忘密码 / 账号安全事件"
-                          .value=${this.userResetReason}
+              <pine-kv-list compact .items=${kvItems} style="margin-bottom:18px;"></pine-kv-list>
+
+              ${!orgless
+                ? html`
+                    <pine-form-field label="平台角色" width="md">
+                      <select
+                        class="select"
+                        .value=${this.userEditPlatformRole}
+                        @change=${(e: Event) => {
+                          this.userEditPlatformRole = (e.target as HTMLSelectElement).value as 'none' | 'system_admin';
+                        }}
+                      >
+                        <option value="none" ?selected=${this.userEditPlatformRole === 'none'}>非系统管理员</option>
+                        <option value="system_admin" ?selected=${this.userEditPlatformRole === 'system_admin'}>
+                          系统管理员
+                        </option>
+                      </select>
+                    </pine-form-field>
+
+                    <pine-form-field label="变更原因" required flush>
+                      <textarea
+                        class="textarea"
+                        rows="3"
+                        placeholder=${demoting
+                          ? '回收系统管理员必须填写原因，例如：岗位调整'
+                          : '例如：岗位调整 / 客户管理员授权'}
+                        .value=${this.userEditReason}
+                        @input=${(e: Event) => {
+                          this.userEditReason = (e.target as HTMLTextAreaElement).value;
+                        }}
+                      ></textarea>
+                    </pine-form-field>
+
+                    <div class="drawer-section">
+                      ${!this.userResetMode
+                        ? html`
+                            <button
+                              type="button"
+                              class="btn btn-outline btn-sm"
+                              ?disabled=${this.busyId === u.id}
+                              @click=${() => {
+                                this.userResetMode = true;
+                                this.userResetReason = '';
+                              }}
+                            >
+                              发送重置密码邮件
+                            </button>
+                          `
+                        : html`
+                            <pine-form-field label="发送重置密码邮件原因" required flush>
+                              <textarea
+                                class="textarea"
+                                rows="2"
+                                placeholder="例如：用户遗忘密码 / 账号安全事件"
+                                .value=${this.userResetReason}
+                                @input=${(e: Event) => {
+                                  this.userResetReason = (e.target as HTMLTextAreaElement).value;
+                                }}
+                              ></textarea>
+                            </pine-form-field>
+                            <div class="inline-row" style="margin-top:10px;">
+                              <button
+                                type="button"
+                                class="btn btn-primary btn-sm"
+                                ?disabled=${this.busyId === u.id}
+                                @click=${() => this.sendUserPasswordReset(u)}
+                              >
+                                ${this.busyId === u.id ? '发送中...' : '确认发送重置邮件'}
+                              </button>
+                              <button
+                                type="button"
+                                class="btn btn-ghost btn-sm"
+                                @click=${() => {
+                                  this.userResetMode = false;
+                                  this.userResetReason = '';
+                                }}
+                              >
+                                取消
+                              </button>
+                            </div>
+                          `}
+                    </div>
+                  `
+                : null}
+
+              ${this.userDeleteMode
+                ? html`
+                    <div class="drawer-section">
+                      <pine-alert tone="danger" compact style="margin-bottom:12px;">
+                        删除账号不可恢复，请填写审计原因后确认。
+                      </pine-alert>
+                      <pine-form-field label="删除原因" required flush>
+                        <textarea
+                          class="textarea"
+                          rows="2"
+                          placeholder="例如：员工离职 / 测试账号清理"
+                          .value=${this.userDeleteReason}
                           @input=${(e: Event) => {
-                            this.userResetReason = (e.target as HTMLInputElement).value;
+                            this.userDeleteReason = (e.target as HTMLTextAreaElement).value;
                           }}
-                        />
-                      </div>
-                      <div class="inline-row">
+                        ></textarea>
+                      </pine-form-field>
+                      <div class="inline-row" style="margin-top:10px;">
                         <button
-                          class="btn btn-primary btn-sm"
-                          ?disabled=${this.busyId === u.id}
-                          @click=${() => this.sendUserPasswordReset(u)}
+                          type="button"
+                          class="btn btn-danger btn-sm"
+                          ?disabled=${this.busyId === u.id || isSelf}
+                          @click=${() => this.deleteUser(u)}
                         >
-                          ${this.busyId === u.id ? '发送中...' : '确认发送重置邮件'}
+                          ${this.busyId === u.id ? '删除中...' : orgless ? '确认删除账号' : '确认删除管理员账号'}
                         </button>
                         <button
+                          type="button"
                           class="btn btn-ghost btn-sm"
                           @click=${() => {
-                            this.userResetMode = false;
-                            this.userResetReason = '';
+                            this.userDeleteMode = false;
+                            this.userDeleteReason = '';
                           }}
                         >
-                          取消
+                          取消删除
                         </button>
                       </div>
-                    `}
-              </div>
-            `}
-        <div style="border-top:1px dashed var(--pine-border);margin-top:14px;padding-top:12px;">
-          ${!this.userDeleteMode
-            ? html`
-                <div class="inline-row" style="justify-content:flex-end;">
-                  <button
-                    class="btn btn-danger btn-sm"
-                    ?disabled=${this.busyId === u.id || isSelf}
-                    @click=${() => {
-                      this.userDeleteMode = true;
-                      this.userDeleteReason = '';
-                    }}
-                  >
-                    ${orgless ? '删除无组织账号' : '删除管理员账号'}
-                  </button>
-                </div>
-              `
-            : html`
-                <div class="field" style="margin-bottom:10px;">
-                  <label class="field-label" style="color:var(--pine-danger);">删除原因（必填）</label>
-                  <input
-                    class="input"
-                    placeholder="例如：员工离职 / 测试账号清理"
-                    .value=${this.userDeleteReason}
-                    @input=${(e: Event) => {
-                      this.userDeleteReason = (e.target as HTMLInputElement).value;
-                    }}
-                  />
-                </div>
-                <div class="inline-row">
-                  <button
-                    class="btn btn-danger btn-sm"
-                    ?disabled=${this.busyId === u.id || isSelf}
-                    @click=${() => this.deleteUser(u)}
-                  >
-                    ${this.busyId === u.id ? '删除中...' : orgless ? '确认删除账号' : '确认删除管理员账号'}
-                  </button>
-                  <button
-                    class="btn btn-ghost btn-sm"
-                    @click=${() => {
-                      this.userDeleteMode = false;
-                      this.userDeleteReason = '';
-                    }}
-                  >
-                    取消
-                  </button>
-                </div>
-              `}
-        </div>
-      </div>
+                    </div>
+                  `
+                : null}
+
+              ${!this.userDeleteMode
+                ? html`
+                    <button
+                      slot="footer-left"
+                      type="button"
+                      class="btn btn-danger btn-sm"
+                      ?disabled=${this.busyId === u.id || isSelf}
+                      @click=${() => {
+                        this.userDeleteMode = true;
+                        this.userDeleteReason = '';
+                      }}
+                    >
+                      ${orgless ? '删除无组织账号' : '删除账号'}
+                    </button>
+                  `
+                : null}
+              <button slot="footer" type="button" class="btn btn-outline" @click=${() => (this.userEditId = '')}>
+                关闭
+              </button>
+              ${!orgless
+                ? html`
+                    <button
+                      slot="footer"
+                      type="button"
+                      class="btn btn-primary"
+                      ?disabled=${this.busyId === u.id || this.saving}
+                      @click=${() => this.saveUserEdit(u)}
+                    >
+                      ${this.busyId === u.id ? '保存中...' : '保存变更'}
+                    </button>
+                  `
+                : null}
+            `
+          : null}
+      </pine-drawer>
     `;
   }
 
   private renderUsers() {
     return html`
-      ${this.renderUserCreatePanel()}
-      ${this.renderUserEditPanel()}
-      <div class="card card-pad">
-        <div class="section-head">
-          <h2>管理员账号管理</h2>
-        </div>
-        <div class="toolbar">
-          <input
-            class="input"
-            placeholder="按邮箱或昵称搜索管理员账号或无组织账号..."
-            .value=${this.userQuery}
-            @input=${(e: Event) => {
-              this.userQuery = (e.target as HTMLInputElement).value;
+      <div>
+        <pine-filter-bar
+          placeholder="按邮箱或昵称搜索管理员或无组织账号..."
+          .search=${this.userQuery}
+          @search-change=${(e: CustomEvent<{ value: string }>) => {
+            this.userQuery = e.detail.value;
+          }}
+        >
+          <button slot="filters" type="button" class="btn btn-outline btn-sm" @click=${() => this.searchUsers()}>
+            搜索
+          </button>
+          <button
+            slot="filters"
+            type="button"
+            class="btn btn-ghost btn-sm"
+            @click=${() => {
+              this.userQuery = '';
+              void this.searchUsers();
             }}
-            @keydown=${(e: KeyboardEvent) => {
-              if (e.key === 'Enter') void this.searchUsers();
-            }}
-          />
-          <button class="btn btn-outline btn-sm" @click=${() => this.searchUsers()}>搜索</button>
-          <button class="btn btn-ghost btn-sm" @click=${() => { this.userQuery = ''; void this.searchUsers(); }}>重置</button>
-          <button class="btn btn-primary btn-sm" style="margin-left:auto;" @click=${() => this.openUserCreate()}>
+          >
+            重置
+          </button>
+          <button slot="actions" type="button" class="btn btn-primary btn-sm" @click=${() => this.openUserCreate()}>
             + 新建管理员账号
           </button>
-        </div>
-        <div class="table-wrap">
+        </pine-filter-bar>
+
+        <pine-data-table ?empty=${this.users.length === 0} emptyIcon="users" emptyTitle="未找到匹配的账号">
           <table class="pine-table">
             <thead>
               <tr>
@@ -1376,71 +1377,72 @@ export class PineAdminView extends LitElement {
               </tr>
             </thead>
             <tbody>
-              ${this.users.length === 0
-                ? html`<tr><td colspan="6" class="muted" style="text-align:center;padding:24px;">
-                    未找到匹配的账号
-                  </td></tr>`
-                : this.users.map((u) => {
-                    const isAdmin = u.platform_role === 'system_admin';
-                    const orgless = !u.admin_account && u.org_count === 0;
-                    const isSelf = u.id === appState.user?.user_id;
-                    const badge = isAdmin
-                      ? '系统管理员'
-                      : orgless
-                        ? '无组织账号'
-                        : `组织管理员 · ${u.admin_org_count} 个组织`;
-                    return html`
-                      <tr>
-                        <td style="font-weight:600;">
-                          ${u.display_name || '—'}
-                          ${isSelf ? html`<span class="badge st-info" style="margin-left:4px;">当前登录</span>` : null}
-                          ${u.pending_activation ? html`<span class="badge st-warn" style="margin-left:4px;">待激活</span>` : null}
-                        </td>
-                        <td class="mono">${u.email}</td>
-                        <td>
-                          <span class="badge ${isAdmin ? 'st-ai' : orgless ? 'st-warn' : 'st-info'}">${badge}</span>
-                        </td>
-                        <td>${u.org_count}</td>
-                        <td class="muted">${formatRelativeTime(u.created_at)}</td>
-                        <td style="text-align:right;">
-                          <div class="inline-row" style="justify-content:flex-end;">
-                            ${orgless
-                              ? html`
-                                  <button
-                                    class="btn btn-ghost btn-sm"
-                                    style="color:${isSelf ? 'var(--pine-text-muted)' : 'var(--pine-danger)'};"
-                                    ?disabled=${isSelf}
-                                    @click=${() => this.openUserEdit(u, true)}
-                                  >
-                                    删除
-                                  </button>
-                                `
-                              : html`
-                                  <button
-                                    class="btn ${isAdmin ? 'btn-ghost' : 'btn-outline'} btn-sm"
-                                    ?disabled=${this.busyId === u.id}
-                                    @click=${() => this.togglePlatformAdmin(u)}
-                                  >
-                                    ${isAdmin ? '回收系统管理员' : '设为系统管理员'}
-                                  </button>
-                                  <button class="btn btn-outline btn-sm" @click=${() => this.openUserEdit(u)}>编辑</button>
-                                  <button
-                                    class="btn btn-ghost btn-sm"
-                                    style="color:${isSelf ? 'var(--pine-text-muted)' : 'var(--pine-danger)'};"
-                                    ?disabled=${isSelf}
-                                    @click=${() => this.openUserEdit(u, true)}
-                                  >
-                                    删除
-                                  </button>
-                                `}
-                          </div>
-                        </td>
-                      </tr>
-                    `;
-                  })}
+              ${this.users.map((u) => {
+                const isAdmin = u.platform_role === 'system_admin';
+                const orgless = !u.admin_account && u.org_count === 0;
+                const isSelf = u.id === appState.user?.user_id;
+                const badge = isAdmin
+                  ? '系统管理员'
+                  : orgless
+                    ? '无组织账号'
+                    : `组织管理员 · ${u.admin_org_count} 个组织`;
+                return html`
+                  <tr>
+                    <td style="font-weight:600;">
+                      ${u.display_name || '—'}
+                      ${isSelf ? html`<span class="badge st-info" style="margin-left:4px;">当前登录</span>` : null}
+                      ${u.pending_activation ? html`<span class="badge st-warn" style="margin-left:4px;">待激活</span>` : null}
+                    </td>
+                    <td class="mono">${u.email}</td>
+                    <td>
+                      <span class="badge ${isAdmin ? 'st-ai' : orgless ? 'st-warn' : 'st-info'}">${badge}</span>
+                    </td>
+                    <td class="tnum">${u.org_count}</td>
+                    <td class="muted tnum">${formatRelativeTime(u.created_at)}</td>
+                    <td style="text-align:right;">
+                      <div class="inline-row" style="justify-content:flex-end;">
+                        ${orgless
+                          ? html`
+                              <button
+                                type="button"
+                                class="btn btn-ghost btn-sm"
+                                style="color:${isSelf ? 'var(--pine-text-muted)' : 'var(--pine-danger)'};"
+                                ?disabled=${isSelf}
+                                @click=${() => this.openUserEdit(u, true)}
+                              >
+                                删除
+                              </button>
+                            `
+                          : html`
+                              <button
+                                type="button"
+                                class="btn ${isAdmin ? 'btn-ghost' : 'btn-outline'} btn-sm"
+                                ?disabled=${this.busyId === u.id}
+                                @click=${() => this.togglePlatformAdmin(u)}
+                              >
+                                ${isAdmin ? '回收系统管理员' : '设为系统管理员'}
+                              </button>
+                              <button type="button" class="btn btn-outline btn-sm" @click=${() => this.openUserEdit(u)}>
+                                编辑
+                              </button>
+                              <button
+                                type="button"
+                                class="btn btn-ghost btn-sm"
+                                style="color:${isSelf ? 'var(--pine-text-muted)' : 'var(--pine-danger)'};"
+                                ?disabled=${isSelf}
+                                @click=${() => this.openUserEdit(u, true)}
+                              >
+                                删除
+                              </button>
+                            `}
+                      </div>
+                    </td>
+                  </tr>
+                `;
+              })}
             </tbody>
           </table>
-        </div>
+        </pine-data-table>
       </div>
     `;
   }
@@ -1455,143 +1457,156 @@ export class PineAdminView extends LitElement {
     const moduleLabels = m.module_labels ?? {};
     const dirty = this.isDirtyAuthz();
     return html`
-      <div class="card card-pad">
-        <div class="section-head">
-          <h2>角色与权限矩阵</h2>
-          <span class="badge st-info">策略版本 v${m.version}</span>
-        </div>
-        <div class="table-wrap">
-          <table class="pine-table">
-            <thead>
-              <tr>
-                <th>权限点</th>
-                ${roleOrder.map(
-                  (r) => html`
-                    <th>
-                      ${r.name}
-                      <div class="perm-code">${r.code}${r.parent_code ? ` ← ${r.parent_code}` : ''}</div>
-                    </th>
-                  `
-                )}
-              </tr>
-            </thead>
-            <tbody>
-              ${perms.map((p) => html`
-                <tr>
-                  <td class="perm-cell">
-                    <div style="font-weight:600;">
-                      ${p.label}
-                      ${p.risk === 'high' ? html`<span class="badge st-warn" style="margin-left:4px;">高风险</span>` : null}
-                      ${p.lock_owner ? html`<span class="badge st-muted" style="margin-left:4px;">Owner 锁定</span>` : null}
-                    </div>
-                    <div class="perm-code">${p.code} · ${moduleLabels[p.module] ?? p.module}</div>
-                    ${p.description
-                      ? html`<div class="muted" style="font-size:12px;margin-top:2px;">${p.description}</div>`
-                      : null}
-                  </td>
-                  ${roleOrder.map((r) => {
-                    const direct = this.isDirect(r.code, p.code);
-                    const effective = this.isEffective(r.code, p.code);
-                    const locked = Boolean(p.lock_owner && r.code === 'owner');
-                    return html`
-                      <td>
-                        <label class="check-label" style="cursor:${locked ? 'not-allowed' : 'pointer'};">
-                          <input
-                            type="checkbox"
-                            .checked=${direct}
-                            ?disabled=${locked || this.saving}
-                            @change=${() => this.togglePermission(r.code, p.code)}
-                          />
-                          <span class="badge ${effective ? (direct ? 'st-ok' : 'st-info') : 'st-muted'}">
-                            ${effective ? (direct ? '直接' : '继承') : '无'}
-                          </span>
-                        </label>
-                      </td>
-                    `;
-                  })}
-                </tr>
-              `)}
-            </tbody>
-          </table>
-        </div>
-
-        <div class="edit-panel" style="margin-top:16px;margin-bottom:0;">
-          <div class="toolbar" style="margin-bottom:0;">
-            <input
-              class="input"
-              style="flex:1;max-width:none;min-width:240px;"
-              placeholder="权限变更原因（必填）"
-              .value=${this.reason}
-              @input=${(e: Event) => {
-                this.reason = (e.target as HTMLInputElement).value;
-              }}
-            />
-            <button class="btn btn-ghost btn-sm" @click=${() => void this.reloadAuthz()}>重新加载</button>
-            <button class="btn btn-ghost btn-sm" ?disabled=${this.saving || !dirty} @click=${() => {
-              if (this.matrix) this.draft = cloneDirect(this.matrix.direct);
-            }}>放弃修改</button>
-            <button
-              class="btn btn-primary btn-sm"
-              ?disabled=${this.saving || !dirty || !this.reason.trim()}
-              @click=${() => this.saveAuthz()}
-            >
-              ${this.saving ? '保存中...' : `保存并生效（当前基准 v${m.version}）`}
-            </button>
+      <div class="stack-md">
+        <div class="card card-pad">
+          <div class="section-head">
+            <h2>角色与权限矩阵</h2>
+            <span class="badge st-info mono">策略版本 v${m.version}</span>
           </div>
-        </div>
-      </div>
-
-      <div class="card card-pad" style="margin-top:16px;">
-        <div class="section-head">
-          <h2>策略变更记录</h2>
-          <span class="muted" style="font-size:12px;">近 ${this.revisions.length} 条修订</span>
-        </div>
-        <div class="toolbar">
-          <input
-            class="input"
-            style="flex:1;max-width:none;min-width:240px;"
-            placeholder="回滚原因（必填）"
-            .value=${this.rollbackReason}
-            @input=${(e: Event) => {
-              this.rollbackReason = (e.target as HTMLInputElement).value;
-            }}
-          />
-        </div>
-        <div class="table-wrap">
-          <table class="pine-table">
-            <thead>
-              <tr>
-                <th>版本</th>
-                <th>变更原因</th>
-                <th>操作人</th>
-                <th>时间</th>
-                <th style="text-align:right;">操作</th>
-              </tr>
-            </thead>
-            <tbody>
-              ${this.revisions.length === 0
-                ? html`<tr><td colspan="5" class="muted" style="text-align:center;padding:20px;">暂无权限策略变更记录</td></tr>`
-                : this.revisions.map(
-                    (rev) => html`
-                      <tr>
-                        <td class="mono" style="font-weight:600;">v${rev.version}</td>
-                        <td>${rev.reason}</td>
-                        <td class="muted">${rev.actor_email}</td>
-                        <td class="muted">${formatRelativeTime(rev.created_at)}</td>
-                        <td style="text-align:right;">
-                          <button
-                            class="btn btn-outline btn-sm"
-                            ?disabled=${this.saving || !this.rollbackReason.trim()}
-                            @click=${() => this.rollbackTo(rev)}
-                          >
-                            回滚到此版本
-                          </button>
-                        </td>
-                      </tr>
+          <div class="table-wrap">
+            <table class="pine-table">
+              <thead>
+                <tr>
+                  <th>权限点</th>
+                  ${roleOrder.map(
+                    (r) => html`
+                      <th>
+                        ${r.name}
+                        <div class="perm-code">${r.code}${r.parent_code ? ` ← ${r.parent_code}` : ''}</div>
+                      </th>
                     `
                   )}
-            </tbody>
-          </table>
+                </tr>
+              </thead>
+              <tbody>
+                ${perms.map(
+                  (p) => html`
+                    <tr>
+                      <td class="perm-cell">
+                        <div style="font-weight:600;">
+                          ${p.label}
+                          ${p.risk === 'high' ? html`<span class="badge st-warn" style="margin-left:4px;">高风险</span>` : null}
+                          ${p.lock_owner ? html`<span class="badge st-neutral" style="margin-left:4px;">Owner 锁定</span>` : null}
+                        </div>
+                        <div class="perm-code">${p.code} · ${moduleLabels[p.module] ?? p.module}</div>
+                        ${p.description
+                          ? html`<div class="muted" style="font-size:12px;margin-top:2px;">${p.description}</div>`
+                          : null}
+                      </td>
+                      ${roleOrder.map((r) => {
+                        const direct = this.isDirect(r.code, p.code);
+                        const effective = this.isEffective(r.code, p.code);
+                        const locked = Boolean(p.lock_owner && r.code === 'owner');
+                        return html`
+                          <td>
+                            <div class="perm-check">
+                              <pine-checkbox
+                                ariaLabel="${r.name}-${p.label}"
+                                ?checked=${direct}
+                                ?disabled=${locked || this.saving}
+                                @change=${() => this.togglePermission(r.code, p.code)}
+                              ></pine-checkbox>
+                              <span class="badge ${effective ? (direct ? 'st-ok' : 'st-info') : 'st-neutral'}">
+                                ${effective ? (direct ? '直接' : '继承') : '无'}
+                              </span>
+                            </div>
+                          </td>
+                        `;
+                      })}
+                    </tr>
+                  `
+                )}
+              </tbody>
+            </table>
+          </div>
+
+          <div class="reason-bar">
+            <pine-form-field label="权限变更原因" required width="lg" flush>
+              <textarea
+                class="textarea"
+                rows="2"
+                placeholder="填写本次权限矩阵变更的审计原因"
+                .value=${this.reason}
+                @input=${(e: Event) => {
+                  this.reason = (e.target as HTMLTextAreaElement).value;
+                }}
+              ></textarea>
+            </pine-form-field>
+            <div class="form-actions" style="margin-top:0;">
+              <button type="button" class="btn btn-ghost btn-sm" @click=${() => void this.reloadAuthz()}>重新加载</button>
+              <button
+                type="button"
+                class="btn btn-outline btn-sm"
+                ?disabled=${this.saving || !dirty}
+                @click=${() => {
+                  if (this.matrix) this.draft = cloneDirect(this.matrix.direct);
+                }}
+              >
+                放弃修改
+              </button>
+              <button
+                type="button"
+                class="btn btn-primary btn-sm"
+                ?disabled=${this.saving || !dirty || !this.reason.trim()}
+                @click=${() => this.saveAuthz()}
+              >
+                ${this.saving ? '保存中...' : `保存并生效（v${m.version}）`}
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <div class="card card-pad">
+          <div class="section-head">
+            <h2>策略变更记录</h2>
+            <span class="muted tnum" style="font-size:12px;">近 ${this.revisions.length} 条修订</span>
+          </div>
+          <pine-form-field label="回滚原因（执行回滚前必填）" width="lg">
+            <textarea
+              class="textarea"
+              rows="2"
+              placeholder="填写策略回滚审计原因"
+              .value=${this.rollbackReason}
+              @input=${(e: Event) => {
+                this.rollbackReason = (e.target as HTMLTextAreaElement).value;
+              }}
+            ></textarea>
+          </pine-form-field>
+          <pine-data-table borderless ?empty=${this.revisions.length === 0} emptyIcon="file-text" emptyTitle="暂无权限策略变更记录">
+            <table class="pine-table">
+              <thead>
+                <tr>
+                  <th>版本</th>
+                  <th>变更原因</th>
+                  <th>操作人</th>
+                  <th>时间</th>
+                  <th style="text-align:right;">操作</th>
+                </tr>
+              </thead>
+              <tbody>
+                ${this.revisions.map(
+                  (rev) => html`
+                    <tr>
+                      <td class="mono" style="font-weight:600;">v${rev.version}</td>
+                      <td>${rev.reason}</td>
+                      <td class="muted">${rev.actor_email}</td>
+                      <td class="muted tnum">${formatRelativeTime(rev.created_at)}</td>
+                      <td style="text-align:right;">
+                        <button
+                          type="button"
+                          class="btn btn-outline btn-sm"
+                          ?disabled=${this.saving || !this.rollbackReason.trim()}
+                          @click=${() => this.rollbackTo(rev)}
+                        >
+                          回滚到此版本
+                        </button>
+                      </td>
+                    </tr>
+                  `
+                )}
+              </tbody>
+            </table>
+          </pine-data-table>
         </div>
       </div>
     `;
@@ -1599,84 +1614,91 @@ export class PineAdminView extends LitElement {
 
   private renderAudit() {
     return html`
-      <div class="card card-pad">
-        <div class="section-head">
-          <h2>平台审计日志</h2>
-          <button class="btn btn-outline btn-sm" @click=${() => void this.refreshAudit()}>刷新</button>
+      <pine-data-table ?empty=${this.auditLogs.length === 0} emptyIcon="file-text" emptyTitle="暂无平台审计记录">
+        <div slot="header" class="card-header">
+          <span style="font-weight:600;">平台审计日志</span>
+          <button type="button" class="btn btn-outline btn-sm" @click=${() => void this.refreshAudit()}>刷新</button>
         </div>
-        <div class="table-wrap">
-          <table class="pine-table">
-            <thead>
-              <tr>
-                <th>时间</th>
-                <th>操作人</th>
-                <th>动作</th>
-                <th>摘要</th>
-              </tr>
-            </thead>
-            <tbody>
-              ${this.auditLogs.length === 0
-                ? html`<tr><td colspan="4" class="muted" style="text-align:center;padding:20px;">暂无平台审计记录</td></tr>`
-                : this.auditLogs.map(
-                    (log) => html`
-                      <tr>
-                        <td class="muted">${formatRelativeTime(log.created_at)}</td>
-                        <td class="mono">${log.actor_email}</td>
-                        <td><span class="badge st-muted">${log.action}</span></td>
-                        <td>${log.summary}</td>
-                      </tr>
-                    `
-                  )}
-            </tbody>
-          </table>
-        </div>
-      </div>
+        <table class="pine-table">
+          <thead>
+            <tr>
+              <th>时间</th>
+              <th>操作人</th>
+              <th>动作</th>
+              <th>摘要</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${this.auditLogs.map(
+              (log) => html`
+                <tr>
+                  <td class="muted tnum">${formatRelativeTime(log.created_at)}</td>
+                  <td class="mono">${log.actor_email}</td>
+                  <td><span class="badge st-neutral">${log.action}</span></td>
+                  <td>${log.summary}</td>
+                </tr>
+              `
+            )}
+          </tbody>
+        </table>
+      </pine-data-table>
     `;
   }
 
   override render() {
     const user = appState.user;
     return html`
-      <div class="page-header">
-        <div>
-          <h1 class="page-title">平台管理</h1>
-        </div>
-        <div class="inline-row">
-          ${user
-            ? html`<span class="badge st-info">${user.email} · 系统管理员</span>`
-            : null}
-          <button class="btn btn-outline btn-sm" ?disabled=${this.loading} @click=${() => void this.loadAll()}>
-            ${this.loading ? '加载中...' : '刷新数据'}
-          </button>
-        </div>
-      </div>
+      <pine-list-layout heading="平台管理" compactHeader>
+        ${user ? html`<span slot="header-meta" class="badge st-info">${user.email} · 系统管理员</span>` : null}
+        <button
+          slot="header-actions"
+          type="button"
+          class="btn btn-outline btn-sm"
+          ?disabled=${this.loading}
+          @click=${() => void this.loadAll()}
+        >
+          ${this.loading ? '加载中...' : '刷新数据'}
+        </button>
 
-      <div class="admin-tabs">
-        ${ADMIN_TABS.map(
-          (t) => html`
-            <button class="admin-tab ${this.tab === t.key ? 'active' : ''}" @click=${() => this.selectTab(t.key)}>
-              ${t.label}
-            </button>
-          `
-        )}
-      </div>
+        <pine-tabs
+          slot="tabs"
+          .items=${ADMIN_TABS}
+          .value=${this.tab}
+          @change=${(e: CustomEvent<{ value: string }>) => this.selectTab(e.detail.value as AdminTab)}
+        ></pine-tabs>
 
-      ${this.loadError && !this.matrix
-        ? html`
-            <div class="card error-card">
-              <div style="font-weight:600;margin-bottom:6px;">无法加载平台管理数据</div>
-              <div style="margin-bottom:12px;">${this.loadError}</div>
-              <button class="btn btn-primary btn-sm" @click=${() => void this.loadAll()}>重试</button>
-            </div>
-          `
-        : html`
-            ${this.loading && !this.matrix ? html`<div class="card error-card">正在加载平台管理数据...</div>` : null}
-            ${this.tab === 'overview' ? this.renderOverview() : null}
-            ${this.tab === 'orgs' ? this.renderOrgs() : null}
-            ${this.tab === 'users' ? this.renderUsers() : null}
-            ${this.tab === 'authz' ? this.renderAuthz() : null}
-            ${this.tab === 'audit' ? this.renderAudit() : null}
-          `}
+        ${this.loadError && !this.matrix
+          ? html`
+              <pine-alert tone="danger" heading="无法加载平台管理数据">
+                ${this.loadError}
+                <button slot="actions" type="button" class="btn btn-primary btn-sm" @click=${() => void this.loadAll()}>
+                  重试
+                </button>
+              </pine-alert>
+            `
+          : html`
+              ${this.loading && !this.matrix
+                ? html`
+                    <div class="card card-pad stack-sm">
+                      <div class="skeleton" style="height:20px;width:30%;"></div>
+                      <div class="skeleton" style="height:48px;width:100%;"></div>
+                    </div>
+                  `
+                : null}
+              ${this.tab === 'overview' ? this.renderOverview() : null}
+              ${this.tab === 'orgs' ? this.renderOrgs() : null}
+              ${this.tab === 'users' ? this.renderUsers() : null}
+              ${this.tab === 'authz' ? this.renderAuthz() : null}
+              ${this.tab === 'audit' ? this.renderAudit() : null}
+            `}
+
+        <div slot="overlays">
+          ${this.renderOrgCreateModal()}
+          ${this.renderOrgEditDrawer()}
+          ${this.renderUserCreateModal()}
+          ${this.renderUserEditDrawer()}
+        </div>
+      </pine-list-layout>
     `;
   }
 }

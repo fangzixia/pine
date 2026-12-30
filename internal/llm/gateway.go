@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
+	"os"
 	"strings"
 	"time"
 
@@ -196,10 +198,60 @@ func (g *Gateway) sleepRetry(ctx context.Context, attempt int) error {
 	}
 }
 
+// IsLocalEndpoint 判断给定 BaseURL 是否指向本机回环或容器宿主机网关（如 Ollama），
+// 此类端点允许在不配置 API Key 的情况下直接发起请求。
+func IsLocalEndpoint(baseURL string) bool {
+	raw := strings.TrimSpace(baseURL)
+	if raw == "" {
+		return false
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return false
+	}
+	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
+	return host == "localhost" || host == "127.0.0.1" || host == "::1" || host == "host.docker.internal"
+}
+
+// RewriteLocalEndpointForContainer 当控制面运行在 Docker 容器中时，将指向本机回环的本地模型地址
+// 自动改写为 host.docker.internal，便于访问宿主机 Ollama 或本地兼容网关。
+func RewriteLocalEndpointForContainer(baseURL string) string {
+	raw := strings.TrimSpace(baseURL)
+	if raw == "" {
+		return raw
+	}
+	if _, err := os.Stat("/.dockerenv"); err != nil {
+		return raw
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return raw
+	}
+	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
+	if host != "localhost" && host != "127.0.0.1" && host != "::1" {
+		return raw
+	}
+	if port := u.Port(); port != "" {
+		u.Host = "host.docker.internal:" + port
+	} else {
+		u.Host = "host.docker.internal"
+	}
+	return u.String()
+}
+
+// shouldUseMock 判断当前请求是否应走内置 MockProvider：
+// 显式指定 mock，或未配置 API Key 且目标并非本地免鉴权端点（如 Ollama）时回退 mock。
+func shouldUseMock(req ChatRequest) bool {
+	if strings.EqualFold(req.ProviderType, "mock") {
+		return true
+	}
+	return strings.TrimSpace(req.APIKey) == "" && !IsLocalEndpoint(req.BaseURL)
+}
+
 // Chat 根据 ProviderType 路由到对应的非流式大模型接口（适用于压缩、摘要、测活等一次性调用）。
 func (g *Gateway) Chat(ctx context.Context, req ChatRequest) (*ChatResponse, error) {
 	start := time.Now()
-	if req.APIKey == "" || strings.EqualFold(req.ProviderType, "mock") {
+	if shouldUseMock(req) {
 		resp := g.chatMock(req)
 		g.emitUsage(ctx, req, resp, start)
 		return resp, nil
@@ -230,7 +282,7 @@ func (g *Gateway) ChatStream(ctx context.Context, req ChatRequest, onDelta func(
 	if onDelta == nil {
 		onDelta = func(StreamDelta) {}
 	}
-	if req.APIKey == "" || strings.EqualFold(req.ProviderType, "mock") {
+	if shouldUseMock(req) {
 		resp := g.chatMock(req)
 		if resp.Content != "" {
 			onDelta(StreamDelta{Kind: "text", Text: resp.Content})

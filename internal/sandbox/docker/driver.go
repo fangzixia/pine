@@ -13,6 +13,7 @@ import (
 	"net"
 	"os"
 	"path"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -184,73 +185,14 @@ func (d *Driver) Create(ctx context.Context, spec sandbox.CreateSpec) (*sandbox.
 	envMap := defaultSandboxEnv()
 	maps.Copy(envMap, spec.EnvVars)
 
-	startSidecar := func(scName, img string, env []string, cmd []string) error {
-		emitProgress(spec.OnProgress, "info", fmt.Sprintf("正在准备依赖服务 Sidecar %s（镜像：%s）...", scName, img))
-		resolvedImg, err := d.ensureImage(ctx, cli, img, spec.OnProgress)
-		if err != nil {
-			return err
-		}
-		resp, cerr := cli.ContainerCreate(ctx,
-			&container.Config{Image: resolvedImg, Env: env, Cmd: cmd},
-			&container.HostConfig{AutoRemove: false},
-			&network.NetworkingConfig{EndpointsConfig: map[string]*network.EndpointSettings{netName: {}}},
-			nil, scName,
-		)
-		if cerr != nil {
-			return cerr
-		}
-		if err := cli.ContainerStart(ctx, resp.ID, container.StartOptions{}); err != nil {
-			return err
-		}
-		emitProgress(spec.OnProgress, "ok", fmt.Sprintf("✓ 依赖服务 Sidecar %s 已启动", scName))
-		return nil
+	// 为项目的平台托管存储资源（PostgreSQL / Redis / MinIO）确保项目级持久化容器与数据卷就绪，
+	// 沙箱销毁时仅清理沙箱自身，不销毁项目持久化数据。
+	managedSvc, err := d.EnsureProjectServices(ctx, spec.OrganizationID, spec.ProjectID, spec.Resources, spec.OnProgress)
+	if err != nil {
+		_ = d.Destroy(ctx, spec.SandboxID)
+		return nil, fmt.Errorf("准备项目持久化托管存储失败: %w", err)
 	}
-
-	// 根据项目资源声明拉起隔离 Sidecar 并注入连接环境变量。
-	for _, res := range spec.Resources {
-		if res.ProvisionMode == "external_byo" {
-			continue
-		}
-		switch strings.ToLower(res.Engine) {
-		case "postgres", "postgresql":
-			scName := "pine-pg-" + shortID
-			if err := startSidecar(scName, "postgres:17-alpine",
-				[]string{"POSTGRES_USER=pine", "POSTGRES_PASSWORD=pine", "POSTGRES_DB=app"}, nil); err != nil {
-				_ = d.Destroy(ctx, spec.SandboxID)
-				return nil, fmt.Errorf("启动 PostgreSQL Sidecar 失败: %w", err)
-			}
-			key := res.EnvInjectKey
-			if key == "" {
-				key = "DATABASE_URL"
-			}
-			envMap[key] = fmt.Sprintf("postgres://pine:pine@%s:5432/app?sslmode=disable", scName)
-
-		case "redis":
-			scName := "pine-redis-" + shortID
-			if err := startSidecar(scName, "redis:7-alpine", nil, nil); err != nil {
-				_ = d.Destroy(ctx, spec.SandboxID)
-				return nil, fmt.Errorf("启动 Redis Sidecar 失败: %w", err)
-			}
-			key := res.EnvInjectKey
-			if key == "" {
-				key = "REDIS_URL"
-			}
-			envMap[key] = fmt.Sprintf("redis://%s:6379/0", scName)
-
-		case "minio", "s3":
-			scName := "pine-minio-" + shortID
-			if err := startSidecar(scName, "minio/minio:latest",
-				[]string{"MINIO_ROOT_USER=minioadmin", "MINIO_ROOT_PASSWORD=minioadmin"}, []string{"server", "/data"}); err != nil {
-				_ = d.Destroy(ctx, spec.SandboxID)
-				return nil, fmt.Errorf("启动 MinIO Sidecar 失败: %w", err)
-			}
-			key := res.EnvInjectKey
-			if key == "" {
-				key = "S3_ENDPOINT"
-			}
-			envMap[key] = fmt.Sprintf("http://%s:9000", scName)
-		}
-	}
+	maps.Copy(envMap, managedSvc.EnvVars)
 
 	image := strings.TrimSpace(spec.RuntimeImage)
 	if image == "" {
@@ -310,6 +252,13 @@ func (d *Driver) Create(ctx context.Context, spec sandbox.CreateSpec) (*sandbox.
 	if err != nil {
 		_ = d.Destroy(ctx, spec.SandboxID)
 		return nil, fmt.Errorf("创建沙箱容器失败: %w", err)
+	}
+	// 将沙箱接入项目级持久化服务网络，使同项目沙箱可访问持久化 PG/Redis/MinIO，同时保持跨项目严格隔离。
+	if managedSvc.NetworkName != "" {
+		if cerr := cli.NetworkConnect(ctx, managedSvc.NetworkName, created.ID, nil); cerr != nil {
+			_ = d.Destroy(ctx, spec.SandboxID)
+			return nil, fmt.Errorf("连接项目持久化服务网络失败: %w", cerr)
+		}
 	}
 	if err := cli.ContainerStart(ctx, created.ID, container.StartOptions{}); err != nil {
 		_ = d.Destroy(ctx, spec.SandboxID)
@@ -463,15 +412,43 @@ func (d *Driver) WriteFile(ctx context.Context, id, relPath string, data []byte)
 	return cli.CopyToContainer(ctx, containerName, "/workspace", bytes.NewReader(buf.Bytes()), container.CopyToContainerOptions{})
 }
 
-// ListFiles 列出容器工作区文件列表。
-func (d *Driver) ListFiles(ctx context.Context, id, _ string) ([]sandbox.FileEntry, error) {
-	res, err := d.Exec(ctx, id, sandbox.ExecCmd{Command: "find . -maxdepth 4 -not -path '*/.git*'"}, nil)
+// ListFiles 列出容器工作区文件列表，并尽可能回填目录标记与文件字节数（支持 GNU find 与 BusyBox find 回退）。
+func (d *Driver) ListFiles(ctx context.Context, id, relDir string) ([]sandbox.FileEntry, error) {
+	target := "."
+	if trimmed := strings.TrimSpace(relDir); trimmed != "" && trimmed != "." {
+		safe, err := sandbox.SafeRelPath(strings.TrimPrefix(trimmed, "/"))
+		if err != nil {
+			return nil, err
+		}
+		target = safe
+	}
+	quotedTarget := "'" + strings.ReplaceAll(target, "'", `'\''`) + "'"
+	cmd := fmt.Sprintf(
+		"find %s -maxdepth 5 -not -path '*/.git*' -not -path '*/node_modules*' -printf '%%y\\t%%s\\t%%p\\n' 2>/dev/null || find %s -maxdepth 5 -not -path '*/.git*' -not -path '*/node_modules*'",
+		quotedTarget, quotedTarget,
+	)
+	res, err := d.Exec(ctx, id, sandbox.ExecCmd{Command: cmd}, nil)
 	if err != nil {
 		return nil, err
 	}
 	var out []sandbox.FileEntry
 	for line := range strings.SplitSeq(strings.TrimSpace(res.Stdout), "\n") {
+		line = strings.TrimSpace(line)
 		if line == "" || line == "." {
+			continue
+		}
+		parts := strings.SplitN(line, "\t", 3)
+		if len(parts) == 3 {
+			p := strings.TrimPrefix(parts[2], "./")
+			if p == "" || p == "." {
+				continue
+			}
+			sz, _ := strconv.ParseInt(parts[1], 10, 64)
+			out = append(out, sandbox.FileEntry{
+				Path:  p,
+				IsDir: parts[0] == "d",
+				Size:  sz,
+			})
 			continue
 		}
 		out = append(out, sandbox.FileEntry{Path: strings.TrimPrefix(line, "./")})
@@ -604,7 +581,7 @@ func (d *Driver) ResolveEndpoint(ctx context.Context, id string, port int) (stri
 	return fmt.Sprintf("http://%s:%d", endpointHost, port), nil
 }
 
-// Destroy 删除沙箱容器、关联 Sidecar 与专属网络。
+// Destroy 删除沙箱容器与沙箱专属网络（不销毁项目级持久化托管存储容器与数据卷）。
 func (d *Driver) Destroy(ctx context.Context, id string) error {
 	cli, err := d.getClient()
 	if err != nil {
@@ -612,9 +589,7 @@ func (d *Driver) Destroy(ctx context.Context, id string) error {
 	}
 	shortID := id[:min(12, len(id))]
 	netName := "pine-net-" + shortID
-	for _, prefix := range []string{"pine-sbx-", "pine-pg-", "pine-redis-", "pine-minio-"} {
-		_ = cli.ContainerRemove(ctx, prefix+shortID, container.RemoveOptions{Force: true, RemoveVolumes: true})
-	}
+	_ = cli.ContainerRemove(ctx, "pine-sbx-"+shortID, container.RemoveOptions{Force: true, RemoveVolumes: true})
 	if selfID := d.selfContainerID(ctx, cli); selfID != "" {
 		_ = cli.NetworkDisconnect(ctx, netName, selfID, true)
 	}

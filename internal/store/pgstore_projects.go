@@ -151,7 +151,7 @@ func (p *PGStore) GetProjectDetail(ctx context.Context, orgID, projectID string)
 
 	evRows, err := p.pool.Query(ctx, `
 		SELECT id::text, organization_id::text, project_id::text, COALESCE(environment_id::text, ''), key, is_secret, COALESCE(plain_value, ''), COALESCE(secret_id::text, ''), COALESCE(source_resource_id::text, ''), created_at
-		FROM project_env_vars WHERE project_id = $1::uuid AND organization_id = $2::uuid AND deleted_at IS NULL ORDER BY key
+		FROM project_env_vars WHERE project_id = $1::uuid AND organization_id = $2::uuid AND deleted_at IS NULL ORDER BY key, created_at DESC
 	`, projectID, orgID)
 	if err == nil {
 		defer evRows.Close()
@@ -292,7 +292,7 @@ func (p *PGStore) CreateProject(ctx context.Context, proj domain.Project, envs [
 	}
 	if len(targets) == 0 && prodEnvID != "" {
 		targets = []domain.ProjectDeployTarget{{
-			ID: db.NewUUIDv7(), EnvironmentID: prodEnvID, Name: "Blue-Green Deployer", Provider: "deployer_bluegreen", IsActive: true,
+			ID: db.NewUUIDv7(), EnvironmentID: prodEnvID, Name: "Docker 本地托管", Provider: "docker_local", IsActive: true,
 		}}
 	}
 	for _, t := range targets {
@@ -336,6 +336,16 @@ func (p *PGStore) UpdateProject(ctx context.Context, orgID, projectID string, pa
 			idx++
 		}
 	}
+	if mm, ok := patch["managed_mode"].(bool); ok {
+		sets = append(sets, fmt.Sprintf("managed_mode = $%d", idx))
+		args = append(args, mm)
+		idx++
+	}
+	if sid, ok := patch["git_secret_id"].(string); ok {
+		sets = append(sets, fmt.Sprintf("git_secret_id = NULLIF($%d, '')::uuid", idx))
+		args = append(args, strings.TrimSpace(sid))
+		idx++
+	}
 	q := fmt.Sprintf("UPDATE projects SET %s WHERE id = $1::uuid AND organization_id = $2::uuid AND deleted_at IS NULL", strings.Join(sets, ", "))
 	if _, err := p.pool.Exec(ctx, q, args...); err != nil {
 		return domain.Project{}, err
@@ -375,10 +385,21 @@ func (p *PGStore) CreateEnvVar(ctx context.Context, v domain.ProjectEnvVar) (dom
 	}
 	v.CreatedAt = time.Now()
 	v = encryptEnvVarSecret(p.cipher, v)
-	_, err := p.pool.Exec(ctx, `
+	err := p.pool.QueryRow(ctx, `
 		INSERT INTO project_env_vars (id, organization_id, project_id, environment_id, key, is_secret, plain_value)
 		VALUES ($1, $2::uuid, $3::uuid, NULLIF($4, '')::uuid, $5, $6, $7)
-	`, v.ID, v.OrganizationID, v.ProjectID, v.EnvironmentID, v.Key, v.IsSecret, v.Value)
+		ON CONFLICT (
+			organization_id,
+			project_id,
+			COALESCE(environment_id, '00000000-0000-0000-0000-000000000000'::uuid),
+			key
+		) WHERE deleted_at IS NULL
+		DO UPDATE SET
+			is_secret = EXCLUDED.is_secret,
+			plain_value = EXCLUDED.plain_value,
+			updated_at = NOW()
+		RETURNING id::text, created_at
+	`, v.ID, v.OrganizationID, v.ProjectID, v.EnvironmentID, v.Key, v.IsSecret, v.Value).Scan(&v.ID, &v.CreatedAt)
 	return maskEnvVarSecret(v), err
 }
 
@@ -1181,6 +1202,14 @@ func (p *PGStore) TriggerDeployment(ctx context.Context, orgID, projectID, envID
 		VALUES ($1, $2::uuid, $3::uuid, $4::uuid, $5::uuid, $6, NULLIF($7, '')::uuid, $8, $9, $10, $11, $12, $13)
 	`, d.ID, orgID, projectID, envID, targetID, reqBytes, rollbackOf, d.CommitSHA, versionTag, d.Slot, d.Status, stepsBytes, d.StartedAt)
 	return d, err
+}
+
+// BindDeploymentJob 将部署记录与对应的异步部署任务关联，便于运行日志接口与审计追踪直接回查部署任务日志。
+func (p *PGStore) BindDeploymentJob(ctx context.Context, depID, jobID string) error {
+	_, err := p.pool.Exec(ctx, `
+		UPDATE deployments SET job_id = NULLIF($2, '')::uuid, updated_at = NOW() WHERE id = $1::uuid
+	`, depID, jobID)
+	return err
 }
 
 func (p *PGStore) UpdateDeploymentStatus(ctx context.Context, depID, status, slot string, steps []domain.DeploymentStep, durationMS int64) error {

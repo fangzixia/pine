@@ -1,13 +1,9 @@
 package gitops
 
 import (
-	"archive/zip"
 	"context"
 	"fmt"
-	"io"
 	"net/url"
-	"os"
-	"path/filepath"
 	"strings"
 
 	"code.gitea.io/sdk/gitea"
@@ -159,59 +155,6 @@ func (c *Client) MergePullRequest(ctx context.Context, provider, repoURL string,
 		}
 		return nil
 	}
-}
-
-// ExportDirectoryZip 将指定源码目录打包为 ZIP 归档写入目标 io.Writer（自动排除 .git 与 node_modules）。
-func ExportDirectoryZip(srcDir string, w io.Writer) error {
-	zw := zip.NewWriter(w)
-	defer zw.Close()
-
-	return filepath.WalkDir(srcDir, func(path string, d os.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		name := d.Name()
-		if d.IsDir() {
-			if name == ".git" || name == "node_modules" || name == ".next" {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		// 跳过符号链接，避免把链接目标（可能是宿主机敏感文件）打进导出压缩包。
-		if d.Type()&os.ModeSymlink != 0 {
-			return nil
-		}
-		rel, err := filepath.Rel(srcDir, path)
-		if err != nil {
-			return err
-		}
-		rel = filepath.ToSlash(rel)
-		f, err := os.Open(path)
-		if err != nil {
-			return err
-		}
-		info, serr := f.Stat()
-		if serr != nil || info.IsDir() {
-			_ = f.Close()
-			return nil
-		}
-		hdr, herr := zip.FileInfoHeader(info)
-		if herr != nil {
-			_ = f.Close()
-			return herr
-		}
-		hdr.Name = rel
-		hdr.Method = zip.Deflate
-		fw, err := zw.CreateHeader(hdr)
-		if err != nil {
-			_ = f.Close()
-			return err
-		}
-		_, copyErr := io.Copy(fw, f)
-		// 逐个文件及时关闭，避免大目录打包时同时持有大量文件句柄。
-		_ = f.Close()
-		return copyErr
-	})
 }
 
 func resolveGitProvider(provider, host string) string {
