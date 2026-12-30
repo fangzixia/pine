@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -23,29 +24,32 @@ import (
 
 // DeployAgentRequest 描述一次交由统一 Thin Harness 自主控制执行的部署请求。
 type DeployAgentRequest struct {
-	ProjectName    string
-	ProjectSlug    string
-	VersionTag     string
-	Provider       string // docker_ssh | docker_local
-	WorkDir        string
-	Repositories   []domain.ProjectRepository
-	DeployNotes    string
-	SSHHost        string
-	SSHPort        string
-	SSHUser        string
-	SSHKey         string
-	Instruction    string        // 审批/提问恢复或追改指令
-	ResumeMessages []llm.Message // 若从挂起的部署 AgentSession 续跑，传入历史消息
-	Timeout        time.Duration
-	SteerProvider  harness.SteerProvider
-	OnTodosUpdate  func([]domain.AgentTodo)
-	OnTurnComplete func(turn int, toolCalls int, msgs []llm.Message, totalIn, totalOut, lastIn int64)
-	OrganizationID string
-	ProjectID      string
-	MemoryIndex    string
-	MemoryStore    MemoryStore
-	LLMRequest     llm.ChatRequest
-	OnEvent        func(Event)
+	ProjectName          string
+	ProjectSlug          string
+	VersionTag           string
+	Provider             string // docker_ssh | docker_local
+	WorkDir              string
+	Repositories         []domain.ProjectRepository
+	DeployNotes          string
+	SSHHost              string
+	SSHPort              string
+	SSHUser              string
+	SSHKey               string
+	Instruction          string        // 审批/提问恢复或追改指令
+	ResumeMessages       []llm.Message // 若从挂起的部署 AgentSession 续跑，传入历史消息
+	Timeout              time.Duration
+	MaxTotalTokens       int64  // 可选部署阶段 Token 预算上限，<=0 时默认 2,000,000
+	PromptCacheKey       string // 可选稳定缓存路由键
+	SteerProvider        harness.SteerProvider
+	OnTodosUpdate        func([]domain.AgentTodo)
+	OnTurnComplete       func(turn int, toolCalls int, msgs []llm.Message, totalIn, totalOut, lastIn int64)
+	OrganizationID       string
+	ProjectID            string
+	MemoryIndex          string
+	MemoryStore          MemoryStore
+	LLMRequest           llm.ChatRequest
+	CompactionLLMRequest *llm.ChatRequest
+	OnEvent              func(Event)
 }
 
 // DeployAgentResult 记录 AI 自主部署的最终结论、挂起状态、Token 用量与真实访问信息。
@@ -131,19 +135,53 @@ func (d *DeployAgent) Execute(ctx context.Context, req DeployAgentRequest) (*Dep
 	}
 
 	sysPrompt := buildDeploySystemPrompt(req, targetDesc, hostDisplay)
+	deployLLM := req.LLMRequest
+	if strings.TrimSpace(req.PromptCacheKey) != "" && strings.TrimSpace(deployLLM.PromptCacheKey) == "" {
+		deployLLM.PromptCacheKey = strings.TrimSpace(req.PromptCacheKey)
+	}
+	maxTokens := req.MaxTotalTokens
+	if maxTokens <= 0 {
+		maxTokens = 2_000_000
+	}
+	var todosMu sync.Mutex
+	var latestTodos []domain.AgentTodo
 	var subTokIn, subTokOut atomic.Int64
 	harness.RegisterCollabTools(tools, harness.CollabOptions{
-		Runner:         d.runner,
-		ParentAgentID:  "main",
-		CurrentDepth:   0,
-		BaseLLMRequest: req.LLMRequest,
-		BaseSystemHint: fmt.Sprintf("部署目标：%s，本地工作区：%s", targetDesc, req.WorkDir),
-		OnTodosUpdate:  req.OnTodosUpdate,
+		Runner:               d.runner,
+		ParentAgentID:        "main",
+		CurrentDepth:         0,
+		BaseLLMRequest:       deployLLM,
+		CompactionLLMRequest: req.CompactionLLMRequest,
+		ParentMaxTokens:      maxTokens,
+		BaseSystemHint:       fmt.Sprintf("部署目标：%s，本地工作区：%s", targetDesc, req.WorkDir),
+		OnTodosUpdate: func(todos []domain.AgentTodo) {
+			todosMu.Lock()
+			latestTodos = append([]domain.AgentTodo(nil), todos...)
+			todosMu.Unlock()
+			if req.OnTodosUpdate != nil {
+				req.OnTodosUpdate(todos)
+			}
+		},
 		OnSubagentUsage: func(inTok, outTok int64) {
 			subTokIn.Add(inTok)
 			subTokOut.Add(outTok)
 		},
 	})
+
+	stateAnchorProvider := func() string {
+		todosMu.Lock()
+		todosSnap := append([]domain.AgentTodo(nil), latestTodos...)
+		todosMu.Unlock()
+		if len(todosSnap) == 0 {
+			return ""
+		}
+		var sb strings.Builder
+		sb.WriteString("当前部署任务清单（TodoList）：\n")
+		for _, td := range todosSnap {
+			fmt.Fprintf(&sb, "- [%s] %s\n", td.Status, td.Title)
+		}
+		return strings.TrimSpace(sb.String())
+	}
 
 	var initialMsgs []llm.Message
 	if len(req.ResumeMessages) > 0 {
@@ -159,17 +197,20 @@ func (d *DeployAgent) Execute(ctx context.Context, req DeployAgentRequest) (*Dep
 		initialMsgs = []llm.Message{{Role: "user", Content: userMsg}}
 	}
 
-	emit(Event{Kind: "ai", Text: fmt.Sprintf("统一 Thin Harness 部署代理已启动（模型：%s），正在接管发布流程...", req.LLMRequest.Model)})
+	emit(Event{Kind: "ai", Text: fmt.Sprintf("统一 Thin Harness 部署代理已启动（模型：%s），正在接管发布流程...", deployLLM.Model)})
 
 	runRes, err := d.runner.Run(ctx, harness.RunRequest{
-		AgentID:        "main",
-		LLMRequest:     req.LLMRequest,
-		SystemPrompt:   sysPrompt,
-		Messages:       initialMsgs,
-		Tools:          tools,
-		Timeout:        req.Timeout,
-		SteerProvider:  req.SteerProvider,
-		OnTurnComplete: req.OnTurnComplete,
+		AgentID:              "main",
+		LLMRequest:           deployLLM,
+		CompactionLLMRequest: req.CompactionLLMRequest,
+		SystemPrompt:         sysPrompt,
+		Messages:             initialMsgs,
+		Tools:                tools,
+		Timeout:              req.Timeout,
+		MaxTotalTokens:       maxTokens,
+		SteerProvider:        req.SteerProvider,
+		StateAnchorProvider:  stateAnchorProvider,
+		OnTurnComplete:       req.OnTurnComplete,
 		OnEvent: func(ev harness.Event) {
 			emit(Event{
 				Kind:          ev.Kind,

@@ -123,9 +123,16 @@ class AppState extends EventTarget {
     liveEvents.addEventListener('reconnected', () => {
       void this.refreshNotifications();
     });
+    liveEvents.addEventListener('unauthorized', () => {
+      this.user = null;
+      if (this.route.view !== 'auth' && !(import.meta.env.DEV && this.route.view === 'dev-components')) {
+        this.showToast('登录态已失效，请重新登录账号', 'warning');
+        this.navigate('/auth');
+      }
+    });
     setUnauthorizedHandler(() => {
       this.user = null;
-      if (this.route.view !== 'auth' && this.route.view !== 'dev-components') {
+      if (this.route.view !== 'auth' && !(import.meta.env.DEV && this.route.view === 'dev-components')) {
         this.showToast('登录态已失效，请重新登录账号', 'warning');
         this.navigate('/auth');
       }
@@ -137,7 +144,9 @@ class AppState extends EventTarget {
   }
 
   parsePath(pathname: string): RouteMatch {
-    const clean = (pathname.split('#')[0] ?? '').replace(/\/+$/, '') || '/';
+    const withoutHash = pathname.split('#')[0] ?? '';
+    const withoutQuery = withoutHash.split('?')[0] ?? '';
+    const clean = withoutQuery.replace(/\/+$/, '') || '/';
     if (clean === '/auth' || clean === '/login') {
       return { view: 'auth' };
     }
@@ -173,7 +182,7 @@ class AppState extends EventTarget {
       const adminTab = (allowed as readonly string[]).includes(tab) ? (tab as RouteMatch['adminTab']) : 'overview';
       return { view: 'admin', adminTab };
     }
-    if (clean === '/dev/components') {
+    if (import.meta.env.DEV && clean === '/dev/components') {
       return { view: 'dev-components' };
     }
     const reqNewMatch = /^\/projects\/([^/]+)\/requirements\/new$/.exec(clean);
@@ -212,7 +221,7 @@ class AppState extends EventTarget {
 
   navigate(path: string): void {
     const normalized = path.startsWith('/') ? path : `/${path}`;
-    if (`${window.location.pathname}${window.location.hash}` !== normalized) {
+    if (`${window.location.pathname}${window.location.search}${window.location.hash}` !== normalized) {
       window.history.pushState({}, '', normalized);
     }
     this.route = this.parsePath(normalized);
@@ -297,7 +306,7 @@ class AppState extends EventTarget {
         err instanceof ApiClientError &&
         err.status === 401 &&
         this.route.view !== 'auth' &&
-        this.route.view !== 'dev-components'
+        !(import.meta.env.DEV && this.route.view === 'dev-components')
       ) {
         this.navigate('/auth');
       }

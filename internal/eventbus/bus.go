@@ -63,6 +63,7 @@ type Event struct {
 
 // Filter 定义订阅者关注的作用域与事件类型过滤条件。
 type Filter struct {
+	UserID    string
 	ProjectID string
 	JobID     string
 	Types     []EventType
@@ -74,9 +75,18 @@ type Publisher interface {
 }
 
 type subscriber struct {
-	id     uint64
-	filter Filter
-	ch     chan Event
+	id        uint64
+	filter    Filter
+	ch        chan Event
+	closeOnce sync.Once
+	closed    bool
+}
+
+func (s *subscriber) closeChan() {
+	s.closeOnce.Do(func() {
+		s.closed = true
+		close(s.ch)
+	})
 }
 
 // Bus 实现按租户分片、并发安全、非阻塞投递的进程内发布/订阅事件总线。
@@ -152,12 +162,10 @@ func (b *Bus) Publish(ev Event) {
 	}
 	targets := make([]*subscriber, 0, len(orgSubs))
 	for _, sub := range orgSubs {
-		if matchesFilter(ev, sub.filter) {
+		if !sub.closed && matchesFilter(ev, sub.filter) {
 			targets = append(targets, sub)
 		}
 	}
-	b.mu.RUnlock()
-
 	for _, sub := range targets {
 		select {
 		case sub.ch <- ev:
@@ -165,6 +173,40 @@ func (b *Bus) Publish(ev Event) {
 			// 慢消费者保护：绝不反压阻塞 Worker 或数据库写入链路。
 		}
 	}
+	b.mu.RUnlock()
+}
+
+// CloseOrg 立即关闭指定组织的全部活跃订阅通道（用于组织停用或删除时立刻切断已建连的 SSE 流）。
+func (b *Bus) CloseOrg(orgID string) {
+	if b == nil || orgID == "" {
+		return
+	}
+	b.mu.Lock()
+	orgSubs := b.orgs[orgID]
+	delete(b.orgs, orgID)
+	for _, sub := range orgSubs {
+		sub.closeChan()
+	}
+	b.mu.Unlock()
+}
+
+// CloseOrgUser 立即关闭指定组织内特定用户的活跃订阅通道（用于移除成员或降级后即时断开 SSE 流）。
+func (b *Bus) CloseOrgUser(orgID, userID string) {
+	if b == nil || orgID == "" || userID == "" {
+		return
+	}
+	b.mu.Lock()
+	orgSubs := b.orgs[orgID]
+	for id, sub := range orgSubs {
+		if sub.filter.UserID == userID {
+			delete(orgSubs, id)
+			sub.closeChan()
+		}
+	}
+	if len(orgSubs) == 0 {
+		delete(b.orgs, orgID)
+	}
+	b.mu.Unlock()
 }
 
 func matchesFilter(ev Event, f Filter) bool {

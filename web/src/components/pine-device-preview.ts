@@ -191,10 +191,27 @@ export class PineDevicePreview extends LitElement {
     `,
   ];
 
+  private sanitizePreviewUrl(raw: string): string {
+    const trimmed = (raw ?? '').trim();
+    if (!trimmed) return '';
+    const lower = trimmed.toLowerCase();
+    if (
+      lower.startsWith('/preview/') ||
+      lower.startsWith('/apps/') ||
+      lower.startsWith('/share/') ||
+      lower.startsWith('http://') ||
+      lower.startsWith('https://')
+    ) {
+      return trimmed;
+    }
+    return '';
+  }
+
   override render() {
-    const sep = this.url.includes('?') ? '&' : '?';
+    const safeUrl = this.sanitizePreviewUrl(this.url);
+    const sep = safeUrl.includes('?') ? '&' : '?';
     const inspectQuery = this.inspectMode ? '&pine_inspect=1' : '';
-    const iframeSrc = this.url ? `${this.url}${sep}_r=${this.refreshNonce}${inspectQuery}` : '';
+    const iframeSrc = safeUrl ? `${safeUrl}${sep}_r=${this.refreshNonce}${inspectQuery}` : '';
 
     const frameClass =
       this.viewport === 'mobile'
@@ -298,9 +315,9 @@ export class PineDevicePreview extends LitElement {
               `
             : null}
 
-          ${this.url
+          ${safeUrl
             ? html`
-                <a class="btn btn-ghost btn-sm" style="width:28px;padding:0;" href=${this.url} target="_blank" rel="noopener" title="新窗口打开">
+                <a class="btn btn-ghost btn-sm" style="width:28px;padding:0;" href=${safeUrl} target="_blank" rel="noopener noreferrer" title="新窗口打开">
                   ${pineIcon('external', 14)}
                 </a>
               `
@@ -312,7 +329,11 @@ export class PineDevicePreview extends LitElement {
               ? html`<div class="notch-bar"><span>9:41</span><span class="notch"></span><span>5G</span></div>`
               : null}
             ${iframeSrc
-              ? html`<iframe src=${iframeSrc} title=${this.title}></iframe>`
+              ? html`<iframe
+                  src=${iframeSrc}
+                  title=${this.title}
+                  sandbox="allow-scripts allow-forms allow-popups allow-downloads"
+                ></iframe>`
               : html`
                   <div class="empty">
                     ${pineIcon('eye', 28)}

@@ -33,7 +33,11 @@ $env:PINE_SANDBOX_DRIVER = "local"
 go run ./cmd/pine
 ```
 
-访问 `http://127.0.0.1:8080`，首次使用请先注册账号（系统不内置任何默认管理员）。如需平台管理权限，请在启动前通过 `PINE_SYSTEM_ADMIN_EMAILS` 配置引导邮箱，或启动后使用 CLI 授予。
+访问 `http://127.0.0.1:8080`。平台统一由管理员开户，不开放公开自助注册，也不内置任何默认管理员账号；首次部署请使用运维 CLI 引导创建首个系统管理员与初始组织，或对已有账号通过 `PINE_SYSTEM_ADMIN_EMAILS` / `pine admin grant` 授予平台管理权限：
+
+```powershell
+go run ./cmd/pine admin bootstrap --email admin@example.com --password "YourStrongPassword123" --org "默认组织" --slug default-org
+```
 
 ### 关键环境变量
 
@@ -51,7 +55,7 @@ go run ./cmd/pine
 | `PINE_SSH_KNOWN_HOSTS` | 可选，SSH 部署主机的 known_hosts 文件路径；配置后启用严格主机密钥校验 |
 | `PINE_CADDY_ADMIN_URL` | 可选，Caddy Admin API 地址；域名验证通过后自动写入反向代理路由，删除域名时同步撤销 |
 | `PINE_DOMAIN_CNAME_TARGET` | 可选，自定义域名 DNS 指引中展示的 CNAME 接入目标 |
-| `PINE_SYSTEM_ADMIN_EMAILS` | 可选，逗号分隔的引导系统管理员邮箱列表；启动时对已注册用户同步授予 `system_admin`，新注册命中名单时自动授予 |
+| `PINE_SYSTEM_ADMIN_EMAILS` | 可选，逗号分隔的引导系统管理员邮箱列表；启动时对已存在账号幂等同步授予 `system_admin` |
 | `PINE_PUBLIC_BASE_URL` | 可选，对外访问地址（默认 `http://localhost:8080`），用于拼接激活 / 重置密码邮件中的链接 |
 | `PINE_SMTP_HOST` / `PINE_SMTP_PORT` | 可选，SMTP 主机与端口（默认 587，STARTTLS）；未配置时激活与重置邮件仅写入服务日志（`docker logs`），由管理员转交本人 |
 | `PINE_SMTP_USERNAME` / `PINE_SMTP_PASSWORD` / `PINE_SMTP_FROM` | 可选，SMTP 认证账号、密码与发件人（`Name <addr>` 或纯邮箱地址） |
@@ -75,10 +79,11 @@ go run ./cmd/pine
 - **系统管理员引导与运维 CLI**：
 
 ```powershell
-# 环境变量引导（逗号分隔多个邮箱；启动时同步 + 注册命中自动授予）
+# 环境变量引导（逗号分隔多个邮箱；启动时对已存在账号幂等授予 system_admin）
 $env:PINE_SYSTEM_ADMIN_EMAILS = "admin@example.com,ops@example.com"
 
-# 运维 CLI（复用与 HTTP 相同的“最后一名管理员保护”）
+# 运维 CLI（首次引导开户 + 查看/任免系统管理员，复用与 HTTP 相同的“最后一名管理员保护”）
+go run ./cmd/pine admin bootstrap --email admin@example.com --password "YourStrongPassword123" --org "默认组织" --slug default-org
 go run ./cmd/pine admin list
 go run ./cmd/pine admin grant --email admin@example.com
 go run ./cmd/pine admin revoke --email admin@example.com
@@ -100,6 +105,7 @@ docker compose -f deploy/docker-compose.yml up --build -d
 gofmt -l cmd internal
 go vet ./cmd/... ./internal/...
 go fix -diff ./cmd/... ./internal/...
+golangci-lint run ./cmd/... ./internal/...
 npm --prefix web run lint
 npm --prefix web run typecheck
 npm --prefix web run build

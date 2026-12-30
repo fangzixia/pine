@@ -32,7 +32,9 @@ services:
       PINE_DATA_DIR: "/var/lib/pine"
       # 主密钥必须由部署环境注入，禁止在编排文件中硬编码。
       PINE_MASTER_KEY: "${PINE_MASTER_KEY:?请设置 PINE_MASTER_KEY（64 位十六进制，32 字节）}"
-      PINE_PREVIEW_BASE_DOMAIN: "lvh.me"
+      PINE_PREVIEW_BASE_DOMAIN: "${PINE_PREVIEW_BASE_DOMAIN:-lvh.me:8080}"
+      # 可选：启用 docker_ssh 远程发布时指定容器内只读挂载的 known_hosts 路径。
+      PINE_SSH_KNOWN_HOSTS: "${PINE_SSH_KNOWN_HOSTS:-}"
       # 可选：引导系统管理员邮箱（逗号分隔），也可在启动后用 `pine admin grant` 授予。
       PINE_SYSTEM_ADMIN_EMAILS: "${PINE_SYSTEM_ADMIN_EMAILS:-}"
       # 激活 / 重置密码邮件中链接的前端地址（如 https://pine.example.com）。

@@ -29,10 +29,9 @@ export class PineJobsView extends LitElement {
   @state() private logs: JobLog[] = [];
   @state() private filter: JobFilter = 'all';
   @state() private search = '';
-  @state() private queuePaused = false;
-  @state() private togglingPause = false;
 
   private stopSSE: (() => void) | null = null;
+  private selectSeq = 0;
 
   static override styles = [
     pineBaseStyles,
@@ -213,14 +212,9 @@ export class PineJobsView extends LitElement {
 
   private async load(): Promise<void> {
     try {
-      const [jobs, projects, settings] = await Promise.all([
-        api.listJobs(),
-        api.listProjects(),
-        api.getOrgSettings(),
-      ]);
+      const [jobs, projects] = await Promise.all([api.listJobs(), api.listProjects()]);
       this.jobs = jobs ?? [];
       this.projects = projects ?? [];
-      this.queuePaused = Boolean(settings['queue_paused']);
       if (this.selectedJob) {
         const refreshed = this.jobs.find((j) => j.id === this.selectedJob?.id);
         if (refreshed) {
@@ -234,44 +228,41 @@ export class PineJobsView extends LitElement {
     }
   }
 
-  private async togglePauseQueue(): Promise<void> {
-    this.togglingPause = true;
-    try {
-      const next = !this.queuePaused;
-      await api.updateOrgSettings({ queue_paused: next });
-      this.queuePaused = next;
-      appState.showToast(next ? '已暂停新任务调度' : '已恢复任务队列调度', next ? 'warning' : 'success');
-    } catch {
-      appState.showToast('切换队列状态失败', 'danger');
-    } finally {
-      this.togglingPause = false;
-    }
-  }
-
   private async selectJob(job: Job): Promise<void> {
+    const seq = ++this.selectSeq;
     this.selectedJob = job;
     this.stopSSE?.();
     this.stopSSE = null;
     try {
       const detail = await api.getJob(job.id, 0);
+      if (!this.isConnected || seq !== this.selectSeq) return;
       this.selectedJob = detail.job;
       this.logs = detail.logs ?? [];
       if (detail.job.status === 'running' || detail.job.status === 'queued') {
+        const lastLogId = this.logs.length > 0 ? this.logs[this.logs.length - 1]?.id ?? 0 : 0;
         this.stopSSE = api.subscribeJobEvents(
           detail.job.id,
           (log) => {
+            if (!this.isConnected || seq !== this.selectSeq) return;
             if (!this.logs.some((x) => x.id === log.id)) {
               this.logs = [...this.logs, log];
             }
           },
           (doneJob) => {
+            if (!this.isConnected || seq !== this.selectSeq) return;
             this.selectedJob = doneJob;
             void this.load();
-          }
+          },
+          () => {
+            if (this.isConnected && seq === this.selectSeq) void this.load();
+          },
+          lastLogId
         );
       }
     } catch {
-      appState.showToast('加载任务日志失败', 'danger');
+      if (this.isConnected && seq === this.selectSeq) {
+        appState.showToast('加载任务日志失败', 'danger');
+      }
     }
   }
 
@@ -398,23 +389,11 @@ export class PineJobsView extends LitElement {
       <pine-list-layout heading="任务队列">
         <span slot="header-meta" class="worker-pill">
           <span
-            class="dot ${this.queuePaused ? '' : 'pulse'}"
-            style="width:7px;height:7px;border-radius:50%;background:${this.queuePaused
-              ? 'var(--pine-warning)'
-              : 'var(--pine-success)'};"
+            class="dot pulse"
+            style="width:7px;height:7px;border-radius:50%;background:var(--pine-success);"
           ></span>
-          ${this.queuePaused ? '队列已暂停' : `Worker 在线 · ${counts.running} 运行中`}
+          Worker 在线 · ${counts.running} 运行中
         </span>
-        <button
-          slot="header-actions"
-          type="button"
-          class="btn btn-outline btn-sm"
-          ?disabled=${this.togglingPause}
-          @click=${this.togglePauseQueue}
-        >
-          ${pineIcon(this.queuePaused ? 'play' : 'pause', 14)}
-          ${this.queuePaused ? '恢复队列' : '暂停队列'}
-        </button>
         <button slot="header-actions" type="button" class="btn btn-outline btn-sm" @click=${this.load}>
           ${pineIcon('refresh', 14)} 刷新
         </button>
@@ -507,7 +486,7 @@ export class PineJobsView extends LitElement {
                   </div>
                   <div style="display:flex;align-items:center;gap:8px;flex-shrink:0;">
                     ${this.statusBadge(job.status)}
-                    ${isActive
+                    ${isActive && appState.can('project:write')
                       ? html`
                           <button class="btn btn-danger btn-sm" @click=${() => this.cancel(job)}>
                             ${pineIcon('square', 13)} 停止

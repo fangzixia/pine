@@ -27,14 +27,7 @@ import (
 // ErrResourceNotInitialized 表示平台托管的数据资源尚未初始化过容器或持久化数据卷。
 var ErrResourceNotInitialized = errors.New("平台托管数据资源尚未初始化")
 
-const (
-	managedPGUser     = "pine"
-	managedPGPassword = "pine"
-	managedPGDB       = "app"
-
-	managedMinIOUser     = "minioadmin"
-	managedMinIOPassword = "minioadmin"
-)
+const managedPGDB = "app"
 
 // ManagedServicesResult 描述确保项目级持久化托管服务就绪后返回的网络与注入环境变量。
 type ManagedServicesResult struct {
@@ -42,7 +35,7 @@ type ManagedServicesResult struct {
 	EnvVars     map[string]string
 }
 
-// ManagedServiceSpec 封装单个平台托管存储资源的确定性容器/数据卷命名与镜像规格。
+// ManagedServiceSpec 封装单个平台托管存储资源的确定性容器/数据卷命名、每项目独立随机凭据与镜像规格。
 type ManagedServiceSpec struct {
 	Engine        string
 	ContainerName string
@@ -56,6 +49,8 @@ type ManagedServiceSpec struct {
 	EnvInjectVal  string
 	ExtraEnv      map[string]string
 	ExposePort    nat.Port
+	Username      string
+	Password      string
 }
 
 // IsPlatformManagedResource 判断项目存储资源是否属于本平台托管（排除外部接入 external / external_byo）。
@@ -78,25 +73,32 @@ func NormalizeManagedEngine(engine string) string {
 	}
 }
 
-// ProjectNetworkName 返回指定项目的持久化托管服务专属 Docker Bridge 网络名。
+// ProjectNetworkName 返回指定项目的持久化托管服务专属 Docker Bridge 网络名（按完整项目 ID 哈希，避免 UUIDv7 前缀碰撞）。
 func ProjectNetworkName(projectID string) string {
-	return "pine-proj-net-" + compactHexID(projectID, 12)
+	return "pine-proj-net-" + stableShortHash(projectID, 16)
 }
 
-// BuildManagedServiceSpec 根据项目与资源元数据推导确定性的容器名、数据卷名与运行参数。
-func BuildManagedServiceSpec(projectID string, res domain.ProjectResource) (ManagedServiceSpec, bool) {
+// BuildManagedServiceSpec 根据租户、项目与资源元数据推导确定性的容器名、数据卷名与每资源独立高熵凭据。
+func BuildManagedServiceSpec(orgID, projectID string, res domain.ProjectResource, derive func(scope, purpose string) string) (ManagedServiceSpec, bool) {
 	engine := NormalizeManagedEngine(res.Engine)
 	if engine == "" || !IsPlatformManagedResource(res) {
 		return ManagedServiceSpec{}, false
 	}
-	projShort := compactHexID(projectID, 12)
-	resShort := compactHexID(res.ID, 8)
-	if resShort == "" {
-		resShort = "default"
-	}
+	projShort := stableShortHash(projectID, 16)
+	resShort := stableShortHash(res.ID, 12)
 	netName := ProjectNetworkName(projectID)
 	containerName := fmt.Sprintf("pine-svc-%s-%s-%s", projShort, engine, resShort)
 	volumeName := fmt.Sprintf("pine-vol-%s-%s-%s", projShort, engine, resShort)
+
+	credScope := strings.TrimSpace(orgID) + ":" + strings.TrimSpace(projectID) + ":" + strings.TrimSpace(res.ID)
+	derivePass := func(purpose string) string {
+		if derive != nil {
+			if v := strings.TrimSpace(derive(credScope, purpose)); v != "" {
+				return v
+			}
+		}
+		return stableShortHash("pine-svc-cred:"+credScope+":"+purpose, 32)
+	}
 
 	spec := ManagedServiceSpec{
 		Engine:        engine,
@@ -107,32 +109,42 @@ func BuildManagedServiceSpec(projectID string, res domain.ProjectResource) (Mana
 	}
 	switch engine {
 	case "postgres":
+		pgUser := "pine_" + resShort[:8]
+		pgPass := derivePass("postgres")
+		spec.Username = pgUser
+		spec.Password = pgPass
 		spec.Image = "postgres:17-alpine"
 		spec.MountTarget = "/var/lib/postgresql/data"
 		spec.Env = []string{
-			"POSTGRES_USER=" + managedPGUser,
-			"POSTGRES_PASSWORD=" + managedPGPassword,
+			"POSTGRES_USER=" + pgUser,
+			"POSTGRES_PASSWORD=" + pgPass,
 			"POSTGRES_DB=" + managedPGDB,
 		}
 		if spec.EnvInjectKey == "" {
 			spec.EnvInjectKey = "DATABASE_URL"
 		}
 		spec.EnvInjectVal = fmt.Sprintf("postgres://%s:%s@%s:5432/%s?sslmode=disable",
-			managedPGUser, managedPGPassword, containerName, managedPGDB)
+			pgUser, pgPass, containerName, managedPGDB)
 	case "redis":
+		redisPass := derivePass("redis")
+		spec.Password = redisPass
 		spec.Image = "redis:7-alpine"
 		spec.MountTarget = "/data"
-		spec.Cmd = []string{"redis-server", "--appendonly", "yes", "--save", "60", "1"}
+		spec.Cmd = []string{"redis-server", "--appendonly", "yes", "--save", "60", "1", "--requirepass", redisPass}
 		if spec.EnvInjectKey == "" {
 			spec.EnvInjectKey = "REDIS_URL"
 		}
-		spec.EnvInjectVal = fmt.Sprintf("redis://%s:6379/0", containerName)
+		spec.EnvInjectVal = fmt.Sprintf("redis://:%s@%s:6379/0", redisPass, containerName)
 	case "minio":
+		minioUser := "pine" + resShort[:10]
+		minioPass := derivePass("minio")
+		spec.Username = minioUser
+		spec.Password = minioPass
 		spec.Image = "minio/minio:latest"
 		spec.MountTarget = "/data"
 		spec.Env = []string{
-			"MINIO_ROOT_USER=" + managedMinIOUser,
-			"MINIO_ROOT_PASSWORD=" + managedMinIOPassword,
+			"MINIO_ROOT_USER=" + minioUser,
+			"MINIO_ROOT_PASSWORD=" + minioPass,
 		}
 		spec.Cmd = []string{"server", "/data"}
 		spec.ExposePort = nat.Port("9000/tcp")
@@ -141,28 +153,11 @@ func BuildManagedServiceSpec(projectID string, res domain.ProjectResource) (Mana
 		}
 		spec.EnvInjectVal = fmt.Sprintf("http://%s:9000", containerName)
 		spec.ExtraEnv = map[string]string{
-			"MINIO_ACCESS_KEY": managedMinIOUser,
-			"MINIO_SECRET_KEY": managedMinIOPassword,
+			"MINIO_ACCESS_KEY": minioUser,
+			"MINIO_SECRET_KEY": minioPass,
 		}
 	}
 	return spec, true
-}
-
-func compactHexID(raw string, maxLen int) string {
-	cleaned := strings.ToLower(strings.ReplaceAll(strings.TrimSpace(raw), "-", ""))
-	var b strings.Builder
-	for _, r := range cleaned {
-		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') {
-			b.WriteRune(r)
-			if b.Len() >= maxLen {
-				break
-			}
-		}
-	}
-	if b.Len() == 0 {
-		return "default"
-	}
-	return b.String()
 }
 
 // EnsureProjectServices 为指定项目确保所有平台托管存储（PG/Redis/MinIO）对应的持久化数据卷、
@@ -176,7 +171,7 @@ func (d *Driver) EnsureProjectServices(
 	result := ManagedServicesResult{EnvVars: make(map[string]string)}
 	specs := make([]ManagedServiceSpec, 0, len(resources))
 	for _, res := range resources {
-		if spec, ok := BuildManagedServiceSpec(projectID, res); ok {
+		if spec, ok := BuildManagedServiceSpec(orgID, projectID, res, d.deriveCred); ok {
 			specs = append(specs, spec)
 		}
 	}
@@ -305,8 +300,9 @@ func (d *Driver) ensureManagedContainer(
 			{Type: mount.TypeVolume, Source: spec.VolumeName, Target: spec.MountTarget},
 		},
 	}
-	// MinIO 仅在宿主机回环地址 127.0.0.1 绑定随机临时端口，供导出阶段 S3 SDK 跨平台直连且不对外暴露。
-	if spec.ExposePort != "" {
+	// 仅在控制面运行于宿主机（如 Windows/macOS Docker Desktop 无法直连容器网段）时按 127.0.0.1 随机端口映射 MinIO；
+	// 生产容器化部署下控制面通过项目隔离网络直连 MinIO 9000，不暴露任何宿主机端口。
+	if spec.ExposePort != "" && d.selfContainerID(ctx, cli) == "" {
 		cfg.ExposedPorts = nat.PortSet{spec.ExposePort: struct{}{}}
 		hostCfg.PortBindings = nat.PortMap{
 			spec.ExposePort: {{HostIP: "127.0.0.1", HostPort: "0"}},
@@ -338,9 +334,9 @@ func waitManagedServiceReady(ctx context.Context, cli *client.Client, spec Manag
 		var cmd []string
 		switch spec.Engine {
 		case "postgres":
-			cmd = []string{"pg_isready", "-U", managedPGUser, "-d", managedPGDB}
+			cmd = []string{"pg_isready", "-U", spec.Username, "-d", managedPGDB}
 		case "redis":
-			cmd = []string{"redis-cli", "ping"}
+			cmd = []string{"redis-cli", "-a", spec.Password, "--no-auth-warning", "ping"}
 		case "minio":
 			if endpoint, ok := resolveMinIOEndpoint(ctx, cli, spec); ok {
 				conn, derr := net.DialTimeout("tcp", endpoint, 500*time.Millisecond)
@@ -402,7 +398,7 @@ func (d *Driver) ExportManagedResource(
 	res domain.ProjectResource,
 	writeFile func(relPath string, r io.Reader) (int64, error),
 ) (filesExported int, totalBytes int64, err error) {
-	spec, ok := BuildManagedServiceSpec(projectID, res)
+	spec, ok := BuildManagedServiceSpec(orgID, projectID, res, d.deriveCred)
 	if !ok {
 		return 0, 0, ErrResourceNotInitialized
 	}
@@ -458,7 +454,7 @@ func exportPostgresContainer(
 ) (int, int64, error) {
 	code, stdout, stderr, err := execInContainer(ctx, cli, spec.ContainerName, []string{
 		"pg_dump",
-		"-U", managedPGUser,
+		"-U", spec.Username,
 		"-d", managedPGDB,
 		"--clean",
 		"--if-exists",
@@ -484,12 +480,12 @@ func exportRedisContainer(
 	spec ManagedServiceSpec,
 	writeFile func(relPath string, r io.Reader) (int64, error),
 ) (int, int64, error) {
-	code, _, stderr, err := execInContainer(ctx, cli, spec.ContainerName, []string{"redis-cli", "SAVE"})
+	code, _, stderr, err := execInContainer(ctx, cli, spec.ContainerName, []string{"redis-cli", "-a", spec.Password, "--no-auth-warning", "SAVE"})
 	if err != nil {
 		return 0, 0, fmt.Errorf("触发 Redis SAVE 快照失败: %w", err)
 	}
 	if code != 0 {
-		return 0, 0, fmt.Errorf("Redis SAVE 返回错误（退出码 %d）: %s", code, strings.TrimSpace(string(stderr)))
+		return 0, 0, fmt.Errorf("redis SAVE 返回错误（退出码 %d）: %s", code, strings.TrimSpace(string(stderr)))
 	}
 
 	rc, _, err := cli.CopyFromContainer(ctx, spec.ContainerName, "/data/dump.rdb")
@@ -515,7 +511,7 @@ func exportRedisContainer(
 			return 1, n, nil
 		}
 	}
-	return 0, 0, fmt.Errorf("Redis 容器中未找到有效 dump.rdb 文件")
+	return 0, 0, fmt.Errorf("托管 Redis 容器中未找到有效 dump.rdb 文件")
 }
 
 func (d *Driver) exportMinIOContainer(
@@ -540,7 +536,7 @@ func (d *Driver) exportMinIOContainer(
 	}
 
 	mc, err := minio.New(endpoint, &minio.Options{
-		Creds:  credentials.NewStaticV4(managedMinIOUser, managedMinIOPassword, ""),
+		Creds:  credentials.NewStaticV4(spec.Username, spec.Password, ""),
 		Secure: false,
 	})
 	if err != nil {

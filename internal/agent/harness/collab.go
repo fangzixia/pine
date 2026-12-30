@@ -5,23 +5,31 @@ import (
 	"fmt"
 	"strings"
 	"sync/atomic"
+	"time"
 
 	"pine/internal/domain"
 	"pine/internal/llm"
 )
 
-const maxSubagentDepth = 2
+const (
+	maxSubagentDepth       = 2
+	subagentReadOnlyMaxDur = 3 * time.Minute
+	subagentWritableMaxDur = 8 * time.Minute
+	subagentDefaultTokens  = 600_000
+)
 
 // CollabOptions 配置 4 个内核级协作原语（update_plan / ask_user / request_plan_review / spawn_subagent）的回调与上下文。
 type CollabOptions struct {
-	Runner             *Runner
-	ParentAgentID      string
-	CurrentDepth       int
-	BaseLLMRequest     llm.ChatRequest
-	ReadOnlyLLMRequest *llm.ChatRequest // 可选：只读探索子 Agent 路由至更轻量的 standard 档模型
-	BaseSystemHint     string
-	OnTodosUpdate      func([]domain.AgentTodo)
-	OnSubagentUsage    func(tokIn, tokOut int64)
+	Runner               *Runner
+	ParentAgentID        string
+	CurrentDepth         int
+	BaseLLMRequest       llm.ChatRequest
+	ReadOnlyLLMRequest   *llm.ChatRequest // 可选：只读探索子 Agent 路由至更轻量的 standard 档模型
+	CompactionLLMRequest *llm.ChatRequest // 可选：子 Agent 上下文压缩使用的轻量模型
+	BaseSystemHint       string
+	ParentMaxTokens      int64 // 可选：父会话总 Token 预算，用于推算子 Agent 单次配额
+	OnTodosUpdate        func([]domain.AgentTodo)
+	OnSubagentUsage      func(tokIn, tokOut int64)
 }
 
 // RegisterCollabTools 将 4 个内核级协作原语注册到任意任务 Profile 的工具表中。
@@ -204,15 +212,18 @@ func RegisterCollabTools(reg *Registry, opts CollabOptions) {
 		},
 	})
 
-	// 4. spawn_subagent：通用子 Agent 委派（模型自主指定 role/task/read_only，支持单轮并发派生）。
+	// 4. spawn_subagent：通用子 Agent 委派（仅 read_only=true 允许单轮并发，写权限子 Agent 严格串行避免同沙箱踩踏）。
 	if opts.Runner != nil && opts.CurrentDepth < maxSubagentDepth {
 		var seq atomic.Int32
 		reg.Register(Tool{
-			// 标记 ReadOnly=true 以便主循环单轮发起多个 spawn_subagent 时自动并发执行（写操作由模型自行划分职责边界）。
-			ReadOnly: true,
+			ReadOnly: false,
+			CanParallel: func(args map[string]any) bool {
+				ro, _ := args["read_only"].(bool)
+				return ro
+			},
 			Def: llm.ToolDef{
 				Name:        "spawn_subagent",
-				Description: "派生一个拥有独立上下文的子 Agent 协同处理调研、代码分析或独立子模块实现，并在完成后返回精炼结果。可单轮并发调用多个子 Agent。",
+				Description: "派生一个拥有独立上下文的子 Agent 协同处理调研、代码分析或独立子模块实现，并在完成后返回精炼结果。只读调研子 Agent 支持单轮并发执行；写权限子 Agent 按序执行以保护工作区一致性。",
 				Parameters: map[string]any{
 					"type":     "object",
 					"required": []string{"role", "task"},
@@ -238,6 +249,7 @@ func RegisterCollabTools(reg *Registry, opts CollabOptions) {
 				if parentID == "" {
 					parentID = "main"
 				}
+				nextDepth := opts.CurrentDepth + 1
 
 				emit(Event{
 					Kind:          "subagent_start",
@@ -252,9 +264,13 @@ func RegisterCollabTools(reg *Registry, opts CollabOptions) {
 
 				var childTools *Registry
 				if readOnly {
-					childTools = reg.FilterReadOnly().CloneExcluding("spawn_subagent")
+					childTools = reg.FilterReadOnly()
 				} else {
-					childTools = reg.CloneExcluding("ask_user", "request_plan_review", "update_plan", "spawn_subagent")
+					childTools = reg.CloneExcluding("ask_user", "request_plan_review", "update_plan")
+				}
+				// 仅在已达最大递归深度时移除 spawn_subagent，保持 maxSubagentDepth 语义一致。
+				if nextDepth >= maxSubagentDepth {
+					childTools = childTools.CloneExcluding("spawn_subagent")
 				}
 
 				childSys := fmt.Sprintf("你是受主 Agent 委派的子 Agent，角色为「%s」。请专注完成交付给你的子任务，运行时的思考、推理过程与过程说明统一使用中文（代码标识符、路径与命令除外），并在最后输出精炼、准确的中文结论（包含关键文件路径、行号、变更或验证结果）。", role)
@@ -266,15 +282,42 @@ func RegisterCollabTools(reg *Registry, opts CollabOptions) {
 				if readOnly && opts.ReadOnlyLLMRequest != nil && opts.ReadOnlyLLMRequest.Model != "" {
 					childLLM = *opts.ReadOnlyLLMRequest
 				}
+				if childLLM.PromptCacheKey != "" {
+					childLLM.PromptCacheKey = childLLM.PromptCacheKey + ":" + subID
+				}
+
+				// 为子 Agent 分配独立的合理超时与 Token 配额，避免单个子任务耗尽整个父会话预算。
+				subTimeout := subagentWritableMaxDur
+				if readOnly {
+					subTimeout = subagentReadOnlyMaxDur
+				}
+				if dl, hasDL := ctx.Deadline(); hasDL {
+					rem := time.Until(dl)
+					if rem > 30*time.Second {
+						capDur := rem * 2 / 3
+						if readOnly {
+							capDur = rem / 2
+						}
+						subTimeout = min(subTimeout, max(30*time.Second, capDur))
+					}
+				}
+				subMaxTokens := int64(subagentDefaultTokens)
+				if opts.ParentMaxTokens > 0 {
+					subMaxTokens = max(int64(200_000), opts.ParentMaxTokens/3)
+				}
+
 				subRes, err := opts.Runner.Run(ctx, RunRequest{
-					AgentID:       subID,
-					ParentAgentID: parentID,
-					Depth:         opts.CurrentDepth + 1,
-					LLMRequest:    childLLM,
-					SystemPrompt:  childSys,
-					Messages:      []llm.Message{{Role: "user", Content: task}},
-					Tools:         childTools,
-					OnEvent:       emit,
+					AgentID:              subID,
+					ParentAgentID:        parentID,
+					Depth:                nextDepth,
+					LLMRequest:           childLLM,
+					CompactionLLMRequest: opts.CompactionLLMRequest,
+					SystemPrompt:         childSys,
+					Messages:             []llm.Message{{Role: "user", Content: task}},
+					Tools:                childTools,
+					Timeout:              subTimeout,
+					MaxTotalTokens:       subMaxTokens,
+					OnEvent:              emit,
 				})
 				if subRes != nil && opts.OnSubagentUsage != nil && (subRes.TokenInput > 0 || subRes.TokenOutput > 0) {
 					opts.OnSubagentUsage(subRes.TokenInput, subRes.TokenOutput)

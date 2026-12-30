@@ -2,8 +2,6 @@ package store
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -204,28 +202,62 @@ func activeOrgCount(ctx context.Context, q rowQuerier, userID string) (int, erro
 	return n, err
 }
 
-// personalWorkspaceSlug 生成个人工作区 slug：显示名清洗后的 ASCII 片段 + 6 位随机十六进制。
-func personalWorkspaceSlug(displayName string) string {
-	var b strings.Builder
-	for _, r := range strings.ToLower(displayName) {
-		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') {
-			b.WriteRune(r)
-		} else if b.Len() > 0 && b.Len() < 18 {
-			b.WriteByte('-')
+// BootstrapSystemAdmin 在首次冷启动时原子创建系统管理员账号与初始团队组织（供 `pine admin bootstrap` CLI 使用）。
+func (p *PGStore) BootstrapSystemAdmin(ctx context.Context, input domain.BootstrapAdminInput) (*domain.AdminUser, *domain.AdminOrg, error) {
+	email := strings.ToLower(strings.TrimSpace(input.Email))
+	displayName := strings.TrimSpace(input.DisplayName)
+	if displayName == "" {
+		displayName, _, _ = strings.Cut(email, "@")
+	}
+	orgName := strings.TrimSpace(input.OrgName)
+	orgSlug := strings.TrimSpace(input.OrgSlug)
+
+	tx, err := p.pool.Begin(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	userID := db.NewUUIDv7()
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO users (id, email, password_hash, display_name, platform_role)
+		VALUES ($1::uuid, $2, $3, $4, 'system_admin')
+	`, userID, email, input.PasswordHash, displayName); err != nil {
+		if isUniqueViolation(err) {
+			return nil, nil, apperr.Conflict("EMAIL_EXISTS", "该邮箱已注册，无法重复引导")
 		}
-		if b.Len() >= 18 {
-			break
+		return nil, nil, fmt.Errorf("创建初始系统管理员失败: %w", err)
+	}
+
+	orgID := db.NewUUIDv7()
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO organizations (id, slug, name, created_by, status)
+		VALUES ($1::uuid, $2, $3, $4::uuid, 'active')
+	`, orgID, orgSlug, orgName, userID); err != nil {
+		if isUniqueViolation(err) {
+			return nil, nil, apperr.Conflict("ORG_SLUG_EXISTS", "组织标识 slug 已被占用")
 		}
+		return nil, nil, fmt.Errorf("创建初始组织失败: %w", err)
 	}
-	base := strings.Trim(b.String(), "-")
-	if len(base) < 2 {
-		base = "workspace"
+
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO organization_members (organization_id, user_id, role) VALUES ($1::uuid, $2::uuid, $3)
+	`, orgID, userID, domain.RoleOwner); err != nil {
+		return nil, nil, fmt.Errorf("绑定初始组织所有者失败: %w", err)
 	}
-	buf := make([]byte, 3)
-	if _, err := rand.Read(buf); err != nil {
-		return fmt.Sprintf("%s-%06x", base, uint32(time.Now().UnixNano())&0xffffff)
+
+	if err := tx.Commit(ctx); err != nil {
+		return nil, nil, fmt.Errorf("提交引导初始化事务失败: %w", err)
 	}
-	return base + "-" + hex.EncodeToString(buf)
+	user, err := p.getAdminUser(ctx, userID)
+	if err != nil {
+		return nil, nil, err
+	}
+	org, err := p.GetAdminOrg(ctx, orgID)
+	if err != nil {
+		return nil, nil, err
+	}
+	return user, org, nil
 }
 
 // CreateAdminUser 由系统管理员创建管理员账号：账号固定为非系统管理员，并在指定团队组织中担任所有者（owner）。
@@ -442,14 +474,16 @@ func (p *PGStore) DeleteAdminUser(ctx context.Context, userID string) (*domain.A
 const adminOrgSelect = `
 	SELECT o.id::text, o.slug, o.name, o.status, o.suspended_reason, o.created_at,
 	       (SELECT COUNT(*) FROM organization_members om JOIN users u ON u.id = om.user_id WHERE om.organization_id = o.id AND u.deleted_at IS NULL),
-	       (SELECT COUNT(*) FROM projects p WHERE p.organization_id = o.id AND p.deleted_at IS NULL)
+	       (SELECT COUNT(*) FROM projects p WHERE p.organization_id = o.id AND p.deleted_at IS NULL),
+	       o.max_projects, o.daily_token_limit, o.max_active_sandboxes
 	FROM organizations o
 `
 
 func scanAdminOrg(row pgx.Row) (domain.AdminOrg, error) {
 	var o domain.AdminOrg
 	err := row.Scan(&o.ID, &o.Slug, &o.Name, &o.Status, &o.SuspendedReason,
-		&o.CreatedAt, &o.MemberCount, &o.ProjectCount)
+		&o.CreatedAt, &o.MemberCount, &o.ProjectCount,
+		&o.MaxProjects, &o.DailyTokenLimit, &o.MaxActiveSandboxes)
 	return o, err
 }
 
@@ -492,9 +526,15 @@ func (p *PGStore) GetAdminOrg(ctx context.Context, orgID string) (*domain.AdminO
 	return &o, nil
 }
 
-// UpdateOrgStatus 更新组织启停状态与原因。
+// UpdateOrgStatus 更新组织启停状态与原因；停用组织时在同一事务中取消该组织在途/排队任务，避免停用后继续消耗资源。
 func (p *PGStore) UpdateOrgStatus(ctx context.Context, orgID, status, reason string) error {
-	ct, err := p.pool.Exec(ctx, `
+	tx, err := p.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	ct, err := tx.Exec(ctx, `
 		UPDATE organizations SET status = $2, suspended_reason = $3, updated_at = NOW()
 		WHERE id = $1::uuid AND deleted_at IS NULL
 	`, orgID, status, strings.TrimSpace(reason))
@@ -504,7 +544,86 @@ func (p *PGStore) UpdateOrgStatus(ctx context.Context, orgID, status, reason str
 	if ct.RowsAffected() == 0 {
 		return apperr.NotFound("组织不存在")
 	}
+	if status == "suspended" {
+		if _, err := tx.Exec(ctx, `
+			UPDATE jobs SET status = 'canceled', last_error = '组织已被平台管理员停用', finished_at = NOW(), updated_at = NOW()
+			WHERE organization_id = $1::uuid AND status IN ('queued', 'running')
+		`, orgID); err != nil {
+			return fmt.Errorf("取消已停用组织在途任务失败: %w", err)
+		}
+	}
+	return tx.Commit(ctx)
+}
+
+// IsOrgActive 判断指定组织是否存在且处于 active 状态（供预览代理、后台任务执行器二次校验）。
+func (p *PGStore) IsOrgActive(ctx context.Context, orgID string) (bool, error) {
+	var active bool
+	err := p.pool.QueryRow(ctx, `
+		SELECT EXISTS(SELECT 1 FROM organizations WHERE id = $1::uuid AND deleted_at IS NULL AND status = 'active')
+	`, strings.TrimSpace(orgID)).Scan(&active)
+	return active, err
+}
+
+// GetOrgQuotas 返回组织的平台管控配额（0 表示不限）。
+func (p *PGStore) GetOrgQuotas(ctx context.Context, orgID string) (domain.OrgQuotas, error) {
+	var q domain.OrgQuotas
+	err := p.pool.QueryRow(ctx, `
+		SELECT max_projects, daily_token_limit, max_active_sandboxes
+		FROM organizations WHERE id = $1::uuid AND deleted_at IS NULL
+	`, strings.TrimSpace(orgID)).Scan(&q.MaxProjects, &q.DailyTokenLimit, &q.MaxActiveSandboxes)
+	if err != nil {
+		if err == pgx.ErrNoRows {
+			return domain.OrgQuotas{}, apperr.NotFound("组织不存在")
+		}
+		return domain.OrgQuotas{}, err
+	}
+	return q, nil
+}
+
+// UpdateAdminOrgQuotas 由平台管理员更新租户配额（项目数、日 Token 限额、最大活跃沙箱数）。
+func (p *PGStore) UpdateAdminOrgQuotas(ctx context.Context, orgID string, maxProjects *int, dailyTokenLimit *int64, maxActiveSandboxes *int) error {
+	if maxProjects == nil && dailyTokenLimit == nil && maxActiveSandboxes == nil {
+		return nil
+	}
+	var mpArg, dtArg, msArg any
+	if maxProjects != nil {
+		mpArg = *maxProjects
+	}
+	if dailyTokenLimit != nil {
+		dtArg = *dailyTokenLimit
+	}
+	if maxActiveSandboxes != nil {
+		msArg = *maxActiveSandboxes
+	}
+	ct, err := p.pool.Exec(ctx, `
+		UPDATE organizations
+		SET max_projects = COALESCE($2, max_projects),
+		    daily_token_limit = COALESCE($3, daily_token_limit),
+		    max_active_sandboxes = COALESCE($4, max_active_sandboxes),
+		    updated_at = NOW()
+		WHERE id = $1::uuid AND deleted_at IS NULL
+	`, orgID, mpArg, dtArg, msArg)
+	if err != nil {
+		return err
+	}
+	if ct.RowsAffected() == 0 {
+		return apperr.NotFound("组织不存在")
+	}
 	return nil
+}
+
+// CountOrgProjects 统计指定组织当前活跃（未软删除）项目数量。
+func (p *PGStore) CountOrgProjects(ctx context.Context, orgID string) (int, error) {
+	var n int
+	err := p.pool.QueryRow(ctx, `SELECT COUNT(*) FROM projects WHERE organization_id = $1::uuid AND deleted_at IS NULL`, orgID).Scan(&n)
+	return n, err
+}
+
+// CountOrgActiveSandboxLeases 统计指定组织当前未过期的活跃/保活沙箱租约数量。
+func (p *PGStore) CountOrgActiveSandboxLeases(ctx context.Context, orgID string) (int, error) {
+	var n int
+	err := p.pool.QueryRow(ctx, `SELECT COUNT(*) FROM sandbox_leases WHERE organization_id = $1 AND expires_at > NOW()`, strings.TrimSpace(orgID)).Scan(&n)
+	return n, err
 }
 
 // isUniqueViolation 判断数据库错误是否为唯一约束冲突（PostgreSQL 23505）。
@@ -616,9 +735,15 @@ func (p *PGStore) UpdateAdminOrgProfile(ctx context.Context, orgID string, name,
 	return nil
 }
 
-// DeleteAdminOrg 软删除组织：设置 deleted_at 后组织从平台列表隐藏，租户会话解析会因组织不存在而失效。
+// DeleteAdminOrg 软删除组织：在同一事务中软删组织、吊销该组织活跃会话、取消在途任务并清理预览路由与沙箱租约。
 func (p *PGStore) DeleteAdminOrg(ctx context.Context, orgID string) error {
-	ct, err := p.pool.Exec(ctx, `
+	tx, err := p.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	ct, err := tx.Exec(ctx, `
 		UPDATE organizations SET deleted_at = NOW(), updated_at = NOW()
 		WHERE id = $1::uuid AND deleted_at IS NULL
 	`, orgID)
@@ -628,7 +753,22 @@ func (p *PGStore) DeleteAdminOrg(ctx context.Context, orgID string) error {
 	if ct.RowsAffected() == 0 {
 		return apperr.NotFound("组织不存在")
 	}
-	return nil
+	if _, err := tx.Exec(ctx, `DELETE FROM sessions WHERE active_organization_id = $1::uuid`, orgID); err != nil {
+		return fmt.Errorf("吊销组织会话失败: %w", err)
+	}
+	if _, err := tx.Exec(ctx, `
+		UPDATE jobs SET status = 'canceled', finished_at = NOW(), updated_at = NOW()
+		WHERE organization_id = $1::uuid AND status IN ('queued', 'running')
+	`, orgID); err != nil {
+		return fmt.Errorf("取消组织在途任务失败: %w", err)
+	}
+	if _, err := tx.Exec(ctx, `DELETE FROM preview_routes WHERE organization_id = $1::uuid`, orgID); err != nil {
+		return fmt.Errorf("清理组织预览路由失败: %w", err)
+	}
+	if _, err := tx.Exec(ctx, `DELETE FROM sandbox_leases WHERE organization_id = $1::uuid`, orgID); err != nil {
+		return fmt.Errorf("清理组织沙箱租约失败: %w", err)
+	}
+	return tx.Commit(ctx)
 }
 
 // GetAdminOverview 返回平台管理端概览统计。
@@ -878,6 +1018,89 @@ func (p *PGStore) GetAuthzPolicy(ctx context.Context) ([]domain.AuthzRole, []dom
 		return nil, nil, nil, 0, err
 	}
 	return roles, perms, direct, version, nil
+}
+
+// ListOrgAuthzOverrides 加载全部已配置的组织级 RBAC 覆写策略（orgID -> role -> permissions）。
+func (p *PGStore) ListOrgAuthzOverrides(ctx context.Context) (map[string]map[string][]string, error) {
+	rows, err := p.pool.Query(ctx, `
+		SELECT organization_id::text, role_code, permission_code
+		FROM org_role_permissions
+		ORDER BY organization_id, role_code, permission_code
+	`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make(map[string]map[string][]string)
+	for rows.Next() {
+		var orgID, role, perm string
+		if err := rows.Scan(&orgID, &role, &perm); err != nil {
+			return nil, err
+		}
+		if out[orgID] == nil {
+			out[orgID] = make(map[string][]string)
+		}
+		out[orgID][role] = append(out[orgID][role], perm)
+	}
+	return out, rows.Err()
+}
+
+// SaveOrgAuthzPolicy 保存指定组织的独立角色权限覆写策略并记录平台审计日志。
+func (p *PGStore) SaveOrgAuthzPolicy(ctx context.Context, orgID string, direct map[string][]string, actorID, actorEmail, reason, summary string) error {
+	tx, err := p.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	var exists bool
+	if err := tx.QueryRow(ctx, `SELECT TRUE FROM organizations WHERE id = $1::uuid AND deleted_at IS NULL`, orgID).Scan(&exists); err != nil {
+		if err == pgx.ErrNoRows {
+			return apperr.NotFound("组织不存在")
+		}
+		return err
+	}
+	if _, err := tx.Exec(ctx, `DELETE FROM org_role_permissions WHERE organization_id = $1::uuid`, orgID); err != nil {
+		return err
+	}
+	for role, codes := range direct {
+		for _, code := range codes {
+			if _, err := tx.Exec(ctx, `
+				INSERT INTO org_role_permissions (organization_id, role_code, permission_code, updated_by)
+				VALUES ($1::uuid, $2, $3, NULLIF($4, '')::uuid)
+			`, orgID, role, code, actorID); err != nil {
+				return fmt.Errorf("保存组织权限策略失败: %w", err)
+			}
+		}
+	}
+	meta, _ := json.Marshal(map[string]any{"organization_id": orgID, "reason": reason})
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO platform_audit_logs (id, actor_user_id, actor_email, action, target_type, target_id, summary, metadata)
+		VALUES ($1::uuid, $2::uuid, $3, 'authz.org_policy_updated', 'organization', $4, $5, $6)
+	`, db.NewUUIDv7(), actorID, actorEmail, orgID, summary, meta); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
+// DeleteOrgAuthzPolicy 清除指定组织的自定义权限覆写，使其恢复继承平台默认权限矩阵。
+func (p *PGStore) DeleteOrgAuthzPolicy(ctx context.Context, orgID, actorID, actorEmail, reason string) error {
+	tx, err := p.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := tx.Exec(ctx, `DELETE FROM org_role_permissions WHERE organization_id = $1::uuid`, orgID); err != nil {
+		return err
+	}
+	meta, _ := json.Marshal(map[string]any{"organization_id": orgID, "reason": reason})
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO platform_audit_logs (id, actor_user_id, actor_email, action, target_type, target_id, summary, metadata)
+		VALUES ($1::uuid, $2::uuid, $3, 'authz.org_policy_reset', 'organization', $4, $5, $6)
+	`, db.NewUUIDv7(), actorID, actorEmail, orgID, "重置组织自定义权限策略为平台默认："+reason, meta); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
 }
 
 // SaveAuthzPolicy 事务保存矩阵：乐观锁校验版本、写修订快照与平台审计、递增版本号。

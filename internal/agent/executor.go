@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -30,37 +31,43 @@ type Event struct {
 
 // ExecuteRequest 描述一次需求开发、追改或会话续跑请求。
 type ExecuteRequest struct {
-	SandboxID          string
-	AgentMode          string // builtin | cli
-	CLIDriver          string // claude | codex | opencode（预留 SDK 扩展口）
-	Title              string
-	Description        string
-	ProjectType        string // web | backend | desktop | cli
-	Instruction        string
-	CodingGuidelines   string
-	AcceptanceCriteria string
-	CodebaseHandoff    string // 分析阶段产出的内部技术交接摘要（文件路径、符号行号与测试入口）
-	Repositories       []domain.ProjectRepository
-	TechStack          []string
-	InstallCmd         string
-	BuildCmd           string
-	TestCmd            string
-	SandboxDriver      string // local | docker | cloud
-	Timeout            time.Duration
-	ResumeMessages     []llm.Message // 若从历史 AgentSession 恢复，传入完整检查点消息
-	SteerProvider      harness.SteerProvider
-	OnTodosUpdate      func([]domain.AgentTodo)
-	OnTurnComplete     func(turn int, toolCalls int, msgs []llm.Message, totalIn, totalOut, lastIn int64)
-	LLMRequest         llm.ChatRequest
-	ReadOnlyLLMRequest *llm.ChatRequest // 只读探索子代理（read_only=true）优先使用的轻量化模型配置
-	OrganizationID     string
-	ProjectID          string
-	RequirementID      string
-	MemoryIndex        string
-	MemoryStore        MemoryStore
-	MCPServers         []domain.MCPServer
-	MCPCreds           map[string]mcp.Credentials
-	OnEvent            func(Event)
+	SandboxID            string
+	AgentMode            string // builtin | cli
+	CLIDriver            string // claude | codex | opencode（预留 SDK 扩展口）
+	Title                string
+	Description          string
+	ClarifiedPRD         string // 已确认的需求说明（放入首条 User 消息，避免污染稳定 System 前缀缓存）
+	AttachmentsSummary   string // 参考附件与原型摘要（放入首条 User 消息）
+	WorkspaceTreeIndex   string // 预扫描的工作区目录树索引（放入首条 User 消息）
+	ProjectType          string // web | backend | desktop | cli
+	Instruction          string
+	CodingGuidelines     string
+	AcceptanceCriteria   string
+	CodebaseHandoff      string // 分析阶段产出的内部技术交接摘要（文件路径、符号行号与测试入口）
+	Repositories         []domain.ProjectRepository
+	TechStack            []string
+	InstallCmd           string
+	BuildCmd             string
+	TestCmd              string
+	SandboxDriver        string // local | docker | cloud
+	Timeout              time.Duration
+	MaxTotalTokens       int64         // 可选财务/Token 预算熔断上限，<=0 时默认 4,000,000
+	PromptCacheKey       string        // 可选稳定缓存路由键（如会话 ID）
+	ResumeMessages       []llm.Message // 若从历史 AgentSession 恢复，传入完整检查点消息
+	SteerProvider        harness.SteerProvider
+	OnTodosUpdate        func([]domain.AgentTodo)
+	OnTurnComplete       func(turn int, toolCalls int, msgs []llm.Message, totalIn, totalOut, lastIn int64)
+	LLMRequest           llm.ChatRequest
+	ReadOnlyLLMRequest   *llm.ChatRequest // 只读探索子代理（read_only=true）优先使用的轻量化模型配置
+	CompactionLLMRequest *llm.ChatRequest // 可选：上下文压缩使用的轻量模型配置，为空时回退 ReadOnlyLLMRequest
+	OrganizationID       string
+	ProjectID            string
+	RequirementID        string
+	MemoryIndex          string
+	MemoryStore          MemoryStore
+	MCPServers           []domain.MCPServer
+	MCPCreds             map[string]mcp.Credentials
+	OnEvent              func(Event)
 }
 
 // ExecuteResult 记录本轮执行统计、变更文件明细、挂起状态与摘要。
@@ -125,20 +132,63 @@ func (d *DualExecutor) Execute(ctx context.Context, sbx sandbox.Provider, req Ex
 	}
 
 	sysPrompt := buildCodingSystemPrompt(req)
+	mainLLM := req.LLMRequest
+	if strings.TrimSpace(req.PromptCacheKey) != "" && strings.TrimSpace(mainLLM.PromptCacheKey) == "" {
+		mainLLM.PromptCacheKey = strings.TrimSpace(req.PromptCacheKey)
+	}
+	compactLLM := req.CompactionLLMRequest
+	if compactLLM == nil {
+		compactLLM = req.ReadOnlyLLMRequest
+	}
+	maxTokens := req.MaxTotalTokens
+	if maxTokens <= 0 {
+		maxTokens = 4_000_000
+	}
+
+	var todosMu sync.Mutex
+	var latestTodos []domain.AgentTodo
 	var subTokIn, subTokOut atomic.Int64
 	harness.RegisterCollabTools(tools, harness.CollabOptions{
-		Runner:             d.runner,
-		ParentAgentID:      "main",
-		CurrentDepth:       0,
-		BaseLLMRequest:     req.LLMRequest,
-		ReadOnlyLLMRequest: req.ReadOnlyLLMRequest,
-		BaseSystemHint:     buildCodingEnvSummary(req),
-		OnTodosUpdate:      req.OnTodosUpdate,
+		Runner:               d.runner,
+		ParentAgentID:        "main",
+		CurrentDepth:         0,
+		BaseLLMRequest:       mainLLM,
+		ReadOnlyLLMRequest:   req.ReadOnlyLLMRequest,
+		CompactionLLMRequest: compactLLM,
+		ParentMaxTokens:      maxTokens,
+		BaseSystemHint:       buildCodingEnvSummary(req),
+		OnTodosUpdate: func(todos []domain.AgentTodo) {
+			todosMu.Lock()
+			latestTodos = append([]domain.AgentTodo(nil), todos...)
+			todosMu.Unlock()
+			if req.OnTodosUpdate != nil {
+				req.OnTodosUpdate(todos)
+			}
+		},
 		OnSubagentUsage: func(inTok, outTok int64) {
 			subTokIn.Add(inTok)
 			subTokOut.Add(outTok)
 		},
 	})
+
+	stateAnchorProvider := func() string {
+		todosMu.Lock()
+		todosSnap := append([]domain.AgentTodo(nil), latestTodos...)
+		todosMu.Unlock()
+		if len(todosSnap) == 0 {
+			return ""
+		}
+		var sb strings.Builder
+		sb.WriteString("当前任务清单（TodoList）：\n")
+		for _, td := range todosSnap {
+			fmt.Fprintf(&sb, "- [%s] %s", td.Status, td.Title)
+			if td.Note != "" {
+				fmt.Fprintf(&sb, "（%s）", td.Note)
+			}
+			sb.WriteByte('\n')
+		}
+		return strings.TrimSpace(sb.String())
+	}
 
 	var initialMsgs []llm.Message
 	if len(req.ResumeMessages) > 0 {
@@ -153,13 +203,16 @@ func (d *DualExecutor) Execute(ctx context.Context, sbx sandbox.Provider, req Ex
 	}
 
 	runRes, err := d.runner.Run(ctx, harness.RunRequest{
-		AgentID:       "main",
-		LLMRequest:    req.LLMRequest,
-		SystemPrompt:  sysPrompt,
-		Messages:      initialMsgs,
-		Tools:         tools,
-		Timeout:       req.Timeout,
-		SteerProvider: req.SteerProvider,
+		AgentID:              "main",
+		LLMRequest:           mainLLM,
+		CompactionLLMRequest: compactLLM,
+		SystemPrompt:         sysPrompt,
+		Messages:             initialMsgs,
+		Tools:                tools,
+		Timeout:              req.Timeout,
+		MaxTotalTokens:       maxTokens,
+		SteerProvider:        req.SteerProvider,
+		StateAnchorProvider:  stateAnchorProvider,
 		OnTurnComplete: func(turn int, toolCalls int, msgs []llm.Message, totalIn, totalOut, lastIn int64) {
 			if req.OnTurnComplete != nil {
 				req.OnTurnComplete(turn, toolCalls, msgs, totalIn, totalOut, lastIn)
@@ -311,11 +364,6 @@ func buildCodingSystemPrompt(req ExecuteRequest) string {
 		sb.WriteString(g)
 		sb.WriteString("\n")
 	}
-	if ho := strings.TrimSpace(req.CodebaseHandoff); ho != "" {
-		sb.WriteString("\n【分析阶段代码交接摘要（来自同一工作区刚完成的只读代码分析，文件路径、符号行号与测试入口均已核实，可直接按路径定向定位待改文件，无需开场重复通读无关文件）】\n")
-		sb.WriteString(truncateAnalyzeRunes(ho, 3500))
-		sb.WriteString("\n")
-	}
 	if req.MemoryStore != nil || strings.TrimSpace(req.MemoryIndex) != "" {
 		sb.WriteString(FormatMemoryPromptSection(req.MemoryIndex, false))
 	}
@@ -328,8 +376,20 @@ func buildCodingUserPrompt(req ExecuteRequest) string {
 	if d := strings.TrimSpace(req.Description); d != "" {
 		fmt.Fprintf(&sb, "需求描述：\n%s\n", d)
 	}
+	if prd := strings.TrimSpace(req.ClarifiedPRD); prd != "" {
+		fmt.Fprintf(&sb, "\n【已确认的需求说明】\n%s\n", prd)
+	}
+	if att := strings.TrimSpace(req.AttachmentsSummary); att != "" {
+		fmt.Fprintf(&sb, "\n【参考附件与原型说明】\n%s\n", att)
+	}
+	if tree := strings.TrimSpace(req.WorkspaceTreeIndex); tree != "" {
+		fmt.Fprintf(&sb, "\n【项目工作区文件目录索引（已预扫描，可直接按路径精准定位）】\n%s\n", tree)
+	}
+	if ho := strings.TrimSpace(req.CodebaseHandoff); ho != "" {
+		fmt.Fprintf(&sb, "\n【分析阶段代码交接摘要（来自同一工作区刚完成的只读代码分析，文件路径、符号行号与测试入口均已核实，可直接按路径定向定位待改文件）】\n%s\n", truncateAnalyzeRunes(ho, 3500))
+	}
 	if ins := strings.TrimSpace(req.Instruction); ins != "" {
-		fmt.Fprintf(&sb, "本轮指令：\n%s\n", ins)
+		fmt.Fprintf(&sb, "\n本轮指令：\n%s\n", ins)
 	}
 	return sb.String()
 }

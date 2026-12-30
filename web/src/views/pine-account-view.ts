@@ -3,6 +3,7 @@ import { customElement, property, state } from 'lit/decorators.js';
 import {
   api,
   ApiClientError,
+  type OrgInvitation,
   type OrgMember,
   type OrgRolesReadonly,
 } from '../api/client';
@@ -44,6 +45,9 @@ export class PineAccountView extends LitElement {
   @state() private switchingOrgId = '';
   /** 当前账号所属的全部组织 */
   @state() private orgs: Array<{ id: string; slug: string; name: string }> = [];
+  /** 当前账号收到的待确认组织加入邀请 */
+  @state() private invitations: OrgInvitation[] = [];
+  @state() private inviteBusyCode = '';
 
   // 组织成员状态
   @state() private members: OrgMember[] = [];
@@ -108,7 +112,38 @@ export class PineAccountView extends LitElement {
     await appState.ready;
     this.displayName = appState.user?.display_name ?? this.displayName;
     this.email = appState.user?.email ?? this.email;
-    this.orgs = (await api.listUserOrgs().catch(() => [])) ?? [];
+    const [orgs, invites] = await Promise.all([
+      api.listUserOrgs().catch(() => []),
+      api.listMyInvitations().catch(() => [] as OrgInvitation[]),
+    ]);
+    this.orgs = orgs ?? [];
+    this.invitations = invites ?? [];
+  }
+
+  private async acceptInvitation(inv: OrgInvitation): Promise<void> {
+    this.inviteBusyCode = inv.invite_code;
+    try {
+      await api.acceptOrgInvitation(inv.invite_code);
+      appState.showToast(`已加入组织「${inv.organization_name || inv.organization_slug || ''}」`, 'success');
+      await this.loadOrgs();
+    } catch (err) {
+      appState.showToast(err instanceof ApiClientError ? err.message : '接受邀请失败', 'danger');
+    } finally {
+      this.inviteBusyCode = '';
+    }
+  }
+
+  private async declineInvitation(inv: OrgInvitation): Promise<void> {
+    this.inviteBusyCode = inv.invite_code;
+    try {
+      await api.declineOrgInvitation(inv.invite_code);
+      appState.showToast('已拒绝该组织邀请', 'info');
+      await this.loadOrgs();
+    } catch (err) {
+      appState.showToast(err instanceof ApiClientError ? err.message : '拒绝邀请失败', 'danger');
+    } finally {
+      this.inviteBusyCode = '';
+    }
   }
 
   private async loadMembers(): Promise<void> {
@@ -262,14 +297,8 @@ export class PineAccountView extends LitElement {
   }
 
   private async logout(): Promise<void> {
-    try {
-      await api.logout();
-    } catch {
-      // 会话可能已失效，仍清理本地状态
-    }
-    appState.user = null;
     this.orgs = [];
-    appState.navigate('/auth');
+    await appState.logout();
   }
 
   private resetMemberForms(): void {
@@ -346,9 +375,11 @@ export class PineAccountView extends LitElement {
       });
       this.resetMemberForms();
       appState.showToast(
-        created.pending_activation
-          ? `${this.roleLabel(created.role)}「${created.email}」已开户并加入本组织，激活邮件已发送`
-          : `${this.roleLabel(created.role)}「${created.email}」已加入本组织`,
+        created.invitation_pending
+          ? `已向已有账号「${created.email}」发送组织加入邀请，待对方确认后生效`
+          : created.pending_activation
+            ? `${this.roleLabel(created.role)}「${created.email}」已开户并加入本组织，激活邮件已发送`
+            : `${this.roleLabel(created.role)}「${created.email}」已加入本组织`,
         'success'
       );
       await this.refreshMembers();
@@ -631,6 +662,49 @@ export class PineAccountView extends LitElement {
             )}
       </div>
 
+      ${this.invitations.length > 0
+        ? html`
+            <div class="card card-pad">
+              <div class="section-head">
+                <h2>待确认组织邀请</h2>
+              </div>
+              ${this.invitations.map(
+                (inv) => html`
+                  <div class="org-row">
+                    <div style="min-width:0;">
+                      <div class="row-gap">
+                        <span style="font-weight:600;">${inv.organization_name || inv.organization_slug}</span>
+                        <span class="badge st-warn">${this.roleLabel(inv.role)}</span>
+                      </div>
+                      <div class="mono muted" style="font-size:11.5px;margin-top:2px;">
+                        ${inv.organization_slug || inv.organization_id}
+                      </div>
+                    </div>
+                    <div class="row-gap">
+                      <button
+                        type="button"
+                        class="btn btn-outline btn-sm"
+                        ?disabled=${this.inviteBusyCode === inv.invite_code}
+                        @click=${() => void this.declineInvitation(inv)}
+                      >
+                        拒绝
+                      </button>
+                      <button
+                        type="button"
+                        class="btn btn-primary btn-sm"
+                        ?disabled=${this.inviteBusyCode === inv.invite_code}
+                        @click=${() => void this.acceptInvitation(inv)}
+                      >
+                        ${this.inviteBusyCode === inv.invite_code ? '处理中...' : '接受加入'}
+                      </button>
+                    </div>
+                  </div>
+                `
+              )}
+            </div>
+          `
+        : null}
+
       <div class="card card-pad row-between">
         <span style="font-size:13.5px;font-weight:600;">退出当前账号</span>
         <button type="button" class="btn btn-outline btn-sm" @click=${() => this.logout()}>退出登录</button>
@@ -672,12 +746,19 @@ export class PineAccountView extends LitElement {
             </tr>
           </thead>
           <tbody>
-            ${this.members.map(
-              (m, idx) => html`
+            ${this.members.map((m, idx) => {
+              const avatarPalette = ['av-indigo', 'av-emerald', 'av-amber', 'av-zinc', 'av-sky'] as const;
+              const avatarCls = avatarPalette[idx % avatarPalette.length] ?? 'av-indigo';
+              const actorRole = appState.user?.role ?? '';
+              const canRemoveThis =
+                canMemberManage &&
+                m.user_id !== appState.user?.user_id &&
+                (actorRole === 'owner' ? m.role !== 'owner' : actorRole === 'admin' && m.role === 'member');
+              return html`
                 <tr>
                   <td>
                     <div class="row-gap">
-                      <span class="avatar av-${(idx % 5) + 1}" style="width:28px;height:28px;font-size:12px;">
+                      <span class="avatar ${avatarCls}" style="width:28px;height:28px;font-size:12px;">
                         ${(m.display_name || m.email).slice(0, 1).toUpperCase()}
                       </span>
                       <span style="font-weight:600;">${m.display_name}</span>
@@ -736,9 +817,7 @@ export class PineAccountView extends LitElement {
                                   </button>
                                 `
                               : null}
-                            ${canMemberManage &&
-                            m.user_id !== appState.user?.user_id &&
-                            m.role !== 'owner'
+                            ${canRemoveThis
                               ? html`
                                   <button
                                     type="button"
@@ -756,8 +835,8 @@ export class PineAccountView extends LitElement {
                       `
                     : null}
                 </tr>
-              `
-            )}
+              `;
+            })}
           </tbody>
         </table>
       </pine-data-table>

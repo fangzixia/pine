@@ -494,15 +494,9 @@ func RunVisualSmokeCheck(ctx context.Context, targetURL, staticDir, artifactDir,
 	for _, e := range snap.jsErrors {
 		issues = append(issues, "脚本异常: "+e)
 	}
-	for _, e := range snap.consoleErrors {
-		issues = append(issues, e)
-	}
-	for _, e := range snap.netErrors {
-		issues = append(issues, e)
-	}
-	for _, e := range snap.httpErrors {
-		issues = append(issues, e)
-	}
+	issues = append(issues, snap.consoleErrors...)
+	issues = append(issues, snap.netErrors...)
+	issues = append(issues, snap.httpErrors...)
 
 	if len(issues) > 0 {
 		return VisualVerifyResult{

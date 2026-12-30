@@ -6,6 +6,8 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"io"
 	"net"
@@ -13,40 +15,63 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
 	"golang.org/x/crypto/ssh"
 	"golang.org/x/crypto/ssh/knownhosts"
+	"pine/internal/netguard"
 )
 
 // Request 描述一次向目标环境发起的部署请求。
 type Request struct {
-	DeploymentID string `json:"deployment_id"`
-	ProjectSlug  string `json:"project_slug"`
-	RepoURL      string `json:"repo_url"`
-	CommitSHA    string `json:"commit_sha"`
-	VersionTag   string `json:"version_tag"`
-	Environment  string `json:"environment"`
-	TargetURL    string `json:"target_url,omitempty"`
-	Image        string `json:"image,omitempty"`
-	ContextDir   string `json:"context_dir,omitempty"`
-	AppPort      int    `json:"app_port,omitempty"`
-	HealthPath   string `json:"health_path"`
-	BuildCmd     string            `json:"build_cmd"`
-	StartCmd     string            `json:"start_cmd"`
-	Network      string            `json:"network,omitempty"`
-	EnvVars      map[string]string `json:"-"`
-	SSHPort      string            `json:"ssh_port,omitempty"`
-	SSHKey       string            `json:"-"`
+	OrganizationID string            `json:"organization_id"`
+	DeploymentID   string            `json:"deployment_id"`
+	ProjectSlug    string            `json:"project_slug"`
+	RepoURL        string            `json:"repo_url"`
+	CommitSHA      string            `json:"commit_sha"`
+	VersionTag     string            `json:"version_tag"`
+	Environment    string            `json:"environment"`
+	TargetURL      string            `json:"target_url,omitempty"`
+	Image          string            `json:"image,omitempty"`
+	ContextDir     string            `json:"context_dir,omitempty"`
+	AppPort        int               `json:"app_port,omitempty"`
+	HealthPath     string            `json:"health_path"`
+	BuildCmd       string            `json:"build_cmd"`
+	StartCmd       string            `json:"start_cmd"`
+	Network        string            `json:"network,omitempty"`
+	EnvVars        map[string]string `json:"-"`
+	SSHPort        string            `json:"ssh_port,omitempty"`
+	SSHKey         string            `json:"-"`
 }
 
 // Result 记录部署适配器执行结果。
 type Result struct {
 	Status     string `json:"status"` // active | rolled_back | failed
 	Slot       string `json:"slot,omitempty"`
+	Endpoint   string `json:"endpoint,omitempty"`
+	HostPort   int    `json:"host_port,omitempty"`
 	Message    string `json:"message"`
 	DurationMS int64  `json:"duration_ms"`
+}
+
+// LocalContainerName 按组织哈希、项目 slug 与环境名生成租户隔离的本地部署容器名，杜绝跨租户命名冲突。
+func LocalContainerName(orgID, slug, env string) string {
+	orgPrefix := orgShortHash(orgID)
+	if env == "" {
+		env = "production"
+	}
+	return fmt.Sprintf("pine-%s-%s-%s", orgPrefix, sanitizeToken(slug), sanitizeToken(env))
+}
+
+func orgShortHash(orgID string) string {
+	trimmed := strings.TrimSpace(orgID)
+	if trimmed == "" {
+		return "default"
+	}
+	sum := sha256.Sum256([]byte(trimmed))
+	return hex.EncodeToString(sum[:])[:8]
 }
 
 // Provider 定义所有部署适配器必须实现的统一接口。
@@ -94,10 +119,10 @@ func (d *DockerSSHProvider) Name() string { return d.mode }
 // Deploy 执行容器化镜像构建/拉取（或历史版本镜像直启回滚）、旧容器替换与健康探活。
 func (d *DockerSSHProvider) Deploy(ctx context.Context, req Request) (*Result, error) {
 	start := time.Now()
-	containerName := fmt.Sprintf("pine-%s-%s", sanitizeToken(req.ProjectSlug), sanitizeToken(req.Environment))
+	containerName := LocalContainerName(req.OrganizationID, req.ProjectSlug, req.Environment)
 	image := req.Image
 	if image == "" {
-		image = fmt.Sprintf("pine/%s:%s", sanitizeToken(req.ProjectSlug), sanitizeToken(req.VersionTag))
+		image = fmt.Sprintf("pine/%s-%s:%s", orgShortHash(req.OrganizationID), sanitizeToken(req.ProjectSlug), sanitizeToken(req.VersionTag))
 	}
 	port := req.AppPort
 	if port <= 0 {
@@ -115,7 +140,17 @@ func (d *DockerSSHProvider) Deploy(ctx context.Context, req Request) (*Result, e
 		}
 	}
 	_, _ = runCmd(ctx, "docker", "rm", "-f", containerName)
-	runArgs := []string{"run", "-d", "--restart=unless-stopped", "--name", containerName, "-p", fmt.Sprintf("%d:%d", port, port)}
+	// 绑定 127.0.0.1 随机临时宿主端口，彻底消除多租户项目在宿主机 8080 等固定端口上的碰撞，同时打上组织归属标签。
+	runArgs := []string{
+		"run", "-d", "--restart=unless-stopped",
+		"--name", containerName,
+		"--label", "pine.managed=true",
+		"--label", "pine.deploy=true",
+		"--label", "pine.organization_id=" + strings.TrimSpace(req.OrganizationID),
+		"--label", "pine.project_slug=" + sanitizeToken(req.ProjectSlug),
+		"--security-opt", "no-new-privileges:true",
+		"-p", fmt.Sprintf("127.0.0.1:0:%d", port),
+	}
 	if netName := strings.TrimSpace(req.Network); netName != "" {
 		runArgs = append(runArgs, "--network", netName)
 	}
@@ -129,19 +164,47 @@ func (d *DockerSSHProvider) Deploy(ctx context.Context, req Request) (*Result, e
 		return &Result{Status: "failed", Message: out, DurationMS: time.Since(start).Milliseconds()}, fmt.Errorf("启动本地 Docker 容器失败: %w", err)
 	}
 
+	hostPort, perr := resolveMappedHostPort(ctx, containerName, port)
+	if perr != nil {
+		return &Result{Status: "failed", Message: perr.Error(), DurationMS: time.Since(start).Milliseconds()}, perr
+	}
+	endpoint := fmt.Sprintf("http://127.0.0.1:%d", hostPort)
 	healthPath := req.HealthPath
 	if healthPath == "" {
 		healthPath = "/api/health"
 	}
-	if err := pollHealth(ctx, fmt.Sprintf("http://127.0.0.1:%d%s", port, healthPath), 10*time.Second); err != nil {
+	if err := pollHealth(ctx, endpoint+healthPath, 10*time.Second); err != nil {
 		return &Result{Status: "failed", Message: err.Error(), DurationMS: time.Since(start).Milliseconds()}, err
 	}
 
 	return &Result{
 		Status:     "active",
-		Message:    fmt.Sprintf("[docker_local] 容器 %s 健康就绪 (%s)", containerName, req.VersionTag),
+		Endpoint:   endpoint,
+		HostPort:   hostPort,
+		Message:    fmt.Sprintf("[docker_local] 容器 %s 健康就绪（内部端口 %d，%s）", containerName, hostPort, req.VersionTag),
 		DurationMS: time.Since(start).Milliseconds(),
 	}, nil
+}
+
+func resolveMappedHostPort(ctx context.Context, containerName string, containerPort int) (int, error) {
+	out, err := runCmd(ctx, "docker", "port", containerName, fmt.Sprintf("%d/tcp", containerPort))
+	if err != nil {
+		return 0, fmt.Errorf("解析本地部署容器端口映射失败: %w", err)
+	}
+	for line := range strings.SplitSeq(out, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		_, portStr, splitErr := net.SplitHostPort(line)
+		if splitErr != nil {
+			continue
+		}
+		if p, aerr := strconv.Atoi(portStr); aerr == nil && p > 0 {
+			return p, nil
+		}
+	}
+	return 0, fmt.Errorf("未能从 docker port 输出解析宿主机端口: %s", strings.TrimSpace(out))
 }
 
 func (d *DockerSSHProvider) deployViaSSH(ctx context.Context, start time.Time, req Request, containerName, image string, port int) (*Result, error) {
@@ -156,6 +219,8 @@ func (d *DockerSSHProvider) deployViaSSH(ctx context.Context, start time.Time, r
 	defer runner.Close()
 
 	containerPort := port
+	safeImage := shellSingleQuote(sanitizeImageRef(image))
+	envFlags := buildSSHEnvFlags(req.EnvVars)
 	var out string
 	if req.ContextDir != "" {
 		// 若静态 HTML 仓库缺少 Dockerfile，自动生成轻量 nginx:alpine 容器镜像定义。
@@ -175,15 +240,15 @@ func (d *DockerSSHProvider) deployViaSSH(ctx context.Context, start time.Time, r
 			return &Result{Status: "failed", Message: upOut, DurationMS: time.Since(start).Milliseconds()}, fmt.Errorf("SSH 上传构建目录失败: %w", uerr)
 		}
 		remoteCmd := fmt.Sprintf(
-			"set -e; docker build -t %s %s && (docker rm -f %s >/dev/null 2>&1 || true) && docker run -d --restart=unless-stopped --name %s -p %d:%d %s",
-			image, remoteDir, containerName, containerName, port, containerPort, image,
+			"set -e; docker build -t %s %s && (docker rm -f %s >/dev/null 2>&1 || true) && docker run -d --restart=unless-stopped --name %s -p %d:%d%s %s",
+			safeImage, shellSingleQuote(remoteDir), shellSingleQuote(containerName), shellSingleQuote(containerName), port, containerPort, envFlags, safeImage,
 		)
 		out, err = runner.Run(ctx, remoteCmd)
 	} else {
 		// 回滚或直接拉起已有镜像
 		remoteCmd := fmt.Sprintf(
-			"set -e; (docker rm -f %s >/dev/null 2>&1 || true) && docker run -d --restart=unless-stopped --name %s -p %d:%d %s",
-			containerName, containerName, port, containerPort, image,
+			"set -e; (docker rm -f %s >/dev/null 2>&1 || true) && docker run -d --restart=unless-stopped --name %s -p %d:%d%s %s",
+			shellSingleQuote(containerName), shellSingleQuote(containerName), port, containerPort, envFlags, safeImage,
 		)
 		out, err = runner.Run(ctx, remoteCmd)
 	}
@@ -321,8 +386,34 @@ func (r *SSHRunner) Target() string { return r.target }
 func (r *SSHRunner) Close() {}
 
 func (r *SSHRunner) dial(ctx context.Context) (*ssh.Client, error) {
+	host, port, err := net.SplitHostPort(r.addr)
+	if err != nil {
+		return nil, fmt.Errorf("无效的 SSH 目标地址 %s: %w", r.addr, err)
+	}
+	allowPrivate := netguard.AllowPrivate()
+	var targetAddr string
+	if ip := net.ParseIP(host); ip != nil {
+		if netguard.IsBlockedIP(ip, allowPrivate) {
+			return nil, fmt.Errorf("SSH 目标地址 %s 属于受限网络（回环/内网/链路本地/元数据地址），已拒绝连接", host)
+		}
+		targetAddr = net.JoinHostPort(ip.String(), port)
+	} else {
+		lookupCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		addrs, rerr := net.DefaultResolver.LookupIPAddr(lookupCtx, host)
+		cancel()
+		if rerr != nil || len(addrs) == 0 {
+			return nil, fmt.Errorf("无法解析 SSH 宿主机 %s: %v", host, rerr)
+		}
+		for _, a := range addrs {
+			if netguard.IsBlockedIP(a.IP, allowPrivate) {
+				return nil, fmt.Errorf("SSH 宿主机 %s 解析到受限网络地址 %s，已拒绝连接", host, a.IP.String())
+			}
+		}
+		targetAddr = net.JoinHostPort(addrs[0].IP.String(), port)
+	}
+
 	dialer := net.Dialer{Timeout: 12 * time.Second}
-	conn, err := dialer.DialContext(ctx, "tcp", r.addr)
+	conn, err := dialer.DialContext(ctx, "tcp", targetAddr)
 	if err != nil {
 		return nil, fmt.Errorf("连接 SSH 宿主机 %s 失败: %w", r.addr, err)
 	}
@@ -365,15 +456,12 @@ func (r *SSHRunner) Run(ctx context.Context, remoteCmd string) (string, error) {
 	}
 }
 
-// UploadDir 使用纯 Go archive/tar + compress/gzip 将本地目录流式上传并解压至远程目录（排除 .git）。
+// UploadDir 使用纯 Go archive/tar + compress/gzip 通过流式管道将本地目录上传并解压至远程目录（排除 .git），
+// 避免大项目整包缓存在控制面内存导致 OOM。
 func (r *SSHRunner) UploadDir(ctx context.Context, localDir, remoteDir string) (string, error) {
 	remoteDir = strings.TrimSpace(remoteDir)
 	if remoteDir == "" || remoteDir == "/" {
 		return "", fmt.Errorf("无效的远程部署目录")
-	}
-	var tarBuf bytes.Buffer
-	if err := packTarGz(localDir, &tarBuf); err != nil {
-		return "", fmt.Errorf("打包发布目录失败: %w", err)
 	}
 
 	client, err := r.dial(ctx)
@@ -388,23 +476,34 @@ func (r *SSHRunner) UploadDir(ctx context.Context, localDir, remoteDir string) (
 	}
 	defer func() { _ = sess.Close() }()
 
+	pr, pw := io.Pipe()
+	packErrCh := make(chan error, 1)
+	go func() {
+		perr := packTarGz(localDir, pw)
+		_ = pw.CloseWithError(perr)
+		packErrCh <- perr
+	}()
+
 	var outBuf bytes.Buffer
-	sess.Stdin = &tarBuf
+	sess.Stdin = pr
 	sess.Stdout = &outBuf
 	sess.Stderr = &outBuf
 
 	cmd := fmt.Sprintf("set -e; mkdir -p %q && rm -rf %q/* && tar -xzf - -C %q", remoteDir, remoteDir, remoteDir)
-	err = sess.Run(cmd)
-	return strings.TrimSpace(outBuf.String()), err
+	runErr := sess.Run(cmd)
+	_ = pr.Close()
+	packErr := <-packErrCh
+	if packErr != nil {
+		return strings.TrimSpace(outBuf.String()), fmt.Errorf("打包发布目录失败: %w", packErr)
+	}
+	return strings.TrimSpace(outBuf.String()), runErr
 }
 
 func packTarGz(srcDir string, dst io.Writer) error {
 	gz := gzip.NewWriter(dst)
-	defer gz.Close()
 	tw := tar.NewWriter(gz)
-	defer tw.Close()
 
-	return filepath.WalkDir(srcDir, func(path string, d os.DirEntry, err error) error {
+	walkErr := filepath.WalkDir(srcDir, func(path string, d os.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
@@ -448,6 +547,53 @@ func packTarGz(srcDir string, dst io.Writer) error {
 		_ = f.Close()
 		return copyErr
 	})
+	if walkErr != nil {
+		_ = tw.Close()
+		_ = gz.Close()
+		return walkErr
+	}
+	if err := tw.Close(); err != nil {
+		_ = gz.Close()
+		return err
+	}
+	return gz.Close()
+}
+
+func shellSingleQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+func sanitizeImageRef(ref string) string {
+	trimmed := strings.TrimSpace(ref)
+	if trimmed == "" {
+		return "pine/app:latest"
+	}
+	var b strings.Builder
+	for _, r := range trimmed {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '/' || r == ':' || r == '.' || r == '_' || r == '-' {
+			b.WriteRune(r)
+		}
+	}
+	if b.Len() == 0 {
+		return "pine/app:latest"
+	}
+	return b.String()
+}
+
+func buildSSHEnvFlags(envVars map[string]string) string {
+	if len(envVars) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	for k, v := range envVars {
+		key := strings.TrimSpace(k)
+		if key == "" || strings.ContainsAny(key, "=\r\n\x00 ") {
+			continue
+		}
+		b.WriteString(" -e ")
+		b.WriteString(shellSingleQuote(key + "=" + v))
+	}
+	return b.String()
 }
 
 func runCmd(ctx context.Context, name string, args ...string) (string, error) {

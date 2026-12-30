@@ -3,6 +3,7 @@ import { customElement, property, state } from 'lit/decorators.js';
 import {
   api,
   ApiClientError,
+  projectSupportsDeployment,
   type LiveActivityEvent,
   type LiveRequirementStateEvent,
   type Requirement,
@@ -365,13 +366,18 @@ export class PineRequirementsView extends LitElement {
     }, 300);
   }
 
+  private loadSeq = 0;
+
   private async load(silent = false): Promise<void> {
+    const seq = ++this.loadSeq;
+    const targetProjectId = this.projectId;
     try {
-      const list = (await api.listRequirements(this.projectId)) ?? [];
+      const list = (await api.listRequirements(targetProjectId)) ?? [];
+      if (!this.isConnected || seq !== this.loadSeq || this.projectId !== targetProjectId) return;
       this.items = list;
       liveEvents.seedFromRequirements(list);
     } catch {
-      if (!silent) {
+      if (!silent && this.isConnected && seq === this.loadSeq) {
         appState.showToast('加载需求列表失败', 'danger');
       }
     }
@@ -473,18 +479,30 @@ export class PineRequirementsView extends LitElement {
       return true;
     });
 
+    const curProject = appState.projects.find((p) => p.id === this.projectId);
+    const supportsDeploy = projectSupportsDeployment(curProject?.project_type);
+    const canDeploy = supportsDeploy && appState.can('project:deploy');
+    const canWrite = appState.can('project:write');
+    const visibleCols = supportsDeploy
+      ? KANBAN_COLS
+      : KANBAN_COLS.filter((c) => c.key !== 'deployed');
+
     return html`
       <pine-list-layout heading="需求看板">
-        <button
-          slot="header-actions"
-          type="button"
-          class="btn btn-primary"
-          @click=${() => {
-            this.showModal = true;
-          }}
-        >
-          ${pineIcon('plus', 15)} 新建需求
-        </button>
+        ${canWrite
+          ? html`
+              <button
+                slot="header-actions"
+                type="button"
+                class="btn btn-primary"
+                @click=${() => {
+                  this.showModal = true;
+                }}
+              >
+                ${pineIcon('plus', 15)} 新建需求
+              </button>
+            `
+          : null}
 
         <pine-filter-bar
           slot="toolbar"
@@ -510,7 +528,7 @@ export class PineRequirementsView extends LitElement {
       ${this.viewMode === 'kanban'
         ? html`
             <div class="kanban-board">
-              ${KANBAN_COLS.map((col) => {
+              ${visibleCols.map((col) => {
                 const colItems = filtered.filter((r) => col.match(r.status));
                 return html`
                   <div class="kanban-col">
@@ -588,7 +606,7 @@ export class PineRequirementsView extends LitElement {
                                   `
                                 : null}
 
-                              ${r.status === 'accepted'
+                              ${r.status === 'accepted' && canDeploy
                                 ? html`
                                     <button
                                       class="btn btn-primary btn-sm"

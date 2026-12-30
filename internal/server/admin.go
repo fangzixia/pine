@@ -44,6 +44,9 @@ func (s *Server) registerAdminRoutes() {
 	s.adminAPI("GET /api/v1/admin/orgs/{id}", s.handleAdminGetOrg)
 	s.adminAPI("PATCH /api/v1/admin/orgs/{id}", s.handleAdminUpdateOrg)
 	s.adminAPI("DELETE /api/v1/admin/orgs/{id}", s.handleAdminDeleteOrg)
+	s.adminAPI("GET /api/v1/admin/orgs/{id}/authz", s.handleAdminGetOrgAuthz)
+	s.adminAPI("PUT /api/v1/admin/orgs/{id}/authz", s.handleAdminSaveOrgAuthz)
+	s.adminAPI("DELETE /api/v1/admin/orgs/{id}/authz", s.handleAdminResetOrgAuthz)
 	s.adminAPI("GET /api/v1/admin/users", s.handleAdminListUsers)
 	s.adminAPI("POST /api/v1/admin/users", s.handleAdminCreateUser)
 	s.adminAPI("PATCH /api/v1/admin/users/{id}", s.handleAdminUpdateUser)
@@ -168,8 +171,9 @@ func (s *Server) handleAdminUpdateOrg(w http.ResponseWriter, r *http.Request, or
 	if err := decodeJSON(r, &body); err != nil {
 		return err
 	}
-	if body.Name == nil && body.Slug == nil && body.Status == nil {
-		return apperr.Validation("请至少提供组织名称、标识或状态中的一项", map[string]string{"body": "无变更字段"})
+	if body.Name == nil && body.Slug == nil && body.Status == nil &&
+		body.MaxProjects == nil && body.DailyTokenLimit == nil && body.MaxActiveSandboxes == nil {
+		return apperr.Validation("请至少提供组织名称、标识、状态或配额中的一项", map[string]string{"body": "无变更字段"})
 	}
 	reason := strings.TrimSpace(body.Reason)
 
@@ -198,6 +202,15 @@ func (s *Server) handleAdminUpdateOrg(w http.ResponseWriter, r *http.Request, or
 		}
 		*body.Status = st
 	}
+	if body.MaxProjects != nil && *body.MaxProjects < 0 {
+		fields["max_projects"] = "不能小于 0"
+	}
+	if body.DailyTokenLimit != nil && *body.DailyTokenLimit < 0 {
+		fields["daily_token_limit"] = "不能小于 0"
+	}
+	if body.MaxActiveSandboxes != nil && *body.MaxActiveSandboxes < 0 {
+		fields["max_active_sandboxes"] = "不能小于 0"
+	}
 	if len(fields) > 0 {
 		return apperr.Validation("组织信息校验失败", fields)
 	}
@@ -207,9 +220,26 @@ func (s *Server) handleAdminUpdateOrg(w http.ResponseWriter, r *http.Request, or
 			return err
 		}
 	}
+	if body.MaxProjects != nil || body.DailyTokenLimit != nil || body.MaxActiveSandboxes != nil {
+		if err := s.repo.UpdateAdminOrgQuotas(r.Context(), orgID, body.MaxProjects, body.DailyTokenLimit, body.MaxActiveSandboxes); err != nil {
+			return err
+		}
+	}
 	if body.Status != nil {
 		if err := s.repo.UpdateOrgStatus(r.Context(), orgID, *body.Status, reason); err != nil {
 			return err
+		}
+		if *body.Status == "suspended" {
+			// 停用组织时立即断开该组织全部 SSE 长连接、驱逐内存预览路由并中止在途运行任务与沙箱。
+			if s.bus != nil {
+				s.bus.CloseOrg(orgID)
+			}
+			if s.preview != nil {
+				s.preview.EvictOrg(orgID)
+			}
+			if s.worker != nil {
+				s.worker.CleanupOrgRuntime(r.Context(), orgID, false)
+			}
 		}
 	}
 	updated, err := s.repo.GetAdminOrg(r.Context(), orgID)
@@ -251,6 +281,16 @@ func (s *Server) handleAdminDeleteOrg(w http.ResponseWriter, r *http.Request, ac
 	}
 	if err := s.repo.DeleteAdminOrg(r.Context(), orgID); err != nil {
 		return err
+	}
+	// 删除组织后立即断开 SSE、驱逐内存预览路由，并销毁该组织的在途任务、沙箱、托管容器与工作目录。
+	if s.bus != nil {
+		s.bus.CloseOrg(orgID)
+	}
+	if s.preview != nil {
+		s.preview.EvictOrg(orgID)
+	}
+	if s.worker != nil {
+		s.worker.CleanupOrgRuntime(r.Context(), orgID, true)
 	}
 	s.recordPlatformAudit(r.Context(), actor, "org.delete", "organization", orgID,
 		fmt.Sprintf("平台管理员删除组织 %s（%s）：%s", current.Name, current.Slug, reason),
@@ -550,14 +590,66 @@ func (s *Server) handleAdminListAudit(w http.ResponseWriter, r *http.Request, _ 
 	return nil
 }
 
-func (s *Server) handleGetOrgRoles(w http.ResponseWriter, _ *http.Request, _ *auth.OrgContext, reqID string) error {
-	m := s.authz.Matrix()
+func (s *Server) handleAdminGetOrgAuthz(w http.ResponseWriter, r *http.Request, _ *auth.OrgContext, reqID string) error {
+	orgID := r.PathValue("id")
+	if _, err := s.repo.GetAdminOrg(r.Context(), orgID); err != nil {
+		return err
+	}
+	matrix, custom := s.authz.MatrixForOrg(orgID)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"matrix":   matrix,
+		"override": custom,
+	}, reqID)
+	return nil
+}
+
+func (s *Server) handleAdminSaveOrgAuthz(w http.ResponseWriter, r *http.Request, actor *auth.OrgContext, reqID string) error {
+	orgID := r.PathValue("id")
+	if _, err := s.repo.GetAdminOrg(r.Context(), orgID); err != nil {
+		return err
+	}
+	var body struct {
+		Direct  map[string][]string `json:"direct"`
+		Reason  string              `json:"reason"`
+		Confirm bool                `json:"confirm"`
+	}
+	if err := decodeJSON(r, &body); err != nil {
+		return err
+	}
+	if body.Direct == nil {
+		return apperr.Validation("缺少权限矩阵数据", map[string]string{"direct": "必填"})
+	}
+	matrix, err := s.authz.SaveOrgPolicy(r.Context(), orgID, body.Direct, actor.UserID, actor.Email, body.Reason, body.Confirm)
+	if err != nil {
+		return err
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"matrix": matrix, "override": true}, reqID)
+	return nil
+}
+
+func (s *Server) handleAdminResetOrgAuthz(w http.ResponseWriter, r *http.Request, actor *auth.OrgContext, reqID string) error {
+	orgID := r.PathValue("id")
+	if _, err := s.repo.GetAdminOrg(r.Context(), orgID); err != nil {
+		return err
+	}
+	reason := strings.TrimSpace(r.URL.Query().Get("reason"))
+	matrix, err := s.authz.DeleteOrgPolicy(r.Context(), orgID, actor.UserID, actor.Email, reason)
+	if err != nil {
+		return err
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"matrix": matrix, "override": false}, reqID)
+	return nil
+}
+
+func (s *Server) handleGetOrgRoles(w http.ResponseWriter, _ *http.Request, org *auth.OrgContext, reqID string) error {
+	m, custom := s.authz.MatrixForOrg(org.OrganizationID)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"roles":         m.Roles,
 		"permissions":   m.Permissions,
 		"effective":     m.Effective,
 		"module_labels": m.ModuleLabels,
 		"version":       m.Version,
+		"custom_policy": custom,
 	}, reqID)
 	return nil
 }

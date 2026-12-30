@@ -172,9 +172,12 @@ func (v *VerifyAgent) Execute(ctx context.Context, req VerifyRequest) (*VerifyRe
 		}
 	}
 
-	// Tier 2：多轮只读沙箱深度核验（预留软截止收口窗口，避免跑满超时零输出）。
+	// Tier 2：多轮只读沙箱深度核验（预留软截止收口窗口与工作区只读防污染守卫，避免 run_command 脏写污染已提交代码）。
 	remaining := max(totalTimeout-time.Since(start), 60*time.Second)
 	softLead := min(40*time.Second, remaining/4)
+
+	restoreWorkspace := snapshotVerifyWorkspaceGuard(ctx, req.Sandbox, req.SandboxID)
+	defer restoreWorkspace()
 
 	tools := harness.NewRegistry()
 	if req.Sandbox != nil && strings.TrimSpace(req.SandboxID) != "" {
@@ -199,22 +202,29 @@ func (v *VerifyAgent) Execute(ctx context.Context, req VerifyRequest) (*VerifyRe
 		})
 	}
 
+	verifyLLM := req.LLMRequest
+	if strings.TrimSpace(verifyLLM.PromptCacheKey) == "" && strings.TrimSpace(req.RequirementID) != "" {
+		verifyLLM.PromptCacheKey = "pine:verify:" + strings.TrimSpace(req.RequirementID)
+	}
+
 	sysPrompt := buildVerifySystemPrompt(req)
 	emit(Event{
 		Kind: "ai",
-		Text: fmt.Sprintf("独立验收测试智能体已启动深度核验（模型：%s，只读隔离环境），开始核验需求产出...", req.LLMRequest.Model),
+		Text: fmt.Sprintf("独立验收测试智能体已启动深度核验（模型：%s，只读隔离环境），开始核验需求产出...", verifyLLM.Model),
 	})
 
 	runWithImages := func(imgs []llm.ImagePart) (*harness.RunResult, error) {
 		userPrompt := buildVerifyUserPrompt(req, len(imgs) > 0, deepFocus)
 		return v.runner.Run(ctx, harness.RunRequest{
 			AgentID:          "verifier",
-			LLMRequest:       req.LLMRequest,
+			LLMRequest:       verifyLLM,
 			SystemPrompt:     sysPrompt,
 			Messages:         []llm.Message{{Role: "user", Content: userPrompt, Images: imgs}},
 			Tools:            tools,
 			Timeout:          remaining,
 			SoftDeadlineLead: softLead,
+			MaxTotalTokens:   800_000,
+			RequireToolStop:  true,
 			OnEvent: func(ev harness.Event) {
 				emit(Event{
 					Kind:          ev.Kind,
@@ -230,11 +240,12 @@ func (v *VerifyAgent) Execute(ctx context.Context, req VerifyRequest) (*VerifyRe
 
 	runRes, err := runWithImages(images)
 	accumulateRun(runRes)
-	// 仅在上下文未取消且首轮尚未产出工具调用时，判定为模型不支持多模态图片并降级纯文本重试。
+	// 仅在底层明确报告不支持多模态图片且首轮尚未产出工具调用时，降级纯文本重试。
 	shouldFallbackText := err != nil &&
 		len(images) > 0 &&
 		submitted.Load() == nil &&
 		ctx.Err() == nil &&
+		llm.IsVisionUnsupportedError(err) &&
 		(runRes == nil || (runRes.StopReason != "canceled" && runRes.StopReason != "timeout" && runRes.ToolCalls == 0))
 	if shouldFallbackText {
 		emit(Event{Kind: "info", Text: "当前模型不支持图片输入，已降级为代码与门禁证据核验..."})
@@ -276,16 +287,22 @@ func (v *VerifyAgent) runQuickReview(
 	var submitted atomic.Pointer[verifySubmissionPayload]
 	registerVerifySubmitTool(tools, &submitted, true)
 
+	quickLLM := req.LLMRequest
+	if strings.TrimSpace(quickLLM.PromptCacheKey) == "" && strings.TrimSpace(req.RequirementID) != "" {
+		quickLLM.PromptCacheKey = "pine:verify-quick:" + strings.TrimSpace(req.RequirementID)
+	}
 	sysPrompt := buildQuickVerifySystemPrompt(req)
 	runOnce := func(imgs []llm.ImagePart) (*harness.RunResult, error) {
 		userPrompt := buildVerifyUserPrompt(req, len(imgs) > 0, "")
 		return v.runner.Run(ctx, harness.RunRequest{
-			AgentID:      "verifier",
-			LLMRequest:   req.LLMRequest,
-			SystemPrompt: sysPrompt,
-			Messages:     []llm.Message{{Role: "user", Content: userPrompt, Images: imgs}},
-			Tools:        tools,
-			Timeout:      timeout,
+			AgentID:         "verifier",
+			LLMRequest:      quickLLM,
+			SystemPrompt:    sysPrompt,
+			Messages:        []llm.Message{{Role: "user", Content: userPrompt, Images: imgs}},
+			Tools:           tools,
+			Timeout:         timeout,
+			MaxTotalTokens:  200_000,
+			RequireToolStop: true,
 			OnEvent: func(ev harness.Event) {
 				emit(Event{
 					Kind:          ev.Kind,
@@ -304,6 +321,7 @@ func (v *VerifyAgent) runQuickReview(
 		len(images) > 0 &&
 		submitted.Load() == nil &&
 		ctx.Err() == nil &&
+		llm.IsVisionUnsupportedError(err) &&
 		(runRes == nil || (runRes.StopReason != "canceled" && runRes.StopReason != "timeout" && runRes.ToolCalls == 0))
 	if shouldFallbackText {
 		emit(Event{Kind: "info", Text: "当前模型不支持图片输入，快速审阅已降级为纯文本 Diff 与门禁证据审阅..."})
@@ -665,4 +683,100 @@ func truncateVerifyRunes(s string, maxLen int) string {
 		return s
 	}
 	return string(rs[:maxLen]) + "..."
+}
+
+// snapshotVerifyWorkspaceGuard 在独立验收进入 Tier 2 深度核验前记录沙箱内各 Git 仓库的干净基线，
+// 并在验收结束时自动回滚核验期间 run_command 意外改动的追踪文件与新产生的未跟踪脏文件，守住只读隔离底线。
+func snapshotVerifyWorkspaceGuard(ctx context.Context, sbx sandbox.Provider, sandboxID string) func() {
+	if sbx == nil || strings.TrimSpace(sandboxID) == "" || isWindowsLocalSandbox(sbx) {
+		return func() {}
+	}
+	scanCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	// 探测工作区根及一级子目录中的 Git 仓库，记录验证前已存在的脏路径以免误删编码期既有文件。
+	res, err := sbx.Exec(scanCtx, sandboxID, sandbox.ExecCmd{
+		Command: `for d in . */; do if [ -d "${d}.git" ]; then echo "===REPO:${d}==="; git -C "$d" status --porcelain 2>/dev/null || true; fi; done`,
+		Timeout: 8 * time.Second,
+	}, nil)
+	if err != nil || res == nil {
+		return func() {}
+	}
+	baselineDirty := parseRepoPorcelainPaths(res.Stdout)
+	if len(baselineDirty) == 0 {
+		return func() {}
+	}
+	return func() {
+		cleanCtx, cleanCancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cleanCancel()
+		afterRes, aerr := sbx.Exec(cleanCtx, sandboxID, sandbox.ExecCmd{
+			Command: `for d in . */; do if [ -d "${d}.git" ]; then echo "===REPO:${d}==="; git -C "$d" status --porcelain 2>/dev/null || true; fi; done`,
+			Timeout: 8 * time.Second,
+		}, nil)
+		if aerr != nil || afterRes == nil {
+			return
+		}
+		afterDirty := parseRepoPorcelainPaths(afterRes.Stdout)
+		for repoDir, entries := range afterDirty {
+			beforeMap := baselineDirty[repoDir]
+			var restoreTracked []string
+			var removeUntracked []string
+			for relPath, code := range entries {
+				if _, existed := beforeMap[relPath]; existed {
+					continue
+				}
+				if code == "??" {
+					removeUntracked = append(removeUntracked, relPath)
+				} else {
+					restoreTracked = append(restoreTracked, relPath)
+				}
+			}
+			if len(restoreTracked) > 0 {
+				var qPaths []string
+				for _, p := range restoreTracked {
+					qPaths = append(qPaths, shellSingleQuote(p))
+				}
+				_, _ = sbx.Exec(cleanCtx, sandboxID, sandbox.ExecCmd{
+					Command: fmt.Sprintf("git -C %s checkout -- %s", shellSingleQuote(repoDir), strings.Join(qPaths, " ")),
+					Timeout: 5 * time.Second,
+				}, nil)
+			}
+			if len(removeUntracked) > 0 {
+				var qPaths []string
+				for _, p := range removeUntracked {
+					qPaths = append(qPaths, shellSingleQuote(p))
+				}
+				_, _ = sbx.Exec(cleanCtx, sandboxID, sandbox.ExecCmd{
+					Command: fmt.Sprintf("git -C %s clean -fd -- %s", shellSingleQuote(repoDir), strings.Join(qPaths, " ")),
+					Timeout: 5 * time.Second,
+				}, nil)
+			}
+		}
+	}
+}
+
+func parseRepoPorcelainPaths(raw string) map[string]map[string]string {
+	out := make(map[string]map[string]string)
+	var curRepo string
+	for line := range strings.SplitSeq(raw, "\n") {
+		trimmed := strings.TrimRight(line, "\r")
+		if strings.HasPrefix(trimmed, "===REPO:") && strings.HasSuffix(trimmed, "===") {
+			curRepo = strings.TrimSuffix(strings.TrimPrefix(trimmed, "===REPO:"), "===")
+			if _, ok := out[curRepo]; !ok {
+				out[curRepo] = make(map[string]string)
+			}
+			continue
+		}
+		if curRepo == "" || len(trimmed) < 4 {
+			continue
+		}
+		code := trimmed[:2]
+		relPath := strings.TrimSpace(trimmed[3:])
+		if _, after, ok := strings.Cut(relPath, " -> "); ok {
+			relPath = strings.TrimSpace(after)
+		}
+		if relPath != "" {
+			out[curRepo][relPath] = code
+		}
+	}
+	return out
 }

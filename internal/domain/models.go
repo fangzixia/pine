@@ -10,6 +10,7 @@ import (
 // RequirementStatus 定义需求研发与验收流水线中的全部合法状态。
 type RequirementStatus string
 
+// 需求研发与验收流水线中的合法状态常量。
 const (
 	StatusDraft      RequirementStatus = "draft"
 	StatusPlanning   RequirementStatus = "planning"

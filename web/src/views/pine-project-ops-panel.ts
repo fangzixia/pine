@@ -128,13 +128,18 @@ export class PineProjectOpsPanel extends LitElement {
     }
   }
 
+  private loadSeq = 0;
+
   private async loadAll(): Promise<void> {
-    if (!this.projectId) return;
+    const targetProjectId = this.projectId;
+    if (!targetProjectId) return;
+    const seq = ++this.loadSeq;
     try {
       const [doms, links] = await Promise.all([
-        api.listProjectDomains(this.projectId),
-        api.listPreviewShareLinks(this.projectId),
+        api.listProjectDomains(targetProjectId),
+        api.listPreviewShareLinks(targetProjectId),
       ]);
+      if (!this.isConnected || seq !== this.loadSeq || this.projectId !== targetProjectId) return;
       this.domains = doms;
       this.shareLinks = links;
     } catch {
@@ -210,9 +215,13 @@ export class PineProjectOpsPanel extends LitElement {
       tone: 'danger',
     });
     if (!ok) return;
-    await api.deleteProjectDomain(this.projectId, d.id);
-    appState.showToast('已解绑域名', 'success');
-    await this.loadAll();
+    try {
+      await api.deleteProjectDomain(this.projectId, d.id);
+      appState.showToast('已解绑域名', 'success');
+      await this.loadAll();
+    } catch (e) {
+      appState.showToast(e instanceof ApiClientError ? e.message : '解绑域名失败', 'danger');
+    }
   }
 
   private async handleCreateShareLink(): Promise<void> {
@@ -241,9 +250,13 @@ export class PineProjectOpsPanel extends LitElement {
       tone: 'danger',
     });
     if (!ok) return;
-    await api.deletePreviewShareLink(l.id);
-    appState.showToast('已撤销外部预览链接', 'success');
-    await this.loadAll();
+    try {
+      await api.deletePreviewShareLink(l.id);
+      appState.showToast('已撤销外部预览链接', 'success');
+      await this.loadAll();
+    } catch (e) {
+      appState.showToast(e instanceof ApiClientError ? e.message : '撤销分享链接失败', 'danger');
+    }
   }
 
   private async handleLoadLogs(): Promise<void> {
@@ -340,20 +353,24 @@ export class PineProjectOpsPanel extends LitElement {
 
         ${this.tab === 'share'
           ? html`
-              <div style="display:flex; gap:8px; margin-bottom:14px; flex-wrap:wrap;">
-                <input
-                  class="input"
-                  style="flex:1; min-width:220px;"
-                  placeholder="分享备注，例如：给客户演示的 V1 预览版"
-                  .value=${this.shareLabel}
-                  @input=${(e: Event) => {
-                    this.shareLabel = (e.target as HTMLInputElement).value;
-                  }}
-                />
-                <button class="btn btn-primary btn-sm" ?disabled=${this.busy} @click=${this.handleCreateShareLink}>
-                  生成 72h 免登录链接并复制
-                </button>
-              </div>
+              ${appState.can('project:write')
+                ? html`
+                    <div style="display:flex; gap:8px; margin-bottom:14px; flex-wrap:wrap;">
+                      <input
+                        class="input"
+                        style="flex:1; min-width:220px;"
+                        placeholder="分享备注，例如：给客户演示的 V1 预览版"
+                        .value=${this.shareLabel}
+                        @input=${(e: Event) => {
+                          this.shareLabel = (e.target as HTMLInputElement).value;
+                        }}
+                      />
+                      <button class="btn btn-primary btn-sm" ?disabled=${this.busy} @click=${this.handleCreateShareLink}>
+                        生成 72h 免登录链接并复制
+                      </button>
+                    </div>
+                  `
+                : null}
               ${this.shareLinks.length === 0
                 ? html`<pine-empty-state compact icon="external" title="暂无外部预览链接"></pine-empty-state>`
                 : html`
@@ -372,9 +389,13 @@ export class PineProjectOpsPanel extends LitElement {
                               <button class="btn btn-outline btn-sm" @click=${() => this.copyText(fullUrl, '预览链接')}>
                                 复制链接
                               </button>
-                              <button class="btn btn-ghost btn-sm" @click=${() => this.handleDeleteShareLink(l)}>
-                                撤销
-                              </button>
+                              ${appState.can('project:write')
+                                ? html`
+                                    <button class="btn btn-ghost btn-sm" @click=${() => this.handleDeleteShareLink(l)}>
+                                      撤销
+                                    </button>
+                                  `
+                                : null}
                             </div>
                           </div>
                         `;

@@ -162,7 +162,15 @@ export class PineAdminView extends LitElement {
     super.connectedCallback();
     this.tab = this.adminTab;
     appState.addEventListener('change', this.onStateChange);
-    void this.loadAll();
+    void appState.ready.then(() => {
+      if (!this.isConnected) return;
+      if (!appState.isSystemAdmin()) {
+        this.loading = false;
+        this.loadError = '需要系统管理员权限才能访问平台管理端';
+        return;
+      }
+      void this.loadAll();
+    });
   }
 
   override disconnectedCallback(): void {

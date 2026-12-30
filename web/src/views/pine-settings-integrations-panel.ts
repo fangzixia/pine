@@ -146,6 +146,8 @@ export class PineSettingsIntegrationsPanel extends LitElement {
       appState.showToast('测试通知已发送成功', 'success');
     } catch (e) {
       appState.showToast(e instanceof ApiClientError ? e.message : '发送测试失败', 'danger');
+    } finally {
+      await this.loadData();
     }
   }
 
@@ -268,7 +270,7 @@ export class PineSettingsIntegrationsPanel extends LitElement {
                         <strong style="margin-left:6px;">${ch.name}</strong>
                         ${ch.last_delivery_status
                           ? html`<span
-                              class="badge ${ch.last_delivery_status === 'succeeded' ? 'st-ok' : 'st-danger'}"
+                              class="badge ${ch.last_delivery_status === 'succeeded' ? 'st-ok' : 'st-err'}"
                               style="margin-left:6px;"
                               title=${ch.last_delivery_error || ''}
                             >
@@ -302,8 +304,13 @@ export class PineSettingsIntegrationsPanel extends LitElement {
                               tone: 'danger',
                             });
                             if (!ok) return;
-                            await api.deleteNotificationChannel(ch.id);
-                            await this.loadData();
+                            try {
+                              await api.deleteNotificationChannel(ch.id);
+                              appState.showToast('已删除通知渠道', 'success');
+                              await this.loadData();
+                            } catch (e) {
+                              appState.showToast(e instanceof ApiClientError ? e.message : '删除通知渠道失败', 'danger');
+                            }
                           }}
                         >
                           删除
@@ -451,8 +458,13 @@ export class PineSettingsIntegrationsPanel extends LitElement {
                             tone: 'danger',
                           });
                           if (!ok) return;
-                          await api.deleteMCPServer(srv.id);
-                          await this.loadData();
+                          try {
+                            await api.deleteMCPServer(srv.id);
+                            appState.showToast('已删除外部连接', 'success');
+                            await this.loadData();
+                          } catch (e) {
+                            appState.showToast(e instanceof ApiClientError ? e.message : '删除外部连接失败', 'danger');
+                          }
                         }}
                       >
                         删除

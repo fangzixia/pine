@@ -49,7 +49,16 @@ func (s *Server) handleLiveEventsSSE(w http.ResponseWriter, r *http.Request, org
 		types = append(types, eventbus.EventNotificationCreate)
 	}
 
+	if s.bus == nil {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.Header().Set("Cache-Control", "no-cache")
+		_, _ = fmt.Fprint(w, ": connected\n\n")
+		flusher.Flush()
+		return nil
+	}
+
 	ch, unsubscribe := s.bus.Subscribe(org.OrganizationID, eventbus.Filter{
+		UserID:    org.UserID,
 		ProjectID: projectID,
 		Types:     types,
 	})
@@ -62,10 +71,6 @@ func (s *Server) handleLiveEventsSSE(w http.ResponseWriter, r *http.Request, org
 	// 立即发出连接就绪注释，确保浏览器 EventSource 立刻触发 open 事件。
 	_, _ = fmt.Fprint(w, ": connected\n\n")
 	flusher.Flush()
-
-	if s.bus == nil {
-		return nil
-	}
 
 	pending := make(map[string]liveActivityEnvelope)
 	lastSent := make(map[string]time.Time)
@@ -189,10 +194,15 @@ func (s *Server) handleJobSSE(w http.ResponseWriter, r *http.Request, org *auth.
 	}
 
 	// 先建立事件订阅再查历史日志，彻底消除“查完历史到开始订阅之间”的事件竞态丢失窗口。
-	ch, unsubscribe := s.bus.Subscribe(org.OrganizationID, eventbus.Filter{
-		JobID: jobID,
-		Types: []eventbus.EventType{eventbus.EventJobLog, eventbus.EventJobState},
-	})
+	var ch <-chan eventbus.Event
+	unsubscribe := func() {}
+	if s.bus != nil {
+		ch, unsubscribe = s.bus.Subscribe(org.OrganizationID, eventbus.Filter{
+			UserID: org.UserID,
+			JobID:  jobID,
+			Types:  []eventbus.EventType{eventbus.EventJobLog, eventbus.EventJobState},
+		})
+	}
 	defer unsubscribe()
 
 	job, logs, err := s.repo.GetJobWithLogs(r.Context(), org.OrganizationID, jobID, cursor)

@@ -19,7 +19,7 @@ const maxLiveActivityRunes = 120
 // IsInternalLogKind 判断日志类型是否属于仅用于前端统计/结构化面板的内部事件，不适合作为单行动态展示。
 func IsInternalLogKind(kind string) bool {
 	switch strings.TrimSpace(kind) {
-	case "usage", "stats", "todo", "compact":
+	case "usage", "stats", "todo", "compact", "metrics":
 		return true
 	default:
 		return false

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"strings"
 	"sync/atomic"
@@ -34,26 +35,18 @@ func ValidateURL(ctx context.Context, raw string, allowPrivate bool) error {
 	if trimmed == "" {
 		return fmt.Errorf("出站地址不能为空")
 	}
-	lower := strings.ToLower(trimmed)
-	if !strings.HasPrefix(lower, "http://") && !strings.HasPrefix(lower, "https://") {
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return fmt.Errorf("出站地址格式无效: %w", err)
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
 		return fmt.Errorf("仅支持 http/https 协议")
 	}
-	host := ""
-	if _, after, ok := strings.Cut(trimmed, "://"); ok {
-		rest := after
-		if slash := strings.Index(rest, "/"); slash >= 0 {
-			rest = rest[:slash]
-		}
-		if at := strings.LastIndex(rest, "@"); at >= 0 {
-			return fmt.Errorf("出站地址不允许携带用户信息")
-		}
-		if colon := strings.LastIndex(rest, ":"); colon >= 0 && !strings.Contains(rest, "]") {
-			host = rest[:colon]
-		} else {
-			host = rest
-		}
+	if u.User != nil {
+		return fmt.Errorf("出站地址不允许携带用户信息")
 	}
-	host = strings.Trim(host, "[]")
+	host := strings.TrimSpace(u.Hostname())
 	if host == "" {
 		return fmt.Errorf("出站地址缺少主机名")
 	}

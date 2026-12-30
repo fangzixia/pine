@@ -47,6 +47,26 @@ func (s *Server) sendActivationEmail(ctx context.Context, to, displayName, rawTo
 	return nil
 }
 
+// sendOrgInvitationEmail 向已有平台账号发送组织加入邀请邮件，需本人在账号管理页确认接受后才生效。
+func (s *Server) sendOrgInvitationEmail(ctx context.Context, to, orgName, role string) error {
+	base := strings.TrimRight(strings.TrimSpace(s.cfg.PublicBaseURL), "/")
+	if base == "" {
+		base = "http://localhost:8080"
+	}
+	roleLabel := "成员"
+	if role == "admin" {
+		roleLabel = "管理员"
+	}
+	text := fmt.Sprintf("你好：\n\n"+
+		"组织「%s」邀请你作为%s加入。请登录平台前往账号管理页面查看并确认是否接受该邀请（7 天内有效）：\n%s/account\n\n"+
+		"在您本人主动接受邀请之前，您的账号不会被加入该组织。如非预期操作请直接忽略或拒绝。\n", orgName, roleLabel, base)
+	if err := s.sendAccountMail(ctx, to, fmt.Sprintf("【平台】组织「%s」邀请你加入", orgName), text); err != nil {
+		s.logger.WarnContext(ctx, "发送组织加入邀请邮件失败", "to", to, "error", err)
+		return err
+	}
+	return nil
+}
+
 // sendPasswordResetEmail 发送密码重置邮件（30 分钟内有效，仅可使用一次）。
 func (s *Server) sendPasswordResetEmail(ctx context.Context, to, displayName, rawToken string) error {
 	link := s.accountLink(rawToken)
@@ -84,8 +104,9 @@ func (s *Server) handleForgotPassword(w http.ResponseWriter, r *http.Request, re
 		if appErr, ok := apperr.AsAppError(err); !ok || appErr.HTTPStatus != http.StatusNotFound {
 			s.logger.WarnContext(r.Context(), "处理密码找回请求失败", "error", err)
 		}
-	} else if sendErr := s.sendPasswordResetEmail(r.Context(), email, displayName, raw); sendErr != nil {
-		// 邮件发送失败不向调用方暴露账号存在与否
+	} else {
+		// 邮件发送失败不向调用方暴露账号存在与否（底层 sendPasswordResetEmail 已写告警日志）。
+		_ = s.sendPasswordResetEmail(r.Context(), email, displayName, raw)
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true}, reqID)
 	return nil

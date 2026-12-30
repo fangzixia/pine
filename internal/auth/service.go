@@ -100,7 +100,10 @@ type OrgMember struct {
 	DisplayName string `json:"display_name"`
 	Role        string `json:"role"`
 	// PendingActivation 表示账号尚未激活：密码由账号本人通过激活邮件设置后方可登录。
-	PendingActivation bool      `json:"pending_activation"`
+	PendingActivation bool `json:"pending_activation"`
+	// InvitationPending 表示该邮箱对应已有平台账号，已发出加入邀请待对方本人同意后正式成为组织成员。
+	InvitationPending bool      `json:"invitation_pending,omitempty"`
+	InviteCode        string    `json:"-"`
 	JoinedAt          time.Time `json:"joined_at"`
 }
 
@@ -122,11 +125,12 @@ type Service struct {
 	store  Store
 	cipher *crypto.Cipher
 
-	loginMu        sync.Mutex
-	loginAttempts  map[string]*loginAttempt
-	lastSweep      time.Time
-	forgotMu       sync.Mutex
-	forgotAttempts map[string][]time.Time
+	loginMu         sync.Mutex
+	loginAttempts   map[string]*loginAttempt
+	lastSweep       time.Time
+	forgotMu        sync.Mutex
+	forgotAttempts  map[string][]time.Time
+	lastForgotSweep time.Time
 
 	adminMu             sync.RWMutex
 	platformAdminEmails map[string]bool
@@ -143,7 +147,7 @@ func NewService(store Store, cipher *crypto.Cipher) *Service {
 	}
 }
 
-// SetPlatformAdminEmails 设置启动引导用的系统管理员邮箱名单；命中的新注册账号会自动授予 system_admin。
+// SetPlatformAdminEmails 设置启动引导用的系统管理员邮箱名单。
 func (s *Service) SetPlatformAdminEmails(emails []string) {
 	s.adminMu.Lock()
 	defer s.adminMu.Unlock()
@@ -154,12 +158,6 @@ func (s *Service) SetPlatformAdminEmails(emails []string) {
 			s.platformAdminEmails[email] = true
 		}
 	}
-}
-
-func (s *Service) isBootstrapAdminEmail(email string) bool {
-	s.adminMu.RLock()
-	defer s.adminMu.RUnlock()
-	return s.platformAdminEmails[strings.ToLower(strings.TrimSpace(email))]
 }
 
 func loginAttemptKey(email, ip string) string {
@@ -389,12 +387,28 @@ func normalizeAccountEmail(raw string) (string, error) {
 	return email, nil
 }
 
-// allowForgotRequest 对“忘记密码”请求按邮箱 + 来源 IP 做滑动窗口限流，防止邮件轰炸与枚举。
+// allowForgotRequest 对“忘记密码”请求按邮箱 + 来源 IP 做滑动窗口限流，并定期清理过期分桶防止内存泄漏。
 func (s *Service) allowForgotRequest(email, ip string) bool {
 	key := loginAttemptKey(email, ip)
 	now := time.Now()
 	s.forgotMu.Lock()
 	defer s.forgotMu.Unlock()
+	if s.lastForgotSweep.IsZero() || now.Sub(s.lastForgotSweep) > loginLimiterSweep {
+		for k, times := range s.forgotAttempts {
+			alive := times[:0]
+			for _, t := range times {
+				if now.Sub(t) < forgotWindow {
+					alive = append(alive, t)
+				}
+			}
+			if len(alive) == 0 {
+				delete(s.forgotAttempts, k)
+			} else {
+				s.forgotAttempts[k] = alive
+			}
+		}
+		s.lastForgotSweep = now
+	}
 	hits := s.forgotAttempts[key]
 	kept := hits[:0]
 	for _, t := range hits {

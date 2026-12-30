@@ -74,25 +74,38 @@ type AdminOverview struct {
 
 // AdminOrg 表示平台管理端可见的组织元数据视图（不含租户项目/需求/密钥内容）。
 type AdminOrg struct {
-	ID              string    `json:"id"`
-	Slug            string    `json:"slug"`
-	Name            string    `json:"name"`
-	Status          string    `json:"status"`
-	SuspendedReason string    `json:"suspended_reason,omitempty"`
-	MemberCount     int       `json:"member_count"`
-	ProjectCount    int       `json:"project_count"`
-	CreatedAt       time.Time `json:"created_at"`
+	ID                 string    `json:"id"`
+	Slug               string    `json:"slug"`
+	Name               string    `json:"name"`
+	Status             string    `json:"status"`
+	SuspendedReason    string    `json:"suspended_reason,omitempty"`
+	MemberCount        int       `json:"member_count"`
+	ProjectCount       int       `json:"project_count"`
+	MaxProjects        int       `json:"max_projects"`
+	DailyTokenLimit    int64     `json:"daily_token_limit"`
+	MaxActiveSandboxes int       `json:"max_active_sandboxes"`
+	CreatedAt          time.Time `json:"created_at"`
 	// OwnerPendingActivation 仅在创建组织的响应中返回：表示本次创建为未注册的所有者邮箱
 	// 自动新建了待激活账号（已发送激活邮件，由本人在激活链接中设置密码）。
 	OwnerPendingActivation bool `json:"owner_pending_activation,omitempty"`
 }
 
-// UpdateAdminOrgPatch 表示系统管理员可修改的组织元数据字段。
+// OrgQuotas 表示平台管理员为租户配置的资源与 AI Token 配额（0 表示不限）。
+type OrgQuotas struct {
+	MaxProjects        int   `json:"max_projects"`
+	DailyTokenLimit    int64 `json:"daily_token_limit"`
+	MaxActiveSandboxes int   `json:"max_active_sandboxes"`
+}
+
+// UpdateAdminOrgPatch 表示系统管理员可修改的组织元数据与配额字段。
 type UpdateAdminOrgPatch struct {
-	Name   *string `json:"name"`
-	Slug   *string `json:"slug"`
-	Status *string `json:"status"`
-	Reason string  `json:"reason"`
+	Name               *string `json:"name"`
+	Slug               *string `json:"slug"`
+	Status             *string `json:"status"`
+	MaxProjects        *int    `json:"max_projects"`
+	DailyTokenLimit    *int64  `json:"daily_token_limit"`
+	MaxActiveSandboxes *int    `json:"max_active_sandboxes"`
+	Reason             string  `json:"reason"`
 }
 
 // CreateAdminOrgInput 表示系统管理员创建组织的请求参数。
@@ -160,9 +173,32 @@ type UpdateAdminUserInput struct {
 	PlatformRole *string
 }
 
-// CreateOrgMemberAccountInput 表示组织所有者/管理员为未注册邮箱开户并建立组织成员关系的请求参数。
-// 账号为全局账号且初始无密码（待激活），由账号本人通过激活邮件设置密码；不创建个人工作区。
-// Role 为开户时分配的组织角色（admin 或 member，默认 member），权限随角色由权限矩阵自动授予。
+// BootstrapAdminInput 表示空库首次引导创建系统管理员与初始团队组织的参数（由运维 CLI 执行）。
+type BootstrapAdminInput struct {
+	Email        string
+	DisplayName  string
+	PasswordHash string
+	OrgName      string
+	OrgSlug      string
+}
+
+// OrgInvitation 表示跨组织成员加入邀请：已有账号需经本人同意接受邀请后才加入目标组织，防止任意组织强行拉人或枚举账号。
+type OrgInvitation struct {
+	ID               string    `json:"id"`
+	OrganizationID   string    `json:"organization_id"`
+	OrganizationName string    `json:"organization_name,omitempty"`
+	OrganizationSlug string    `json:"organization_slug,omitempty"`
+	Email            string    `json:"email"`
+	Role             string    `json:"role"`
+	InviteCode       string    `json:"invite_code"`
+	Status           string    `json:"status"` // pending | accepted | declined | revoked
+	InvitedBy        string    `json:"invited_by"`
+	ExpiresAt        time.Time `json:"expires_at"`
+	CreatedAt        time.Time `json:"created_at"`
+}
+
+// CreateOrgMemberAccountInput 表示组织所有者/管理员按邮箱为本组织新增成员的请求参数。
+// 若邮箱尚未注册，创建全局待激活账号并直接加入；若邮箱已注册，则创建组织加入邀请由本人同意后加入。
 type CreateOrgMemberAccountInput struct {
 	OrganizationID string `json:"-"`
 	Email          string `json:"email"`

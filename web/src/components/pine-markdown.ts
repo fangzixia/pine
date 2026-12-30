@@ -478,6 +478,6 @@ function isSafeHref(href: string): boolean {
     low.startsWith('http://') ||
     low.startsWith('https://') ||
     low.startsWith('mailto:') ||
-    low.startsWith('/')
+    (low.startsWith('/') && !low.startsWith('//'))
   );
 }

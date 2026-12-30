@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	udiff "github.com/aymanbagabas/go-udiff"
 	"pine/internal/agent/harness"
 	"pine/internal/domain"
 	"pine/internal/llm"
@@ -415,8 +416,7 @@ func buildCodingToolRegistry(sbx sandbox.Provider, sandboxID string, state *codi
 				timeoutSec = maxCmdTimeoutSec
 			}
 
-			// 首次安装依赖（如浏览器二进制下载）可能在结束前长时间无输出，
-			// 定时心跳让前端与模型区分「正在安装」和「命令卡死」。
+			// 首次安装依赖或长构建期间实时节流推送增量输出；无新输出时每 30 秒发心跳区分「运行中」与「卡死」。
 			var emitMu sync.Mutex
 			emitSafe := func(ev harness.Event) {
 				emitMu.Lock()
@@ -424,20 +424,74 @@ func buildCodingToolRegistry(sbx sandbox.Provider, sandboxID string, state *codi
 				emit(ev)
 			}
 			emitSafe(harness.Event{Kind: "cmd", Text: "$ " + command})
+
+			var (
+				streamMu       sync.Mutex
+				streamBuf      strings.Builder
+				lastOutputTime = time.Now()
+				streamFlushes  int
+			)
+			const maxStreamFlushes = 24
+			flushStream := func(force bool) {
+				streamMu.Lock()
+				if streamBuf.Len() == 0 || streamFlushes >= maxStreamFlushes {
+					streamMu.Unlock()
+					return
+				}
+				if !force && streamBuf.Len() < 900 {
+					streamMu.Unlock()
+					return
+				}
+				chunk := strings.TrimSpace(streamBuf.String())
+				streamBuf.Reset()
+				streamFlushes++
+				streamMu.Unlock()
+				if chunk != "" {
+					emitSafe(harness.Event{Kind: "cmd", Text: harness.TruncateHeadTail(chunk, 900)})
+				}
+			}
+			onOutput := func(_ string, chunk string) {
+				if strings.TrimSpace(chunk) == "" {
+					return
+				}
+				streamMu.Lock()
+				lastOutputTime = time.Now()
+				if streamFlushes < maxStreamFlushes {
+					if streamBuf.Len() > 0 && !strings.HasSuffix(streamBuf.String(), "\n") {
+						streamBuf.WriteByte('\n')
+					}
+					streamBuf.WriteString(chunk)
+				}
+				shouldFlush := streamBuf.Len() >= 900
+				streamMu.Unlock()
+				if shouldFlush {
+					flushStream(false)
+				}
+			}
+
 			heartbeatStop := make(chan struct{})
 			var heartbeat sync.WaitGroup
 			heartbeat.Go(func() {
-				ticker := time.NewTicker(30 * time.Second)
-				defer ticker.Stop()
-				for elapsed := 30; ; elapsed += 30 {
+				flushTicker := time.NewTicker(2 * time.Second)
+				defer flushTicker.Stop()
+				started := time.Now()
+				lastBeat := started
+				for {
 					select {
 					case <-heartbeatStop:
 						return
-					case <-ticker.C:
-						emitSafe(harness.Event{
-							Kind: "info",
-							Text: fmt.Sprintf("命令仍在执行中（已耗时 %ds，超时上限 %ds）", elapsed, timeoutSec),
-						})
+					case now := <-flushTicker.C:
+						flushStream(true)
+						streamMu.Lock()
+						idle := now.Sub(lastOutputTime)
+						streamMu.Unlock()
+						if idle >= 28*time.Second && now.Sub(lastBeat) >= 28*time.Second {
+							lastBeat = now
+							emitSafe(harness.Event{
+								Kind: "info",
+								Text: fmt.Sprintf("命令仍在执行中（已耗时 %ds，超时上限 %ds）", int(now.Sub(started).Seconds()), timeoutSec),
+							})
+						}
 					}
 				}
 			})
@@ -445,9 +499,10 @@ func buildCodingToolRegistry(sbx sandbox.Provider, sandboxID string, state *codi
 				Command: command,
 				WorkDir: workDir,
 				Timeout: time.Duration(timeoutSec) * time.Second,
-			}, nil)
+			}, onOutput)
 			close(heartbeatStop)
 			heartbeat.Wait()
+			flushStream(true)
 			if err != nil {
 				emitSafe(harness.Event{Kind: "err", Text: "命令执行失败: " + err.Error()})
 				return harness.ToolResult{Output: "error: " + err.Error(), IsError: true}
@@ -511,11 +566,16 @@ func parseEditPairs(args map[string]any) ([]editPair, error) {
 	return []editPair{{OldText: oldText, NewText: newText}}, nil
 }
 
-// applyExactEdits 对原文本执行原子精确替换：先全部校验存在且唯一，再按顺序替换。
+// applyExactEdits 对原文本执行原子精确替换：先全部校验存在且唯一，再按顺序替换；
+// 未命中时附带候选行号提示，减少模型额外 read_file 往返。
 func applyExactEdits(before string, edits []editPair) (string, error) {
 	for i, ed := range edits {
 		count := strings.Count(before, ed.OldText)
 		if count == 0 {
+			hint := formatEditMismatchHint(before, ed.OldText)
+			if hint != "" {
+				return "", fmt.Errorf("第 %d 处编辑未找到精确匹配的 old_text。%s", i+1, hint)
+			}
 			return "", fmt.Errorf("第 %d 处编辑未找到精确匹配的 old_text，请先 read_file 确认最新行内容与缩进", i+1)
 		}
 		if count > 1 {
@@ -532,56 +592,21 @@ func applyExactEdits(before string, edits []editPair) (string, error) {
 	return current, nil
 }
 
-// buildUnifiedDiff 计算真实的行级 Unified Diff 并返回增量行与删除行统计。
+// buildUnifiedDiff 基于标准 Myers 差分算法生成真实多 Hunk Unified Diff 并统计精确增删行数。
 func buildUnifiedDiff(relPath, before, after string) (string, int, int) {
-	if before == "" && after == "" {
+	if before == after {
 		return "", 0, 0
 	}
-	oldLines := splitLinesForDiff(before)
-	newLines := splitLinesForDiff(after)
-
-	// 公共前缀与公共后缀裁剪，避免全文件标红标绿，同时保持 O(N) 高效。
-	prefix := 0
-	for prefix < len(oldLines) && prefix < len(newLines) && oldLines[prefix] == newLines[prefix] {
-		prefix++
+	patch := udiff.Unified("a/"+relPath, "b/"+relPath, before, after)
+	var adds, dels int
+	for line := range strings.SplitSeq(patch, "\n") {
+		if strings.HasPrefix(line, "+") && !strings.HasPrefix(line, "+++") {
+			adds++
+		} else if strings.HasPrefix(line, "-") && !strings.HasPrefix(line, "---") {
+			dels++
+		}
 	}
-	oldEnd := len(oldLines)
-	newEnd := len(newLines)
-	for oldEnd > prefix && newEnd > prefix && oldLines[oldEnd-1] == newLines[newEnd-1] {
-		oldEnd--
-		newEnd--
-	}
-
-	dels := oldEnd - prefix
-	adds := newEnd - prefix
-
-	var sb strings.Builder
-	fmt.Fprintf(&sb, "--- a/%s\n+++ b/%s\n", relPath, relPath)
-	ctxStart := max(0, prefix-3)
-	ctxOldEnd := min(len(oldLines), oldEnd+3)
-	ctxNewEnd := min(len(newLines), newEnd+3)
-	fmt.Fprintf(&sb, "@@ -%d,%d +%d,%d @@\n", ctxStart+1, ctxOldEnd-ctxStart, ctxStart+1, ctxNewEnd-ctxStart)
-
-	for i := ctxStart; i < prefix; i++ {
-		sb.WriteString(" " + oldLines[i] + "\n")
-	}
-	for i := prefix; i < oldEnd; i++ {
-		sb.WriteString("-" + oldLines[i] + "\n")
-	}
-	for i := prefix; i < newEnd; i++ {
-		sb.WriteString("+" + newLines[i] + "\n")
-	}
-	for i := oldEnd; i < ctxOldEnd; i++ {
-		sb.WriteString(" " + oldLines[i] + "\n")
-	}
-	return sb.String(), adds, dels
-}
-
-func splitLinesForDiff(s string) []string {
-	if s == "" {
-		return nil
-	}
-	return slices.Collect(strings.SplitSeq(s, "\n"))
+	return patch, adds, dels
 }
 
 func strArg(args map[string]any, key string) string {

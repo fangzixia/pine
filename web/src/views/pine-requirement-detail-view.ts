@@ -1,19 +1,16 @@
-import { LitElement, css, html } from 'lit';
+import { LitElement, html } from 'lit';
 import { customElement, property, state } from 'lit/decorators.js';
 import {
   api,
   ApiClientError,
-  formatTokens,
   projectTypeLabel,
   type AcceptanceTrialResult,
   type ActionDescriptor,
   type AgentSession,
-  type FileChange,
   type JobLog,
   type Requirement,
   type RequirementDetail,
   type RequirementStatus,
-  type UIReviewReport,
 } from '../api/client';
 import { appState, formatLocalTime, formatRelativeTime, requirementStatusMeta } from '../state/app-state';
 import {
@@ -32,7 +29,6 @@ import '../components/pine-charts';
 import '../components/pine-agent-panel';
 import '../components/pine-markdown';
 import '../components/pine-self-test-card';
-import type { SelfTestCheckView } from '../components/pine-self-test-card';
 import '../components/pine-nonweb-acceptance';
 import '../components/pine-empty-state';
 import '../components/pine-ai-composer';
@@ -40,13 +36,27 @@ import '../components/ui';
 import type { PineTabItem } from '../components/ui';
 import '../components/templates';
 import type { AIComposerAttachment, AIComposerSubmitDetail } from '../components/pine-ai-composer';
-import type {
-  AcceptanceTrialEventDetail,
-  APIEndpointItem,
-  DeliverableArtifactItem,
-  DesktopDeliverableItem,
-  NonWebSampleRun,
-} from '../components/pine-nonweb-acceptance';
+import type { AcceptanceTrialEventDetail } from '../components/pine-nonweb-acceptance';
+import { pineRequirementDetailStyles } from './pine-requirement-detail-styles';
+import {
+  buildSelfTestData,
+  extractBackendEndpoints,
+  extractCLISamples,
+  extractDeliverables,
+  extractDesktopVerification,
+  extractUIReview,
+  jobKindLabel,
+  resolveRequirementProjectType,
+  verificationMethodLabel,
+  verifyStatusBadge,
+  verifyTierLabel,
+} from './pine-requirement-detail-helpers';
+import {
+  renderCriteriaCard,
+  renderReadOnlyUIReviewCard,
+  renderSnapshotGrid,
+  renderTechDetailsDrawer,
+} from './pine-requirement-detail-renderers';
 
 type DetailTab = 'acceptance' | 'align' | 'progress';
 type AcceptanceDrawer = 'none' | 'summary' | 'feedback';
@@ -98,8 +108,13 @@ export class PineRequirementDetailView extends LitElement {
   private logFlushRaf = 0;
   private logResizeObserver?: ResizeObserver;
 
+  private pollTimer: number | null = null;
+  private loadSeq = 0;
+
   private readonly onInspectorMessage = (e: MessageEvent): void => {
-    if (e.origin !== window.location.origin) return;
+    // 预览 iframe 开启 sandbox（不含 allow-same-origin）时其 origin 为 'null'，允许同源或 sandbox 帧发来的点选事件。
+    if (e.origin !== window.location.origin && e.origin !== 'null') return;
+    if (!e.source) return;
     const data = e.data as {
       type?: string;
       selector?: string;
@@ -124,326 +139,7 @@ export class PineRequirementDetailView extends LitElement {
     pineBadgeStyles,
     pineFormStyles,
     pineLogStyles,
-    css`
-      .acceptance-stage {
-        display: flex;
-        flex-direction: column;
-        gap: 16px;
-        padding-bottom: 12px;
-      }
-      .sticky-dock {
-        position: sticky;
-        bottom: 14px;
-        z-index: 40;
-        display: flex;
-        flex-direction: column;
-        gap: 10px;
-      }
-      .dock-drawer {
-        background: var(--pine-surface);
-        border: 1px solid var(--pine-border-strong);
-        border-radius: var(--pine-radius-lg);
-        box-shadow: var(--pine-shadow-lg);
-        padding: 16px 18px;
-        max-height: 52vh;
-        overflow-y: auto;
-      }
-      .dock-bar {
-        display: flex;
-        align-items: center;
-        justify-content: space-between;
-        gap: 12px;
-        flex-wrap: wrap;
-        padding: 11px 16px;
-        background: var(--pine-surface);
-        border: 1px solid var(--pine-border-strong);
-        border-radius: var(--pine-radius-lg);
-        box-shadow: var(--pine-shadow-md);
-      }
-      .dock-group {
-        display: flex;
-        align-items: center;
-        gap: 8px;
-        flex-wrap: wrap;
-      }
-      .col-stack {
-        display: flex;
-        flex-direction: column;
-        gap: 18px;
-        min-width: 0;
-      }
-      .diff-split {
-        display: grid;
-        grid-template-columns: 230px minmax(0, 1fr);
-        min-height: 280px;
-      }
-      .diff-files {
-        border-right: 1px solid var(--pine-border);
-        background: var(--pine-surface-subtle);
-        overflow-y: auto;
-        max-height: 400px;
-      }
-      .diff-file-btn {
-        width: 100%;
-        display: flex;
-        align-items: center;
-        justify-content: space-between;
-        gap: 8px;
-        padding: 9px 12px;
-        border: none;
-        border-bottom: 1px solid var(--pine-border-subtle);
-        background: transparent;
-        text-align: left;
-        cursor: pointer;
-        font-size: 12px;
-        color: var(--pine-text);
-      }
-      .diff-file-btn:hover {
-        background: var(--pine-surface);
-      }
-      .diff-file-btn.active {
-        background: var(--pine-primary-soft);
-        color: var(--pine-primary);
-        font-weight: 600;
-      }
-      .diff-code {
-        overflow: auto;
-        max-height: 400px;
-        font-family: var(--pine-font-mono);
-        font-size: 12px;
-        line-height: 1.65;
-        background: var(--pine-surface);
-      }
-      .diff-line {
-        display: flex;
-        padding: 0 12px;
-        white-space: pre;
-      }
-      .diff-line.add {
-        background: var(--pine-success-soft);
-        color: var(--pine-success);
-      }
-      .diff-line.del {
-        background: var(--pine-danger-soft);
-        color: var(--pine-danger);
-      }
-      .diff-line.hunk {
-        background: var(--pine-primary-soft);
-        color: var(--pine-primary);
-      }
-      .tech-drawer {
-        border: 1px solid var(--pine-border);
-        border-radius: var(--pine-radius-lg);
-        background: var(--pine-surface);
-        overflow: hidden;
-      }
-      .tech-drawer > summary {
-        padding: 14px 18px;
-        cursor: pointer;
-        font-size: 13.5px;
-        font-weight: 600;
-        color: var(--pine-text-secondary);
-        user-select: none;
-        display: flex;
-        align-items: center;
-        justify-content: space-between;
-      }
-      .tech-drawer > summary:hover {
-        background: var(--pine-surface-subtle);
-      }
-      .tech-drawer-body {
-        padding: 0 18px 18px;
-        border-top: 1px solid var(--pine-border-subtle);
-        display: flex;
-        flex-direction: column;
-        gap: 16px;
-        padding-top: 16px;
-      }
-      .ann-row {
-        padding: 10px 12px;
-        border-radius: 9px;
-        border: 1px solid var(--pine-border);
-        background: var(--pine-surface-subtle);
-        font-size: 12.5px;
-      }
-      .diff-ln {
-        width: 38px;
-        flex-shrink: 0;
-        color: var(--pine-text-faint);
-        user-select: none;
-      }
-      .stat-box {
-        padding: 12px;
-        border-radius: var(--pine-radius-md);
-        background: var(--pine-surface-subtle);
-        border: 1px solid var(--pine-border);
-      }
-      .tabs {
-        flex-wrap: wrap;
-      }
-      .snapshot-card {
-        display: block;
-        width: 100%;
-        padding: 0;
-        border: 1px solid var(--pine-border);
-        border-radius: 10px;
-        overflow: hidden;
-        cursor: zoom-in;
-        background: var(--pine-surface-subtle);
-        font-family: var(--pine-font-sans);
-        text-align: left;
-        color: var(--pine-text);
-      }
-      .snapshot-card:hover {
-        border-color: var(--pine-primary-border);
-      }
-      .snapshot-card:focus-visible {
-        outline: 2px solid var(--pine-primary);
-        outline-offset: 2px;
-      }
-      .analysis-stage-card {
-        border: 1px solid var(--pine-primary-border);
-        background: var(--pine-surface);
-        border-radius: var(--pine-radius-lg);
-        padding: 18px 20px;
-        display: flex;
-        flex-direction: column;
-        gap: 14px;
-      }
-      .analysis-stage-card.warn {
-        border-color: var(--pine-warning);
-      }
-      .analysis-stage-footer {
-        display: flex;
-        align-items: center;
-        justify-content: flex-end;
-        gap: 8px;
-        padding-top: 12px;
-        border-top: 1px solid var(--pine-border-subtle);
-      }
-      .stop-sq {
-        width: 8px;
-        height: 8px;
-        border-radius: 2px;
-        background: currentColor;
-        display: inline-block;
-        flex-shrink: 0;
-      }
-      .failure-banner {
-        border: 1px solid var(--pine-danger-border);
-        background: var(--pine-danger-soft);
-        border-radius: var(--pine-radius-lg);
-        padding: 14px 18px;
-        margin-bottom: 16px;
-        display: flex;
-        flex-direction: column;
-        gap: 6px;
-      }
-      .failure-banner-head {
-        display: flex;
-        align-items: center;
-        justify-content: space-between;
-        gap: 10px;
-        flex-wrap: wrap;
-        font-size: 13.5px;
-        font-weight: 600;
-        color: var(--pine-danger);
-      }
-      .failure-banner-msg {
-        font-size: 13px;
-        line-height: 1.6;
-        color: var(--pine-text);
-        word-break: break-word;
-      }
-      .analysis-summary-bar {
-        padding: 10px 14px;
-        border-radius: 10px;
-        background: var(--pine-primary-soft);
-        border: 1px solid var(--pine-primary-border);
-        font-size: 13px;
-        line-height: 1.6;
-        color: var(--pine-text);
-      }
-      .analysis-q-card {
-        padding: 12px 14px;
-        border-radius: 10px;
-        border: 1px solid var(--pine-border);
-        background: var(--pine-surface-subtle);
-        display: flex;
-        flex-direction: column;
-        gap: 8px;
-      }
-      .analysis-q-opts {
-        display: flex;
-        flex-wrap: wrap;
-        gap: 8px;
-      }
-      .analysis-q-opt {
-        display: inline-flex;
-        align-items: center;
-        padding: 6px 12px;
-        border-radius: 8px;
-        border: 1px solid var(--pine-border);
-        background: var(--pine-surface);
-        color: var(--pine-text-secondary);
-        font-size: 12.5px;
-        line-height: 1.45;
-        text-align: left;
-        cursor: pointer;
-        font-family: var(--pine-font-sans);
-        transition: border-color 140ms ease, background 140ms ease, color 140ms ease;
-      }
-      .analysis-q-opt:hover {
-        border-color: var(--pine-primary-border);
-        color: var(--pine-text);
-      }
-      .analysis-q-opt.selected {
-        border-color: var(--pine-primary);
-        background: var(--pine-primary-soft);
-        color: var(--pine-primary);
-        font-weight: 600;
-      }
-      @media (max-width: 1080px) {
-        .diff-split {
-          grid-template-columns: 1fr;
-        }
-        .diff-files {
-          border-right: none;
-          border-bottom: 1px solid var(--pine-border);
-        }
-      }
-      /* 窄屏验收台：底部操作条随内容流式排列，避免与页签、验收标准按钮和右下角助手重叠 */
-      @media (max-width: 820px) {
-        .acceptance-stage {
-          gap: 12px;
-        }
-        .sticky-dock {
-          position: static;
-          margin-right: 0;
-          bottom: auto;
-        }
-        .dock-bar {
-          flex-direction: column;
-          align-items: stretch;
-          padding: 10px 12px;
-          gap: 8px;
-        }
-        .dock-group {
-          width: 100%;
-          justify-content: flex-start;
-        }
-        .dock-group:last-child {
-          justify-content: flex-end;
-        }
-        .dock-drawer {
-          padding: 12px 14px;
-          max-height: 48vh;
-        }
-        .tab {
-          height: 38px;
-        }
-      }
-    `,
+    pineRequirementDetailStyles,
   ];
 
   private readonly onAppStateChange = (): void => {
@@ -467,6 +163,8 @@ export class PineRequirementDetailView extends LitElement {
     super.disconnectedCallback();
     window.removeEventListener('message', this.onInspectorMessage);
     appState.removeEventListener('change', this.onAppStateChange);
+    this.clearPollTimer();
+    this.loadSeq += 1;
     this.stopSSE?.();
     this.stopSSE = null;
     if (this.logFlushRaf) cancelAnimationFrame(this.logFlushRaf);
@@ -476,8 +174,31 @@ export class PineRequirementDetailView extends LitElement {
     this.logResizeObserver = undefined;
   }
 
+  private clearPollTimer(): void {
+    if (this.pollTimer !== null) {
+      window.clearTimeout(this.pollTimer);
+      this.pollTimer = null;
+    }
+  }
+
+  private schedulePollReload(): void {
+    if (!this.isConnected) return;
+    this.clearPollTimer();
+    const seq = this.loadSeq;
+    this.pollTimer = window.setTimeout(() => {
+      this.pollTimer = null;
+      if (!this.isConnected || seq !== this.loadSeq) return;
+      const st = this.detail?.requirement.status;
+      if (st === 'planning' || st === 'testing' || st === 'developing' || st === 'deploying') {
+        void this.load(true);
+      }
+    }, 1000);
+  }
+
   override updated(changed: Map<string, unknown>): void {
     if (changed.has('requirementId') && this.requirementId) {
+      this.clearPollTimer();
+      this.loadSeq += 1;
       this.stopSSE?.();
       this.stopSSE = null;
       this.acceptanceDrawer = 'none';
@@ -533,9 +254,18 @@ export class PineRequirementDetailView extends LitElement {
   }
 
   private async load(autoPickTab = false): Promise<void> {
+    const seq = ++this.loadSeq;
+    const reqId = this.requirementId;
+    this.clearPollTimer();
     try {
-      const d = await api.getRequirement(this.requirementId);
+      const d = await api.getRequirement(reqId);
+      if (!this.isConnected || seq !== this.loadSeq || this.requirementId !== reqId) return;
       this.detail = d;
+      // 跨项目通知跳转时自动纠正路由中的 projectId，确保项目形态与导航一致。
+      if (d.requirement.project_id && d.requirement.project_id !== this.projectId) {
+        this.projectId = d.requirement.project_id;
+        appState.navigate(`/projects/${d.requirement.project_id}/requirements/${d.requirement.id}`);
+      }
       void this.refreshAgentSession();
       if (autoPickTab) {
         if (d.requirement.status === 'reviewing' || d.requirement.status === 'accepted' || d.requirement.status === 'deployed') {
@@ -554,6 +284,7 @@ export class PineRequirementDetailView extends LitElement {
       const jobId = d.active_job_id || d.latest_job_id;
       if (jobId) {
         const jr = await api.getJob(jobId, 0);
+        if (!this.isConnected || seq !== this.loadSeq || this.requirementId !== reqId) return;
         this.liveStats = { turns: 0, toolCalls: 0, additions: 0, deletions: 0 };
         const visibleLogs: JobLog[] = [];
         let seenTools = 0;
@@ -581,9 +312,11 @@ export class PineRequirementDetailView extends LitElement {
         void this.refreshDeploySession(d, this.logs);
         if (jr.job.status === 'running' || jr.job.status === 'queued') {
           this.stopSSE?.();
+          const lastLogId = visibleLogs.length > 0 ? visibleLogs[visibleLogs.length - 1]?.id ?? 0 : 0;
           this.stopSSE = api.subscribeJobEvents(
             jobId,
             (log) => {
+              if (!this.isConnected || seq !== this.loadSeq) return;
               if (log.kind === 'usage') {
                 this.applyLiveUsage(log.meta);
                 return;
@@ -614,14 +347,15 @@ export class PineRequirementDetailView extends LitElement {
               }
             },
             () => {
+              if (!this.isConnected || seq !== this.loadSeq) return;
               void this.load(true);
-              window.setTimeout(() => {
-                const st = this.detail?.requirement.status;
-                if (st === 'planning' || st === 'testing' || st === 'developing' || st === 'deploying') {
-                  void this.load(true);
-                }
-              }, 1000);
-            }
+              this.schedulePollReload();
+            },
+            () => {
+              if (!this.isConnected || seq !== this.loadSeq) return;
+              this.schedulePollReload();
+            },
+            lastLogId
           );
         } else if (
           d.requirement.status === 'planning' ||
@@ -629,9 +363,7 @@ export class PineRequirementDetailView extends LitElement {
           d.requirement.status === 'testing' ||
           d.requirement.status === 'deploying'
         ) {
-          window.setTimeout(() => {
-            void this.load(true);
-          }, 1000);
+          this.schedulePollReload();
         }
       } else {
         void this.refreshDeploySession(d, this.logs);
@@ -641,13 +373,13 @@ export class PineRequirementDetailView extends LitElement {
           d.requirement.status === 'testing' ||
           d.requirement.status === 'deploying'
         ) {
-          window.setTimeout(() => {
-            void this.load(true);
-          }, 1000);
+          this.schedulePollReload();
         }
       }
     } catch {
-      appState.showToast('加载需求详情失败', 'danger');
+      if (this.isConnected && seq === this.loadSeq) {
+        appState.showToast('加载需求详情失败', 'danger');
+      }
     }
   }
 
@@ -1080,84 +812,6 @@ export class PineRequirementDetailView extends LitElement {
     appState.navigate(`/projects/${encodeURIComponent(this.projectId)}/resources#export`);
   }
 
-  private extractBackendEndpoints(): APIEndpointItem[] {
-    const raw = this.detail?.reports?.[0]?.gate_results?.['api_verification'] as
-      | { endpoints?: Array<Record<string, unknown>> }
-      | undefined;
-    if (!raw || !Array.isArray(raw.endpoints)) return [];
-    return raw.endpoints.map((ep) => ({
-      method: String(ep['method'] ?? 'GET'),
-      path: String(ep['path'] ?? '/'),
-      description: typeof ep['description'] === 'string' ? ep['description'] : undefined,
-      status_code: typeof ep['status_code'] === 'number' ? ep['status_code'] : undefined,
-      latency_ms: typeof ep['latency_ms'] === 'number' ? ep['latency_ms'] : undefined,
-      response_preview: typeof ep['response_preview'] === 'string' ? ep['response_preview'] : undefined,
-      passed: Boolean(ep['passed']),
-    }));
-  }
-
-  private extractDesktopVerification(): { framework: string; artifacts: DesktopDeliverableItem[] } {
-    const raw = this.detail?.reports?.[0]?.gate_results?.['desktop_verification'] as
-      | { framework?: string; artifacts?: Array<Record<string, unknown>> }
-      | undefined;
-    const artifacts: DesktopDeliverableItem[] = Array.isArray(raw?.artifacts)
-      ? raw.artifacts.map((a) => ({
-          name: String(a['name'] ?? ''),
-          rel_path: String(a['rel_path'] ?? ''),
-          size_bytes: typeof a['size_bytes'] === 'number' ? a['size_bytes'] : 0,
-          platform: String(a['platform'] ?? 'Desktop'),
-        }))
-      : [];
-    return { framework: typeof raw?.framework === 'string' ? raw.framework : '', artifacts };
-  }
-
-  private extractDeliverables(): DeliverableArtifactItem[] {
-    const arts = this.detail?.artifacts ?? [];
-    const latestReportId = this.detail?.reports?.[0]?.id ?? '';
-    return arts
-      .filter(
-        (a) =>
-          String(a['kind'] ?? '') === 'deliverable' &&
-          typeof a['storage_path'] === 'string' &&
-          String(a['storage_path']).startsWith('/api/v1/artifacts/file/') &&
-          (!latestReportId || String(a['report_id'] ?? '') === latestReportId)
-      )
-      .map((a) => {
-        const relPath = String(a['route_or_label'] || a['name'] || '构建产物');
-        return {
-          label: relPath.split('/').pop() || relPath,
-          rel_path: relPath,
-          url: String(a['storage_path']),
-          size_bytes: typeof a['size_bytes'] === 'number' ? a['size_bytes'] : 0,
-          mime_type: typeof a['mime_type'] === 'string' ? a['mime_type'] : '',
-        };
-      });
-  }
-
-  private resolveProjectType(): string {
-    // 历史报告可能记录已下线的 general 类型；仅接受当前四类枚举，其余回退到项目当前类型。
-    const repType = this.detail?.reports?.[0]?.gate_results?.['project_type'];
-    if (repType === 'web' || repType === 'backend' || repType === 'desktop' || repType === 'cli') return repType;
-    const proj = appState.projects.find((p) => p.id === this.projectId);
-    return proj?.project_type || '';
-  }
-
-  private extractCLISamples(): NonWebSampleRun[] {
-    const raw = this.detail?.reports?.[0]?.gate_results?.['cli_verification'];
-    if (!Array.isArray(raw)) return [];
-    return raw.map((item) => {
-      const obj = item as Record<string, unknown>;
-      return {
-        label: String(obj['label'] ?? '命令验证'),
-        command: String(obj['command'] ?? ''),
-        exit_code: typeof obj['exit_code'] === 'number' ? obj['exit_code'] : 0,
-        output: String(obj['output'] ?? ''),
-        duration_ms: typeof obj['duration_ms'] === 'number' ? obj['duration_ms'] : 0,
-        passed: Boolean(obj['passed']),
-      };
-    });
-  }
-
   private async handleSaveAnnotation(): Promise<void> {
     if (!this.detail || !this.annComment.trim()) return;
     this.busyAction = true;
@@ -1475,70 +1129,6 @@ export class PineRequirementDetailView extends LitElement {
     `;
   }
 
-  /** 渲染纯文本验收标准提示（作为后续编码与验收任务参考，不维护任何结构化状态）。 */
-  private renderCriteriaCard(criteriaText: string) {
-    const content = criteriaText.trim();
-    return html`
-      <div class="card card-pad">
-        <div class="section-head">
-          <h2>验收标准</h2>
-        </div>
-
-        ${content
-          ? html`<pine-markdown .content=${content}></pine-markdown>`
-          : html`<pine-empty-state compact icon="check" title="启动 AI 分析优化后自动生成"></pine-empty-state>`}
-      </div>
-    `;
-  }
-
-  private buildSelfTestData(): { status: string; summary: string; checks: SelfTestCheckView[]; durationMs: number } {
-    const d = this.detail;
-    if (!d) return { status: 'pending', summary: '', checks: [], durationMs: 0 };
-    if (d.requirement.status === 'testing') {
-      return { status: 'running', summary: '系统正在隔离环境中自动验证构建与核心功能，请稍候…', checks: [], durationMs: 0 };
-    }
-    const latestReport = d.reports?.[0];
-    const latestTest = d.test_runs?.[0];
-    const rawChecks = (latestReport?.gate_results?.['checks'] as Array<Record<string, unknown>> | undefined)
-      ?? (latestTest?.suites as Array<Record<string, unknown>> | undefined)
-      ?? [];
-
-    const checks: SelfTestCheckView[] = rawChecks.map((item, idx) => {
-      const st = String(item['status'] ?? 'passed');
-      const normStatus: SelfTestCheckView['status'] =
-        st === 'failed' ? 'failed' : st === 'skipped' || st === 'unverified' ? 'skipped' : 'passed';
-      return {
-        id: String(item['id'] ?? `ck-${idx}`),
-        title: String(item['title'] ?? item['name'] ?? `检查项 ${idx + 1}`),
-        category: String(item['category'] ?? 'test'),
-        status: normStatus,
-        summary: String(
-          item['summary'] ??
-            (normStatus === 'passed'
-              ? '检查已通过，功能运行正常。'
-              : normStatus === 'failed'
-                ? String(item['error'] ?? '该项检查未通过，请展开技术详情或交由 AI 修复。')
-                : '暂未自动验证，建议在下方预览中人工核对。')
-        ),
-        durationMs: typeof item['duration_ms'] === 'number' ? item['duration_ms'] : undefined,
-        command: typeof item['command'] === 'string' ? item['command'] : undefined,
-        output: typeof item['output'] === 'string'
-          ? item['output']
-          : typeof item['error'] === 'string'
-            ? item['error']
-            : undefined,
-      };
-    });
-
-    const summary =
-      typeof latestReport?.gate_results?.['business_summary'] === 'string'
-        ? String(latestReport.gate_results['business_summary'])
-        : '';
-    const status = latestTest?.status
-      ?? (latestReport?.gate_results?.['unverified'] ? 'unverified' : latestReport ? 'passed' : 'pending');
-    return { status, summary, checks, durationMs: latestTest?.duration_ms ?? 0 };
-  }
-
   private async sendFollowUp(detail: AIComposerSubmitDetail): Promise<void> {
     const clean = detail.text.trim();
     if (!clean && detail.attachments.length === 0) return;
@@ -1584,161 +1174,8 @@ export class PineRequirementDetailView extends LitElement {
     await this.transition('planning', note, '按补充意见重新分析');
   }
 
-  private extractUIReview(rep: { gate_results?: Record<string, unknown> } | undefined): UIReviewReport | null {
-    const raw = rep?.gate_results?.['ui_review'];
-    if (!raw || typeof raw !== 'object') return null;
-    const obj = raw as Partial<UIReviewReport>;
-    if (typeof obj.score !== 'number') return null;
-    return {
-      score: obj.score,
-      verdict: typeof obj.verdict === 'string' ? obj.verdict : '良好',
-      summary: typeof obj.summary === 'string' ? obj.summary : '',
-      highlights: Array.isArray(obj.highlights) ? obj.highlights.map(String) : [],
-      issues: Array.isArray(obj.issues) ? obj.issues : [],
-      evaluated_at: typeof obj.evaluated_at === 'string' ? obj.evaluated_at : undefined,
-    };
-  }
-
-  private jobKindLabel(kind?: string): string {
-    switch (kind) {
-      case 'analyze':
-        return 'AI 分析优化';
-      case 'develop':
-      case 'build':
-        return 'AI 编码';
-      case 'test':
-      case 'preview':
-        return '自动门禁';
-      case 'deploy':
-        return '发布上线';
-      case 'export':
-        return '项目导出';
-      default:
-        return '任务执行';
-    }
-  }
-
-  private verifyStatusBadge(cv: { passed?: boolean; status?: string }): { cls: string; label: string } | null {
-    switch (cv.status) {
-      case 'timed_out':
-        return { cls: 'st-warn', label: '核验超时 · 需人工复核' };
-      case 'error':
-        return { cls: 'st-err', label: '核验异常 · 需人工复核' };
-      case 'mock':
-        return { cls: 'st-neutral', label: '未核验' };
-      case 'passed':
-        return { cls: 'st-ok', label: '核验通过' };
-      case 'failed':
-        return { cls: 'st-err', label: '发现缺陷' };
-      default:
-        if (cv.passed === true) return { cls: 'st-ok', label: '核验通过' };
-        if (cv.passed === false) return { cls: 'st-err', label: '发现缺陷' };
-        return null;
-    }
-  }
-
-  private verifyTierLabel(tier?: string): string {
-    switch (tier) {
-      case 'quick_review':
-        return '快速审阅';
-      case 'deep_verify':
-        return '深度核验';
-      default:
-        return '';
-    }
-  }
-
-  private verificationMethodLabel(method?: string): string {
-    switch (method) {
-      case 'unit_test':
-        return '单元测试核验';
-      case 'api_probe':
-        return '接口探测核验';
-      case 'cli_check':
-        return '命令行核验';
-      case 'web_preview':
-        return '真实预览核验';
-      default:
-        return '综合核验';
-    }
-  }
-
-  /** 在「制作与自测」中只读展示独立验收智能体的界面视觉体检记录（无一键优化按钮）。 */
-  private renderReadOnlyUIReviewCard(review: UIReviewReport) {
-    const badgeCls = review.score >= 85 ? 'st-ok' : review.score >= 70 ? 'st-info' : 'st-warn';
-    return html`
-      <div class="card card-pad">
-        <div class="section-head">
-          <h2>独立视觉体检记录</h2>
-          <span class="badge ${badgeCls} tnum">${review.score} 分 · ${review.verdict}</span>
-        </div>
-        ${review.summary
-          ? html`<p style="margin:0 0 12px;font-size:13px;line-height:1.6;color:var(--pine-text);">${review.summary}</p>`
-          : null}
-        ${review.highlights.length > 0
-          ? html`
-              <div style="margin-bottom:12px;">
-                <div class="muted" style="font-size:12px;font-weight:600;margin-bottom:6px;">核验通过要点</div>
-                <div style="display:flex;flex-wrap:wrap;gap:6px;">
-                  ${review.highlights.map((h) => html`<span class="badge st-ok">✓ ${h}</span>`)}
-                </div>
-              </div>
-            `
-          : null}
-        ${review.issues.length > 0
-          ? html`
-              <div>
-                <div class="muted" style="font-size:12px;font-weight:600;margin-bottom:6px;">体检发现项</div>
-                <div style="display:flex;flex-direction:column;gap:8px;">
-                  ${review.issues.map(
-                    (iss) => html`
-                      <div style="padding:10px 12px;border-radius:8px;border:1px solid var(--pine-border);background:var(--pine-surface-subtle);">
-                        <div style="display:flex;align-items:center;gap:8px;margin-bottom:4px;">
-                          <span class="badge ${iss.severity === 'high' ? 'st-err' : iss.severity === 'medium' ? 'st-warn' : 'st-neutral'}">
-                            ${iss.area}
-                          </span>
-                          <span style="font-size:13px;font-weight:600;">${iss.title}</span>
-                        </div>
-                        <div class="muted" style="font-size:12.5px;line-height:1.55;">${iss.suggestion}</div>
-                      </div>
-                    `
-                  )}
-                </div>
-              </div>
-            `
-          : html`<div class="muted" style="font-size:12.5px;">未发现视觉异常</div>`}
-      </div>
-    `;
-  }
-
   private toggleAcceptanceDrawer(next: AcceptanceDrawer): void {
     this.acceptanceDrawer = this.acceptanceDrawer === next ? 'none' : next;
-  }
-
-  private renderDiff(fc: FileChange | undefined) {
-    if (!fc) {
-      return html`<pine-empty-state compact icon="file-text" title="暂无代码变更"></pine-empty-state>`;
-    }
-    const lines = (fc.patch || '// 无补丁详情').split('\n');
-    return html`
-      <div class="diff-code">
-        ${lines.map((line, i) => {
-          const cls = line.startsWith('@@')
-            ? 'hunk'
-            : line.startsWith('+') && !line.startsWith('+++')
-              ? 'add'
-              : line.startsWith('-') && !line.startsWith('---')
-                ? 'del'
-                : '';
-          return html`
-            <div class="diff-line ${cls}">
-              <span class="diff-ln tnum">${i + 1}</span>
-              <span>${line}</span>
-            </div>
-          `;
-        })}
-      </div>
-    `;
   }
 
   override render() {
@@ -1754,7 +1191,7 @@ export class PineRequirementDetailView extends LitElement {
     const reports = d.reports ?? [];
     const testRuns = d.test_runs ?? [];
     const deps = d.deployments ?? [];
-    const projectType = this.resolveProjectType();
+    const projectType = resolveRequirementProjectType(d, appState.projects, this.projectId);
     // 上线发布仅适用于 Web 与后端服务；CLI / 桌面端通过下载构建产物交付，不提供部署动作。
     const canHostedDeploy = projectType === 'web' || projectType === 'backend';
     const canWriteProject = appState.can('project:write');
@@ -1771,17 +1208,17 @@ export class PineRequirementDetailView extends LitElement {
     });
     // 验收通道由项目类型严格决定：仅 Web 项目展示页面预览，其余形态走各自的非 Web 验收台。
     const isWebProject = projectType === 'web';
-    const cliSamples = this.extractCLISamples();
-    const apiEndpoints = this.extractBackendEndpoints();
-    const desktopVer = this.extractDesktopVerification();
-    const deliverables = this.extractDeliverables();
+    const cliSamples = extractCLISamples(d);
+    const apiEndpoints = extractBackendEndpoints(d);
+    const desktopVer = extractDesktopVerification(d);
+    const deliverables = extractDeliverables(d);
     const latestPreview =
       reports[0]?.preview_url || (isWebProject && (r.status === 'reviewing' || r.status === 'accepted' || r.status === 'deployed') ? `/preview/${r.id}/` : '');
     const isRunning = Boolean(d.active_job_id) || r.status === 'developing';
     const annotations = d.annotations ?? [];
     const openAnnotations = annotations.filter((a) => a.status === 'open');
     const attachments = d.attachments ?? [];
-    const selfTest = this.buildSelfTestData();
+    const selfTest = buildSelfTestData(d);
     const canRetest = !['draft', 'planning', 'plan_review', 'developing', 'testing', 'deploying'].includes(r.status);
     const snapshotArtifacts = (this.detail?.artifacts ?? []).filter(
       (a) =>
@@ -1794,9 +1231,9 @@ export class PineRequirementDetailView extends LitElement {
     const criteriaVerification = reports[0]?.gate_results?.['criteria_verification'] as
       | { passed?: boolean; status?: string; tier?: string; summary?: string; verification_method?: string; issues?: string[] }
       | undefined;
-    const criteriaStatusBadge = criteriaVerification ? this.verifyStatusBadge(criteriaVerification) : null;
-    const criteriaTierLabel = criteriaVerification ? this.verifyTierLabel(criteriaVerification.tier) : '';
-    const uiReview = this.extractUIReview(reports[0]);
+    const criteriaStatusBadge = criteriaVerification ? verifyStatusBadge(criteriaVerification) : null;
+    const criteriaTierLabel = criteriaVerification ? verifyTierLabel(criteriaVerification.tier) : '';
+    const uiReview = extractUIReview(reports[0]);
 
     const detailTabs: PineTabItem[] = [
       { id: 'acceptance', label: '人工验收', count: openAnnotations.length || undefined },
@@ -1850,7 +1287,7 @@ export class PineRequirementDetailView extends LitElement {
           ${r.status === 'failed' &&
           (d.latest_job_error || this.logs.some((l) => l.kind === 'err' || l.kind === 'error'))
             ? html`
-                <pine-alert tone="danger" heading="${this.jobKindLabel(d.latest_job_kind)}阶段失败">
+                <pine-alert tone="danger" heading="${jobKindLabel(d.latest_job_kind)}阶段失败">
                   ${d.latest_job_error ||
                     [...this.logs].reverse().find((l) => l.kind === 'err' || l.kind === 'error')?.text ||
                     '执行失败，请展开构建日志排查原因后重试。'}
@@ -1905,35 +1342,16 @@ export class PineRequirementDetailView extends LitElement {
                     ></pine-device-preview>
                   `
                 : isWebProject && snapshotArtifacts.length > 0
-                  ? html`
-                      <div class="card card-pad">
-                        <div class="section-head">
-                          <h2>界面静态快照</h2>
-                          <span class="badge st-neutral">实时预览暂不可用</span>
-                        </div>
-                        <div class="grid-2" style="gap:12px;">
-                          ${snapshotArtifacts.map((a) => {
-                            const imgUrl = String(a['storage_path']);
-                            const label = String(a['route_or_label'] || a['name'] || '验收快照');
-                            return html`
-                              <button
-                                type="button"
-                                class="snapshot-card"
-                                aria-label=${`查看快照大图：${label}`}
-                                @click=${() => (this.lightboxUrl = imgUrl)}
-                              >
-                                <img
-                                  src=${imgUrl}
-                                  alt=${label}
-                                  style="width:100%;height:220px;object-fit:cover;object-position:top;display:block;"
-                                />
-                                <div style="padding:8px 10px;font-size:12px;font-weight:500;">${label}</div>
-                              </button>
-                            `;
-                          })}
-                        </div>
-                      </div>
-                    `
+                  ? renderSnapshotGrid(
+                      snapshotArtifacts,
+                      '界面静态快照',
+                      '实时预览暂不可用',
+                      'st-neutral',
+                      220,
+                      (url) => {
+                        this.lightboxUrl = url;
+                      }
+                    )
                   : html`
                       <pine-nonweb-acceptance
                         .projectType=${projectType}
@@ -1949,7 +1367,7 @@ export class PineRequirementDetailView extends LitElement {
                       ></pine-nonweb-acceptance>
                     `}
 
-              ${this.renderCriteriaCard(acceptanceCriteria)}
+              ${renderCriteriaCard(acceptanceCriteria)}
 
               <div class="sticky-dock">
                 ${this.acceptanceDrawer === 'summary'
@@ -2217,7 +1635,7 @@ export class PineRequirementDetailView extends LitElement {
                 </div>
 
                 <div class="col-stack">
-                  ${this.renderCriteriaCard(acceptanceCriteria)}
+                  ${renderCriteriaCard(acceptanceCriteria)}
 
                   <div class="card card-pad">
                     <div class="section-head">
@@ -2370,7 +1788,7 @@ export class PineRequirementDetailView extends LitElement {
                         ${criteriaVerification.verification_method &&
                         criteriaVerification.status !== 'timed_out' &&
                         criteriaVerification.status !== 'error'
-                          ? html`<span class="badge st-info">${this.verificationMethodLabel(criteriaVerification.verification_method)}</span>`
+                          ? html`<span class="badge st-info">${verificationMethodLabel(criteriaVerification.verification_method)}</span>`
                           : null}
                       </div>
                       <p style="margin:0;font-size:13.5px;line-height:1.65;">${criteriaVerification.summary}</p>
@@ -2387,137 +1805,34 @@ export class PineRequirementDetailView extends LitElement {
                   `
                 : null}
 
-              ${uiReview ? this.renderReadOnlyUIReviewCard(uiReview) : null}
+              ${uiReview ? renderReadOnlyUIReviewCard(uiReview) : null}
 
               ${snapshotArtifacts.length > 0
-                ? html`
-                    <div class="card card-pad">
-                      <div class="section-head">
-                        <h2>自检采集的界面快照</h2>
-                        <span class="badge st-ok">真实渲染证据</span>
-                      </div>
-                      <div class="grid-2" style="gap:12px;">
-                        ${snapshotArtifacts.map((a) => {
-                          const imgUrl = String(a['storage_path']);
-                          const label = String(a['route_or_label'] || a['name'] || '验收快照');
-                          return html`
-                            <button
-                              type="button"
-                              class="snapshot-card"
-                              aria-label=${`查看快照大图：${label}`}
-                              @click=${() => (this.lightboxUrl = imgUrl)}
-                            >
-                              <img
-                                src=${imgUrl}
-                                alt=${label}
-                                style="width:100%;height:150px;object-fit:cover;object-position:top;display:block;"
-                              />
-                              <div style="padding:8px 10px;font-size:12px;font-weight:500;">${label}</div>
-                            </button>
-                          `;
-                        })}
-                      </div>
-                    </div>
-                  `
+                ? renderSnapshotGrid(
+                    snapshotArtifacts,
+                    '自检采集的界面快照',
+                    '真实渲染证据',
+                    'st-ok',
+                    150,
+                    (url) => {
+                      this.lightboxUrl = url;
+                    }
+                  )
                 : null}
 
-              <details class="tech-drawer">
-                <summary>
-                  <span>开发者技术详情（变更 ${fileChanges.length} 个文件）</span>
-                </summary>
-                <div class="tech-drawer-body">
-                  <div class="grid-4" style="gap:10px;">
-                    <div class="stat-box">
-                      <div class="muted" style="font-size:11.5px;">研发分支</div>
-                      <div class="mono truncate" style="font-size:12.5px;font-weight:600;margin-top:4px;">${r.branch_name || '—'}</div>
-                    </div>
-                    <div class="stat-box">
-                      <div class="muted" style="font-size:11.5px;">最新提交</div>
-                      <div class="mono" style="font-size:12.5px;font-weight:600;margin-top:4px;">
-                        ${r.latest_commit_sha ? r.latest_commit_sha.slice(0, 8) : '待提交'}
-                      </div>
-                    </div>
-                    <div class="stat-box">
-                      <div class="muted" style="font-size:11.5px;">代码变更行</div>
-                      <div class="tnum" style="font-size:13px;font-weight:600;margin-top:4px;">
-                        <span style="color:var(--pine-success);">+${Math.max(latestRun?.additions ?? fileChanges.reduce((a, b) => a + b.additions, 0), this.liveStats.additions)}</span>
-                        <span style="color:var(--pine-danger);margin-left:6px;">-${Math.max(latestRun?.deletions ?? fileChanges.reduce((a, b) => a + b.deletions, 0), this.liveStats.deletions)}</span>
-                      </div>
-                    </div>
-                    <div class="stat-box">
-                      <div class="muted" style="font-size:11.5px;">累计 Token</div>
-                      <div class="mono tnum" style="font-size:13px;font-weight:600;margin-top:4px;">${formatTokens(r.token_total)}</div>
-                    </div>
-                  </div>
-
-                  <div class="card">
-                    <div class="card-header">
-                      <span style="font-weight:600;">代码变更 Diff（${fileChanges.length} 个文件）</span>
-                    </div>
-                    <div class="diff-split">
-                      <div class="diff-files">
-                        ${fileChanges.length === 0
-                          ? html`<pine-empty-state compact icon="file-text" title="暂无变更文件"></pine-empty-state>`
-                          : fileChanges.map(
-                              (fc, idx) => html`
-                                <button
-                                  class="diff-file-btn ${this.selectedFileIdx === idx ? 'active' : ''}"
-                                  @click=${() => {
-                                    this.selectedFileIdx = idx;
-                                  }}
-                                >
-                                  <span class="mono truncate">${fc.path}</span>
-                                  <span class="tnum" style="font-size:11px;flex-shrink:0;">
-                                    <span style="color:var(--pine-success);">+${fc.additions}</span>
-                                    <span style="color:var(--pine-danger);margin-left:3px;">-${fc.deletions}</span>
-                                  </span>
-                                </button>
-                              `
-                            )}
-                      </div>
-                      ${this.renderDiff(fileChanges[this.selectedFileIdx])}
-                    </div>
-                  </div>
-
-                  ${deps.length > 0
-                    ? html`
-                        <div class="card">
-                          <div class="card-header">
-                            <span style="font-weight:600;">关联部署记录</span>
-                            <button
-                              class="btn btn-outline btn-sm"
-                              @click=${() => appState.navigate(`/projects/${this.projectId}/deployments`)}
-                            >
-                              前往上线发布页
-                            </button>
-                          </div>
-                          <div class="table-wrap">
-                            <table class="pine-table">
-                              <thead>
-                                <tr>
-                                  <th>版本标签</th>
-                                  <th>状态</th>
-                                  <th style="text-align:right;">发布时间</th>
-                                </tr>
-                              </thead>
-                              <tbody>
-                                ${deps.map(
-                                  (dep) => html`
-                                    <tr>
-                                      <td class="mono" style="font-weight:600;">${dep.version_tag}</td>
-                                      <td><span class="badge st-info">${dep.status}</span></td>
-                                      <td class="muted" style="text-align:right;">${formatRelativeTime(dep.created_at)}</td>
-                                    </tr>
-                                  `
-                                )}
-                              </tbody>
-                            </table>
-                          </div>
-                        </div>
-                      `
-                    : null}
-                </div>
-              </details>
+              ${renderTechDetailsDrawer({
+                requirement: r,
+                latestRun,
+                fileChanges,
+                selectedFileIdx: this.selectedFileIdx,
+                liveAdditions: this.liveStats.additions,
+                liveDeletions: this.liveStats.deletions,
+                deployments: deps,
+                onSelectFile: (idx) => {
+                  this.selectedFileIdx = idx;
+                },
+                onGoDeployments: () => appState.navigate(`/projects/${this.projectId}/deployments`),
+              })}
             </div>
           `
         : null}

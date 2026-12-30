@@ -7,7 +7,3 @@ import "pine/internal/sysenv"
 func sanitizedEnviron() []string {
 	return sysenv.SanitizedEnviron()
 }
-
-func isSensitiveEnvKey(upperKey string) bool {
-	return sysenv.IsSensitiveKey(upperKey)
-}

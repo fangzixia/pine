@@ -138,10 +138,7 @@ export class PineProjectStylePanel extends LitElement {
     `,
   ];
 
-  override connectedCallback(): void {
-    super.connectedCallback();
-    void this.load();
-  }
+  private loadSeq = 0;
 
   override updated(changed: Map<string, unknown>): void {
     if (changed.has('projectId') && this.projectId) {
@@ -150,9 +147,12 @@ export class PineProjectStylePanel extends LitElement {
   }
 
   private async load(): Promise<void> {
-    if (!this.projectId) return;
+    const targetProjectId = this.projectId;
+    if (!targetProjectId) return;
+    const seq = ++this.loadSeq;
     try {
-      const st = await api.getProjectStyle(this.projectId);
+      const st = await api.getProjectStyle(targetProjectId);
+      if (!this.isConnected || seq !== this.loadSeq || this.projectId !== targetProjectId) return;
       this.applyStyle(st);
     } catch {
       // 忽略静默错误

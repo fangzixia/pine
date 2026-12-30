@@ -43,19 +43,22 @@ type Message struct {
 	Content    string      `json:"content"`
 	Images     []ImagePart `json:"images,omitempty"`
 	ToolCallID string      `json:"tool_call_id,omitempty"`
+	ToolName   string      `json:"tool_name,omitempty"`
+	IsError    bool        `json:"is_error,omitempty"`
 	ToolCalls  []ToolCall  `json:"tool_calls,omitempty"`
 }
 
 // ChatRequest 描述一次统一的 LLM 调用请求。
 type ChatRequest struct {
-	ProviderType string
-	BaseURL      string
-	Model        string
-	APIKey       string
-	EngineCode   string // 平台内置引擎编码；组织自有渠道或 Mock 时为空
-	Messages     []Message
-	Tools        []ToolDef
-	MaxTokens    int
+	ProviderType   string
+	BaseURL        string
+	Model          string
+	APIKey         string
+	EngineCode     string // 平台内置引擎编码；组织自有渠道或 Mock 时为空
+	PromptCacheKey string // 可选稳定缓存路由键（如会话 ID），用于提升 OpenAI Responses API Prompt Cache 命中率
+	Messages       []Message
+	Tools          []ToolDef
+	MaxTokens      int
 }
 
 // ChatResponse 返回模型输出文本、思考摘要、工具调用与 Token 用量（含 Prompt Cache 命中统计）。
@@ -143,6 +146,41 @@ func IsContextLengthError(err error) bool {
 		strings.Contains(msg, "maximum context length") ||
 		strings.Contains(msg, "too many tokens") ||
 		strings.Contains(msg, "context window")
+}
+
+// IsVisionUnsupportedError 判断错误是否明确属于模型或协议拒绝多模态图像输入，
+// 避免将 429 限流、5xx 抖动、鉴权失败等无关错误误判为“不支持视觉”而永久禁用截图能力。
+func IsVisionUnsupportedError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	if IsContextLengthError(err) || isRetryableOpenAIError(err) {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	visionHints := []string{
+		"image_url",
+		"input_image",
+		"does not support image",
+		"does not support vision",
+		"not support image",
+		"image input is not supported",
+		"images are not supported",
+		"multimodal",
+		"unsupported content type",
+		"invalid content type",
+		"cannot read images",
+		"vision is not",
+	}
+	for _, h := range visionHints {
+		if strings.Contains(msg, h) {
+			return true
+		}
+	}
+	return false
 }
 
 // isRetryableOpenAIError 判断 OpenAI Responses API 错误是否属于可退避重试的瞬时故障（429/408/5xx 或临时断连）。
@@ -435,10 +473,11 @@ func (g *Gateway) buildOpenAIResponseReq(req ChatRequest) (*openai.Client, opena
 	}
 
 	respReq := openai.CreateResponseRequest{
-		Model:        req.Model,
-		Instructions: strings.Join(instructions, "\n"),
-		Input:        input,
-		Tools:        tools,
+		Model:          req.Model,
+		Instructions:   strings.Join(instructions, "\n"),
+		Input:          input,
+		Tools:          tools,
+		PromptCacheKey: strings.TrimSpace(req.PromptCacheKey),
 	}
 	if req.MaxTokens > 0 {
 		respReq.MaxOutputTokens = req.MaxTokens
@@ -705,8 +744,11 @@ func (g *Gateway) chatOpenAICompat(ctx context.Context, req ChatRequest) (*ChatR
 		}
 		if item.Type == "function_call" && item.Name != "" {
 			args := make(map[string]any)
-			if item.Arguments != "" {
-				_ = json.Unmarshal([]byte(item.Arguments), &args)
+			if raw := strings.TrimSpace(item.Arguments); raw != "" {
+				if uerr := json.Unmarshal([]byte(raw), &args); uerr != nil {
+					args["_raw_arguments"] = raw
+					args["_parse_error"] = uerr.Error()
+				}
 			}
 			callID := item.CallID
 			if callID == "" {

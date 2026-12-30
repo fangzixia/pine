@@ -14,6 +14,7 @@ import (
 	"pine/internal/domain"
 )
 
+// ListProjects 返回指定组织下未删除的全部项目及其关联仓库。
 func (p *PGStore) ListProjects(ctx context.Context, orgID string) ([]domain.Project, error) {
 	rows, err := p.pool.Query(ctx, `
 		SELECT id::text, organization_id::text, slug, name, description, project_type, avatar_color, tech_stack,
@@ -67,14 +68,17 @@ func (p *PGStore) ProjectSlugExists(ctx context.Context, slug string) (bool, err
 }
 
 // GetProjectBySlug 按全平台唯一的活跃项目 slug 定位项目，供公开托管入口 /apps/{slug} 解析所属租户。
+// 同步校验所属组织处于 active 且未删除状态，避免停用或删除组织的托管应用继续对外服务。
 func (p *PGStore) GetProjectBySlug(ctx context.Context, slug string) (domain.Project, error) {
 	proj, err := scanProject(p.pool.QueryRow(ctx, `
-		SELECT id::text, organization_id::text, slug, name, description, project_type, avatar_color, tech_stack,
-		       repo_provider, default_branch, branch_prefix, repo_auth_type, COALESCE(git_secret_id::text, ''),
-		       last_commit_sha, last_synced_at, runtime_image, install_cmd, build_cmd, test_cmd,
-		       dockerfile_mode, coding_guidelines, managed_mode, template_id, detected_summary,
-		       agent_mode, agent_cli_driver, COALESCE(llm_provider_id::text, ''), llm_model_override, created_at, updated_at
-		FROM projects WHERE slug = $1 AND deleted_at IS NULL
+		SELECT p.id::text, p.organization_id::text, p.slug, p.name, p.description, p.project_type, p.avatar_color, p.tech_stack,
+		       p.repo_provider, p.default_branch, p.branch_prefix, p.repo_auth_type, COALESCE(p.git_secret_id::text, ''),
+		       p.last_commit_sha, p.last_synced_at, p.runtime_image, p.install_cmd, p.build_cmd, p.test_cmd,
+		       p.dockerfile_mode, p.coding_guidelines, p.managed_mode, p.template_id, p.detected_summary,
+		       p.agent_mode, p.agent_cli_driver, COALESCE(p.llm_provider_id::text, ''), p.llm_model_override, p.created_at, p.updated_at
+		FROM projects p
+		JOIN organizations o ON o.id = p.organization_id
+		WHERE p.slug = $1 AND p.deleted_at IS NULL AND o.deleted_at IS NULL AND o.status = 'active'
 	`, slug))
 	if err != nil {
 		if err == pgx.ErrNoRows {
@@ -85,6 +89,7 @@ func (p *PGStore) GetProjectBySlug(ctx context.Context, slug string) (domain.Pro
 	return proj, nil
 }
 
+// GetProjectDetail 查询单个项目的完整详情（含环境、资源、环境变量、部署目标与仓库列表）。
 func (p *PGStore) GetProjectDetail(ctx context.Context, orgID, projectID string) (*ProjectDetail, error) {
 	proj, err := scanProject(p.pool.QueryRow(ctx, `
 		SELECT id::text, organization_id::text, slug, name, description, project_type, avatar_color, tech_stack,
@@ -187,6 +192,7 @@ func (p *PGStore) GetProjectDetail(ctx context.Context, orgID, projectID string)
 	return det, nil
 }
 
+// CreateProject 在事务中创建项目及其初始环境、资源、仓库与部署目标记录。
 func (p *PGStore) CreateProject(ctx context.Context, proj domain.Project, envs []domain.ProjectEnvironment, res []domain.ProjectResource, targets []domain.ProjectDeployTarget) (domain.Project, error) {
 	if proj.ID == "" {
 		proj.ID = db.NewUUIDv7()
@@ -310,6 +316,7 @@ func (p *PGStore) CreateProject(ctx context.Context, proj domain.Project, envs [
 	return proj, tx.Commit(ctx)
 }
 
+// UpdateProject 按增量字段更新项目的基础配置与构建命令。
 func (p *PGStore) UpdateProject(ctx context.Context, orgID, projectID string, patch map[string]any) (domain.Project, error) {
 	allowed := map[string]string{
 		"name": "name", "description": "description", "project_type": "project_type",
@@ -344,7 +351,6 @@ func (p *PGStore) UpdateProject(ctx context.Context, orgID, projectID string, pa
 	if sid, ok := patch["git_secret_id"].(string); ok {
 		sets = append(sets, fmt.Sprintf("git_secret_id = NULLIF($%d, '')::uuid", idx))
 		args = append(args, strings.TrimSpace(sid))
-		idx++
 	}
 	q := fmt.Sprintf("UPDATE projects SET %s WHERE id = $1::uuid AND organization_id = $2::uuid AND deleted_at IS NULL", strings.Join(sets, ", "))
 	if _, err := p.pool.Exec(ctx, q, args...); err != nil {
@@ -357,6 +363,7 @@ func (p *PGStore) UpdateProject(ctx context.Context, orgID, projectID string, pa
 	return det.Project, nil
 }
 
+// CreateResource 为指定项目登记新的数据库、缓存或对象存储资源。
 func (p *PGStore) CreateResource(ctx context.Context, r domain.ProjectResource) (domain.ProjectResource, error) {
 	if r.ID == "" {
 		r.ID = db.NewUUIDv7()
@@ -379,6 +386,7 @@ func (p *PGStore) CreateResource(ctx context.Context, r domain.ProjectResource) 
 	return r, err
 }
 
+// CreateEnvVar 创建或更新项目环境变量，并在标记为密钥时自动加密落库。
 func (p *PGStore) CreateEnvVar(ctx context.Context, v domain.ProjectEnvVar) (domain.ProjectEnvVar, error) {
 	if v.ID == "" {
 		v.ID = db.NewUUIDv7()
@@ -426,6 +434,7 @@ func (p *PGStore) ensureHostedDeployProject(ctx context.Context, orgID, projectI
 	return nil
 }
 
+// UpdateDeployTarget 更新指定项目的默认部署目标驱动类型。
 func (p *PGStore) UpdateDeployTarget(ctx context.Context, orgID, projectID, provider string) error {
 	if err := p.ensureHostedDeployProject(ctx, orgID, projectID); err != nil {
 		return err
@@ -441,7 +450,7 @@ func (p *PGStore) UpdateDeployTarget(ctx context.Context, orgID, projectID, prov
 		return nil
 	}
 	var envID string
-	_ = p.pool.QueryRow(ctx, `SELECT id::text FROM project_environments WHERE project_id = $1::uuid AND deleted_at IS NULL LIMIT 1`, projectID).Scan(&envID)
+	_ = p.pool.QueryRow(ctx, `SELECT id::text FROM project_environments WHERE project_id = $1::uuid AND organization_id = $2::uuid AND deleted_at IS NULL LIMIT 1`, projectID, orgID).Scan(&envID)
 	if envID == "" {
 		return apperr.BadRequest("NO_ENV", "项目缺少运行环境，无法绑定部署目标")
 	}
@@ -452,6 +461,7 @@ func (p *PGStore) UpdateDeployTarget(ctx context.Context, orgID, projectID, prov
 	return err
 }
 
+// ListRequirements 返回组织或指定项目下未删除的需求列表。
 func (p *PGStore) ListRequirements(ctx context.Context, orgID, projectID string) ([]domain.Requirement, error) {
 	q := `
 		SELECT id::text, organization_id::text, project_id::text, COALESCE(created_by::text, ''), seq_number, title, description, status,
@@ -489,6 +499,7 @@ func (p *PGStore) ListRequirements(ctx context.Context, orgID, projectID string)
 	return out, nil
 }
 
+// CreateRequirement 创建新需求及其初始附件，并在 startNow 为真时同步入队首轮分析任务。
 func (p *PGStore) CreateRequirement(ctx context.Context, r domain.Requirement, attachments []domain.RequirementAttachment, startNow bool) (domain.Requirement, string, error) {
 	tx, err := p.pool.Begin(ctx)
 	if err != nil {
@@ -496,12 +507,18 @@ func (p *PGStore) CreateRequirement(ctx context.Context, r domain.Requirement, a
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	// 锁定项目行串行化同项目需求序号分配，避免并发创建命中 uq_requirements_proj_seq 唯一约束报错。
-	if _, err := tx.Exec(ctx, `SELECT id FROM projects WHERE id = $1::uuid FOR UPDATE`, r.ProjectID); err != nil {
+	// 锁定项目行串行化同项目需求序号分配，并校验项目归属当前组织，防止跨租户写入与并发序号冲突。
+	var lockedProjID string
+	if err := tx.QueryRow(ctx, `
+		SELECT id::text FROM projects WHERE id = $1::uuid AND organization_id = $2::uuid AND deleted_at IS NULL FOR UPDATE
+	`, r.ProjectID, r.OrganizationID).Scan(&lockedProjID); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return domain.Requirement{}, "", apperr.NotFound("项目不存在")
+		}
 		return domain.Requirement{}, "", err
 	}
 	var maxSeq int
-	if err := tx.QueryRow(ctx, `SELECT COALESCE(MAX(seq_number), 0) FROM requirements WHERE project_id = $1::uuid`, r.ProjectID).Scan(&maxSeq); err != nil {
+	if err := tx.QueryRow(ctx, `SELECT COALESCE(MAX(seq_number), 0) FROM requirements WHERE project_id = $1::uuid AND organization_id = $2::uuid`, r.ProjectID, r.OrganizationID).Scan(&maxSeq); err != nil {
 		return domain.Requirement{}, "", err
 	}
 	r.ID = db.NewUUIDv7()
@@ -571,6 +588,7 @@ func (p *PGStore) CreateRequirement(ctx context.Context, r domain.Requirement, a
 	return r, jobID, nil
 }
 
+// GetRequirementDetail 查询需求完整详情（含历史轮次、文件变更、测试记录、验收报告与动作清单）。
 func (p *PGStore) GetRequirementDetail(ctx context.Context, orgID, reqID string) (*RequirementDetail, error) {
 	var r domain.Requirement
 	err := p.pool.QueryRow(ctx, `
@@ -743,6 +761,7 @@ func (p *PGStore) RecordAcceptanceDecision(ctx context.Context, orgID, reqID, de
 	return nil
 }
 
+// TransitionRequirement 按状态机校验并流转需求状态，必要时自动创建对应异步研发或部署任务。
 func (p *PGStore) TransitionRequirement(ctx context.Context, orgID, reqID string, target domain.RequirementStatus, note string) (domain.Requirement, string, error) {
 	// 状态流转必须在事务中锁定需求行后完成“校验 + 建任务 + 改状态”，避免并发请求重复增加轮次或重复创建任务。
 	tx, err := p.pool.Begin(ctx)
@@ -875,6 +894,7 @@ func (p *PGStore) TransitionRequirement(ctx context.Context, orgID, reqID string
 	return det.Requirement, jobID, nil
 }
 
+// ListJobs 按创建时间倒序返回指定组织最近的异步任务列表。
 func (p *PGStore) ListJobs(ctx context.Context, orgID string) ([]domain.Job, error) {
 	rows, err := p.pool.Query(ctx, `
 		SELECT id::text, organization_id::text, COALESCE(project_id::text, ''), COALESCE(requirement_id::text, ''),
@@ -898,6 +918,7 @@ func (p *PGStore) ListJobs(ctx context.Context, orgID string) ([]domain.Job, err
 	return out, rows.Err()
 }
 
+// GetJobByID 按任务 ID 查询单条异步任务元数据。
 func (p *PGStore) GetJobByID(ctx context.Context, jobID string) (domain.Job, error) {
 	var j domain.Job
 	var payloadRaw []byte
@@ -913,6 +934,7 @@ func (p *PGStore) GetJobByID(ctx context.Context, jobID string) (domain.Job, err
 	return j, nil
 }
 
+// GetJobWithLogs 按组织与游标查询指定任务及其增量执行日志。
 func (p *PGStore) GetJobWithLogs(ctx context.Context, orgID, jobID string, sinceID int64) (domain.Job, []domain.JobLog, error) {
 	j, err := p.GetJobByID(ctx, jobID)
 	if err != nil || j.OrganizationID != orgID {
@@ -937,6 +959,7 @@ func (p *PGStore) GetJobWithLogs(ctx context.Context, orgID, jobID string, since
 	return j, logs, rows.Err()
 }
 
+// CancelJob 将排队或运行中的异步任务标记为已取消并发布状态变更事件。
 func (p *PGStore) CancelJob(ctx context.Context, orgID, jobID string) error {
 	var j domain.Job
 	err := p.pool.QueryRow(ctx, `
@@ -955,6 +978,7 @@ func (p *PGStore) CancelJob(ctx context.Context, orgID, jobID string) error {
 	return nil
 }
 
+// CreateJob 持久化写入一条新的异步任务记录并广播初始状态事件。
 func (p *PGStore) CreateJob(ctx context.Context, j domain.Job) (domain.Job, error) {
 	if j.ID == "" {
 		j.ID = db.NewUUIDv7()
@@ -974,10 +998,12 @@ func (p *PGStore) CreateJob(ctx context.Context, j domain.Job) (domain.Job, erro
 	return j, err
 }
 
+// AppendJobLog 向指定异步任务追加一条不带扩展元数据的日志。
 func (p *PGStore) AppendJobLog(ctx context.Context, jobID, kind, text string) (domain.JobLog, error) {
 	var lg domain.JobLog
 	err := p.pool.QueryRow(ctx, `
-		INSERT INTO job_logs (job_id, kind, text) VALUES ($1::uuid, $2, $3)
+		INSERT INTO job_logs (job_id, organization_id, kind, text)
+		SELECT id, organization_id, $2, $3 FROM jobs WHERE id = $1::uuid
 		RETURNING id, job_id::text, ts, kind, text
 	`, jobID, kind, text).Scan(&lg.ID, &lg.JobID, &lg.TS, &lg.Kind, &lg.Text)
 	if err == nil {
@@ -986,14 +1012,16 @@ func (p *PGStore) AppendJobLog(ctx context.Context, jobID, kind, text string) (d
 	return lg, err
 }
 
+// UpdateJobState 更新异步任务的执行状态、进度百分比与错误信息并推送实时事件。
 func (p *PGStore) UpdateJobState(ctx context.Context, jobID, status string, progress int, errMsg string) error {
 	var j domain.Job
+	// 防止已取消任务被迟到的后台协程覆写回 running/succeeded/failed。
 	err := p.pool.QueryRow(ctx, `
 		UPDATE jobs SET status = $2, progress = $3, last_error = $4,
 		       started_at = CASE WHEN $2 = 'running' AND started_at IS NULL THEN NOW() ELSE started_at END,
 		       finished_at = CASE WHEN $2 IN ('succeeded','failed','canceled') THEN NOW() ELSE finished_at END,
 		       updated_at = NOW()
-		WHERE id = $1::uuid
+		WHERE id = $1::uuid AND (status <> 'canceled' OR $2 = 'canceled')
 		RETURNING id::text, organization_id::text, COALESCE(project_id::text, ''), COALESCE(requirement_id::text, ''),
 		          kind, title, status, progress, last_error
 	`, jobID, status, progress, errMsg).Scan(&j.ID, &j.OrganizationID, &j.ProjectID, &j.RequirementID, &j.Kind, &j.Title, &j.Status, &j.Progress, &j.LastError)
@@ -1007,6 +1035,7 @@ func (p *PGStore) UpdateJobState(ctx context.Context, jobID, status string, prog
 	return nil
 }
 
+// CreateRun 为需求创建新一轮 AI 研发执行记录并递增当前轮次。
 func (p *PGStore) CreateRun(ctx context.Context, run domain.RequirementRun) (domain.RequirementRun, error) {
 	if run.ID == "" {
 		run.ID = db.NewUUIDv7()
@@ -1054,6 +1083,7 @@ func (p *PGStore) CloseStaleRuns(ctx context.Context, orgID, requirementID, phas
 	return err
 }
 
+// FinishRun 结算指定执行轮次的状态、摘要、变更统计与 Token 消耗。
 func (p *PGStore) FinishRun(ctx context.Context, runID, status, summary, errMsg, commitSHA string, toolCalls, additions, deletions int, tokIn, tokOut int64) error {
 	_, err := p.pool.Exec(ctx, `
 		UPDATE requirement_runs SET status = $2, summary = $3, error_message = $4, commit_sha = $5,
@@ -1063,6 +1093,7 @@ func (p *PGStore) FinishRun(ctx context.Context, runID, status, summary, errMsg,
 	return err
 }
 
+// SaveFileChanges 批量持久化单轮 AI 研发产生的文件级变更清单。
 func (p *PGStore) SaveFileChanges(ctx context.Context, orgID, _ string, runID string, changes []domain.FileChange) error {
 	for _, fc := range changes {
 		id := fc.ID
@@ -1079,6 +1110,7 @@ func (p *PGStore) SaveFileChanges(ctx context.Context, orgID, _ string, runID st
 	return nil
 }
 
+// SaveTestRun 持久化自动化构建与测试门禁的执行结果。
 func (p *PGStore) SaveTestRun(ctx context.Context, tr domain.TestRun) (domain.TestRun, error) {
 	if tr.ID == "" {
 		tr.ID = db.NewUUIDv7()
@@ -1094,6 +1126,7 @@ func (p *PGStore) SaveTestRun(ctx context.Context, tr domain.TestRun) (domain.Te
 	return tr, err
 }
 
+// SaveAcceptanceReport 持久化需求验收报告（含检查项、摘要与可视化预览地址）。
 func (p *PGStore) SaveAcceptanceReport(ctx context.Context, rep domain.AcceptanceReport) (domain.AcceptanceReport, error) {
 	if rep.ID == "" {
 		rep.ID = db.NewUUIDv7()
@@ -1110,6 +1143,7 @@ func (p *PGStore) SaveAcceptanceReport(ctx context.Context, rep domain.Acceptanc
 	return rep, err
 }
 
+// UpdateRequirementRuntime 更新需求当前状态、最近提交 SHA 与关联沙箱 ID 并广播实时状态事件。
 func (p *PGStore) UpdateRequirementRuntime(ctx context.Context, orgID, reqID string, status domain.RequirementStatus, commitSHA, sandboxID string) error {
 	var projectID, newStatus string
 	var currentRound int
@@ -1133,6 +1167,7 @@ func (p *PGStore) UpdateRequirementRuntime(ctx context.Context, orgID, reqID str
 	return nil
 }
 
+// ListDeployments 返回组织或指定项目最近 50 条部署发布记录。
 func (p *PGStore) ListDeployments(ctx context.Context, orgID, projectID string) ([]domain.Deployment, error) {
 	q := `
 		SELECT id::text, organization_id::text, project_id::text, environment_id::text, deploy_target_id::text,
@@ -1164,6 +1199,7 @@ func (p *PGStore) ListDeployments(ctx context.Context, orgID, projectID string) 
 	return out, rows.Err()
 }
 
+// TriggerDeployment 创建新的部署记录并生成对应异步发布任务。
 func (p *PGStore) TriggerDeployment(ctx context.Context, orgID, projectID, envID, versionTag string, reqIDs []string, rollbackOf string) (domain.Deployment, error) {
 	if err := p.ensureHostedDeployProject(ctx, orgID, projectID); err != nil {
 		return domain.Deployment{}, err
@@ -1173,7 +1209,7 @@ func (p *PGStore) TriggerDeployment(ctx context.Context, orgID, projectID, envID
 		SELECT id::text FROM project_deploy_targets WHERE project_id = $1::uuid AND organization_id = $2::uuid AND deleted_at IS NULL ORDER BY is_active DESC LIMIT 1
 	`, projectID, orgID).Scan(&targetID)
 	if envID == "" {
-		_ = p.pool.QueryRow(ctx, `SELECT id::text FROM project_environments WHERE project_id = $1::uuid AND deleted_at IS NULL ORDER BY created_at DESC LIMIT 1`, projectID).Scan(&envID)
+		_ = p.pool.QueryRow(ctx, `SELECT id::text FROM project_environments WHERE project_id = $1::uuid AND organization_id = $2::uuid AND deleted_at IS NULL ORDER BY created_at DESC LIMIT 1`, projectID, orgID).Scan(&envID)
 	}
 	if targetID == "" || envID == "" {
 		return domain.Deployment{}, apperr.BadRequest("NO_DEPLOY_TARGET", "项目尚未配置部署环境或部署目标")
@@ -1212,6 +1248,7 @@ func (p *PGStore) BindDeploymentJob(ctx context.Context, depID, jobID string) er
 	return err
 }
 
+// UpdateDeploymentStatus 更新部署状态、活跃槽位、执行步骤明细与总耗时。
 func (p *PGStore) UpdateDeploymentStatus(ctx context.Context, depID, status, slot string, steps []domain.DeploymentStep, durationMS int64) error {
 	stepsBytes, _ := json.Marshal(steps)
 	_, err := p.pool.Exec(ctx, `

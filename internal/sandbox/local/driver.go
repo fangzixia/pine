@@ -152,8 +152,12 @@ func (d *Driver) Exec(ctx context.Context, id string, cmdSpec sandbox.ExecCmd, o
 		cmd = exec.CommandContext(runCtx, "sh", "-c", cmdSpec.Command)
 	}
 	cmd.Dir = inst.meta.WorkDir
-	if cmdSpec.WorkDir != "" {
-		cmd.Dir = filepath.Join(inst.meta.WorkDir, cmdSpec.WorkDir)
+	if wd := strings.TrimSpace(cmdSpec.WorkDir); wd != "" {
+		safeWD, wdErr := sandbox.SafeRelPath(strings.TrimPrefix(filepath.ToSlash(wd), "/"))
+		if wdErr != nil {
+			return nil, fmt.Errorf("非法的命令工作目录: %w", wdErr)
+		}
+		cmd.Dir = filepath.Join(inst.meta.WorkDir, filepath.FromSlash(safeWD))
 	}
 	env := sanitizedEnviron()
 	for k, v := range cmdSpec.Env {
@@ -281,7 +285,7 @@ func (d *Driver) StartApp(ctx context.Context, id string, spec sandbox.StartAppS
 		cmd = exec.Command("sh", "-c", spec.StartCmd)
 	}
 	cmd.Dir = inst.meta.WorkDir
-	env := append(os.Environ(), fmt.Sprintf("PORT=%d", port))
+	env := append(sanitizedEnviron(), fmt.Sprintf("PORT=%d", port))
 	for k, v := range spec.Env {
 		env = append(env, k+"="+v)
 	}
@@ -337,6 +341,6 @@ func pickFreePort() (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	defer ln.Close()
+	defer func() { _ = ln.Close() }()
 	return ln.Addr().(*net.TCPAddr).Port, nil
 }

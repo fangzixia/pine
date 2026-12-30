@@ -483,7 +483,7 @@ export class PineNewProjectView extends LitElement {
             : undefined,
         resources,
       });
-      appState.projects = [...appState.projects, created];
+      appState.setProjects([...appState.projects, created]);
       appState.showToast(`项目「${created.name}」已创建`, 'success');
       appState.navigate(`/projects/${created.id}/overview`);
     } catch (err) {

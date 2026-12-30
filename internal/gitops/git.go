@@ -6,11 +6,98 @@ import (
 	"context"
 	"encoding/base64"
 	"fmt"
+	"net"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"time"
+
+	"pine/internal/netguard"
+	"pine/internal/storage"
 )
+
+// ValidateRemoteURL 校验外部 Git 仓库地址是否合法且不命中受限内网地址，
+// 拒绝参数注入（前导 '-'）、本地路径、file://、ext:: 等危险协议。
+func ValidateRemoteURL(ctx context.Context, raw string) error {
+	u := strings.TrimSpace(raw)
+	if u == "" {
+		return fmt.Errorf("仓库地址不能为空")
+	}
+	if strings.HasPrefix(u, "-") || strings.ContainsAny(u, "\r\n\x00") {
+		return fmt.Errorf("仓库地址包含非法字符或参数前缀")
+	}
+	lower := strings.ToLower(u)
+	if strings.HasPrefix(lower, "file://") || strings.HasPrefix(lower, "ext::") {
+		return fmt.Errorf("不支持本地或扩展协议的 Git 仓库地址")
+	}
+	if strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") {
+		if err := netguard.ValidateURL(ctx, u, netguard.AllowPrivate()); err != nil {
+			return fmt.Errorf("仓库地址校验未通过: %w", err)
+		}
+		return nil
+	}
+	var host string
+	if strings.HasPrefix(lower, "ssh://") || strings.HasPrefix(lower, "git://") {
+		parsed, err := url.Parse(u)
+		if err != nil || parsed.Hostname() == "" {
+			return fmt.Errorf("无效的 Git 仓库地址")
+		}
+		host = parsed.Hostname()
+	} else if rest, ok := strings.CutPrefix(u, "git@"); ok {
+		h, repoPath, cutOK := strings.Cut(rest, ":")
+		if !cutOK || strings.TrimSpace(h) == "" || strings.TrimSpace(repoPath) == "" {
+			return fmt.Errorf("无效的 SSH Git 仓库地址")
+		}
+		host = strings.TrimSpace(h)
+	} else {
+		return fmt.Errorf("外部 Git 仓库地址必须以 https://、http://、ssh:// 或 git@ 开头")
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		if netguard.IsBlockedIP(ip, netguard.AllowPrivate()) {
+			return fmt.Errorf("仓库主机 %s 属于受限网络地址，已拒绝访问", host)
+		}
+		return nil
+	}
+	lookupCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	addrs, err := net.DefaultResolver.LookupIPAddr(lookupCtx, host)
+	if err != nil || len(addrs) == 0 {
+		return fmt.Errorf("无法解析仓库主机 %s: %v", host, err)
+	}
+	for _, addr := range addrs {
+		if netguard.IsBlockedIP(addr.IP, netguard.AllowPrivate()) {
+			return fmt.Errorf("仓库主机 %s 解析到受限网络地址 %s，已拒绝访问", host, addr.IP.String())
+		}
+	}
+	return nil
+}
+
+// isManagedRepoDir 判断地址是否指向平台自身托管仓库根目录下的本地仓库。
+func isManagedRepoDir(raw string) bool {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || strings.HasPrefix(trimmed, "-") || strings.Contains(trimmed, "://") || strings.HasPrefix(trimmed, "git@") {
+		return false
+	}
+	root := filepath.Clean(storage.RepositoriesDir())
+	abs, err := filepath.Abs(filepath.Clean(trimmed))
+	if err != nil {
+		return false
+	}
+	rel, err := filepath.Rel(root, abs)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return false
+	}
+	return true
+}
+
+func validateRepoTarget(ctx context.Context, repoURL string) error {
+	if isManagedRepoDir(repoURL) {
+		return nil
+	}
+	return ValidateRemoteURL(ctx, repoURL)
+}
 
 // Client 提供标准 Git 操作能力。
 type Client struct{}
@@ -18,21 +105,24 @@ type Client struct{}
 // NewClient 创建 Git 客户端。
 func NewClient() *Client { return &Client{} }
 
-// Clone 将远程仓库克隆到指定工作目录，支持注入 PAT 凭据与容器内 localhost 自动回退。
+// Clone 将远程仓库克隆到指定工作目录，支持注入 PAT 凭据与开发期容器内 localhost 自动回退。
 func (c *Client) Clone(ctx context.Context, repoURL, branch, destDir, token string) error {
+	if err := validateRepoTarget(ctx, repoURL); err != nil {
+		return err
+	}
 	args := []string{"clone", "--depth=1"}
 	if branch != "" {
 		args = append(args, "--branch", branch)
 	}
-	args = append(args, repoURL, destDir)
+	args = append(args, "--", repoURL, destDir)
 	_, err := c.runGit(ctx, "", token, args...)
-	if err != nil && isLocalhostURL(repoURL) {
+	if err != nil && netguard.AllowPrivate() && isLocalhostURL(repoURL) {
 		altURL := rewriteLocalhostForContainer(repoURL)
 		altArgs := []string{"clone", "--depth=1"}
 		if branch != "" {
 			altArgs = append(altArgs, "--branch", branch)
 		}
-		altArgs = append(altArgs, altURL, destDir)
+		altArgs = append(altArgs, "--", altURL, destDir)
 		if _, altErr := c.runGit(ctx, "", token, altArgs...); altErr == nil {
 			return nil
 		} else if !strings.Contains(altErr.Error(), "Could not connect to server") {
@@ -45,14 +135,17 @@ func (c *Client) Clone(ctx context.Context, repoURL, branch, destDir, token stri
 // CloneOrInit 克隆远程仓库并切出特性分支；若远程为空仓库（0 分支），则自动初始化本地仓库并绑定 origin。
 // 返回实际生效的远端地址及是否为空仓库初始化。
 func (c *Client) CloneOrInit(ctx context.Context, repoURL, defaultBranch, featureBranch, destDir, token string) (effectiveURL string, initializedEmpty bool, err error) {
+	if err := validateRepoTarget(ctx, repoURL); err != nil {
+		return strings.TrimSpace(repoURL), false, err
+	}
 	if defaultBranch == "" {
 		defaultBranch = "main"
 	}
 	effectiveURL = strings.TrimSpace(repoURL)
-	probeOut, probeErr := c.runGit(ctx, "", token, "ls-remote", "--heads", effectiveURL)
-	if probeErr != nil && isLocalhostURL(effectiveURL) {
+	probeOut, probeErr := c.runGit(ctx, "", token, "ls-remote", "--heads", "--", effectiveURL)
+	if probeErr != nil && netguard.AllowPrivate() && isLocalhostURL(effectiveURL) {
 		altURL := rewriteLocalhostForContainer(effectiveURL)
-		if altOut, altErr := c.runGit(ctx, "", token, "ls-remote", "--heads", altURL); altErr == nil {
+		if altOut, altErr := c.runGit(ctx, "", token, "ls-remote", "--heads", "--", altURL); altErr == nil {
 			effectiveURL = altURL
 			probeOut = altOut
 			probeErr = nil
@@ -73,7 +166,7 @@ func (c *Client) CloneOrInit(ctx context.Context, repoURL, defaultBranch, featur
 			return effectiveURL, false, err
 		}
 		_, _ = c.runGit(ctx, destDir, "", "remote", "remove", "origin")
-		if _, err := c.runGit(ctx, destDir, "", "remote", "add", "origin", effectiveURL); err != nil {
+		if _, err := c.runGit(ctx, destDir, "", "remote", "add", "--", "origin", effectiveURL); err != nil {
 			return effectiveURL, false, err
 		}
 		if featureBranch != "" && featureBranch != defaultBranch {
@@ -83,9 +176,9 @@ func (c *Client) CloneOrInit(ctx context.Context, repoURL, defaultBranch, featur
 	}
 
 	// 非空仓库：克隆后切出特性分支。
-	if _, err := c.runGit(ctx, "", token, "clone", "--depth=1", "--branch", defaultBranch, effectiveURL, destDir); err != nil {
+	if _, err := c.runGit(ctx, "", token, "clone", "--depth=1", "--branch", defaultBranch, "--", effectiveURL, destDir); err != nil {
 		// 指定分支不存在时回退为默认克隆。
-		if _, err2 := c.runGit(ctx, "", token, "clone", "--depth=1", effectiveURL, destDir); err2 != nil {
+		if _, err2 := c.runGit(ctx, "", token, "clone", "--depth=1", "--", effectiveURL, destDir); err2 != nil {
 			return effectiveURL, false, err2
 		}
 	}
@@ -131,11 +224,14 @@ func (c *Client) RemoteBranchExists(ctx context.Context, repoURL, branch, token 
 	if strings.TrimSpace(repoURL) == "" || strings.TrimSpace(branch) == "" {
 		return false, nil
 	}
+	if err := validateRepoTarget(ctx, repoURL); err != nil {
+		return false, err
+	}
 	ref := "refs/heads/" + strings.TrimSpace(branch)
-	out, err := c.runGit(ctx, "", token, "ls-remote", "--heads", repoURL, ref)
-	if err != nil && isLocalhostURL(repoURL) {
+	out, err := c.runGit(ctx, "", token, "ls-remote", "--heads", "--", repoURL, ref)
+	if err != nil && netguard.AllowPrivate() && isLocalhostURL(repoURL) {
 		alt := rewriteLocalhostForContainer(repoURL)
-		out, err = c.runGit(ctx, "", token, "ls-remote", "--heads", alt, ref)
+		out, err = c.runGit(ctx, "", token, "ls-remote", "--heads", "--", alt, ref)
 	}
 	if err != nil {
 		return false, err
@@ -184,8 +280,24 @@ func (c *Client) MergeAndTag(ctx context.Context, repoURL, defaultBranch, featur
 		return "", err
 	}
 	if tag := strings.TrimSpace(tagName); tag != "" {
-		// 不可变版本标签：禁止使用 tag -f / push -f 覆盖已存在的发布标签，
-		// 若同名标签已存在则直接报错，确保“验收版本即上线版本”的历史不可被改写。
+		// 多仓库验收部分失败后重试时，若远端同名标签已存在且指向当前 HEAD（同一合并提交），幂等放行；
+		// 仍严禁使用 tag -f / push -f 覆盖指向其他提交的不可变发布标签。
+		fullHead, _ := c.runGit(ctx, tmpDir, "", "rev-parse", "HEAD")
+		fullHead = strings.TrimSpace(fullHead)
+		if existingOut, lerr := c.runGit(ctx, tmpDir, token, "ls-remote", "--tags", "origin", "refs/tags/"+tag, "refs/tags/"+tag+"^{}"); lerr == nil && strings.TrimSpace(existingOut) != "" {
+			matchedSameCommit := false
+			for line := range strings.SplitSeq(strings.TrimSpace(existingOut), "\n") {
+				fields := strings.Fields(line)
+				if len(fields) >= 2 && fullHead != "" && fields[0] == fullHead {
+					matchedSameCommit = true
+					break
+				}
+			}
+			if matchedSameCommit {
+				return strings.TrimSpace(sha), nil
+			}
+			return strings.TrimSpace(sha), fmt.Errorf("版本标签 %s 已存在且指向不同提交，禁止覆盖不可变发布标签", tag)
+		}
 		if _, terr := c.runGit(ctx, tmpDir, "", "tag", "-a", tag, "-m", "验收通过发布标签 "+tag); terr != nil {
 			return strings.TrimSpace(sha), fmt.Errorf("创建版本标签 %s 失败（同名标签可能已存在，禁止覆盖）: %w", tag, terr)
 		}

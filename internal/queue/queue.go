@@ -1,4 +1,4 @@
-// Package queue 实现基于 PostgreSQL FOR UPDATE SKIP LOCKED 与 LISTEN/NOTIFY 的可靠异步任务队列。
+// Package queue 实现基于 PostgreSQL FOR UPDATE SKIP LOCKED 与租约续期/过期回收的可靠异步任务队列。
 package queue
 
 import (
@@ -40,7 +40,7 @@ func NewPGQueue(pool *pgxpool.Pool, logger *slog.Logger) *PGQueue {
 	return &PGQueue{pool: pool, logger: logger}
 }
 
-// Enqueue 将新任务写入 PostgreSQL 并广播 NOTIFY 唤醒空闲 Worker。
+// Enqueue 将新任务持久化写入 PostgreSQL 任务队列表，等待 Worker 原子抢占执行。
 func (q *PGQueue) Enqueue(ctx context.Context, job JobRecord) (string, error) {
 	if job.ID == "" {
 		job.ID = db.NewUUIDv7()
@@ -62,31 +62,54 @@ func (q *PGQueue) Enqueue(ctx context.Context, job JobRecord) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("入队任务失败: %w", err)
 	}
-
-	if _, err := q.pool.Exec(ctx, `SELECT pg_notify('pine_jobs', $1)`, job.QueueName); err != nil {
-		q.logger.WarnContext(ctx, "发送任务队列通知失败", "error", err)
-	}
 	return job.ID, nil
 }
 
-// ClaimNext 使用 FOR UPDATE SKIP LOCKED 原子抢占一条到期可执行任务并设置租约；
-// 同时回收租约已过期的 running 任务，保证 Worker 崩溃后任务可被重新领取。
-func (q *PGQueue) ClaimNext(ctx context.Context, workerID, queueName string, lease time.Duration) (*JobRecord, error) {
+// ClaimNext 使用 FOR UPDATE SKIP LOCKED 原子抢占一条到期可执行任务并设置租约：
+//  1. 仅领取所属组织处于 active 且未删除状态的任务，停用/删除组织自动止流；
+//  2. 在 SQL 层直接按组织当前活跃任务数对比 organizations.settings.max_concurrency 跳过已满载租户，
+//     彻底消除单租户在 Worker 内存等待槽位导致的全局队头阻塞（Noisy Neighbor）并天然支持多副本并发控制；
+//  3. 按组织当前活跃任务数升序、创建时间升序调度，保证空载租户优先获得算力公平性；
+//  4. 同时回收租约已过期的 running 任务，保证 Worker 崩溃后任务可被重新领取。
+func (q *PGQueue) ClaimNext(ctx context.Context, workerID, queueName string, lease time.Duration, defaultMaxConcurrency int) (*JobRecord, error) {
 	if queueName == "" {
 		queueName = "default"
 	}
+	if defaultMaxConcurrency <= 0 {
+		defaultMaxConcurrency = 2
+	}
 	row := q.pool.QueryRow(ctx, `
-		WITH next_job AS (
-			SELECT id
+		WITH org_active_counts AS (
+			SELECT organization_id, COUNT(*)::int AS running_cnt
 			FROM jobs
 			WHERE queue_name = $1
-			  AND attempts < max_attempts
+			  AND status = 'running'
+			  AND (lease_expires_at IS NULL OR lease_expires_at >= NOW())
+			GROUP BY organization_id
+		),
+		next_job AS (
+			SELECT j.id
+			FROM jobs j
+			JOIN organizations o ON o.id = j.organization_id
+			LEFT JOIN org_active_counts c ON c.organization_id = j.organization_id
+			WHERE j.queue_name = $1
+			  AND o.deleted_at IS NULL
+			  AND o.status = 'active'
+			  AND j.attempts < j.max_attempts
 			  AND (
-			      (status = 'queued' AND run_after <= NOW())
-			      OR (status = 'running' AND lease_expires_at IS NOT NULL AND lease_expires_at < NOW())
+			      (j.status = 'queued' AND j.run_after <= NOW())
+			      OR (j.status = 'running' AND j.lease_expires_at IS NOT NULL AND j.lease_expires_at < NOW())
 			  )
-			ORDER BY created_at ASC
-			FOR UPDATE SKIP LOCKED
+			  AND COALESCE(c.running_cnt, 0) < LEAST(
+			      $4::int,
+			      CASE
+			          WHEN (o.settings->>'max_concurrency') ~ '^[1-5]$'
+			          THEN (o.settings->>'max_concurrency')::int
+			          ELSE $4::int
+			      END
+			  )
+			ORDER BY COALESCE(c.running_cnt, 0) ASC, j.created_at ASC
+			FOR UPDATE OF j SKIP LOCKED
 			LIMIT 1
 		)
 		UPDATE jobs j
@@ -100,7 +123,7 @@ func (q *PGQueue) ClaimNext(ctx context.Context, workerID, queueName string, lea
 		WHERE j.id = next_job.id
 		RETURNING j.id::text, j.organization_id::text, COALESCE(j.project_id::text, ''), COALESCE(j.requirement_id::text, ''),
 		          j.queue_name, j.kind, j.title, j.payload, j.status, j.progress, j.attempts, j.max_attempts
-	`, queueName, workerID, fmt.Sprintf("%d seconds", int(lease.Seconds())))
+	`, queueName, workerID, fmt.Sprintf("%d seconds", int(lease.Seconds())), defaultMaxConcurrency)
 
 	var rec JobRecord
 	err := row.Scan(

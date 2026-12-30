@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"os"
 	"os/exec"
 	"strings"
 	"sync"
@@ -104,7 +105,7 @@ func buildTransport(srv domain.MCPServer, creds Credentials) (sdkmcp.Transport, 
 	switch transport {
 	case "streamable_http":
 		if strings.TrimSpace(srv.EndpointURL) == "" {
-			return nil, fmt.Errorf("Streamable HTTP 模式缺少 endpoint_url")
+			return nil, fmt.Errorf("streamable HTTP 模式缺少 endpoint_url")
 		}
 		return &sdkmcp.StreamableClientTransport{
 			Endpoint:             strings.TrimSpace(srv.EndpointURL),
@@ -114,7 +115,7 @@ func buildTransport(srv domain.MCPServer, creds Credentials) (sdkmcp.Transport, 
 
 	case "sse":
 		if strings.TrimSpace(srv.EndpointURL) == "" {
-			return nil, fmt.Errorf("SSE 模式缺少 endpoint_url")
+			return nil, fmt.Errorf("sse 模式缺少 endpoint_url")
 		}
 		return &sdkmcp.SSEClientTransport{
 			Endpoint:   strings.TrimSpace(srv.EndpointURL),
@@ -122,9 +123,13 @@ func buildTransport(srv domain.MCPServer, creds Credentials) (sdkmcp.Transport, 
 		}, nil
 
 	case "stdio":
+		// 生产环境默认禁止在控制面宿主机直接拉起租户配置的 Stdio 进程，防止多租户宿主机逃逸与越权读取 PINE_DATA_DIR。
+		if !netguard.AllowPrivate() && !strings.EqualFold(strings.TrimSpace(os.Getenv("PINE_ALLOW_HOST_STDIO_MCP")), "true") {
+			return nil, fmt.Errorf("多租户生产环境默认禁用宿主机 Stdio MCP（需显式设置 PINE_ALLOW_HOST_STDIO_MCP=true 方可启用）")
+		}
 		cmdName := strings.TrimSpace(srv.Command)
 		if cmdName == "" {
-			return nil, fmt.Errorf("Stdio 模式缺少可执行命令 command")
+			return nil, fmt.Errorf("stdio 模式缺少可执行命令 command")
 		}
 		cmd := exec.Command(cmdName, srv.Args...)
 		// stdio 模式在控制面宿主机直接启动子进程，必须剥离 PINE_*/密钥/数据库连接等敏感环境变量，
@@ -234,7 +239,8 @@ func (c *Client) OpenPool(ctx context.Context, servers []domain.MCPServer, creds
 		}
 		tools := srv.CachedTools
 		if len(tools) == 0 {
-			for t, iterErr := range sess.Tools(ctx, nil) {
+			listCtx, listCancel := context.WithTimeout(ctx, 20*time.Second)
+			for t, iterErr := range sess.Tools(listCtx, nil) {
 				if iterErr != nil {
 					break
 				}
@@ -250,10 +256,12 @@ func (c *Client) OpenPool(ctx context.Context, servers []domain.MCPServer, creds
 					InputSchema: schema,
 				})
 			}
+			listCancel()
 		}
 		resources := srv.CachedResources
 		if len(resources) == 0 {
-			for r, iterErr := range sess.Resources(ctx, nil) {
+			resCtx, resCancel := context.WithTimeout(ctx, 20*time.Second)
+			for r, iterErr := range sess.Resources(resCtx, nil) {
 				if iterErr != nil {
 					break
 				}
@@ -264,6 +272,7 @@ func (c *Client) OpenPool(ctx context.Context, servers []domain.MCPServer, creds
 					MimeType:    r.MIMEType,
 				})
 			}
+			resCancel()
 		}
 		as := &activeSession{
 			server:    srv,

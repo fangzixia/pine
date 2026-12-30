@@ -7,9 +7,14 @@ import (
 	"go/parser"
 	"go/token"
 	"path"
+	"path/filepath"
+	"regexp"
+	"runtime"
+	"slices"
 	"strings"
 	"time"
 
+	"go.yaml.in/yaml/v3"
 	"pine/internal/agent/harness"
 	"pine/internal/domain"
 	"pine/internal/llm"
@@ -18,6 +23,43 @@ import (
 
 func shellSingleQuote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+func isWindowsLocalSandbox(sbx sandbox.Provider) bool {
+	return runtime.GOOS == "windows" && sbx != nil && sbx.Name() == "local"
+}
+
+// formatEditMismatchHint 在 edit_file / apply_patch 未找到精确匹配时，按首非空行与空白归一化扫描候选位置，
+// 返回最接近的行号与原文片段，帮模型一轮直接修正而无需重读整文件。
+func formatEditMismatchHint(content, oldText string) string {
+	var anchor string
+	for line := range strings.SplitSeq(oldText, "\n") {
+		if t := strings.TrimSpace(line); len(t) >= 4 {
+			anchor = t
+			break
+		}
+	}
+	if anchor == "" {
+		return ""
+	}
+	lines := slices.Collect(strings.SplitSeq(content, "\n"))
+	var hits []string
+	for idx, line := range lines {
+		if strings.Contains(strings.TrimSpace(line), anchor) {
+			snippet := strings.TrimSpace(line)
+			if len(snippet) > 120 {
+				snippet = snippet[:120] + "…"
+			}
+			hits = append(hits, fmt.Sprintf("L%d: %s", idx+1, snippet))
+			if len(hits) >= 3 {
+				break
+			}
+		}
+	}
+	if len(hits) == 0 {
+		return ""
+	}
+	return "候选相近位置：" + strings.Join(hits, " | ")
 }
 
 // runPostEditDiagnostics 在文件落盘后按后缀执行 50ms 级只读静态语法体检，
@@ -32,6 +74,12 @@ func runPostEditDiagnostics(ctx context.Context, sbx sandbox.Provider, sandboxID
 			return fmt.Sprintf("[即时诊断] JSON 语法错误：%v", err)
 		}
 		return ""
+	case ".yaml", ".yml":
+		var node yaml.Node
+		if err := yaml.Unmarshal([]byte(content), &node); err != nil {
+			return fmt.Sprintf("[即时诊断] YAML 语法错误：%v", err)
+		}
+		return ""
 	case ".go":
 		fset := token.NewFileSet()
 		if _, err := parser.ParseFile(fset, relPath, content, parser.AllErrors); err != nil {
@@ -44,13 +92,35 @@ func runPostEditDiagnostics(ctx context.Context, sbx sandbox.Provider, sandboxID
 		}
 		dctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 		defer cancel()
-		res, err := sbx.Exec(dctx, sandboxID, sandbox.ExecCmd{
-			Command: fmt.Sprintf("if command -v node >/dev/null 2>&1; then node --check %s; fi", shellSingleQuote(relPath)),
-			Timeout: 5 * time.Second,
-		}, nil)
+		cmd := fmt.Sprintf("if command -v node >/dev/null 2>&1; then node --check %s; fi", shellSingleQuote(relPath))
+		if isWindowsLocalSandbox(sbx) {
+			cmd = fmt.Sprintf("if (Get-Command node -ErrorAction SilentlyContinue) { node --check '%s' }", strings.ReplaceAll(relPath, "'", "''"))
+		}
+		res, err := sbx.Exec(dctx, sandboxID, sandbox.ExecCmd{Command: cmd, Timeout: 5 * time.Second}, nil)
 		if err == nil && res != nil && res.ExitCode != 0 {
 			out := strings.TrimSpace(res.Stderr + "\n" + res.Stdout)
 			return fmt.Sprintf("[即时诊断] JS 语法错误：\n%s", harness.TruncateHeadTail(out, 600))
+		}
+		return ""
+	case ".ts", ".tsx":
+		if sbx == nil || sandboxID == "" || isWindowsLocalSandbox(sbx) {
+			return ""
+		}
+		loader := "ts"
+		if ext == ".tsx" {
+			loader = "tsx"
+		}
+		// 仅在工作区存在本地 esbuild 时用毫秒级语法解析校验（避免拉起慢速 tsc 或联网下载）。
+		dctx, cancel := context.WithTimeout(ctx, 4*time.Second)
+		defer cancel()
+		cmd := fmt.Sprintf("for b in ./node_modules/.bin/esbuild ./web/node_modules/.bin/esbuild; do if [ -x \"$b\" ]; then \"$b\" %s --loader=%s --outfile=/dev/null 2>&1; exit $?; fi; done",
+			shellSingleQuote(relPath), loader)
+		res, err := sbx.Exec(dctx, sandboxID, sandbox.ExecCmd{Command: cmd, Timeout: 4 * time.Second}, nil)
+		if err == nil && res != nil && res.ExitCode != 0 {
+			out := strings.TrimSpace(res.Stderr + "\n" + res.Stdout)
+			if out != "" {
+				return fmt.Sprintf("[即时诊断] TypeScript 语法错误：\n%s", harness.TruncateHeadTail(out, 600))
+			}
 		}
 		return ""
 	case ".py":
@@ -59,10 +129,11 @@ func runPostEditDiagnostics(ctx context.Context, sbx sandbox.Provider, sandboxID
 		}
 		dctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 		defer cancel()
-		res, err := sbx.Exec(dctx, sandboxID, sandbox.ExecCmd{
-			Command: fmt.Sprintf("python3 -m py_compile %s", shellSingleQuote(relPath)),
-			Timeout: 5 * time.Second,
-		}, nil)
+		cmd := fmt.Sprintf("python3 -m py_compile %s", shellSingleQuote(relPath))
+		if isWindowsLocalSandbox(sbx) {
+			cmd = fmt.Sprintf("if (Get-Command python -ErrorAction SilentlyContinue) { python -m py_compile '%s' }", strings.ReplaceAll(relPath, "'", "''"))
+		}
+		res, err := sbx.Exec(dctx, sandboxID, sandbox.ExecCmd{Command: cmd, Timeout: 5 * time.Second}, nil)
 		if err == nil && res != nil && res.ExitCode != 0 {
 			out := strings.TrimSpace(res.Stderr + "\n" + res.Stdout)
 			return fmt.Sprintf("[即时诊断] Python 语法错误：\n%s", harness.TruncateHeadTail(out, 600))
@@ -73,8 +144,151 @@ func runPostEditDiagnostics(ctx context.Context, sbx sandbox.Provider, sandboxID
 	}
 }
 
-// execSandboxGrep 直接调用沙箱内预装的 ripgrep (rg) 单次完成代码内容检索（无双轨回退）。
+var ignoredSearchDirs = map[string]struct{}{
+	".git":         {},
+	"node_modules": {},
+	"vendor":       {},
+	"dist":         {},
+	"build":        {},
+	"target":       {},
+	".next":        {},
+	"__pycache__":  {},
+}
+
+func walkSandboxFilesGo(ctx context.Context, sbx sandbox.Provider, sandboxID, startDir, globPattern string, maxDepth, maxRes int) ([]string, bool, error) {
+	normStart := strings.TrimPrefix(strings.ReplaceAll(strings.TrimSpace(startDir), "\\", "/"), "./")
+	if normStart == "." {
+		normStart = ""
+	}
+	entries, err := sbx.ListFiles(ctx, sandboxID, normStart)
+	if err != nil {
+		return nil, false, err
+	}
+	baseDepth := 0
+	if normStart != "" {
+		baseDepth = strings.Count(strings.Trim(normStart, "/"), "/") + 1
+	}
+	var out []string
+	truncated := false
+	for _, ent := range entries {
+		if ctx.Err() != nil {
+			return out, truncated, ctx.Err()
+		}
+		if ent.IsDir {
+			continue
+		}
+		rel := strings.TrimPrefix(strings.ReplaceAll(strings.TrimSpace(ent.Path), "\\", "/"), "./")
+		if rel == "" {
+			continue
+		}
+		// 过滤产物与依赖目录
+		skip := false
+		for seg := range strings.SplitSeq(rel, "/") {
+			if _, ok := ignoredSearchDirs[seg]; ok {
+				skip = true
+				break
+			}
+		}
+		if skip {
+			continue
+		}
+		if maxDepth > 0 {
+			depth := strings.Count(rel, "/") + 1 - baseDepth
+			if depth > maxDepth {
+				continue
+			}
+		}
+		if globPattern != "" {
+			base := path.Base(rel)
+			matched, _ := filepath.Match(globPattern, base)
+			if !matched {
+				matched, _ = filepath.Match(globPattern, rel)
+			}
+			if !matched {
+				continue
+			}
+		}
+		out = append(out, rel)
+		if len(out) >= maxRes {
+			truncated = true
+			break
+		}
+	}
+	return out, truncated, nil
+}
+
+func execSandboxGrepGo(ctx context.Context, sbx sandbox.Provider, sandboxID, query, dir, globPat string, isRegex bool, contextLines, maxRes int) ([]string, bool, error) {
+	var re *regexp.Regexp
+	if isRegex {
+		var err error
+		re, err = regexp.Compile(query)
+		if err != nil {
+			return nil, false, fmt.Errorf("正则编译失败（若需按纯字面量搜索请设 is_regex=false）: %w", err)
+		}
+	}
+	files, _, err := walkSandboxFilesGo(ctx, sbx, sandboxID, dir, globPat, 0, 2000)
+	if err != nil {
+		return nil, false, err
+	}
+	ctxLines := min(max(contextLines, 0), 5)
+	var hits []string
+	truncated := false
+	for _, f := range files {
+		if ctx.Err() != nil {
+			return hits, truncated, ctx.Err()
+		}
+		raw, rerr := sbx.ReadFile(ctx, sandboxID, f)
+		if rerr != nil || len(raw) == 0 || len(raw) > 2<<20 {
+			continue
+		}
+		// 跳过明显二进制文件
+		if strings.IndexByte(string(raw[:min(len(raw), 512)]), 0) >= 0 {
+			continue
+		}
+		lines := strings.Split(string(raw), "\n")
+		emitted := make(map[int]bool)
+		for idx, line := range lines {
+			clean := strings.TrimRight(line, "\r")
+			matched := false
+			if isRegex {
+				matched = re.MatchString(clean)
+			} else {
+				matched = strings.Contains(clean, query)
+			}
+			if !matched {
+				continue
+			}
+			from := max(0, idx-ctxLines)
+			to := min(len(lines)-1, idx+ctxLines)
+			for k := from; k <= to; k++ {
+				if emitted[k] {
+					continue
+				}
+				emitted[k] = true
+				sep := ":"
+				if k != idx {
+					sep = "-"
+				}
+				text := strings.TrimRight(lines[k], "\r")
+				if len(text) > 300 {
+					text = text[:300] + "…"
+				}
+				hits = append(hits, fmt.Sprintf("%s%s%d%s%s", f, sep, k+1, sep, text))
+				if len(hits) >= maxRes {
+					truncated = true
+					return hits, truncated, nil
+				}
+			}
+		}
+	}
+	return hits, truncated, nil
+}
+
+// execSandboxGrep 在 POSIX/Docker 沙箱中调用预装 ripgrep (rg)，在 Windows 本机开发沙箱中自动走纯 Go 跨平台检索。
 func execSandboxGrep(ctx context.Context, sbx sandbox.Provider, sandboxID, query, dir, globPat string, isRegex bool, contextLines, maxRes int) ([]string, bool, error) {
+	if isWindowsLocalSandbox(sbx) {
+		return execSandboxGrepGo(ctx, sbx, sandboxID, query, dir, globPat, isRegex, contextLines, maxRes)
+	}
 	var args []string
 	args = append(args, "rg", "--line-number", "--no-heading", "--color=never", "--max-columns=300", "--max-columns-preview")
 	args = append(args, "--glob", "!.git", "--glob", "!node_modules", "--glob", "!vendor", "--glob", "!dist", "--glob", "!build", "--glob", "!target", "--glob", "!.next", "--glob", "!__pycache__")
@@ -127,8 +341,11 @@ func execSandboxGrep(ctx context.Context, sbx sandbox.Provider, sandboxID, query
 	return lines, truncated, nil
 }
 
-// execSandboxFind 直接调用沙箱内预装的 fd 单次完成文件查找（无双轨回退）。
+// execSandboxFind 在 POSIX/Docker 沙箱中调用预装 fd，在 Windows 本机开发沙箱中自动走纯 Go 跨平台目录遍历。
 func execSandboxFind(ctx context.Context, sbx sandbox.Provider, sandboxID, dir, pattern string, maxDepth, maxRes int) ([]string, bool, error) {
+	if isWindowsLocalSandbox(sbx) {
+		return walkSandboxFilesGo(ctx, sbx, sandboxID, dir, pattern, maxDepth, maxRes)
+	}
 	var args []string
 	args = append(args, "fd", "--type", "f", "--color=never",
 		"--exclude", ".git", "--exclude", "node_modules", "--exclude", "vendor",
@@ -183,7 +400,6 @@ func smartClipCommandOutput(raw string, exitCode int) string {
 	if len(lines) <= cmdOutputHeadLines+cmdOutputTailLines {
 		return raw
 	}
-	// 非零退出或存在明显测试失败关键字时，提取失败块上下文而非机械只留头尾。
 	isFailureLine := func(line string) bool {
 		low := strings.ToLower(line)
 		return strings.Contains(low, "fail") ||
@@ -309,6 +525,10 @@ func registerApplyPatchTool(reg *harness.Registry, sbx sandbox.Provider, sandbox
 					}
 					cnt := strings.Count(updated, oldStr)
 					if cnt == 0 {
+						hint := formatEditMismatchHint(updated, oldStr)
+						if hint != "" {
+							return harness.ToolResult{Output: fmt.Sprintf("error: %s 中未找到 edits[%d].old_text（已中止整批补丁）。%s", relPath, eidx, hint), IsError: true}
+						}
 						return harness.ToolResult{Output: fmt.Sprintf("error: %s 中未找到 edits[%d].old_text（已中止整批补丁）", relPath, eidx), IsError: true}
 					}
 					if cnt > 1 && !replaceAll {

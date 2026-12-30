@@ -910,6 +910,9 @@ export class PineAppShell extends LitElement {
                   @select-notification=${(e: CustomEvent<NotificationItem>) => {
                     this.notifOpen = false;
                     const item = e.detail;
+                    if (!item.is_read) {
+                      void appState.markNotificationsRead(item.id);
+                    }
                     if (item.ref_type === 'requirement' && item.ref_id && this.projectId) {
                       appState.navigate(`/projects/${this.projectId}/requirements/${item.ref_id}`);
                     } else if (appState.projects[0]?.id && item.ref_type === 'requirement' && item.ref_id) {
@@ -1076,7 +1079,7 @@ export class PineAppShell extends LitElement {
                   style="margin:14px 28px 0;padding:12px 16px;border-radius:10px;border:1px solid var(--pine-danger-border);background:var(--pine-danger-soft);color:var(--pine-danger);font-size:13px;display:flex;align-items:center;gap:10px;justify-content:space-between;flex-wrap:wrap;"
                 >
                   <span>
-                    <strong>当前组织已被平台管理员停用</strong>，租户业务接口暂不可用（/auth/me 除外）。如需恢复请联系平台管理员。
+                    <strong>当前组织已被平台管理员停用</strong>，业务功能暂不可用。如需恢复请联系平台管理员，或切换至其他正常组织。
                   </span>
                   ${appState.isSystemAdmin()
                     ? html`<button class="btn btn-outline btn-sm" @click=${() => appState.navigate('/admin/orgs')}>前往平台管理</button>`

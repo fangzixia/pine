@@ -90,6 +90,24 @@ func (w *Worker) ensureRequirementSandbox(
 		}
 	}
 
+	// 租户活跃沙箱配额校验：若平台管理员为该组织配置了最大活跃沙箱数，超限时拒绝创建新容器。
+	if w.deps.Repo != nil {
+		if quotas, qerr := w.deps.Repo.GetOrgQuotas(ctx, job.OrganizationID); qerr == nil && quotas.MaxActiveSandboxes > 0 {
+			leaseCount, _ := w.deps.Repo.CountOrgActiveSandboxLeases(ctx, job.OrganizationID)
+			w.mu.Lock()
+			memCount := 0
+			for _, owner := range w.sbxOrg {
+				if owner == job.OrganizationID {
+					memCount++
+				}
+			}
+			w.mu.Unlock()
+			if max(leaseCount, memCount) >= quotas.MaxActiveSandboxes {
+				return nil, false, fmt.Errorf("当前组织活跃沙箱数已达配额上限（%d 个），请等待已有沙箱释放或联系平台管理员扩容", quotas.MaxActiveSandboxes)
+			}
+		}
+	}
+
 	runtimeImg := resolveSmartRuntimeImage(projDet)
 	if logFn != nil {
 		logFn("info", fmt.Sprintf("正在准备 %s 隔离沙箱（目标镜像：%s）...", sbx.Name(), runtimeImg))
@@ -216,14 +234,14 @@ func detectJavaVersionFromPom(pom string) string {
 			continue
 		}
 		val = strings.TrimSpace(val)
-		switch {
-		case val == "1.8" || val == "8":
+		switch val {
+		case "1.8", "8":
 			return "8"
-		case val == "11":
+		case "11":
 			return "11"
-		case val == "21":
+		case "21":
 			return "21"
-		case val == "17":
+		case "17":
 			return "17"
 		}
 	}
@@ -234,7 +252,7 @@ func detectJavaVersionFromPom(pom string) string {
 // 避免类似 "javascript" 误命中 "java" 或 "mongo" 误命中 "go" 的子串误判。
 func hasTechToken(text string, targets ...string) bool {
 	tokens := strings.FieldsFunc(strings.ToLower(text), func(r rune) bool {
-		return !((r >= 'a' && r <= 'z') || (r >= '0' && r <= '9'))
+		return (r < 'a' || r > 'z') && (r < '0' || r > '9')
 	})
 	for _, tok := range tokens {
 		if slices.Contains(targets, tok) {
@@ -366,7 +384,7 @@ git config user.email "ai-agent@pine.local"`,
 		logFn("err", fmt.Sprintf("创建托管仓库同步临时目录失败: %v", err))
 		return false
 	}
-	defer os.RemoveAll(tmpDir)
+	defer func() { _ = os.RemoveAll(tmpDir) }()
 	bundleHostPath := filepath.Join(tmpDir, "repo.bundle")
 	if out, berr := exec.CommandContext(ctx, "git", "-C", repoPath, "bundle", "create", bundleHostPath, "--all").CombinedOutput(); berr != nil {
 		logFn("err", fmt.Sprintf("打包托管仓库 [%s/] 失败: %s", mp, strings.TrimSpace(string(out))))
@@ -472,7 +490,7 @@ echo "SHA=$sha"`,
 		logFn("err", fmt.Sprintf("创建托管仓库回推临时目录失败: %v", terr))
 		return sha
 	}
-	defer os.RemoveAll(tmpDir)
+	defer func() { _ = os.RemoveAll(tmpDir) }()
 	bundleHostPath := filepath.Join(tmpDir, "push.bundle")
 	if werr := os.WriteFile(bundleHostPath, bundleBytes, 0o600); werr != nil {
 		logFn("err", fmt.Sprintf("写入托管仓库回推包失败: %v", werr))

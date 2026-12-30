@@ -175,11 +175,6 @@ func RunCLISmokeCheck(ctx context.Context, sbx sandbox.Provider, sandboxID, work
 	}
 }
 
-// detectCLIHelpCommand 从工作目录自动探测常见 CLI 项目的可执行帮助命令（内部委托 detectCLIEntry）。
-func detectCLIHelpCommand(workDir string) string {
-	return detectCLIEntry(workDir).helpCmd
-}
-
 // detectCLIEntry 静态探测 CLI 入口：
 //   - Go：扫描 cmd/ 下首个入口目录（多入口时按目录名排序确定性选择），无 cmd 时回退根目录 main.go；
 //   - Node：读取 package.json 的 bin 字段（字符串或对象，对象按 key 排序取首个），无 bin 时回退 demo/example 等演示脚本；

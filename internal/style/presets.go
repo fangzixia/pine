@@ -114,9 +114,10 @@ func DefaultCompiledSpec(projectName string, st domain.ProjectStyle) string {
 	density := NormalizeDensity(st.Density)
 
 	spacingRule := "卡片内边距 20px，区块间距 20px，表单项间距 16px，表格行高 44px"
-	if density == "compact" {
+	switch density {
+	case "compact":
 		spacingRule = "卡片内边距 14px，区块间距 14px，表单项间距 12px，表格行高 36px"
-	} else if density == "spacious" {
+	case "spacious":
 		spacingRule = "卡片内边距 24px，区块间距 24px，表单项间距 20px，表格行高 52px"
 	}
 

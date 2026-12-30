@@ -60,7 +60,7 @@ func (d *Driver) doJSON(ctx context.Context, method, path string, reqBody, out a
 	if err != nil {
 		return fmt.Errorf("请求云端沙箱网关失败: %w", err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode >= 300 {
 		return fmt.Errorf("云端沙箱网关返回错误状态码: %d", resp.StatusCode)
 	}
@@ -70,6 +70,7 @@ func (d *Driver) doJSON(ctx context.Context, method, path string, reqBody, out a
 	return nil
 }
 
+// Create 调用云端沙箱网关创建新的隔离沙箱实例。
 func (d *Driver) Create(ctx context.Context, spec sandbox.CreateSpec) (*sandbox.Instance, error) {
 	var inst sandbox.Instance
 	if err := d.doJSON(ctx, http.MethodPost, "/v1/sandboxes", spec, &inst); err != nil {
@@ -96,6 +97,7 @@ func (d *Driver) Exists(ctx context.Context, id string) (bool, error) {
 	return res.Status == "" || res.Status == "running", nil
 }
 
+// Exec 在指定云端沙箱实例内执行命令并返回标准输出与退出码。
 func (d *Driver) Exec(ctx context.Context, id string, cmd sandbox.ExecCmd, onOutput func(string, string)) (*sandbox.ExecResult, error) {
 	var res sandbox.ExecResult
 	if err := d.doJSON(ctx, http.MethodPost, "/v1/sandboxes/"+url.PathEscape(id)+"/exec", cmd, &res); err != nil {
@@ -112,6 +114,7 @@ func (d *Driver) Exec(ctx context.Context, id string, cmd sandbox.ExecCmd, onOut
 	return &res, nil
 }
 
+// ReadFile 从云端沙箱工作区安全读取指定相对路径的文件内容。
 func (d *Driver) ReadFile(ctx context.Context, id, relPath string) ([]byte, error) {
 	safe, err := sandbox.SafeRelPath(relPath)
 	if err != nil {
@@ -126,6 +129,7 @@ func (d *Driver) ReadFile(ctx context.Context, id, relPath string) ([]byte, erro
 	return res.Content, nil
 }
 
+// WriteFile 向云端沙箱工作区指定相对路径写入文件内容。
 func (d *Driver) WriteFile(ctx context.Context, id, relPath string, data []byte) error {
 	safe, err := sandbox.SafeRelPath(relPath)
 	if err != nil {
@@ -137,6 +141,7 @@ func (d *Driver) WriteFile(ctx context.Context, id, relPath string, data []byte)
 	}, nil)
 }
 
+// ListFiles 列出云端沙箱工作区指定目录下的文件与子目录条目。
 func (d *Driver) ListFiles(ctx context.Context, id, relDir string) ([]sandbox.FileEntry, error) {
 	var res []sandbox.FileEntry
 	if err := d.doJSON(ctx, http.MethodGet, "/v1/sandboxes/"+url.PathEscape(id)+"/files/list?dir="+url.QueryEscape(relDir), nil, &res); err != nil {
@@ -145,6 +150,7 @@ func (d *Driver) ListFiles(ctx context.Context, id, relDir string) ([]sandbox.Fi
 	return res, nil
 }
 
+// StartApp 在云端沙箱内启动应用预览服务并返回内部访问地址。
 func (d *Driver) StartApp(ctx context.Context, id string, spec sandbox.StartAppSpec) (string, error) {
 	var res struct {
 		InternalURL string `json:"internal_url"`
@@ -155,6 +161,7 @@ func (d *Driver) StartApp(ctx context.Context, id string, spec sandbox.StartAppS
 	return res.InternalURL, nil
 }
 
+// Destroy 销毁指定云端沙箱实例并释放远程资源。
 func (d *Driver) Destroy(ctx context.Context, id string) error {
 	return d.doJSON(ctx, http.MethodDelete, "/v1/sandboxes/"+url.PathEscape(id), nil, nil)
 }

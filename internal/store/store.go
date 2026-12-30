@@ -144,8 +144,8 @@ type Repository interface {
 	DeletePreviewShareLink(ctx context.Context, orgID, linkID string) error
 
 	CreateNotification(ctx context.Context, n domain.Notification) (domain.Notification, error)
-	ListNotifications(ctx context.Context, orgID string, limit int) ([]domain.Notification, int, error)
-	MarkNotificationRead(ctx context.Context, orgID, notifID string) error
+	ListNotifications(ctx context.Context, orgID, userID string, limit int) ([]domain.Notification, int, error)
+	MarkNotificationRead(ctx context.Context, orgID, userID, notifID string) error
 	ListNotificationChannels(ctx context.Context, orgID string) ([]domain.NotificationChannel, error)
 	CreateNotificationChannel(ctx context.Context, ch domain.NotificationChannel) (domain.NotificationChannel, error)
 	DeleteNotificationChannel(ctx context.Context, orgID, channelID string) error
@@ -166,6 +166,9 @@ type Repository interface {
 	UpdateOrgMemberRole(ctx context.Context, orgID, userID, role string) error
 	RemoveOrgMember(ctx context.Context, orgID, userID string) error
 	CreateOrgMemberAccount(ctx context.Context, input domain.CreateOrgMemberAccountInput) (*auth.OrgMember, error)
+	ListUserPendingInvitations(ctx context.Context, email string) ([]domain.OrgInvitation, error)
+	AcceptOrgInvitation(ctx context.Context, userID, email, inviteCode string) (*domain.OrgInvitation, error)
+	DeclineOrgInvitation(ctx context.Context, email, inviteCode string) error
 	// 账号自助：一次性令牌（激活/重置密码）、本人改密与资料更新；账号不归属任何组织。
 	CreateAccountToken(ctx context.Context, userID, purpose string, tokenHash []byte, expiresAt time.Time) error
 	ConsumeAccountToken(ctx context.Context, tokenHash []byte, newPasswordHash string, now time.Time) (string, error)
@@ -202,14 +205,23 @@ type Repository interface {
 	// CreateAdminOrg 创建组织；若 OwnerEmail 尚未注册，则同时新建待激活的所有者账号（返回值第二项非 nil）。
 	CreateAdminOrg(ctx context.Context, input domain.CreateAdminOrgInput) (*domain.AdminOrg, *domain.AdminUser, error)
 	UpdateAdminOrgProfile(ctx context.Context, orgID string, name, slug *string) error
+	UpdateAdminOrgQuotas(ctx context.Context, orgID string, maxProjects *int, dailyTokenLimit *int64, maxActiveSandboxes *int) error
 	DeleteAdminOrg(ctx context.Context, orgID string) error
 	UpdateOrgStatus(ctx context.Context, orgID, status, reason string) error
+	IsOrgActive(ctx context.Context, orgID string) (bool, error)
+	GetOrgQuotas(ctx context.Context, orgID string) (domain.OrgQuotas, error)
+	CountOrgProjects(ctx context.Context, orgID string) (int, error)
+	GetOrgTodayTokens(ctx context.Context, orgID string) (int64, error)
+	CountOrgActiveSandboxLeases(ctx context.Context, orgID string) (int, error)
 	GetAdminOverview(ctx context.Context) (domain.AdminOverview, error)
 	AppendPlatformAuditLog(ctx context.Context, entry domain.PlatformAuditLog) error
 	ListPlatformAuditLogs(ctx context.Context, limit int) ([]domain.PlatformAuditLog, error)
 	EnsureAuthzCatalog(ctx context.Context, roles []domain.AuthzRole, perms []domain.AuthzPermission, defaultDirect map[string][]string) error
 	GetAuthzPolicy(ctx context.Context) (roles []domain.AuthzRole, perms []domain.AuthzPermission, direct map[string][]string, version int, err error)
 	SaveAuthzPolicy(ctx context.Context, expectedVersion int, direct map[string][]string, actorID, actorEmail, reason, action, summary string) (newVersion int, err error)
+	ListOrgAuthzOverrides(ctx context.Context) (map[string]map[string][]string, error)
+	SaveOrgAuthzPolicy(ctx context.Context, orgID string, direct map[string][]string, actorID, actorEmail, reason, summary string) error
+	DeleteOrgAuthzPolicy(ctx context.Context, orgID, actorID, actorEmail, reason string) error
 	ListAuthzRevisions(ctx context.Context, limit int) ([]domain.AuthzRevision, error)
 	GetAuthzRevision(ctx context.Context, revisionID string) (*domain.AuthzRevision, error)
 

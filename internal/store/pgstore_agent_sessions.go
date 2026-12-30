@@ -24,7 +24,8 @@ func (p *PGStore) AppendJobLogWithMeta(ctx context.Context, jobID, kind, text st
 	var lg domain.JobLog
 	var metaOut []byte
 	err := p.pool.QueryRow(ctx, `
-		INSERT INTO job_logs (job_id, kind, text, meta) VALUES ($1::uuid, $2, $3, $4::jsonb)
+		INSERT INTO job_logs (job_id, organization_id, kind, text, meta)
+		SELECT id, organization_id, $2, $3, $4::jsonb FROM jobs WHERE id = $1::uuid
 		RETURNING id, job_id::text, ts, kind, text, meta
 	`, jobID, kind, text, metaBytes).Scan(&lg.ID, &lg.JobID, &lg.TS, &lg.Kind, &lg.Text, &metaOut)
 	if err == nil {

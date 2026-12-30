@@ -1,0 +1,272 @@
+/**
+ * 认证会话、权限矩阵、组织治理、密钥库、Token 统计与平台管理端领域类型定义。
+ */
+
+export interface OrgContext {
+  user_id: string;
+  email: string;
+  display_name: string;
+  organization_id: string;
+  org_name: string;
+  role: string;
+  platform_role?: string;
+  org_status?: string;
+  /** 当前角色生效权限点（仅 /auth/me 返回），前端据此控制界面显隐。 */
+  permissions?: string[];
+  authz_version?: number;
+}
+
+export type PlatformRole = '' | 'system_admin';
+
+export interface AuthzPermission {
+  code: string;
+  module: string;
+  label: string;
+  description?: string;
+  risk: 'normal' | 'high' | string;
+  lock_owner: boolean;
+  sort_order: number;
+}
+
+export interface AuthzRole {
+  code: string;
+  name: string;
+  description: string;
+  rank: number;
+  parent_code?: string;
+  is_system: boolean;
+}
+
+export interface AuthzMatrix {
+  roles: AuthzRole[];
+  permissions: AuthzPermission[];
+  direct: Record<string, string[]>;
+  effective: Record<string, string[]>;
+  locked_owner: string[];
+  version: number;
+  module_labels?: Record<string, string>;
+}
+
+export interface AuthzRevision {
+  id: string;
+  version: number;
+  snapshot: Record<string, string[]>;
+  reason: string;
+  actor_user_id: string;
+  actor_email: string;
+  created_at: string;
+}
+
+export interface OrgRolesReadonly {
+  roles: AuthzRole[];
+  permissions: AuthzPermission[];
+  effective: Record<string, string[]>;
+  module_labels?: Record<string, string>;
+  version: number;
+}
+
+export interface PlatformAuditLog {
+  id: string;
+  actor_user_id: string;
+  actor_email: string;
+  action: string;
+  target_type: string;
+  target_id: string;
+  summary: string;
+  metadata?: Record<string, unknown>;
+  created_at: string;
+}
+
+export interface AdminOverview {
+  organization_count: number;
+  active_orgs: number;
+  suspended_orgs: number;
+  user_count: number;
+  system_admin_count: number;
+  project_count: number;
+  token_total: number;
+}
+
+export interface AdminOrg {
+  id: string;
+  slug: string;
+  name: string;
+  status: 'active' | 'suspended' | string;
+  suspended_reason?: string;
+  member_count: number;
+  project_count: number;
+  max_projects?: number;
+  daily_token_limit?: number;
+  max_active_sandboxes?: number;
+  created_at: string;
+  /** 仅创建组织的响应返回：未注册的所有者邮箱已自动创建待激活账号并发送激活邮件。 */
+  owner_pending_activation?: boolean;
+}
+
+export interface AdminUser {
+  id: string;
+  email: string;
+  display_name: string;
+  platform_role: PlatformRole | string;
+  org_count: number;
+  /** 担任所有者/管理员的团队组织数量（不含个人工作区） */
+  admin_org_count: number;
+  /** 是否属于平台系统管理员可管理的“管理员账号” */
+  admin_account: boolean;
+  /** 账号尚未激活（密码由账号本人通过激活邮件设置） */
+  pending_activation?: boolean;
+  created_at: string;
+}
+
+export interface AdminOrgPatch {
+  name?: string;
+  slug?: string;
+  status?: 'active' | 'suspended';
+  max_projects?: number;
+  daily_token_limit?: number;
+  max_active_sandboxes?: number;
+  reason?: string;
+}
+
+export interface CreateAdminOrgPayload {
+  name: string;
+  slug: string;
+  owner_email?: string;
+  reason?: string;
+}
+
+export interface CreateAdminUserPayload {
+  email: string;
+  display_name?: string;
+  /** 平台端创建的账号固定为非系统管理员，并在所选组织中担任所有者（owner） */
+  organization_id: string;
+  reason?: string;
+}
+
+export interface AdminUserPatch {
+  platform_role: PlatformRole;
+  reason?: string;
+}
+
+export interface LoginOrgOption {
+  id: string;
+  slug: string;
+  name: string;
+}
+
+export interface LoginOrgSelection {
+  requires_org_selection: true;
+  organizations: LoginOrgOption[];
+}
+
+export type LoginResult = OrgContext | LoginOrgSelection;
+
+export interface AdminAuthzSavePayload {
+  version: number;
+  direct: Record<string, string[]>;
+  reason: string;
+  confirm?: boolean;
+}
+
+export type OrgSettingsMap = Record<string, unknown>;
+
+export interface OrgLLMProvider {
+  id: string;
+  organization_id: string;
+  provider_type: 'openai_compat' | 'anthropic' | 'gemini';
+  display_name: string;
+  base_url: string;
+  default_model: string;
+  secret_id: string;
+  is_default: boolean;
+  enabled: boolean;
+  created_at: string;
+}
+
+export interface SecretMeta {
+  id: string;
+  organization_id: string;
+  project_id?: string;
+  scope: string;
+  kind: string;
+  name: string;
+  expires_at?: string;
+  last_used_at?: string;
+  created_at: string;
+}
+
+export interface OrgMember {
+  user_id: string;
+  email: string;
+  display_name: string;
+  role: 'owner' | 'admin' | 'member';
+  /** 账号待激活（尚未通过激活邮件设置密码） */
+  pending_activation?: boolean;
+  /** 已有平台账号，已发出组织加入邀请待对方本人同意 */
+  invitation_pending?: boolean;
+  joined_at: string;
+}
+
+export interface OrgInvitation {
+  id: string;
+  organization_id: string;
+  organization_name?: string;
+  organization_slug?: string;
+  email: string;
+  role: 'admin' | 'member' | string;
+  invite_code: string;
+  status: string;
+  expires_at: string;
+  created_at: string;
+}
+
+export interface CreateOrgMemberAccountPayload {
+  email: string;
+  display_name?: string;
+  /** 开户时分配的组织角色（管理员/成员，默认成员；权限随角色自动生效） */
+  role?: 'admin' | 'member';
+  reason?: string;
+}
+
+export interface TokenUsageEvent {
+  id: string;
+  organization_id: string;
+  project_id?: string;
+  requirement_id?: string;
+  job_id?: string;
+  phase: string;
+  provider: string;
+  model: string;
+  token_input: number;
+  token_output: number;
+  duration_ms: number;
+  created_at: string;
+}
+
+export interface TokenPhaseStat {
+  phase: string;
+  calls: number;
+  token_input: number;
+  token_output: number;
+  token_total: number;
+}
+
+export interface TokenDailyStat {
+  date: string;
+  calls: number;
+  token_input: number;
+  token_output: number;
+  token_total: number;
+}
+
+export interface TokenSummary {
+  period_start: string;
+  period_end: string;
+  total_input: number;
+  total_output: number;
+  total_tokens: number;
+  call_count: number;
+  daily_trend: TokenDailyStat[];
+  by_phase: TokenPhaseStat[];
+  events: TokenUsageEvent[];
+}

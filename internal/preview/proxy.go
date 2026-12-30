@@ -32,12 +32,13 @@ const (
 	routeProbeTimeout = 300 * time.Millisecond
 )
 
-// RouteStore 定义预览路由持久化所需的最小存储契约（由 store.Repository 实现）；
+// RouteStore 定义预览路由持久化与组织状态校验所需的最小存储契约（由 store.Repository 实现）；
 // 内存 map 仅作为读缓存，未命中时从持久化存储回查并回填，保证重启与多副本下路由可用。
 type RouteStore interface {
 	UpsertPreviewRoute(ctx context.Context, orgID, key, kind, target string) error
 	GetPreviewRoute(ctx context.Context, key string) (domain.PreviewRoute, error)
 	DeletePreviewRoute(ctx context.Context, orgID, key string) error
+	IsOrgActive(ctx context.Context, orgID string) (bool, error)
 }
 
 // HostedAppKey 返回平台托管静态应用的路由键（带组织 ID，避免不同租户同名 slug 共用同一缓存键）。
@@ -148,6 +149,7 @@ type Proxy struct {
 	mu            sync.RWMutex
 	targets       map[string]*url.URL  // key (sandboxID / requirementID) -> internal endpoint
 	staticDirs    map[string]string    // key (sandboxID / requirementID / 托管应用键) -> local static root dir
+	routeOrgs     map[string]string    // key -> organizationID（用于跨租户校验与停用/删除组织时的内存缓存驱逐）
 	routeExpiries map[string]time.Time // 可选过期时间（外部分享链接等临时路由），到期后自动清理且不再命中
 	store         RouteStore           // 预览路由持久化存储；未注入时仅使用进程内缓存
 }
@@ -160,6 +162,7 @@ func NewProxy(cipher *crypto.Cipher, baseDomain string) *Proxy {
 		baseDomain:    hostOnly,
 		targets:       make(map[string]*url.URL),
 		staticDirs:    make(map[string]string),
+		routeOrgs:     make(map[string]string),
 		routeExpiries: make(map[string]time.Time),
 	}
 }
@@ -229,6 +232,7 @@ func (p *Proxy) RegisterLiveDirUntil(ctx context.Context, orgID, key, dir string
 	p.mu.Lock()
 	p.purgeExpiredRoutesLocked(now)
 	p.staticDirs[key] = abs
+	p.routeOrgs[key] = orgID
 	delete(p.targets, key)
 	p.routeExpiries[key] = expiresAt
 	p.mu.Unlock()
@@ -244,7 +248,29 @@ func (p *Proxy) purgeExpiredRoutesLocked(now time.Time) {
 		delete(p.routeExpiries, key)
 		delete(p.targets, key)
 		delete(p.staticDirs, key)
+		delete(p.routeOrgs, key)
 	}
+}
+
+// EvictOrg 立即驱逐指定组织在进程内缓存的全部预览与托管路由（用于组织停用或删除时立刻止流）。
+func (p *Proxy) EvictOrg(orgID string) {
+	if p == nil {
+		return
+	}
+	orgID = strings.TrimSpace(orgID)
+	if orgID == "" {
+		return
+	}
+	p.mu.Lock()
+	for key, owner := range p.routeOrgs {
+		if owner == orgID {
+			delete(p.routeOrgs, key)
+			delete(p.targets, key)
+			delete(p.staticDirs, key)
+			delete(p.routeExpiries, key)
+		}
+	}
+	p.mu.Unlock()
 }
 
 func (p *Proxy) registerDir(ctx context.Context, orgID, key, kind, dir string) error {
@@ -279,6 +305,7 @@ func (p *Proxy) registerRoute(ctx context.Context, orgID, key, kind, target stri
 		p.purgeExpiredRoutesLocked(time.Now())
 		delete(p.routeExpiries, key)
 		p.targets[key] = u
+		p.routeOrgs[key] = orgID
 		delete(p.staticDirs, key)
 		p.mu.Unlock()
 		return nil
@@ -287,6 +314,7 @@ func (p *Proxy) registerRoute(ctx context.Context, orgID, key, kind, target stri
 	p.purgeExpiredRoutesLocked(time.Now())
 	delete(p.routeExpiries, key)
 	p.staticDirs[key] = target
+	p.routeOrgs[key] = orgID
 	delete(p.targets, key)
 	p.mu.Unlock()
 	return nil
@@ -316,6 +344,7 @@ func (p *Proxy) Unregister(ctx context.Context, orgID, key string) error {
 	p.mu.Lock()
 	delete(p.targets, key)
 	delete(p.staticDirs, key)
+	delete(p.routeOrgs, key)
 	delete(p.routeExpiries, key)
 	p.mu.Unlock()
 	return nil
@@ -353,10 +382,10 @@ func (p *Proxy) ResolveTarget(ctx context.Context, key string) (string, bool) {
 	return target, true
 }
 
-// resolveRoute 优先从内存缓存解析路由，未命中时从持久化存储加载并回填缓存。
-func (p *Proxy) resolveRoute(ctx context.Context, key string) (kind, target string, ok bool) {
+// resolveRouteWithOrg 优先从内存缓存解析路由及所属组织，未命中时从持久化存储加载并回填缓存。
+func (p *Proxy) resolveRouteWithOrg(ctx context.Context, key string) (kind, target, orgID string, ok bool) {
 	if p == nil || key == "" {
-		return "", "", false
+		return "", "", "", false
 	}
 	now := time.Now()
 	p.mu.RLock()
@@ -368,64 +397,96 @@ func (p *Proxy) resolveRoute(ctx context.Context, key string) (kind, target stri
 			delete(p.routeExpiries, key)
 			delete(p.targets, key)
 			delete(p.staticDirs, key)
+			delete(p.routeOrgs, key)
 		}
 		p.mu.Unlock()
-		return "", "", false
+		return "", "", "", false
 	}
 	if u, exists := p.targets[key]; exists {
+		owner := p.routeOrgs[key]
 		p.mu.RUnlock()
-		return routeKindTarget, u.String(), true
+		return routeKindTarget, u.String(), owner, true
 	}
 	if dir, exists := p.staticDirs[key]; exists {
+		owner := p.routeOrgs[key]
 		p.mu.RUnlock()
-		return routeKindStatic, dir, true
+		return routeKindStatic, dir, owner, true
 	}
 	store := p.store
 	p.mu.RUnlock()
 	if store == nil {
-		return "", "", false
+		return "", "", "", false
 	}
 	route, err := store.GetPreviewRoute(ctx, key)
 	if err != nil {
-		return "", "", false
+		return "", "", "", false
 	}
+	owner := strings.TrimSpace(route.OrganizationID)
 	switch route.Kind {
 	case routeKindTarget:
 		u, perr := url.Parse(strings.TrimSpace(route.Target))
 		if perr != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-			return "", "", false
+			return "", "", "", false
 		}
 		p.mu.Lock()
 		delete(p.routeExpiries, key)
 		p.targets[key] = u
+		p.routeOrgs[key] = owner
 		delete(p.staticDirs, key)
 		p.mu.Unlock()
-		return routeKindTarget, u.String(), true
+		return routeKindTarget, u.String(), owner, true
 	case routeKindStatic, routeKindLive:
 		dir := strings.TrimSpace(route.Target)
 		if dir == "" || !filepath.IsAbs(dir) {
-			return "", "", false
+			return "", "", "", false
 		}
 		info, serr := os.Stat(dir)
 		if serr != nil || !info.IsDir() {
-			return "", "", false
+			return "", "", "", false
 		}
 		p.mu.Lock()
 		delete(p.routeExpiries, key)
 		p.staticDirs[key] = dir
+		p.routeOrgs[key] = owner
 		delete(p.targets, key)
 		p.mu.Unlock()
-		return route.Kind, dir, true
+		return route.Kind, dir, owner, true
 	default:
-		return "", "", false
+		return "", "", "", false
 	}
 }
 
-// ServeByKey 按路径键（requirementID、sandboxID 或托管应用键）代理实时应用或静态目录，未注册返回 false。
+func (p *Proxy) resolveRoute(ctx context.Context, key string) (kind, target string, ok bool) {
+	kind, target, _, ok = p.resolveRouteWithOrg(ctx, key)
+	return kind, target, ok
+}
+
+// applySameOriginSandboxHeaders 为挂载在控制台同源路径（/preview/*、/apps/*、/share/*）下的租户内容
+// 强制下发 CSP sandbox（不含 allow-same-origin），即使新标签页打开也会落入不透明隔离源（null origin），
+// 防止租户页面脚本读取控制台 pine_csrf Cookie 或携带会话 Cookie 越权调用 /api/v1/*。
+func applySameOriginSandboxHeaders(h http.Header) {
+	h.Del("Set-Cookie")
+	h.Set("X-Content-Type-Options", "nosniff")
+	h.Set("Referrer-Policy", "no-referrer")
+	h.Set("Content-Security-Policy", "sandbox allow-scripts allow-forms allow-popups allow-downloads allow-modals")
+}
+
+// ServeByKey 按路径键（requirementID、sandboxID 或托管应用键）代理实时应用或静态目录，未注册或所属组织非 active 时返回 false。
 func (p *Proxy) ServeByKey(w http.ResponseWriter, r *http.Request, key, subPath string) bool {
-	kind, target, ok := p.resolveRoute(r.Context(), strings.TrimSpace(key))
+	kind, target, ownerOrg, ok := p.resolveRouteWithOrg(r.Context(), strings.TrimSpace(key))
 	if !ok {
 		return false
+	}
+	// 二次校验归属组织是否处于 active 状态，防止组织被停用或删除后内存缓存继续对外放行。
+	p.mu.RLock()
+	store := p.store
+	p.mu.RUnlock()
+	if store != nil && ownerOrg != "" {
+		active, err := store.IsOrgActive(r.Context(), ownerOrg)
+		if err != nil || !active {
+			p.EvictOrg(ownerOrg)
+			return false
+		}
 	}
 	inspect := r.URL.Query().Get("pine_inspect") == "1"
 	if !strings.HasPrefix(subPath, "/") {
@@ -442,16 +503,22 @@ func (p *Proxy) ServeByKey(w http.ResponseWriter, r *http.Request, key, subPath 
 		}
 		r2 := r.Clone(r.Context())
 		r2.URL.Path = subPath
+		rp := httputil.NewSingleHostReverseProxy(u)
+		rp.ModifyResponse = func(resp *http.Response) error {
+			applySameOriginSandboxHeaders(resp.Header)
+			return nil
+		}
 		if inspect {
 			r2.Header.Del("Accept-Encoding")
 			iw := &htmlInjectWriter{ResponseWriter: w}
-			httputil.NewSingleHostReverseProxy(u).ServeHTTP(iw, r2)
+			rp.ServeHTTP(iw, r2)
 			iw.flush()
 			return true
 		}
-		httputil.NewSingleHostReverseProxy(u).ServeHTTP(w, r2)
+		rp.ServeHTTP(w, r2)
 		return true
 	}
+	applySameOriginSandboxHeaders(w.Header())
 	r2 := r.Clone(r.Context())
 	r2.URL.Path = subPath
 	if inspect {
@@ -516,17 +583,21 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "预览令牌无效或已过期", http.StatusUnauthorized)
 			return
 		}
+		isHTTPS := r.TLS != nil || strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")), "https")
 		http.SetCookie(w, &http.Cookie{
 			Name:     previewCookieName,
 			Value:    pt,
 			Path:     "/",
 			HttpOnly: true,
+			Secure:   isHTTPS,
 			SameSite: http.SameSiteLaxMode,
 			MaxAge:   int((30 * time.Minute).Seconds()),
 		})
 		q := r.URL.Query()
 		q.Del("_pine_pt")
-		cleanURL := r.URL.Path
+		// 折叠前导多重斜杠，杜绝 //evil.com 等协议相对 Open Redirect。
+		cleanPath := "/" + strings.TrimLeft(r.URL.Path, "/\\")
+		cleanURL := cleanPath
 		if enc := q.Encode(); enc != "" {
 			cleanURL += "?" + enc
 		}
@@ -539,16 +610,32 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "缺少预览鉴权凭证", http.StatusUnauthorized)
 		return
 	}
-	if _, err := p.cipher.VerifyPreviewToken(cookie.Value, sandboxID); err != nil {
+	claims, err := p.cipher.VerifyPreviewToken(cookie.Value, sandboxID)
+	if err != nil {
 		http.Error(w, "预览凭证无效或已过期", http.StatusUnauthorized)
 		return
 	}
 
-	// 内存缓存未命中时回查持久化路由表，容器重启或多副本切换后仍可路由到运行中的预览目标。
-	kind, target, exists := p.resolveRoute(r.Context(), sandboxID)
+	// 内存缓存未命中时回查持久化路由表，并严格校验令牌归属组织与路由归属组织一致、且组织处于 active 状态。
+	kind, target, routeOrg, exists := p.resolveRouteWithOrg(r.Context(), sandboxID)
 	if !exists {
 		http.Error(w, "预览沙箱未运行或已回收", http.StatusBadGateway)
 		return
+	}
+	if routeOrg != "" && claims.OrganizationID != routeOrg {
+		http.Error(w, "预览凭证与目标组织不匹配", http.StatusForbidden)
+		return
+	}
+	p.mu.RLock()
+	store := p.store
+	p.mu.RUnlock()
+	if store != nil && routeOrg != "" {
+		active, aerr := store.IsOrgActive(r.Context(), routeOrg)
+		if aerr != nil || !active {
+			p.EvictOrg(routeOrg)
+			http.Error(w, "所属组织已停用或不可用", http.StatusForbidden)
+			return
+		}
 	}
 	if kind == routeKindTarget {
 		u, err := url.Parse(target)

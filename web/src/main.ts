@@ -1,31 +1,61 @@
 import { LitElement, html } from 'lit';
 import { customElement, state } from 'lit/decorators.js';
-import { appState } from './state/app-state';
+import { appState, type RouteMatch } from './state/app-state';
 import './components/pine-app-shell';
-import './views/pine-auth-view';
-import './views/pine-dashboard-view';
-import './views/pine-projects-view';
-import './views/pine-new-project-view';
-import './views/pine-overview-view';
-import './views/pine-requirements-view';
-import './views/pine-requirement-detail-view';
-import './views/pine-resources-view';
-import './views/pine-deployments-view';
-import './views/pine-jobs-view';
-import './views/pine-stats-view';
-import './views/pine-settings-view';
-import './views/pine-admin-view';
-import './views/pine-account-view';
-import './views/pine-dev-components-view';
+
+type ViewName = RouteMatch['view'];
+
+const VIEW_LOADERS: Record<ViewName, () => Promise<unknown>> = {
+  auth: () => import('./views/pine-auth-view'),
+  dashboard: () => import('./views/pine-dashboard-view'),
+  projects: () => import('./views/pine-projects-view'),
+  'new-project': () => import('./views/pine-new-project-view'),
+  jobs: () => import('./views/pine-jobs-view'),
+  stats: () => import('./views/pine-stats-view'),
+  settings: () => import('./views/pine-settings-view'),
+  admin: () => import('./views/pine-admin-view'),
+  account: () => import('./views/pine-account-view'),
+  'project-overview': () => import('./views/pine-overview-view'),
+  'project-requirements': () => import('./views/pine-requirements-view'),
+  'project-requirement-detail': () => import('./views/pine-requirement-detail-view'),
+  'project-resources': () => import('./views/pine-resources-view'),
+  'project-deployments': () => import('./views/pine-deployments-view'),
+  'dev-components': () =>
+    import.meta.env.DEV
+      ? import('./views/pine-dev-components-view')
+      : import('./views/pine-dashboard-view'),
+};
+
+const loadedViews = new Set<ViewName>();
+const loadingViews = new Map<ViewName, Promise<void>>();
 
 /**
- * 前端根组件：负责全局快捷键监听、状态订阅与视图路由分发。
+ * 前端根组件：负责全局快捷键监听、状态订阅与按路由动态懒加载视图分发。
  */
 @customElement('pine-app')
 export class PineApp extends LitElement {
   @state() private renderTick = 0;
 
+  private ensureViewLoaded(view: ViewName): void {
+    const target: ViewName = view === 'dev-components' && !import.meta.env.DEV ? 'dashboard' : view;
+    if (loadedViews.has(target) || loadingViews.has(target)) return;
+    const loader = VIEW_LOADERS[target] ?? VIEW_LOADERS.dashboard;
+    const task = loader()
+      .then(() => {
+        loadedViews.add(target);
+      })
+      .catch((err) => {
+        console.error(`加载视图模块失败: ${target}`, err);
+      })
+      .finally(() => {
+        loadingViews.delete(target);
+        this.renderTick += 1;
+      });
+    loadingViews.set(target, task);
+  }
+
   private readonly onStateChange = (): void => {
+    this.ensureViewLoaded(appState.route.view);
     this.renderTick += 1;
   };
 
@@ -40,6 +70,7 @@ export class PineApp extends LitElement {
     super.connectedCallback();
     appState.addEventListener('change', this.onStateChange);
     window.addEventListener('keydown', this.onKeyDown);
+    this.ensureViewLoaded(appState.route.view);
     void appState.bootstrap();
   }
 
@@ -86,7 +117,13 @@ export class PineApp extends LitElement {
 
   private renderView() {
     const r = appState.route;
-    switch (r.view) {
+    const effectiveView: ViewName =
+      r.view === 'dev-components' && !import.meta.env.DEV ? 'dashboard' : r.view;
+    this.ensureViewLoaded(effectiveView);
+    if (!loadedViews.has(effectiveView)) {
+      return html`<div style="padding: 48px 24px; text-align: center; color: var(--pine-text-muted); font-size: 13px;">正在加载页面…</div>`;
+    }
+    switch (effectiveView) {
       case 'dashboard':
         return html`<pine-dashboard-view></pine-dashboard-view>`;
       case 'projects':
@@ -129,6 +166,10 @@ export class PineApp extends LitElement {
   override render() {
     void this.renderTick;
     if (appState.route.view === 'auth') {
+      this.ensureViewLoaded('auth');
+      if (!loadedViews.has('auth')) {
+        return html`<div style="min-height: 100vh; display: grid; place-items: center; color: var(--pine-text-muted); font-size: 13px;">正在加载…</div>`;
+      }
       return html`<pine-auth-view></pine-auth-view>`;
     }
     return html`

@@ -14,26 +14,36 @@ import (
 	"pine/internal/domain"
 )
 
-// Repository 定义权限策略持久化契约（由 store.Repository 实现，PG 与 Mem 双实现）。
+// Repository 定义权限策略持久化契约（由 store.Repository 实现）。
 type Repository interface {
 	EnsureAuthzCatalog(ctx context.Context, roles []domain.AuthzRole, perms []domain.AuthzPermission, defaultDirect map[string][]string) error
 	GetAuthzPolicy(ctx context.Context) (roles []domain.AuthzRole, perms []domain.AuthzPermission, direct map[string][]string, version int, err error)
 	SaveAuthzPolicy(ctx context.Context, expectedVersion int, direct map[string][]string, actorID, actorEmail, reason, action, summary string) (newVersion int, err error)
+	ListOrgAuthzOverrides(ctx context.Context) (map[string]map[string][]string, error)
+	SaveOrgAuthzPolicy(ctx context.Context, orgID string, direct map[string][]string, actorID, actorEmail, reason, summary string) error
+	DeleteOrgAuthzPolicy(ctx context.Context, orgID, actorID, actorEmail, reason string) error
 	ListAuthzRevisions(ctx context.Context, limit int) ([]domain.AuthzRevision, error)
 	GetAuthzRevision(ctx context.Context, revisionID string) (*domain.AuthzRevision, error)
 }
 
-// Service 封装 Casbin 决策器与数据库策略快照，支持运行时热更新（原子替换 enforcer）。
+type orgPolicyEntry struct {
+	enforcer  *casbin.SyncedEnforcer
+	direct    map[string][]string
+	effective map[string][]string
+}
+
+// Service 封装 Casbin 决策器与数据库策略快照，支持平台默认矩阵、按组织独立策略覆写与运行时热更新。
 type Service struct {
 	repo Repository
 
-	mu        sync.RWMutex
-	enforcer  *casbin.SyncedEnforcer
-	roles     []domain.AuthzRole
-	perms     []domain.AuthzPermission
-	direct    map[string][]string
-	effective map[string][]string
-	version   int
+	mu          sync.RWMutex
+	enforcer    *casbin.SyncedEnforcer
+	orgPolicies map[string]*orgPolicyEntry
+	roles       []domain.AuthzRole
+	perms       []domain.AuthzPermission
+	direct      map[string][]string
+	effective   map[string][]string
+	version     int
 
 	permSet map[string]domain.AuthzPermission
 }
@@ -55,28 +65,52 @@ func NewService(ctx context.Context, repo Repository) (*Service, error) {
 	return s, nil
 }
 
-// Reload 从数据库读取策略并原子替换内存决策器。
+// Reload 从数据库读取平台默认策略及全部组织级自定义覆写策略，并原子替换内存决策器。
 func (s *Service) Reload(ctx context.Context) error {
 	roles, perms, direct, version, err := s.repo.GetAuthzPolicy(ctx)
 	if err != nil {
 		return fmt.Errorf("加载权限策略失败: %w", err)
 	}
-	enforcer, effective, err := buildEnforcer(roles, direct)
+	enforcer, effective, err := buildEnforcer(roles, direct, "*")
 	if err != nil {
 		return err
+	}
+	orgOverrides, err := s.repo.ListOrgAuthzOverrides(ctx)
+	if err != nil {
+		return fmt.Errorf("加载组织级权限覆写失败: %w", err)
+	}
+	orgPolicies := make(map[string]*orgPolicyEntry, len(orgOverrides))
+	for orgID, orgDirect := range orgOverrides {
+		filled := make(map[string][]string, len(roles))
+		for _, r := range roles {
+			filled[r.Code] = append([]string(nil), orgDirect[r.Code]...)
+		}
+		oe, oeff, berr := buildEnforcer(roles, filled, orgID)
+		if berr != nil {
+			continue
+		}
+		orgPolicies[orgID] = &orgPolicyEntry{
+			enforcer:  oe,
+			direct:    filled,
+			effective: oeff,
+		}
 	}
 	s.mu.Lock()
 	s.roles = roles
 	s.perms = perms
 	s.direct = cloneStringMap(direct)
 	s.effective = effective
+	s.orgPolicies = orgPolicies
 	s.version = version
 	s.enforcer = enforcer
 	s.mu.Unlock()
 	return nil
 }
 
-func buildEnforcer(roles []domain.AuthzRole, direct map[string][]string) (*casbin.SyncedEnforcer, map[string][]string, error) {
+func buildEnforcer(roles []domain.AuthzRole, direct map[string][]string, domainScope string) (*casbin.SyncedEnforcer, map[string][]string, error) {
+	if strings.TrimSpace(domainScope) == "" {
+		domainScope = "*"
+	}
 	m := model.NewModel()
 	m.AddDef("r", "r", "sub, dom, obj, act")
 	m.AddDef("p", "p", "sub, dom, obj, act")
@@ -98,7 +132,7 @@ func buildEnforcer(roles []domain.AuthzRole, direct map[string][]string) (*casbi
 			if !ok {
 				return nil, nil, fmt.Errorf("非法权限点编码: %s", code)
 			}
-			if _, err := e.AddPolicy(role.Code, "*", obj, act); err != nil {
+			if _, err := e.AddPolicy(role.Code, domainScope, obj, act); err != nil {
 				return nil, nil, fmt.Errorf("加载权限策略失败: %w", err)
 			}
 		}
@@ -158,7 +192,7 @@ func cloneStringMap(in map[string][]string) map[string][]string {
 	return out
 }
 
-// Can 判断某角色在指定组织域下是否拥有权限点 perm。系统管理员不参与组织权限判定。
+// Can 判断某角色在指定组织域下是否拥有权限点 perm：若该组织配置了独立策略覆写则优先使用组织策略，否则回退平台默认策略。
 func (s *Service) Can(role, orgID string, perm Permission) bool {
 	if s == nil {
 		return false
@@ -169,19 +203,66 @@ func (s *Service) Can(role, orgID string, perm Permission) bool {
 	}
 	s.mu.RLock()
 	e := s.enforcer
+	if orgEntry := s.orgPolicies[strings.TrimSpace(orgID)]; orgEntry != nil && orgEntry.enforcer != nil {
+		e = orgEntry.enforcer
+	}
 	s.mu.RUnlock()
 	if e == nil {
 		return false
 	}
-	allowed, err := e.Enforce(strings.TrimSpace(role), orgID, obj, act)
+	allowed, err := e.Enforce(strings.TrimSpace(role), strings.TrimSpace(orgID), obj, act)
 	return err == nil && allowed
 }
 
-// Permissions 返回某角色当前生效的全部权限点（含继承）。
+// Permissions 返回某角色在平台默认矩阵下生效的全部权限点（含继承）。
 func (s *Service) Permissions(role string) []string {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return append([]string(nil), s.effective[role]...)
+}
+
+// PermissionsForOrg 返回某角色在指定组织内生效的全部权限点（优先使用组织独立覆写策略）。
+func (s *Service) PermissionsForOrg(role, orgID string) []string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if orgEntry := s.orgPolicies[strings.TrimSpace(orgID)]; orgEntry != nil {
+		return append([]string(nil), orgEntry.effective[role]...)
+	}
+	return append([]string(nil), s.effective[role]...)
+}
+
+// MatrixForOrg 返回指定组织的权限矩阵以及是否启用了组织级覆写。
+func (s *Service) MatrixForOrg(orgID string) (domain.AuthzMatrix, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	roles := append([]domain.AuthzRole(nil), s.roles...)
+	perms := append([]domain.AuthzPermission(nil), s.perms...)
+	locked := make([]string, 0)
+	for _, p := range perms {
+		if p.LockOwner {
+			locked = append(locked, p.Code)
+		}
+	}
+	if orgEntry := s.orgPolicies[strings.TrimSpace(orgID)]; orgEntry != nil {
+		return domain.AuthzMatrix{
+			Roles:        roles,
+			Permissions:  perms,
+			Direct:       cloneStringMap(orgEntry.direct),
+			Effective:    cloneStringMap(orgEntry.effective),
+			LockedOwner:  locked,
+			Version:      s.version,
+			ModuleLabels: ModuleLabels(),
+		}, true
+	}
+	return domain.AuthzMatrix{
+		Roles:        roles,
+		Permissions:  perms,
+		Direct:       cloneStringMap(s.direct),
+		Effective:    cloneStringMap(s.effective),
+		LockedOwner:  locked,
+		Version:      s.version,
+		ModuleLabels: ModuleLabels(),
+	}, false
 }
 
 // Version 返回当前策略版本号。
@@ -342,7 +423,7 @@ func (s *Service) SavePolicy(ctx context.Context, expectedVersion int, input map
 	if highRisk && !confirm {
 		return domain.AuthzMatrix{}, apperr.New(http.StatusUnprocessableEntity, "HIGH_RISK_CHANGE_CONFIRM_REQUIRED", "本次变更涉及高风险权限，需要二次确认后再保存")
 	}
-	if _, _, err := buildEnforcer(curRoles, normalized); err != nil {
+	if _, _, err := buildEnforcer(curRoles, normalized, "*"); err != nil {
 		return domain.AuthzMatrix{}, apperr.Validation("权限策略无效："+err.Error(), map[string]string{"permissions": "策略校验失败"})
 	}
 	if _, err := s.repo.SaveAuthzPolicy(ctx, expectedVersion, normalized, actorID, actorEmail, reason, "authz.policy_updated", summary); err != nil {
@@ -352,6 +433,60 @@ func (s *Service) SavePolicy(ctx context.Context, expectedVersion int, input map
 		return domain.AuthzMatrix{}, err
 	}
 	return s.Matrix(), nil
+}
+
+// SaveOrgPolicy 为指定组织保存独立的角色权限矩阵覆写（不影响其他租户），并热更新内存决策器。
+func (s *Service) SaveOrgPolicy(ctx context.Context, orgID string, input map[string][]string, actorID, actorEmail, reason string, confirm bool) (domain.AuthzMatrix, error) {
+	reason = strings.TrimSpace(reason)
+	if reason == "" {
+		return domain.AuthzMatrix{}, apperr.Validation("请填写权限变更原因", map[string]string{"reason": "必填"})
+	}
+	normalized, err := s.normalizeDirect(input)
+	if err != nil {
+		return domain.AuthzMatrix{}, err
+	}
+	s.mu.RLock()
+	curRoles := append([]domain.AuthzRole(nil), s.roles...)
+	baseDirect := cloneStringMap(s.direct)
+	if existing := s.orgPolicies[strings.TrimSpace(orgID)]; existing != nil {
+		baseDirect = cloneStringMap(existing.direct)
+	}
+	s.mu.RUnlock()
+	if err := s.validateLockedOwner(curRoles, normalized); err != nil {
+		return domain.AuthzMatrix{}, err
+	}
+	summary, highRisk := s.diffSummary(baseDirect, normalized)
+	if highRisk && !confirm {
+		return domain.AuthzMatrix{}, apperr.New(http.StatusUnprocessableEntity, "HIGH_RISK_CHANGE_CONFIRM_REQUIRED", "本次变更涉及高风险权限，需要二次确认后再保存")
+	}
+	if _, _, err := buildEnforcer(curRoles, normalized, strings.TrimSpace(orgID)); err != nil {
+		return domain.AuthzMatrix{}, apperr.Validation("权限策略无效："+err.Error(), map[string]string{"permissions": "策略校验失败"})
+	}
+	fullSummary := fmt.Sprintf("更新组织 %s 自定义权限矩阵（%s）：%s", orgID, summary, reason)
+	if err := s.repo.SaveOrgAuthzPolicy(ctx, strings.TrimSpace(orgID), normalized, actorID, actorEmail, reason, fullSummary); err != nil {
+		return domain.AuthzMatrix{}, err
+	}
+	if err := s.Reload(ctx); err != nil {
+		return domain.AuthzMatrix{}, err
+	}
+	matrix, _ := s.MatrixForOrg(orgID)
+	return matrix, nil
+}
+
+// DeleteOrgPolicy 移除指定组织的自定义权限覆写，恢复继承平台默认策略。
+func (s *Service) DeleteOrgPolicy(ctx context.Context, orgID, actorID, actorEmail, reason string) (domain.AuthzMatrix, error) {
+	reason = strings.TrimSpace(reason)
+	if reason == "" {
+		reason = "恢复平台默认权限矩阵"
+	}
+	if err := s.repo.DeleteOrgAuthzPolicy(ctx, strings.TrimSpace(orgID), actorID, actorEmail, reason); err != nil {
+		return domain.AuthzMatrix{}, err
+	}
+	if err := s.Reload(ctx); err != nil {
+		return domain.AuthzMatrix{}, err
+	}
+	matrix, _ := s.MatrixForOrg(orgID)
+	return matrix, nil
 }
 
 // Rollback 将权限策略恢复到指定修订版本，生成新的版本并记录审计。
@@ -378,7 +513,7 @@ func (s *Service) Rollback(ctx context.Context, revisionID, actorID, actorEmail,
 	if err := s.validateLockedOwner(curRoles, normalized); err != nil {
 		return domain.AuthzMatrix{}, err
 	}
-	if _, _, err := buildEnforcer(curRoles, normalized); err != nil {
+	if _, _, err := buildEnforcer(curRoles, normalized, "*"); err != nil {
 		return domain.AuthzMatrix{}, apperr.Validation("历史策略无效："+err.Error(), map[string]string{"revision_id": "策略校验失败"})
 	}
 	summary := fmt.Sprintf("恢复权限策略到版本 v%d：%s", rev.Version, reason)

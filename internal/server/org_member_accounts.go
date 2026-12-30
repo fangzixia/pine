@@ -64,7 +64,11 @@ func (s *Server) handleCreateOrgMemberAccount(w http.ResponseWriter, r *http.Req
 		return err
 	}
 	mailSent := false
-	if created.PendingActivation {
+	if created.InvitationPending {
+		if sendErr := s.sendOrgInvitationEmail(r.Context(), created.Email, org.OrgName, created.Role); sendErr == nil {
+			mailSent = true
+		}
+	} else if created.PendingActivation {
 		if rawToken, terr := s.authSvc.IssueActivationToken(r.Context(), created.UserID); terr == nil {
 			if sendErr := s.sendActivationEmail(r.Context(), created.Email, created.DisplayName, rawToken); sendErr == nil {
 				mailSent = true
@@ -77,17 +81,71 @@ func (s *Server) handleCreateOrgMemberAccount(w http.ResponseWriter, r *http.Req
 	if created.Role == domain.RoleAdmin {
 		roleName = "管理员"
 	}
+	auditAction := "member.account_create"
+	resourceID := created.UserID
 	summary := fmt.Sprintf("将 %s（%s）作为%s加入组织", created.DisplayName, created.Email, roleName)
-	if created.PendingActivation {
+	meta := map[string]any{"email": created.Email, "role": created.Role, "pending_activation": created.PendingActivation}
+	if created.InvitationPending {
+		auditAction = "member.invitation_create"
+		resourceID = created.Email
+		summary = fmt.Sprintf("向已有账号 %s 发送作为%s加入组织的邀请", created.Email, roleName)
+		meta["invitation_pending"] = true
+		meta["invitation_mail_sent"] = mailSent
+	} else if created.PendingActivation {
 		summary = fmt.Sprintf("为 %s（%s）开户并作为%s加入组织（待激活）", created.DisplayName, created.Email, roleName)
+		meta["activation_mail_sent"] = mailSent
 	}
-	meta := map[string]any{"email": created.Email, "role": created.Role, "pending_activation": created.PendingActivation, "activation_mail_sent": mailSent}
 	if reason != "" {
 		meta["reason"] = reason
 		summary += "：" + reason
 	}
-	s.recordAudit(r.Context(), org, "member.account_create", "organization_member", created.UserID, summary, meta)
+	s.recordAudit(r.Context(), org, auditAction, "organization_member", resourceID, summary, meta)
 	writeJSON(w, http.StatusCreated, created, reqID)
+	return nil
+}
+
+// handleListMyInvitations 返回当前登录账号待确认加入的组织邀请列表。
+func (s *Server) handleListMyInvitations(w http.ResponseWriter, r *http.Request, org *auth.OrgContext, reqID string) error {
+	items, err := s.repo.ListUserPendingInvitations(r.Context(), org.Email)
+	if err != nil {
+		return err
+	}
+	writeJSON(w, http.StatusOK, items, reqID)
+	return nil
+}
+
+// handleAcceptOrgInvitation 由受邀账号本人确认接受邀请并正式加入目标组织。
+func (s *Server) handleAcceptOrgInvitation(w http.ResponseWriter, r *http.Request, org *auth.OrgContext, reqID string) error {
+	code := strings.TrimSpace(r.PathValue("code"))
+	if code == "" {
+		return apperr.BadRequest("INVALID_INVITE_CODE", "邀请码不能为空")
+	}
+	inv, err := s.repo.AcceptOrgInvitation(r.Context(), org.UserID, org.Email, code)
+	if err != nil {
+		return err
+	}
+	s.recordAudit(r.Context(), &auth.OrgContext{
+		UserID:         org.UserID,
+		Email:          org.Email,
+		OrganizationID: inv.OrganizationID,
+		Role:           inv.Role,
+	}, "member.invitation_accept", "organization_member", org.UserID,
+		fmt.Sprintf("成员 %s（%s）接受邀请并作为 %s 加入组织", org.DisplayName, org.Email, inv.Role),
+		map[string]any{"role": inv.Role})
+	writeJSON(w, http.StatusOK, inv, reqID)
+	return nil
+}
+
+// handleDeclineOrgInvitation 由受邀账号本人拒绝组织加入邀请。
+func (s *Server) handleDeclineOrgInvitation(w http.ResponseWriter, r *http.Request, org *auth.OrgContext, reqID string) error {
+	code := strings.TrimSpace(r.PathValue("code"))
+	if code == "" {
+		return apperr.BadRequest("INVALID_INVITE_CODE", "邀请码不能为空")
+	}
+	if err := s.repo.DeclineOrgInvitation(r.Context(), org.Email, code); err != nil {
+		return err
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true}, reqID)
 	return nil
 }
 

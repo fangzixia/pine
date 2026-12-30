@@ -501,7 +501,7 @@ export class PineSubagentTree extends LitElement {
                 }}
               >
                 <span>${open ? '▾' : '▸'} 子 Agent · ${b.role}（${b.logs.length} 条记录）</span>
-                <span class="badge ${b.status === 'completed' ? 'badge-green' : b.status === 'failed' ? 'badge-red' : 'badge-indigo'}">
+                <span class="badge ${b.status === 'completed' ? 'st-ok' : b.status === 'failed' ? 'st-err' : 'st-ai'}">
                   ${b.status === 'completed' ? '已完成' : b.status === 'failed' ? '失败' : '运行中'}
                 </span>
               </button>

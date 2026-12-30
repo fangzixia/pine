@@ -9,8 +9,10 @@ import (
 	"mime"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -18,6 +20,7 @@ import (
 	"pine/internal/apperr"
 	"pine/internal/auth"
 	"pine/internal/authz"
+	"pine/internal/deploy"
 	"pine/internal/domain"
 	"pine/internal/gitops"
 	"pine/internal/llm"
@@ -35,9 +38,12 @@ func (s *Server) registerProjectGovernanceAndPRRoutes() {
 	s.api("GET /api/v1/projects/{id}/runtime-logs", authz.PermProjectRead, s.handleGetRuntimeLogs)
 	s.api("POST /api/v1/projects/{id}/diagnose", authz.PermProjectWrite, s.handleDiagnoseRuntimeError)
 
-	// 团队成员、多组织切换、角色管理与审计日志
+	// 团队成员、多组织切换、跨组织邀请确认、角色管理与审计日志
 	s.authOnly("GET /api/v1/auth/orgs", s.handleListUserOrgs)
 	s.authOnly("POST /api/v1/auth/switch-org", s.handleSwitchOrg)
+	s.authOnly("GET /api/v1/auth/invitations", s.handleListMyInvitations)
+	s.authOnly("POST /api/v1/auth/invitations/{code}/accept", s.handleAcceptOrgInvitation)
+	s.authOnly("POST /api/v1/auth/invitations/{code}/decline", s.handleDeclineOrgInvitation)
 	s.api("PATCH /api/v1/org/members/{userId}/role", authz.PermMemberManage, s.handleUpdateMemberRole)
 	s.api("DELETE /api/v1/org/members/{userId}", authz.PermMemberManage, s.handleRemoveOrgMember)
 	// 组织管理员（owner/admin）在本组织内创建与管理普通成员账号（不能创建或管理管理员账号）。
@@ -84,8 +90,13 @@ func (s *Server) handleServeArtifactFile(w http.ResponseWriter, r *http.Request,
 	if st, serr := os.Stat(fullPath); serr != nil || st.IsDir() {
 		return apperr.NotFound("验收产物不存在")
 	}
-	// 可下载交付产物（CLI 构建产物 / 桌面端安装包）强制以附件下载；截图等验收证据保持内联预览。
-	if art.Kind == "deliverable" {
+	// 仅白名单静态光栅图片允许内联展示；可下载交付产物、SVG/HTML 等高风险类型强制附件下载以防同源 XSS。
+	mimeType := strings.ToLower(strings.TrimSpace(art.MimeType))
+	if mimeType == "" {
+		mimeType = strings.ToLower(strings.TrimSpace(mime.TypeByExtension(filepath.Ext(baseName))))
+	}
+	allowInline := art.Kind != "deliverable" && isSafeInlineArtifactMIME(mimeType)
+	if !allowInline {
 		filename := filepath.Base(strings.TrimSpace(art.RouteOrLabel))
 		if filename == "" || filename == "." || filename == "/" {
 			filename = baseName
@@ -96,6 +107,16 @@ func (s *Server) handleServeArtifactFile(w http.ResponseWriter, r *http.Request,
 	}
 	http.ServeFile(w, r, fullPath)
 	return nil
+}
+
+func isSafeInlineArtifactMIME(mimeType string) bool {
+	base, _, _ := strings.Cut(mimeType, ";")
+	switch strings.TrimSpace(base) {
+	case "image/png", "image/jpeg", "image/webp", "image/gif":
+		return true
+	default:
+		return false
+	}
 }
 
 func (s *Server) recordAudit(ctx context.Context, org *auth.OrgContext, action, resourceType, resourceID, summary string, meta map[string]any) {
@@ -125,9 +146,20 @@ func (s *Server) handleListProjectDomains(w http.ResponseWriter, r *http.Request
 	return nil
 }
 
+// validDomainHostnameRe 严格校验自定义域名为合法 RFC 1123 FQDN，防止 Caddy 配置注入与 Admin API 路径穿越。
+var validDomainHostnameRe = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$`)
+
+func resolveManagedDomainUpstream() string {
+	if v := strings.TrimSpace(os.Getenv("PINE_DOMAIN_DEFAULT_UPSTREAM")); v != "" {
+		return v
+	}
+	return "127.0.0.1:8080"
+}
+
 func (s *Server) handleCreateProjectDomain(w http.ResponseWriter, r *http.Request, org *auth.OrgContext, reqID string) error {
 	projID := r.PathValue("id")
-	if _, err := s.repo.GetProjectDetail(r.Context(), org.OrganizationID, projID); err != nil {
+	det, err := s.repo.GetProjectDetail(r.Context(), org.OrganizationID, projID)
+	if err != nil {
 		return err
 	}
 	var body struct {
@@ -139,14 +171,19 @@ func (s *Server) handleCreateProjectDomain(w http.ResponseWriter, r *http.Reques
 	if err := decodeJSON(r, &body); err != nil {
 		return err
 	}
+	body.EnvironmentID = strings.TrimSpace(body.EnvironmentID)
+	if body.EnvironmentID != "" && !projectHasEnvironment(det, body.EnvironmentID) {
+		return apperr.Validation("指定的运行环境不存在或不属于当前项目", map[string]string{"environment_id": "无效环境"})
+	}
 	host := strings.ToLower(strings.TrimSpace(body.Hostname))
-	if host == "" || !strings.Contains(host, ".") {
+	if host == "" || len(host) > 253 || !validDomainHostnameRe.MatchString(host) {
 		return apperr.Validation("请输入合法的域名（例如 app.example.com）", map[string]string{"hostname": "格式无效"})
 	}
-	upstream := strings.TrimSpace(body.TargetUpstream)
-	if upstream == "" {
-		upstream = "127.0.0.1:8080"
+	// 上游地址由平台统一托管推导，禁止租户指定任意内网主机或 Caddy Admin 端口以杜绝边缘代理 SSRF。
+	if strings.TrimSpace(body.TargetUpstream) != "" {
+		return apperr.Validation("上游地址由平台自动托管，不允许自定义内网上游目标", map[string]string{"target_upstream": "不允许手动指定"})
 	}
+	upstream := resolveManagedDomainUpstream()
 	tokenRaw := make([]byte, 12)
 	_, _ = rand.Read(tokenRaw)
 	verifyToken := fmt.Sprintf("pine-verify=%x", tokenRaw)
@@ -226,7 +263,8 @@ func (s *Server) handleVerifyProjectDomain(w http.ResponseWriter, r *http.Reques
 	if err := s.repo.MarkProjectDomainVerified(r.Context(), org.OrganizationID, domainID); err != nil {
 		return err
 	}
-	caddySynced := syncRouteToCaddyAdmin(r.Context(), target.Hostname, target.TargetUpstream)
+	safeUpstream := resolveManagedDomainUpstream()
+	caddySynced := syncRouteToCaddyAdmin(r.Context(), target.Hostname, safeUpstream)
 	s.recordAudit(r.Context(), org, "domain.verify", "project_domain", domainID, "域名归属验证通过并激活 "+target.Hostname, map[string]any{"caddy_synced": caddySynced})
 	writeJSON(w, http.StatusOK, map[string]any{
 		"domain_id":     domainID,
@@ -235,7 +273,7 @@ func (s *Server) handleVerifyProjectDomain(w http.ResponseWriter, r *http.Reques
 		"caddy_synced":  caddySynced,
 		"dns_txt_name":  lookupName,
 		"dns_txt_value": target.VerificationToken,
-		"caddy_snippet": fmt.Sprintf("%s {\n    reverse_proxy %s\n}\n", target.Hostname, target.TargetUpstream),
+		"caddy_snippet": fmt.Sprintf("%s {\n    reverse_proxy %s\n}\n", target.Hostname, safeUpstream),
 	}, reqID)
 	return nil
 }
@@ -243,10 +281,10 @@ func (s *Server) handleVerifyProjectDomain(w http.ResponseWriter, r *http.Reques
 // removeRouteFromCaddyAdmin 删除自定义域名时同步撤销 Caddy Admin API 中按 @id 注册的反向代理路由，避免残留路由继续引流。
 func removeRouteFromCaddyAdmin(ctx context.Context, hostname string) bool {
 	adminURL := strings.TrimRight(strings.TrimSpace(os.Getenv("PINE_CADDY_ADMIN_URL")), "/")
-	if adminURL == "" {
+	if adminURL == "" || !validDomainHostnameRe.MatchString(hostname) {
 		return false
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, adminURL+"/id/pine-domain-"+hostname, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, adminURL+"/id/"+url.PathEscape("pine-domain-"+hostname), nil)
 	if err != nil {
 		return false
 	}
@@ -254,14 +292,14 @@ func removeRouteFromCaddyAdmin(ctx context.Context, hostname string) bool {
 	if err != nil {
 		return false
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	return resp.StatusCode < 300
 }
 
 // syncRouteToCaddyAdmin 若配置了 PINE_CADDY_ADMIN_URL（如 http://127.0.0.1:2019），自动通过 Caddy Admin API 热更新反代与自动 HTTPS 路由。
 func syncRouteToCaddyAdmin(ctx context.Context, hostname, upstream string) bool {
 	adminURL := strings.TrimRight(strings.TrimSpace(os.Getenv("PINE_CADDY_ADMIN_URL")), "/")
-	if adminURL == "" {
+	if adminURL == "" || !validDomainHostnameRe.MatchString(hostname) {
 		return false
 	}
 	route := map[string]any{
@@ -284,7 +322,7 @@ func syncRouteToCaddyAdmin(ctx context.Context, hostname, upstream string) bool 
 	if err != nil {
 		return false
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	return resp.StatusCode < 300
 }
 
@@ -319,10 +357,10 @@ func (s *Server) handleGetRuntimeLogs(w http.ResponseWriter, r *http.Request, or
 	if err != nil {
 		return err
 	}
-	containerName := fmt.Sprintf("pine-%s-production", strings.ToLower(strings.TrimSpace(det.Project.Slug)))
+	containerName := deploy.LocalContainerName(org.OrganizationID, det.Project.Slug, "production")
 	var logsText string
 	source := "docker_sdk"
-	if out, err := docker.TailContainerLogs(r.Context(), containerName, "120"); err == nil {
+	if out, err := docker.TailOrgContainerLogs(r.Context(), containerName, org.OrganizationID, "120"); err == nil {
 		logsText = out
 	} else {
 		source = "deployment_history"
@@ -467,6 +505,10 @@ func (s *Server) handleUpdateMemberRole(w http.ResponseWriter, r *http.Request, 
 	if err := s.repo.UpdateOrgMemberRole(r.Context(), org.OrganizationID, targetUser, role); err != nil {
 		return err
 	}
+	// 角色变更后断开该用户在当前组织的 SSE 长连接，促使客户端按新角色重连鉴权。
+	if s.bus != nil {
+		s.bus.CloseOrgUser(org.OrganizationID, targetUser)
+	}
 	action := "member.role_update"
 	summary := "调整成员角色为 " + role
 	if role == "owner" {
@@ -511,6 +553,10 @@ func (s *Server) handleRemoveOrgMember(w http.ResponseWriter, r *http.Request, o
 	}
 	if err := s.repo.RemoveOrgMember(r.Context(), org.OrganizationID, targetUser); err != nil {
 		return err
+	}
+	// 移除成员后立即断开该用户在当前组织的实时事件流，避免继续接收组织动态。
+	if s.bus != nil {
+		s.bus.CloseOrgUser(org.OrganizationID, targetUser)
 	}
 	s.recordAudit(r.Context(), org, "member.remove", "organization_member", targetUser, "移除组织成员 "+targetEmail, map[string]any{"email": targetEmail, "role": targetRole})
 	w.WriteHeader(http.StatusNoContent)
@@ -561,7 +607,7 @@ func (s *Server) handleCreateRequirementPR(w http.ResponseWriter, r *http.Reques
 			}
 			// 沙箱工作目录已迁移至持久化数据根目录（<root>/work/<sandboxID>），并校验挂载子路径不越界。
 			localRepoDir := ""
-			if sbxDir, baseErr := storage.SandboxDir(sbxID); baseErr == nil {
+			if sbxDir, baseErr := storage.SandboxDir(org.OrganizationID, sbxID); baseErr == nil {
 				candidate := filepath.Join(sbxDir, filepath.FromSlash(mp))
 				if rel, relErr := filepath.Rel(sbxDir, candidate); relErr == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 					localRepoDir = candidate
@@ -600,10 +646,13 @@ func (s *Server) handleCreateRequirementPR(w http.ResponseWriter, r *http.Reques
 	if err != nil {
 		return apperr.BadRequest("CREATE_PR_FAILED", err.Error())
 	}
-	updated, _ := s.repo.UpdateRequirementMeta(r.Context(), org.OrganizationID, reqIDPath, map[string]any{
+	updated, uerr := s.repo.UpdateRequirementMeta(r.Context(), org.OrganizationID, reqIDPath, map[string]any{
 		"pr_number": prRes.Number,
 		"pr_url":    prRes.URL,
 	})
+	if uerr != nil {
+		return fmt.Errorf("保存 PR 关联元数据失败: %w", uerr)
+	}
 	s.recordAudit(r.Context(), org, "requirement.pr_create", "requirement", reqIDPath, fmt.Sprintf("创建 PR #%d", prRes.Number), map[string]any{"pr_url": prRes.URL})
 	writeJSON(w, http.StatusCreated, map[string]any{"pr": prRes, "requirement": updated}, reqID)
 	return nil
@@ -633,24 +682,6 @@ func (s *Server) handleMergeRequirementPR(w http.ResponseWriter, r *http.Request
 	s.recordAudit(r.Context(), org, "requirement.pr_merge", "requirement", reqIDPath, fmt.Sprintf("合并 PR #%d 至主分支", det.Requirement.PRNumber), nil)
 	writeJSON(w, http.StatusOK, map[string]bool{"merged": true}, reqID)
 	return nil
-}
-
-// isRemoteRepoURL 判断仓库地址是否为可克隆的远端 URL（拒绝本地路径与 file:// 协议）。
-func isRemoteRepoURL(raw string) bool {
-	u := strings.TrimSpace(raw)
-	if u == "" {
-		return false
-	}
-	lower := strings.ToLower(u)
-	if strings.HasPrefix(lower, "file://") {
-		return false
-	}
-	for _, prefix := range []string{"https://", "http://", "ssh://", "git://", "git@"} {
-		if strings.HasPrefix(lower, prefix) {
-			return true
-		}
-	}
-	return false
 }
 
 func (s *Server) resolveProjectGitToken(ctx context.Context, orgID, projectID string) string {
@@ -744,11 +775,21 @@ func (s *Server) handleCreateMCPServer(w http.ResponseWriter, r *http.Request, o
 		if !s.authz.Can(org.Role, org.OrganizationID, authz.PermMCPStdio) {
 			return apperr.Forbidden("Stdio 本地命令模式需要 mcp:stdio 权限")
 		}
+		if s.cfg.IsProduction() && !strings.EqualFold(strings.TrimSpace(os.Getenv("PINE_ALLOW_HOST_STDIO_MCP")), "true") {
+			return apperr.Forbidden("多租户生产环境默认禁用宿主机 Stdio MCP（需显式设置 PINE_ALLOW_HOST_STDIO_MCP=true 方可启用）")
+		}
 		if strings.TrimSpace(body.Command) == "" {
 			return apperr.Validation("Stdio 模式必须提供可执行命令 command", map[string]string{"command": "必填"})
 		}
 	default:
 		return apperr.Validation("不支持的传输协议，仅支持 streamable_http / sse / stdio", map[string]string{"transport": "非法值"})
+	}
+
+	projID := strings.TrimSpace(body.ProjectID)
+	if projID != "" {
+		if _, perr := s.repo.GetProjectDetail(r.Context(), org.OrganizationID, projID); perr != nil {
+			return apperr.Validation("指定的项目不存在或不属于当前组织", map[string]string{"project_id": "无效项目"})
+		}
 	}
 
 	var secretID string
@@ -757,7 +798,7 @@ func (s *Server) handleCreateMCPServer(w http.ResponseWriter, r *http.Request, o
 			AuthHeader: strings.TrimSpace(body.AuthHeader),
 			Env:        body.Env,
 		})
-		sec, serr := s.authSvc.StoreSecret(r.Context(), org, strings.TrimSpace(body.ProjectID), "org", "mcp_credential", "mcp:"+name, string(credJSON), nil)
+		sec, serr := s.authSvc.StoreSecret(r.Context(), org, projID, "org", "mcp_credential", "mcp:"+name, string(credJSON), nil)
 		if serr != nil {
 			return serr
 		}
@@ -766,7 +807,7 @@ func (s *Server) handleCreateMCPServer(w http.ResponseWriter, r *http.Request, o
 
 	srv, err := s.repo.CreateMCPServer(r.Context(), domain.MCPServer{
 		OrganizationID: org.OrganizationID,
-		ProjectID:      strings.TrimSpace(body.ProjectID),
+		ProjectID:      projID,
 		Name:           name,
 		Transport:      transport,
 		EndpointURL:    strings.TrimSpace(body.EndpointURL),

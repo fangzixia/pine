@@ -6,6 +6,8 @@ import (
 	"archive/tar"
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -19,6 +21,7 @@ import (
 	"time"
 
 	"github.com/docker/docker/api/types/container"
+	"github.com/docker/docker/api/types/filters"
 	imagetypes "github.com/docker/docker/api/types/image"
 	"github.com/docker/docker/api/types/mount"
 	"github.com/docker/docker/api/types/network"
@@ -29,13 +32,33 @@ import (
 
 // Driver 封装基于官方 Docker Engine SDK 的隔离容器沙箱实现。
 type Driver struct {
-	mu         sync.Mutex
-	cli        *client.Client
-	buildLocks map[string]*sync.Mutex
+	mu          sync.Mutex
+	cli         *client.Client
+	buildLocks  map[string]*sync.Mutex
+	credDeriver func(scope, purpose string) string
 }
 
 // NewDriver 创建 Docker 沙箱驱动（延迟初始化 Docker Socket 客户端，无本地 Docker Daemon 时不阻断控制面启动）。
 func NewDriver() *Driver { return &Driver{} }
+
+// SetCredentialDeriver 注入基于服务端主密钥的凭据派生函数，为每个项目的托管存储生成唯一高熵密码。
+func (d *Driver) SetCredentialDeriver(fn func(scope, purpose string) string) {
+	d.mu.Lock()
+	d.credDeriver = fn
+	d.mu.Unlock()
+}
+
+func (d *Driver) deriveCred(scope, purpose string) string {
+	d.mu.Lock()
+	fn := d.credDeriver
+	d.mu.Unlock()
+	if fn != nil {
+		if v := strings.TrimSpace(fn(scope, purpose)); v != "" {
+			return v
+		}
+	}
+	return stableShortHash("pine-fallback:"+scope+":"+purpose, 32)
+}
 
 // Name 返回驱动标识。
 func (d *Driver) Name() string { return "docker" }
@@ -168,17 +191,43 @@ func (d *Driver) ensureImage(ctx context.Context, cli *client.Client, img string
 	return img, nil
 }
 
+// stableShortHash 对完整标识（尤其是前 48 bit 为时间戳的 UUIDv7）计算 SHA-256 截断哈希，
+// 避免直接截取 UUIDv7 前缀导致同时间窗口内创建的组织、项目、资源或沙箱发生 Docker 命名碰撞。
+func stableShortHash(raw string, hexLen int) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "default"
+	}
+	sum := sha256.Sum256([]byte(trimmed))
+	encoded := hex.EncodeToString(sum[:])
+	if hexLen <= 0 || hexLen >= len(encoded) {
+		return encoded
+	}
+	return encoded[:hexLen]
+}
+
+func sandboxResourceNames(id string) (containerName, netName string) {
+	suffix := stableShortHash(id, 16)
+	return "pine-sbx-" + suffix, "pine-net-" + suffix
+}
+
 // Create 创建专属隔离 Bridge 网络、按需拉起资源 Sidecar 并启动工作容器。
 func (d *Driver) Create(ctx context.Context, spec sandbox.CreateSpec) (*sandbox.Instance, error) {
 	cli, err := d.getClient()
 	if err != nil {
 		return nil, err
 	}
-	shortID := spec.SandboxID[:min(12, len(spec.SandboxID))]
-	netName := "pine-net-" + shortID
-	containerName := "pine-sbx-" + shortID
+	containerName, netName := sandboxResourceNames(spec.SandboxID)
 
-	if _, err := cli.NetworkCreate(ctx, netName, network.CreateOptions{Driver: "bridge"}); err != nil {
+	if _, err := cli.NetworkCreate(ctx, netName, network.CreateOptions{
+		Driver: "bridge",
+		Labels: map[string]string{
+			"pine.managed":         "true",
+			"pine.sandbox":         "true",
+			"pine.organization_id": spec.OrganizationID,
+			"pine.project_id":      spec.ProjectID,
+		},
+	}); err != nil {
 		return nil, fmt.Errorf("创建 Docker 隔离网络失败: %w", err)
 	}
 
@@ -209,14 +258,11 @@ func (d *Driver) Create(ctx context.Context, spec sandbox.CreateSpec) (*sandbox.
 		envSlice = append(envSlice, k+"="+v)
 	}
 
-	// 构建缓存卷按租户隔离，避免多租户共享 pine-cache-* 卷导致依赖缓存投毒或串扰；
+	// 构建缓存卷按租户完整 ID 哈希隔离，避免 UUIDv7 前缀碰撞导致多租户共享依赖缓存卷发生缓存投毒；
 	// 同时设置 CPU 与进程数上限，防止单个沙箱耗尽宿主机资源。
 	cacheSuffix := "shared"
 	if tenant := strings.TrimSpace(spec.OrganizationID); tenant != "" {
-		if len(tenant) > 8 {
-			tenant = tenant[:8]
-		}
-		cacheSuffix = tenant
+		cacheSuffix = stableShortHash(tenant, 16)
 	}
 	pidsLimit := int64(512)
 	created, err := cli.ContainerCreate(ctx,
@@ -225,6 +271,13 @@ func (d *Driver) Create(ctx context.Context, spec sandbox.CreateSpec) (*sandbox.
 			WorkingDir: "/workspace",
 			Env:        envSlice,
 			Cmd:        []string{"sleep", "infinity"},
+			Labels: map[string]string{
+				"pine.managed":         "true",
+				"pine.sandbox":         "true",
+				"pine.organization_id": spec.OrganizationID,
+				"pine.project_id":      spec.ProjectID,
+				"pine.sandbox_id":      spec.SandboxID,
+			},
 		},
 		&container.HostConfig{
 			Mounts: []mount.Mount{
@@ -241,6 +294,9 @@ func (d *Driver) Create(ctx context.Context, spec sandbox.CreateSpec) (*sandbox.
 				NanoCPUs:  2_000_000_000,          // 最多 2 vCPU，防止多沙箱并发时互相拖垮
 				PidsLimit: &pidsLimit,             // 进程数上限，防止 fork 炸弹
 			},
+			// 剥离全部默认 Linux Capabilities 并仅保留包管理/构建所需最小集合，阻止 NET_RAW/SYS_PTRACE/SYS_ADMIN 等内核滥用。
+			CapDrop: []string{"ALL"},
+			CapAdd:  []string{"CHOWN", "DAC_OVERRIDE", "FOWNER", "SETGID", "SETUID"},
 			// 禁止进程通过 setuid 提权，降低沙箱内 AI 生成代码逃逸风险。
 			SecurityOpt: []string{"no-new-privileges:true"},
 		},
@@ -284,7 +340,7 @@ func (d *Driver) Exists(ctx context.Context, id string) (bool, error) {
 	if err != nil {
 		return false, nil
 	}
-	containerName := "pine-sbx-" + id[:min(12, len(id))]
+	containerName, _ := sandboxResourceNames(id)
 	info, err := cli.ContainerInspect(ctx, containerName)
 	if err != nil || info.State == nil {
 		return false, nil
@@ -298,7 +354,7 @@ func (d *Driver) Exec(ctx context.Context, id string, cmdSpec sandbox.ExecCmd, o
 	if err != nil {
 		return nil, err
 	}
-	containerName := "pine-sbx-" + id[:min(12, len(id))]
+	containerName, _ := sandboxResourceNames(id)
 	start := time.Now()
 
 	// 尊重调用方传入的超时设置，为超时命令创建独立 ctx，避免长命令无限占用执行槽。
@@ -388,10 +444,11 @@ func (d *Driver) WriteFile(ctx context.Context, id, relPath string, data []byte)
 	if err != nil {
 		return err
 	}
-	containerName := "pine-sbx-" + id[:min(12, len(id))]
+	containerName, _ := sandboxResourceNames(id)
 	dir := path.Dir(safe)
 	if dir != "" && dir != "." {
-		_, _ = d.Exec(ctx, id, sandbox.ExecCmd{Command: "mkdir -p " + dir}, nil)
+		quotedDir := "'" + strings.ReplaceAll(dir, "'", `'\''`) + "'"
+		_, _ = d.Exec(ctx, id, sandbox.ExecCmd{Command: "mkdir -p -- " + quotedDir}, nil)
 	}
 
 	var buf bytes.Buffer
@@ -476,9 +533,7 @@ func (d *Driver) StartApp(ctx context.Context, id string, spec sandbox.StartAppS
 	if err != nil {
 		return "", err
 	}
-	shortID := id[:min(12, len(id))]
-	containerName := "pine-sbx-" + shortID
-	netName := "pine-net-" + shortID
+	containerName, netName := sandboxResourceNames(id)
 	port := spec.AppPort
 	if port <= 0 {
 		port = 8080
@@ -553,9 +608,7 @@ func (d *Driver) ResolveEndpoint(ctx context.Context, id string, port int) (stri
 	if port <= 0 {
 		port = 8080
 	}
-	shortID := id[:min(12, len(id))]
-	containerName := "pine-sbx-" + shortID
-	netName := "pine-net-" + shortID
+	containerName, netName := sandboxResourceNames(id)
 	if selfID := d.selfContainerID(ctx, cli); selfID != "" {
 		_ = cli.NetworkConnect(ctx, netName, selfID, nil)
 	}
@@ -587,9 +640,8 @@ func (d *Driver) Destroy(ctx context.Context, id string) error {
 	if err != nil {
 		return nil
 	}
-	shortID := id[:min(12, len(id))]
-	netName := "pine-net-" + shortID
-	_ = cli.ContainerRemove(ctx, "pine-sbx-"+shortID, container.RemoveOptions{Force: true, RemoveVolumes: true})
+	containerName, netName := sandboxResourceNames(id)
+	_ = cli.ContainerRemove(ctx, containerName, container.RemoveOptions{Force: true, RemoveVolumes: true})
 	if selfID := d.selfContainerID(ctx, cli); selfID != "" {
 		_ = cli.NetworkDisconnect(ctx, netName, selfID, true)
 	}
@@ -597,13 +649,59 @@ func (d *Driver) Destroy(ctx context.Context, id string) error {
 	return nil
 }
 
-// TailContainerLogs 使用官方 Docker SDK 拉取指定容器最近 N 行日志。
-func TailContainerLogs(ctx context.Context, containerName string, tail string) (string, error) {
+// CleanupOrgContainers 清理指定组织的 Docker 容器与隔离网络：
+// includePersistent=false（停用组织）仅销毁沙箱容器与沙箱网络；
+// includePersistent=true（删除组织）同步停止并移除该组织的托管存储容器、本地部署容器与隔离网络。
+func (d *Driver) CleanupOrgContainers(ctx context.Context, orgID string, includePersistent bool) error {
+	orgID = strings.TrimSpace(orgID)
+	if orgID == "" {
+		return nil
+	}
+	cli, err := d.getClient()
+	if err != nil {
+		return nil
+	}
+	args := filters.NewArgs(
+		filters.Arg("label", "pine.managed=true"),
+		filters.Arg("label", "pine.organization_id="+orgID),
+	)
+	if !includePersistent {
+		args.Add("label", "pine.sandbox=true")
+	}
+	ctrs, err := cli.ContainerList(ctx, container.ListOptions{All: true, Filters: args})
+	if err == nil {
+		for _, c := range ctrs {
+			_ = cli.ContainerRemove(ctx, c.ID, container.RemoveOptions{Force: true, RemoveVolumes: false})
+		}
+	}
+	selfID := d.selfContainerID(ctx, cli)
+	nets, nerr := cli.NetworkList(ctx, network.ListOptions{Filters: args})
+	if nerr == nil {
+		for _, n := range nets {
+			if selfID != "" {
+				_ = cli.NetworkDisconnect(ctx, n.ID, selfID, true)
+			}
+			_ = cli.NetworkRemove(ctx, n.ID)
+		}
+	}
+	return nil
+}
+
+// TailOrgContainerLogs 使用官方 Docker SDK 校验容器 pine.organization_id 标签归属当前组织后再拉取最近 N 行日志，
+// 防止仅凭容器名跨租户读取他人运行日志。
+func TailOrgContainerLogs(ctx context.Context, containerName, orgID, tail string) (string, error) {
 	cli, err := client.NewClientWithOpts(client.FromEnv, client.WithAPIVersionNegotiation())
 	if err != nil {
 		return "", err
 	}
 	defer func() { _ = cli.Close() }()
+	info, err := cli.ContainerInspect(ctx, containerName)
+	if err != nil {
+		return "", err
+	}
+	if info.Config == nil || strings.TrimSpace(info.Config.Labels["pine.organization_id"]) != strings.TrimSpace(orgID) {
+		return "", fmt.Errorf("容器不存在或不属于当前组织")
+	}
 	rc, err := cli.ContainerLogs(ctx, containerName, container.LogsOptions{
 		ShowStdout: true,
 		ShowStderr: true,
@@ -612,10 +710,9 @@ func TailContainerLogs(ctx context.Context, containerName string, tail string) (
 	if err != nil {
 		return "", err
 	}
-	defer rc.Close()
+	defer func() { _ = rc.Close() }()
 	var out bytes.Buffer
 	if _, err := stdcopy.StdCopy(&out, &out, rc); err != nil {
-		// 非多路复用流（如 TTY 容器）直接回退读取
 		_, _ = io.Copy(&out, rc)
 	}
 	return out.String(), nil

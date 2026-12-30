@@ -31,6 +31,7 @@ func NewPGStore(pool *pgxpool.Pool) *PGStore {
 	return &PGStore{pool: pool}
 }
 
+// FindUserByEmail 按邮箱查询未删除用户的基础信息与密码哈希。
 func (p *PGStore) FindUserByEmail(ctx context.Context, email string) (string, string, string, error) {
 	var id, hash, name string
 	err := p.pool.QueryRow(ctx, `SELECT id::text, COALESCE(password_hash, ''), display_name FROM users WHERE email = $1 AND deleted_at IS NULL`, email).Scan(&id, &hash, &name)
@@ -43,6 +44,7 @@ func (p *PGStore) FindUserByEmail(ctx context.Context, email string) (string, st
 	return id, hash, name, nil
 }
 
+// CreateSession 创建一条绑定用户与当前活跃组织的登录会话记录。
 func (p *PGStore) CreateSession(ctx context.Context, userID, orgID string, tokenHash []byte, userAgent, ip string, expiresAt time.Time) (string, error) {
 	sid := db.NewUUIDv7()
 	if host, _, err := net.SplitHostPort(ip); err == nil {
@@ -58,6 +60,7 @@ func (p *PGStore) CreateSession(ctx context.Context, userID, orgID string, token
 	return sid, err
 }
 
+// ResolveSession 按会话令牌哈希解析未过期会话对应的用户与活跃组织上下文。
 func (p *PGStore) ResolveSession(ctx context.Context, tokenHash []byte) (*auth.OrgContext, error) {
 	var out auth.OrgContext
 	err := p.pool.QueryRow(ctx, `
@@ -74,6 +77,7 @@ func (p *PGStore) ResolveSession(ctx context.Context, tokenHash []byte) (*auth.O
 	return &out, nil
 }
 
+// SwitchSessionOrg 将指定会话的当前活跃组织切换至用户所属的目标组织。
 func (p *PGStore) SwitchSessionOrg(ctx context.Context, tokenHash []byte, orgID string) error {
 	// 仅允许切换到当前用户仍是成员且未删除的组织。
 	ct, err := p.pool.Exec(ctx, `
@@ -94,11 +98,13 @@ func (p *PGStore) SwitchSessionOrg(ctx context.Context, tokenHash []byte, orgID 
 	return nil
 }
 
+// DeleteSession 按令牌哈希吊销并删除对应登录会话。
 func (p *PGStore) DeleteSession(ctx context.Context, tokenHash []byte) error {
 	_, err := p.pool.Exec(ctx, `DELETE FROM sessions WHERE token_hash = $1`, tokenHash)
 	return err
 }
 
+// ListUserOrgs 返回指定用户加入且未删除的全部组织列表。
 func (p *PGStore) ListUserOrgs(ctx context.Context, userID string) ([]domain.Organization, error) {
 	rows, err := p.pool.Query(ctx, `
 		SELECT o.id::text, o.slug, o.name, o.settings, o.created_at
@@ -123,6 +129,7 @@ func (p *PGStore) ListUserOrgs(ctx context.Context, userID string) ([]domain.Org
 	return out, rows.Err()
 }
 
+// ListOrgMembers 返回指定组织的全部成员及其角色与激活状态。
 func (p *PGStore) ListOrgMembers(ctx context.Context, orgID string) ([]auth.OrgMember, error) {
 	rows, err := p.pool.Query(ctx, `
 		SELECT u.id::text, u.email, u.display_name, om.role, om.created_at,
@@ -147,6 +154,7 @@ func (p *PGStore) ListOrgMembers(ctx context.Context, orgID string) ([]auth.OrgM
 	return out, rows.Err()
 }
 
+// SaveSecret 创建或覆盖保存一条经 AES-256-GCM 加密的租户或项目密钥记录。
 func (p *PGStore) SaveSecret(ctx context.Context, orgID, projectID, scope, kind, name string, ciphertext, nonce []byte, expiresAt *time.Time, createdBy string) (domain.SecretMeta, error) {
 	id := db.NewUUIDv7()
 	now := time.Now()
@@ -165,6 +173,7 @@ func (p *PGStore) SaveSecret(ctx context.Context, orgID, projectID, scope, kind,
 	return domain.SecretMeta{ID: savedID, OrganizationID: orgID, ProjectID: projectID, Scope: scope, Kind: kind, Name: name, ExpiresAt: expiresAt, CreatedAt: now}, nil
 }
 
+// ListSecrets 返回指定组织下未删除的全部脱敏密钥元数据列表。
 func (p *PGStore) ListSecrets(ctx context.Context, orgID string) ([]domain.SecretMeta, error) {
 	rows, err := p.pool.Query(ctx, `
 		SELECT id::text, organization_id::text, COALESCE(project_id::text, ''), scope, kind, name, expires_at, last_used_at, created_at
@@ -185,6 +194,7 @@ func (p *PGStore) ListSecrets(ctx context.Context, orgID string) ([]domain.Secre
 	return out, rows.Err()
 }
 
+// GetEncryptedSecret 按组织与密钥 ID 读取密文及随机数，供调用方解密使用。
 func (p *PGStore) GetEncryptedSecret(ctx context.Context, orgID, secretID string) ([]byte, []byte, error) {
 	var ct, nonce []byte
 	err := p.pool.QueryRow(ctx, `
@@ -193,6 +203,7 @@ func (p *PGStore) GetEncryptedSecret(ctx context.Context, orgID, secretID string
 	return ct, nonce, err
 }
 
+// GetOrgSettings 查询指定组织的 JSON 配置项。
 func (p *PGStore) GetOrgSettings(ctx context.Context, orgID string) (map[string]any, error) {
 	var raw []byte
 	if err := p.pool.QueryRow(ctx, `SELECT settings FROM organizations WHERE id = $1::uuid AND deleted_at IS NULL`, orgID).Scan(&raw); err != nil {
@@ -203,6 +214,7 @@ func (p *PGStore) GetOrgSettings(ctx context.Context, orgID string) (map[string]
 	return out, nil
 }
 
+// UpdateOrgSettings 合并更新指定组织的 JSON 配置项。
 func (p *PGStore) UpdateOrgSettings(ctx context.Context, orgID string, settings map[string]any) error {
 	b, _ := json.Marshal(settings)
 	_, err := p.pool.Exec(ctx, `
@@ -212,6 +224,7 @@ func (p *PGStore) UpdateOrgSettings(ctx context.Context, orgID string, settings 
 	return err
 }
 
+// ListLLMProviders 列出指定组织配置的自有 LLM 渠道列表。
 func (p *PGStore) ListLLMProviders(ctx context.Context, orgID string) ([]domain.OrgLLMProvider, error) {
 	rows, err := p.pool.Query(ctx, `
 		SELECT id::text, organization_id::text, provider_type, display_name, base_url, default_model, COALESCE(secret_id::text, ''), is_default, enabled, created_at
@@ -232,6 +245,7 @@ func (p *PGStore) ListLLMProviders(ctx context.Context, orgID string) ([]domain.
 	return out, rows.Err()
 }
 
+// CreateLLMProvider 为组织创建新的 LLM 渠道，并在设为默认时重置同组织旧默认渠道。
 func (p *PGStore) CreateLLMProvider(ctx context.Context, item domain.OrgLLMProvider) (domain.OrgLLMProvider, error) {
 	if item.ID == "" {
 		item.ID = db.NewUUIDv7()
@@ -257,6 +271,7 @@ func (p *PGStore) CreateLLMProvider(ctx context.Context, item domain.OrgLLMProvi
 	return item, tx.Commit(ctx)
 }
 
+// DeleteLLMProvider 软删除组织下指定的 LLM 渠道配置。
 func (p *PGStore) DeleteLLMProvider(ctx context.Context, orgID, providerID string) error {
 	_, err := p.pool.Exec(ctx, `
 		UPDATE org_llm_providers SET deleted_at = NOW() WHERE id = $1::uuid AND organization_id = $2::uuid AND deleted_at IS NULL
@@ -264,6 +279,7 @@ func (p *PGStore) DeleteLLMProvider(ctx context.Context, orgID, providerID strin
 	return err
 }
 
+// GetDashboard 汇总组织工作台所需的项目计数、待验收需求、活跃任务与 30 天交付遥测趋势。
 func (p *PGStore) GetDashboard(ctx context.Context, orgID string) (DashboardSummary, error) {
 	sum := DashboardSummary{
 		PendingReviewItems: make([]domain.Requirement, 0),
@@ -290,9 +306,10 @@ func (p *PGStore) GetDashboard(ctx context.Context, orgID string) (DashboardSumm
 
 	reqs, _ := p.ListRequirements(ctx, orgID, "")
 	for _, r := range reqs {
-		if r.Status == domain.StatusReviewing {
+		switch r.Status {
+		case domain.StatusReviewing:
 			sum.PendingReviewItems = append(sum.PendingReviewItems, r)
-		} else if r.Status == domain.StatusPlanning || r.Status == domain.StatusPlanReview || r.Status == domain.StatusDeveloping || r.Status == domain.StatusTesting || r.Status == domain.StatusFailed || r.Status == domain.StatusDeploying {
+		case domain.StatusPlanning, domain.StatusPlanReview, domain.StatusDeveloping, domain.StatusTesting, domain.StatusFailed, domain.StatusDeploying:
 			sum.InProgressItems = append(sum.InProgressItems, r)
 		}
 	}

@@ -42,6 +42,7 @@ type AnalyzeRequest struct {
 	SandboxID                string
 	LLMRequest               llm.ChatRequest
 	Timeout                  time.Duration
+	MaxTotalTokens           int64 // 可选分析阶段 Token 预算上限，<=0 时默认 800,000
 	SteerProvider            harness.SteerProvider
 	OnEvent                  func(Event)
 }
@@ -112,24 +113,34 @@ func (a *AnalyzeAgent) Execute(ctx context.Context, req AnalyzeRequest) (*Analyz
 	if timeout <= 0 {
 		timeout = 3 * time.Minute
 	}
+	maxTokens := req.MaxTotalTokens
+	if maxTokens <= 0 {
+		maxTokens = 800_000
+	}
+	analyzeLLM := req.LLMRequest
+	if strings.TrimSpace(analyzeLLM.PromptCacheKey) == "" && strings.TrimSpace(req.RequirementID) != "" {
+		analyzeLLM.PromptCacheKey = "pine:analyze:" + strings.TrimSpace(req.RequirementID)
+	}
 
 	emit(Event{
 		Kind: "ai",
-		Text: fmt.Sprintf("深度需求分析智能体已启动（模型：%s，只读代码环境），开始结合代码库分析需求...", req.LLMRequest.Model),
+		Text: fmt.Sprintf("深度需求分析智能体已启动（模型：%s，只读代码环境），开始结合代码库分析需求...", analyzeLLM.Model),
 	})
 
 	runWithImages := func(imgs []llm.ImagePart) (*harness.RunResult, error) {
 		userPrompt := buildAnalyzeUserPrompt(req, len(imgs) > 0)
 		return a.runner.Run(ctx, harness.RunRequest{
 			AgentID:      "analyzer",
-			LLMRequest:   req.LLMRequest,
+			LLMRequest:   analyzeLLM,
 			SystemPrompt: sysPrompt,
 			Messages: []llm.Message{
 				{Role: "user", Content: userPrompt, Images: imgs},
 			},
-			Tools:         tools,
-			Timeout:       timeout,
-			SteerProvider: req.SteerProvider,
+			Tools:           tools,
+			Timeout:         timeout,
+			MaxTotalTokens:  maxTokens,
+			RequireToolStop: true,
+			SteerProvider:   req.SteerProvider,
 			OnEvent: func(ev harness.Event) {
 				emit(Event{
 					Kind:          ev.Kind,
@@ -156,11 +167,12 @@ func (a *AnalyzeAgent) Execute(ctx context.Context, req AnalyzeRequest) (*Analyz
 
 	runRes, err := runWithImages(images)
 	accumulate(runRes)
-	// 若模型不支持图片输入且首轮尚未产出任何工具调用，自动降级为纯文本附件摘要重试一次；超时与主动取消不触发降级重试。
+	// 仅当底层明确报告不支持多模态图片且首轮尚未产出工具调用时，自动降级为纯文本附件摘要重试一次。
 	shouldFallbackText := err != nil &&
 		len(images) > 0 &&
 		submitted.Load() == nil &&
 		ctx.Err() == nil &&
+		llm.IsVisionUnsupportedError(err) &&
 		(runRes == nil || (runRes.StopReason != "canceled" && runRes.StopReason != "timeout" && runRes.ToolCalls == 0))
 	if shouldFallbackText {
 		emit(Event{Kind: "info", Text: "当前模型不支持图片输入，已改用文本与代码上下文重新分析..."})

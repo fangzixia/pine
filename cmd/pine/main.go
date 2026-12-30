@@ -103,7 +103,9 @@ func main() {
 	sbxDir := storage.SandboxesDir()
 	// 沙箱驱动注册表按运行环境收敛：local 驱动会让 AI 生成的命令直接在控制面宿主机执行，
 	// 仅允许在显式 PINE_ENV=development 的开发环境注册；生产环境只注册容器/远程集群驱动。
-	sbxProviders := []sandbox.Provider{docker.NewDriver(), cloud.NewDriver()}
+	dockerDrv := docker.NewDriver()
+	dockerDrv.SetCredentialDeriver(cipher.DeriveCredential)
+	sbxProviders := []sandbox.Provider{dockerDrv, cloud.NewDriver()}
 	if !cfg.IsProduction() {
 		sbxProviders = append(sbxProviders, local.NewDriver(sbxDir))
 	}
@@ -138,44 +140,78 @@ func main() {
 		}
 	})
 
-	wk := worker.New(worker.Deps{
-		Repo:          repo,
-		PGQueue:       pgQueue,
-		Cipher:        cipher,
-		Sandbox:       sbxMgr,
-		Gateway:       gw,
-		Executor:      agent.NewDualExecutor(gw),
-		Gate:          testgate.NewGate(),
-		Git:           gitops.NewClient(),
-		Deployers:     deployReg,
-		Preview:       px,
-		Logger:        logger,
-		Workers:       cfg.WorkerConcurrency,
-		SandboxDriver: cfg.SandboxDriver,
-	})
-	wk.Start(ctx)
-
-	srv := server.New(cfg, logger, repo, authSvc, tokenSvc, px, web.DistFS)
-	srv.SetEventBus(bus)
-	srv.AttachRuntime(wk, gw, cipher)
-
-	httpSrv := &http.Server{
-		Addr:              cfg.ListenAddr,
-		Handler:           srv.Handler(),
-		ReadHeaderTimeout: 10 * time.Second,
+	var wk *worker.Worker
+	if cfg.Mode == "all" || cfg.Mode == "worker" {
+		wk = worker.New(worker.Deps{
+			Repo:          repo,
+			PGQueue:       pgQueue,
+			Cipher:        cipher,
+			Sandbox:       sbxMgr,
+			Gateway:       gw,
+			Executor:      agent.NewDualExecutor(gw),
+			Gate:          testgate.NewGate(),
+			Git:           gitops.NewClient(),
+			Deployers:     deployReg,
+			Preview:       px,
+			Logger:        logger,
+			Workers:       cfg.WorkerConcurrency,
+			SandboxDriver: cfg.SandboxDriver,
+		})
+		wk.Start(ctx)
 	}
 
-	go func() {
-		logger.Info("控制面已启动", "addr", cfg.ListenAddr, "mode", cfg.Mode, "slot", cfg.Slot)
-		if err := httpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			logger.Error("HTTP 服务异常退出", "error", err)
-			stop()
+	var httpSrv *http.Server
+	switch cfg.Mode {
+	case "all", "api":
+		srv, serr := server.New(cfg, logger, repo, authSvc, tokenSvc, px, web.DistFS)
+		if serr != nil {
+			logger.Error("初始化控制面 HTTP 服务失败", "error", serr)
+			os.Exit(1)
 		}
-	}()
+		srv.SetEventBus(bus)
+		srv.AttachRuntime(wk, gw, cipher)
+		httpSrv = &http.Server{
+			Addr:              cfg.ListenAddr,
+			Handler:           srv.Handler(),
+			ReadHeaderTimeout: 10 * time.Second,
+		}
+	case "proxy":
+		httpSrv = &http.Server{
+			Addr:              cfg.ListenAddr,
+			Handler:           px,
+			ReadHeaderTimeout: 10 * time.Second,
+		}
+	}
+
+	if httpSrv != nil {
+		go func() {
+			logger.Info("控制面已启动", "addr", cfg.ListenAddr, "mode", cfg.Mode, "slot", cfg.Slot)
+			if err := httpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				logger.Error("HTTP 服务异常退出", "error", err)
+				stop()
+			}
+		}()
+	} else {
+		logger.Info("后台 Worker 节点已启动", "mode", cfg.Mode, "workers", cfg.WorkerConcurrency)
+	}
 
 	<-ctx.Done()
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	_ = httpSrv.Shutdown(shutdownCtx)
+	if httpSrv != nil {
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		_ = httpSrv.Shutdown(shutdownCtx)
+		cancel()
+	}
+	if wk != nil {
+		done := make(chan struct{})
+		go func() {
+			wk.Wait()
+			close(done)
+		}()
+		select {
+		case <-done:
+		case <-time.After(15 * time.Second):
+			logger.Warn("等待 Worker 协程优雅退出超时，强制退出")
+		}
+	}
 	logger.Info("控制面已优雅退出")
 }

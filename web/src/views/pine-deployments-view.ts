@@ -152,12 +152,18 @@ export class PineDeploymentsView extends LitElement {
     );
   }
 
+  private loadSeq = 0;
+  private logsSeq = 0;
+
   private async load(): Promise<void> {
+    const seq = ++this.loadSeq;
+    const targetProjectId = this.projectId;
     try {
-      const [d, jobs] = await Promise.all([api.getProject(this.projectId), api.listJobs()]);
+      const [d, jobs] = await Promise.all([api.getProject(targetProjectId), api.listJobs()]);
+      if (!this.isConnected || seq !== this.loadSeq || this.projectId !== targetProjectId) return;
       this.detail = d;
       this.deployJobs = (jobs ?? []).filter(
-        (j) => j.kind === 'deploy' && j.project_id === this.projectId
+        (j) => j.kind === 'deploy' && j.project_id === targetProjectId
       );
       if (!this.versionTag) {
         this.versionTag = `v1.0.${(d.deployments?.length ?? 0) + 1}`;
@@ -172,7 +178,9 @@ export class PineDeploymentsView extends LitElement {
         }
       }
     } catch {
-      appState.showToast('加载部署记录失败', 'danger');
+      if (this.isConnected && seq === this.loadSeq) {
+        appState.showToast('加载部署记录失败', 'danger');
+      }
     }
   }
 
@@ -182,16 +190,21 @@ export class PineDeploymentsView extends LitElement {
       this.logsByDepId = { ...this.logsByDepId, [dep.id]: [] };
       return;
     }
+    const seq = ++this.logsSeq;
     this.loadingLogsFor = dep.id;
     void this.refreshDeploySession(dep.id);
     try {
       const jr = await api.getJob(job.id, 0);
-      this.logsByDepId = { ...this.logsByDepId, [dep.id]: jr.logs ?? [] };
+      if (!this.isConnected || seq !== this.logsSeq) return;
+      const initialLogs = jr.logs ?? [];
+      this.logsByDepId = { ...this.logsByDepId, [dep.id]: initialLogs };
       if (jr.job.status === 'running' || jr.job.status === 'queued') {
         this.stopSSE?.();
+        const lastLogId = initialLogs.length > 0 ? initialLogs[initialLogs.length - 1]?.id ?? 0 : 0;
         this.stopSSE = api.subscribeJobEvents(
           job.id,
           (log) => {
+            if (!this.isConnected || seq !== this.logsSeq) return;
             const cur = this.logsByDepId[dep.id] ?? [];
             if (!cur.some((x) => x.id === log.id)) {
               this.logsByDepId = { ...this.logsByDepId, [dep.id]: [...cur, log] };
@@ -201,12 +214,18 @@ export class PineDeploymentsView extends LitElement {
             }
           },
           () => {
-            void this.load();
-          }
+            if (this.isConnected && seq === this.logsSeq) void this.load();
+          },
+          () => {
+            if (this.isConnected && seq === this.logsSeq) void this.load();
+          },
+          lastLogId
         );
       }
     } catch {
-      this.logsByDepId = { ...this.logsByDepId, [dep.id]: [] };
+      if (this.isConnected && seq === this.logsSeq) {
+        this.logsByDepId = { ...this.logsByDepId, [dep.id]: [] };
+      }
     } finally {
       if (this.loadingLogsFor === dep.id) {
         this.loadingLogsFor = '';

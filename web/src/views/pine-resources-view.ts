@@ -138,9 +138,9 @@ export class PineResourcesView extends LitElement {
   @state() private envKey = '';
   @state() private envValue = '';
   @state() private envSecret = true;
-  @state() private revealedIds = new Set<string>();
   @state() private showBulkModal = false;
   @state() private bulkEnvText = '';
+  private loadSeq = 0;
 
   static override styles = [
     pineBaseStyles,
@@ -240,8 +240,11 @@ export class PineResourcesView extends LitElement {
   }
 
   private async load(): Promise<void> {
+    const seq = ++this.loadSeq;
+    const targetProjectId = this.projectId;
     try {
-      const d = await api.getProject(this.projectId);
+      const d = await api.getProject(targetProjectId);
+      if (!this.isConnected || seq !== this.loadSeq || this.projectId !== targetProjectId) return;
       this.detail = d;
       const p = d.project;
       this.projectName = p.name || '';
@@ -315,7 +318,7 @@ export class PineResourcesView extends LitElement {
         description: this.projectDesc.trim(),
         project_type: this.projectType,
       });
-      appState.projects = appState.projects.map((p) => (p.id === updated.id ? updated : p));
+      appState.setProjects(appState.projects.map((p) => (p.id === updated.id ? updated : p)));
       appState.showToast('项目基本信息已保存', 'success');
       await this.load();
     } catch (err) {
@@ -424,7 +427,7 @@ export class PineResourcesView extends LitElement {
           repo_auth_type: 'none',
           default_branch: this.defaultBranch.trim() || 'main',
         });
-        appState.projects = appState.projects.map((p) => (p.id === updated.id ? updated : p));
+        appState.setProjects(appState.projects.map((p) => (p.id === updated.id ? updated : p)));
         appState.showToast('已保存为平台托管 Git 仓库', 'success');
         await this.load();
       } catch (err) {
@@ -463,7 +466,7 @@ export class PineResourcesView extends LitElement {
         payload['repo_credential'] = this.repoCredential.trim();
       }
       const updated = await api.updateProject(this.projectId, payload);
-      appState.projects = appState.projects.map((p) => (p.id === updated.id ? updated : p));
+      appState.setProjects(appState.projects.map((p) => (p.id === updated.id ? updated : p)));
       this.repoCredential = '';
       appState.showToast('代码仓库配置已保存', 'success');
       await this.load();
@@ -640,13 +643,6 @@ export class PineResourcesView extends LitElement {
     this.showBulkModal = false;
     appState.showToast(`已导入 ${ok} 条环境变量`, 'success');
     await this.load();
-  }
-
-  private toggleReveal(id: string): void {
-    const next = new Set(this.revealedIds);
-    if (next.has(id)) next.delete(id);
-    else next.add(id);
-    this.revealedIds = next;
   }
 
   private resourceVisual(type: string): { tile: string; icon: PineIconName; label: string } {
@@ -1148,39 +1144,24 @@ export class PineResourcesView extends LitElement {
                         <th>变量名</th>
                         <th>值</th>
                         <th>类型</th>
-                        <th style="text-align:right;">操作</th>
                       </tr>
                     </thead>
                     <tbody>
-                      ${customEnvVars.map((ev) => {
-                        const revealed = this.revealedIds.has(ev.id);
-                        return html`
+                      ${customEnvVars.map(
+                        (ev) => html`
                           <tr>
                             <td class="mono" style="font-weight:600;">${ev.key}</td>
                             <td class="mono muted">
-                              ${ev.is_secret && !revealed ? '••••••••••••' : ev.value}
+                              ${ev.is_secret ? '已加密保存（不支持查看明文，可同名覆盖更新）' : ev.value}
                             </td>
                             <td>
                               <span class="badge ${ev.is_secret ? 'st-warn' : 'st-neutral'}">
                                 ${ev.is_secret ? '密文' : '明文'}
                               </span>
                             </td>
-                            <td style="text-align:right;">
-                              ${ev.is_secret
-                                ? html`
-                                    <button
-                                      type="button"
-                                      class="btn btn-ghost btn-sm"
-                                      @click=${() => this.toggleReveal(ev.id)}
-                                    >
-                                      ${revealed ? '隐藏' : '显示'}
-                                    </button>
-                                  `
-                                : html`<span class="muted" style="font-size:12px;">—</span>`}
-                            </td>
                           </tr>
-                        `;
-                      })}
+                        `
+                      )}
                     </tbody>
                   </table>
                 </pine-data-table>

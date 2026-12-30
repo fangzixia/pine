@@ -74,7 +74,6 @@ func DefaultDirectPermissions() map[string][]string {
 		},
 		"owner": {
 			string(PermMemberManage),
-			string(PermMCPStdio),
 		},
 	}
 }

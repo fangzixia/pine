@@ -90,7 +90,7 @@ export class PineProjectsView extends LitElement {
     this.loading = true;
     try {
       this.projects = (await api.listProjects()) ?? [];
-      appState.projects = this.projects;
+      appState.setProjects(this.projects);
     } catch (err) {
       if (err instanceof Error && err.message.includes('401')) {
         appState.showToast('登录已过期，请重新登录', 'warning');
@@ -119,9 +119,13 @@ export class PineProjectsView extends LitElement {
 
     return html`
       <pine-list-layout heading="项目">
-        <button slot="header-actions" type="button" class="btn btn-primary" @click=${() => appState.navigate('/projects/new')}>
-          ${pineIcon('plus', 15)} 新建项目
-        </button>
+        ${appState.can('project:write')
+          ? html`
+              <button slot="header-actions" type="button" class="btn btn-primary" @click=${() => appState.navigate('/projects/new')}>
+                ${pineIcon('plus', 15)} 新建项目
+              </button>
+            `
+          : null}
 
         <div slot="summary" class="grid-4">
           <pine-stat-card compact label="全部项目" value=${String(this.projects.length)} icon="projects" tone="primary"></pine-stat-card>

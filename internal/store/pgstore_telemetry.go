@@ -147,6 +147,21 @@ func (p *PGStore) ListTokenUsageEvents(ctx context.Context, orgID string, limit 
 	return out, nil
 }
 
+// GetOrgTodayTokens 返回指定组织今日（UTC 当日）累计 AI 调用 Token 总量，用于平台级租户配额校验。
+func (p *PGStore) GetOrgTodayTokens(ctx context.Context, orgID string) (int64, error) {
+	var total int64
+	err := p.pool.QueryRow(ctx, `
+		SELECT COALESCE(SUM(token_input + token_output), 0)
+		FROM ai_usage_events
+		WHERE organization_id = $1::uuid
+		  AND created_at >= date_trunc('day', NOW() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'
+	`, orgID).Scan(&total)
+	if err != nil {
+		return 0, fmt.Errorf("查询组织今日 Token 用量失败: %w", err)
+	}
+	return total, nil
+}
+
 // ListAIEngines 返回平台内置 AI 引擎目录。
 func (p *PGStore) ListAIEngines(ctx context.Context) ([]domain.AIEngine, error) {
 	rows, err := p.pool.Query(ctx, `

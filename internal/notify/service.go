@@ -141,7 +141,7 @@ func (s *Service) DispatchWebhook(ctx context.Context, ch domain.NotificationCha
 	if err != nil {
 		return fmt.Errorf("发送通知请求失败: %w", err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode >= 300 {
 		return fmt.Errorf("通知渠道返回异常状态码: %d", resp.StatusCode)
 	}

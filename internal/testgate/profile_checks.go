@@ -259,7 +259,7 @@ func RunBackendProbeCheck(ctx context.Context, sbx sandbox.Provider, sbxID, work
 	outputLines = append(outputLines, testNote)
 
 	dur := time.Since(started).Milliseconds()
-	status := "passed"
+	var status string
 	summary := ""
 	switch {
 	case serverErrors > 0:

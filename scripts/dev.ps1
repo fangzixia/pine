@@ -1,4 +1,4 @@
-# 本地开发启动脚本（Go 后端 + Vite HMR 前端）
+﻿# 本地开发启动脚本（Go 后端 + Vite HMR 前端）
 $ErrorActionPreference = "Stop"
 
 if (-not $env:PINE_DATABASE_URL) {
@@ -6,6 +6,9 @@ if (-not $env:PINE_DATABASE_URL) {
 }
 if (-not $env:PINE_MASTER_KEY) {
   $env:PINE_MASTER_KEY = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+}
+if (-not $env:PINE_ENV) {
+  $env:PINE_ENV = "development"
 }
 if (-not $env:PINE_SANDBOX_DRIVER) {
   $env:PINE_SANDBOX_DRIVER = "local"

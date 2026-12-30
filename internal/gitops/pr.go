@@ -184,7 +184,7 @@ func parseRepoCoordinates(repoURL string) (scheme, host, owner, repo string, err
 	trimmed := strings.Trim(strings.TrimSuffix(u.Path, ".git"), "/")
 	parts := strings.Split(trimmed, "/")
 	if len(parts) < 2 {
-		return "", "", "", "", fmt.Errorf("Git 仓库路径缺少 owner/repo: %s", repoURL)
+		return "", "", "", "", fmt.Errorf("仓库路径缺少 owner/repo: %s", repoURL)
 	}
 	return scheme, u.Host, parts[0], parts[1], nil
 }

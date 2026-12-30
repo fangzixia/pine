@@ -123,6 +123,17 @@ func HashToken(raw string) []byte {
 	return sum[:]
 }
 
+// DeriveCredential 基于服务端主密钥通过 HMAC-SHA256 为特定租户/项目/资源派生确定性高熵随机凭据（32 位十六进制），
+// 消除跨租户共享硬编码默认密码（如 pine/minioadmin）并保证容器重建后仍与持久化数据卷凭据一致。
+func (c *Cipher) DeriveCredential(scope, purpose string) string {
+	mac := hmac.New(sha256.New, c.key)
+	mac.Write([]byte("pine-cred:"))
+	mac.Write([]byte(strings.TrimSpace(scope)))
+	mac.Write([]byte(":"))
+	mac.Write([]byte(strings.TrimSpace(purpose)))
+	return hex.EncodeToString(mac.Sum(nil))[:32]
+}
+
 func (c *Cipher) computeHMAC(payload string) string {
 	mac := hmac.New(sha256.New, c.key)
 	mac.Write([]byte(payload))

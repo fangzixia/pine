@@ -7,16 +7,25 @@ import (
 )
 
 // resolveOrgLLMRequest 解析指定组织可用的大模型调用配置（优先平台内置引擎，回退组织 BYOK 渠道）。
+// 若平台管理员为该组织设置了每日 Token 上限且今日已耗尽，则不再使用平台内置引擎，仅允许回退到组织自有 BYOK 渠道。
 func (s *Server) resolveOrgLLMRequest(ctx context.Context, orgID string) llm.ChatRequest {
 	req := llm.ChatRequest{ProviderType: "mock", Model: "pine-default"}
-	if engines, err := s.repo.ListAIEngines(ctx); err == nil {
-		if engine, apiKey, ok := llm.SelectPlatformEngine(engines, "standard"); ok {
-			return llm.ChatRequest{
-				EngineCode:   engine.Code,
-				ProviderType: engine.ProviderType,
-				BaseURL:      engine.BaseURL,
-				Model:        engine.Model,
-				APIKey:       apiKey,
+	allowPlatformEngine := true
+	if quotas, qerr := s.repo.GetOrgQuotas(ctx, orgID); qerr == nil && quotas.DailyTokenLimit > 0 {
+		if todayUsed, uerr := s.repo.GetOrgTodayTokens(ctx, orgID); uerr == nil && todayUsed >= quotas.DailyTokenLimit {
+			allowPlatformEngine = false
+		}
+	}
+	if allowPlatformEngine {
+		if engines, err := s.repo.ListAIEngines(ctx); err == nil {
+			if engine, apiKey, ok := llm.SelectPlatformEngine(engines, "standard"); ok {
+				return llm.ChatRequest{
+					EngineCode:   engine.Code,
+					ProviderType: engine.ProviderType,
+					BaseURL:      engine.BaseURL,
+					Model:        engine.Model,
+					APIKey:       apiKey,
+				}
 			}
 		}
 	}

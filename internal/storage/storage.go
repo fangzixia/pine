@@ -247,31 +247,48 @@ func ExportDir(orgID string) (string, error) {
 	return OrgDir(ExportsDir(), orgID)
 }
 
-// SandboxDir 返回指定沙箱的工作目录：<root>/work/sandboxes/<sandboxID>，与预览、发布目录使用独立命名空间避免重叠。
-func SandboxDir(sandboxID string) (string, error) {
+// SandboxDir 返回按租户隔离的沙箱工作目录：<root>/work/<orgID>/sandboxes/<sandboxID>。
+func SandboxDir(orgID, sandboxID string) (string, error) {
 	sandboxID = strings.TrimSpace(sandboxID)
 	if !ValidObjectID(sandboxID) {
 		return "", fmt.Errorf("沙箱标识不合法，拒绝解析工作目录")
 	}
-	return safeJoin(SandboxesDir(), sandboxID)
+	orgWork, err := OrgDir(WorkDir(), orgID)
+	if err != nil {
+		return "", err
+	}
+	return safeJoin(filepath.Join(orgWork, dirSandboxes), sandboxID)
 }
 
-// PreviewDir 返回需求静态预览源码检出目录：<root>/work/previews/<requirementID>。
-func PreviewDir(requirementID string) (string, error) {
+// PreviewDir 返回按租户隔离的需求静态预览源码检出目录：<root>/work/<orgID>/previews/<requirementID>。
+func PreviewDir(orgID, requirementID string) (string, error) {
 	requirementID = strings.TrimSpace(requirementID)
 	if !ValidObjectID(requirementID) {
 		return "", fmt.Errorf("需求标识不合法，拒绝解析预览目录")
 	}
-	return safeJoin(filepath.Join(WorkDir(), dirPreviews), requirementID)
+	orgWork, err := OrgDir(WorkDir(), orgID)
+	if err != nil {
+		return "", err
+	}
+	return safeJoin(filepath.Join(orgWork, dirPreviews), requirementID)
 }
 
-// DeployDir 返回发布任务源码检出目录：<root>/work/deploys/<jobID>。
-func DeployDir(jobID string) (string, error) {
+// DeployDir 返回按租户隔离的发布任务源码检出目录：<root>/work/<orgID>/deploys/<jobID>。
+func DeployDir(orgID, jobID string) (string, error) {
 	jobID = strings.TrimSpace(jobID)
 	if !ValidObjectID(jobID) {
 		return "", fmt.Errorf("任务标识不合法，拒绝解析发布目录")
 	}
-	return safeJoin(filepath.Join(WorkDir(), dirDeploys), jobID)
+	orgWork, err := OrgDir(WorkDir(), orgID)
+	if err != nil {
+		return "", err
+	}
+	return safeJoin(filepath.Join(orgWork, dirDeploys), jobID)
+}
+
+// OrgWorkDir 返回指定组织的临时工作目录根：<root>/work/<orgID>，便于组织清理与磁盘统计。
+func OrgWorkDir(orgID string) (string, error) {
+	return OrgDir(WorkDir(), orgID)
 }
 
 // safeJoin 将单个已校验的路径段拼接到 base 下，并再次确认结果不越出 base。

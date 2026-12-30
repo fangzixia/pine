@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"regexp"
+	"strconv"
 	"strings"
 
 	"github.com/gin-gonic/gin"
@@ -28,9 +29,28 @@ func newGinEngine(s *Server) *gin.Engine {
 	e.HandleMethodNotAllowed = true
 	// 默认不信任任何代理转发头；部署在反向代理后时应显式配置受信代理地址。
 	_ = e.SetTrustedProxies(nil)
-	e.Use(s.ginRequestID(), s.ginRecovery())
+	e.Use(s.ginRequestID(), s.ginSecurityHeaders(), s.ginRecovery())
 	e.NoRoute(s.handleNoRoute)
 	return e
+}
+
+// ginSecurityHeaders 为控制面接口与 SPA 统一注入基础安全响应头；
+// 对 /preview/、/share/、/apps/ 这类代理用户应用路径仅附加 nosniff，避免误伤被预览应用自身的脚本与嵌入行为。
+func (s *Server) ginSecurityHeaders() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		p := c.Request.URL.Path
+		h := c.Writer.Header()
+		h.Set("X-Content-Type-Options", "nosniff")
+		isUserAppPath := p == "/preview" || strings.HasPrefix(p, "/preview/") ||
+			p == "/share" || strings.HasPrefix(p, "/share/") ||
+			p == "/apps" || strings.HasPrefix(p, "/apps/")
+		if !isUserAppPath {
+			h.Set("Referrer-Policy", "no-referrer")
+			h.Set("X-Frame-Options", "SAMEORIGIN")
+			h.Set("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+		}
+		c.Next()
+	}
 }
 
 func (s *Server) ginRequestID() gin.HandlerFunc {
@@ -79,12 +99,15 @@ func (s *Server) checkCSRF(w http.ResponseWriter, r *http.Request) error {
 	return nil
 }
 
-// isSuspendedOrgAllowedPath 判断组织被停用时仍应放行的个人账号与切组织自服务接口路径。
+// isSuspendedOrgAllowedPath 判断组织被停用时仍应放行的个人账号、组织切换与待接受邀请自服务接口路径。
 func isSuspendedOrgAllowedPath(fullPath string) bool {
 	switch fullPath {
 	case "/api/v1/auth/me",
 		"/api/v1/auth/orgs",
 		"/api/v1/auth/switch-org",
+		"/api/v1/auth/invitations",
+		"/api/v1/auth/invitations/:code/accept",
+		"/api/v1/auth/invitations/:code/decline",
 		"/api/v1/auth/logout",
 		"/api/v1/auth/profile",
 		"/api/v1/auth/password/change":
@@ -114,6 +137,19 @@ func (s *Server) ginRequireAuth() gin.HandlerFunc {
 			s.writeError(c.Writer, c.Request, err, reqID)
 			c.Abort()
 			return
+		}
+		// 按组织维度实施令牌桶限流（写请求权重 2、读请求权重 1），防止单一租户刷爆控制面。
+		if s.orgLimiter != nil && !isSuspendedOrgAllowedPath(c.FullPath()) {
+			cost := 1.0
+			if isMutatingMethod(c.Request.Method) {
+				cost = 2.0
+			}
+			if ok, retrySec := s.orgLimiter.Allow(org.OrganizationID, cost); !ok {
+				c.Header("Retry-After", strconv.Itoa(retrySec))
+				s.writeError(c.Writer, c.Request, apperr.New(http.StatusTooManyRequests, "ORG_RATE_LIMITED", "当前组织请求过于频繁，请稍后重试"), reqID)
+				c.Abort()
+				return
+			}
 		}
 		ctx := auth.WithOrgContext(c.Request.Context(), org)
 		c.Request = c.Request.WithContext(ctx)
@@ -188,7 +224,6 @@ func (s *Server) api(pattern string, perm authz.Permission, h authedHandler) {
 	method, path := splitRoutePattern(pattern)
 	gp := toGinPath(path)
 	s.engine.Handle(method, gp, s.ginRequireAuth(), s.ginRequirePermission(perm), s.adaptAuthed(h))
-	s.protectedRoutes[method+" "+gp] = string(perm)
 }
 
 // authOnly 注册仅要求登录的租户路由（如 /auth/me、通知已读、接受邀请）。
@@ -196,7 +231,6 @@ func (s *Server) authOnly(pattern string, h authedHandler) {
 	method, path := splitRoutePattern(pattern)
 	gp := toGinPath(path)
 	s.engine.Handle(method, gp, s.ginRequireAuth(), s.adaptAuthed(h))
-	s.authOnlyRoutes[method+" "+gp] = true
 }
 
 // adminAPI 注册系统管理员路由：RequirePlatformAuth（不要求组织成员关系）-> 处理器适配器。
@@ -204,7 +238,6 @@ func (s *Server) adminAPI(pattern string, h authedHandler) {
 	method, path := splitRoutePattern(pattern)
 	gp := toGinPath(path)
 	s.engine.Handle(method, gp, s.ginRequirePlatformAuth(), s.adaptAuthed(h))
-	s.adminRoutes[method+" "+gp] = true
 }
 
 // public 注册无需登录的应用处理器（登录/注册/登出等）。

@@ -1,5 +1,6 @@
 import {
   api,
+  ApiClientError,
   type Job,
   type LiveActivity,
   type LiveActivityEvent,
@@ -163,8 +164,27 @@ class LiveEventsStore extends EventTarget {
     if (!this.activeOrgId || this.reconnectTimer !== null) return;
     const delayMs = Math.min(15000, 1000 * Math.pow(2, Math.min(this.reconnectAttempt, 4)));
     this.reconnectAttempt += 1;
+    const targetOrg = this.activeOrgId;
     this.reconnectTimer = window.setTimeout(() => {
       this.reconnectTimer = null;
+      if (this.activeOrgId !== targetOrg) return;
+      if (this.reconnectAttempt >= 2) {
+        // 连续断连时探测一次登录态，避免会话失效后陷入 401 无限重连风暴。
+        void api
+          .me()
+          .then(() => {
+            if (this.activeOrgId === targetOrg) this.connect();
+          })
+          .catch((err) => {
+            if (err instanceof ApiClientError && err.status === 401) {
+              this.disconnect(true);
+              this.dispatchEvent(new CustomEvent('unauthorized'));
+              return;
+            }
+            if (this.activeOrgId === targetOrg) this.scheduleReconnect();
+          });
+        return;
+      }
       this.connect();
     }, delayMs);
   }

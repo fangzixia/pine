@@ -286,7 +286,7 @@ func detectDirProject(dir string) (detectedProject, bool) {
 		return detectedProject{}, false
 	}
 	// 只有工作区根 Node 聚合项目允许仅产出安装命令；其余仅有安装命令而无构建/测试的目录不视为可验证项目。
-	if merged.buildCmd == "" && merged.testCmd == "" && !(workspace && merged.installCmd != "") {
+	if merged.buildCmd == "" && merged.testCmd == "" && (!workspace || merged.installCmd == "") {
 		return detectedProject{}, false
 	}
 	return detectedProject{cmds: merged, workspace: workspace}, true
@@ -490,7 +490,7 @@ func detectNodeProject(dir string) (detectedProject, bool) {
 		}
 	}
 
-	if buildCmd == "" && testCmd == "" && !(workspace && installCmd != "") {
+	if buildCmd == "" && testCmd == "" && (!workspace || installCmd == "") {
 		return detectedProject{}, false
 	}
 	return detectedProject{
@@ -568,7 +568,7 @@ func detectPythonProject(dir string) (detectedCommands, bool) {
 		fileContains(dir, "requirements.txt", "pytest") || fileContains(dir, "Pipfile", "pytest")
 	hasTestsDir := dirExists(dir, "tests") || dirExists(dir, "test")
 	testFiles := hasPythonTestFiles(dir)
-	if !testFiles && !(hasTestsDir && pytestEvidence) {
+	if !testFiles && (!hasTestsDir || !pytestEvidence) {
 		return detectedCommands{}, false
 	}
 
@@ -628,7 +628,7 @@ func detectGradleProject(dir string) (detectedCommands, bool) {
 	if !fileExists(dir, "build.gradle") && !fileExists(dir, "build.gradle.kts") {
 		return detectedCommands{}, false
 	}
-	wrapper := "./gradlew"
+	var wrapper string
 	switch {
 	case fileExists(dir, "gradlew"):
 		wrapper = "./gradlew"
