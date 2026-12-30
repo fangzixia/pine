@@ -115,6 +115,11 @@ func (s *Server) handleCreateLLMProvider(w http.ResponseWriter, r *http.Request,
 	if body.ProviderType == "" {
 		body.ProviderType = "openai_compat"
 	}
+	switch body.ProviderType {
+	case "openai_compat", "openai_chat", "anthropic", "gemini":
+	default:
+		return apperr.Validation("不支持的模型协议类型："+body.ProviderType, map[string]string{"provider_type": "无效的协议类型"})
+	}
 	trimmedKey := strings.TrimSpace(body.APIKey)
 	if trimmedKey == "" && !llm.IsLocalEndpoint(body.BaseURL) {
 		return apperr.Validation("远端模型渠道必须填写 API Key（仅本地 Ollama 等回环端点允许留空）", map[string]string{"api_key": "必填"})
@@ -207,6 +212,11 @@ func (s *Server) handleTestLLMProvider(w http.ResponseWriter, r *http.Request, o
 
 	if pType == "" {
 		pType = "openai_compat"
+	}
+	switch pType {
+	case "openai_compat", "openai_chat", "anthropic", "gemini":
+	default:
+		return apperr.Validation("不支持的模型协议类型："+pType, map[string]string{"provider_type": "无效的协议类型"})
 	}
 	if model == "" {
 		return apperr.Validation("默认模型不能为空", map[string]string{"default_model": "必填"})

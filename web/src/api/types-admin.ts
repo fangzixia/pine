@@ -170,10 +170,12 @@ export interface AdminAuthzSavePayload {
 
 export type OrgSettingsMap = Record<string, unknown>;
 
+export type LLMProviderType = 'openai_compat' | 'openai_chat' | 'anthropic' | 'gemini';
+
 export interface OrgLLMProvider {
   id: string;
   organization_id: string;
-  provider_type: 'openai_compat' | 'anthropic' | 'gemini';
+  provider_type: LLMProviderType;
   display_name: string;
   base_url: string;
   default_model: string;

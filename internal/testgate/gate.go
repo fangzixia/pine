@@ -161,12 +161,13 @@ func (g *Gate) Run(ctx context.Context, sbx sandbox.Provider, spec GateSpec, onL
 	var detected detectedCommands
 
 	// 2. 零配置自动探测：优先扫描宿主机可直读目录；若为 Docker 等远程沙箱（宿主机路径不可读），则切至沙箱内单次轻量扫描。
+	psMode := isWindowsPowerShellSandbox(sbx)
 	if strings.TrimSpace(spec.WorkDir) != "" {
 		if info, serr := os.Stat(spec.WorkDir); serr == nil && info.IsDir() {
-			detected = detectWorkspaceCommands(spec.WorkDir)
+			detected = detectWorkspaceCommands(spec.WorkDir, psMode)
 		}
 	}
-	if detected.buildCmd == "" && detected.testCmd == "" && detected.installCmd == "" && detected.staticHTML == "" &&
+	if !psMode && detected.buildCmd == "" && detected.testCmd == "" && detected.installCmd == "" && detected.staticHTML == "" &&
 		sbx != nil && strings.TrimSpace(spec.SandboxID) != "" {
 		detected = detectSandboxWorkspaceCommands(ctx, sbx, spec.SandboxID)
 	}

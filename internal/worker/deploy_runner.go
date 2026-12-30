@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -37,6 +38,16 @@ func (w *Worker) runDeploy(ctx context.Context, job domain.Job) {
 	rollbackOf, _ := job.Payload["rollback_of"].(string)
 
 	failDeploy := func(reason string) {
+		if w.isRunCanceled(ctx, job.OrganizationID, reqID, job.ID) {
+			cleanCtx, cleanCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			defer cleanCancel()
+			_, _ = w.deps.Repo.AppendJobLog(cleanCtx, job.ID, "info", "部署任务已按用户请求停止")
+			if depID != "" {
+				_ = w.deps.Repo.UpdateDeploymentStatus(cleanCtx, depID, "failed", "", []domain.DeploymentStep{{Name: "已取消部署", Status: "failed"}}, 0)
+			}
+			_ = w.deps.Repo.UpdateJobState(cleanCtx, job.ID, "canceled", 100, "用户已停止部署任务")
+			return
+		}
 		logFn("err", "发布失败: "+reason)
 		if depID != "" {
 			_ = w.deps.Repo.UpdateDeploymentStatus(ctx, depID, "failed", "", []domain.DeploymentStep{{Name: "执行部署", Status: "failed"}}, 0)
@@ -115,6 +126,7 @@ func (w *Worker) runDeploy(ctx context.Context, job domain.Job) {
 						logFn("err", "✗ 持久化托管应用路由失败: "+rerr.Error())
 					}
 				}
+				_ = w.deps.Repo.UpdateProjectEnvironmentURL(ctx, job.OrganizationID, job.ProjectID, envKind, livePath)
 				durMS := time.Since(start).Milliseconds()
 				if depID != "" {
 					_ = w.deps.Repo.UpdateDeploymentStatus(ctx, depID, "active", "blue", []domain.DeploymentStep{
@@ -164,8 +176,9 @@ func (w *Worker) runDeploy(ctx context.Context, job domain.Job) {
 			failDeploy("历史镜像回滚失败: " + derr.Error())
 			return
 		}
-		if res.Endpoint != "" && w.deps.Preview != nil && isSafeStaticSlug(projDet.Project.Slug) {
-			_ = w.deps.Preview.Register(ctx, job.OrganizationID, preview.HostedAppKey(job.OrganizationID, projDet.Project.Slug), res.Endpoint)
+		accessURL := w.persistDeployAccessURL(ctx, job.OrganizationID, job.ProjectID, projDet.Project.Slug, envKind, providerName, res.Endpoint)
+		if accessURL != "" {
+			logFn("ok", "✓ 项目访问地址："+accessURL)
 		}
 		logFn("ok", "✓ "+res.Message)
 		if depID != "" {
@@ -300,6 +313,7 @@ func (w *Worker) runDeploy(ctx context.Context, job domain.Job) {
 		}
 		durMS := time.Since(start).Milliseconds()
 		livePath := "/apps/" + slug + "/"
+		_ = w.deps.Repo.UpdateProjectEnvironmentURL(ctx, job.OrganizationID, job.ProjectID, envKind, livePath)
 		logFn("ok", fmt.Sprintf("✓ 静态应用已发布至本平台托管：%s（版本 %s）", livePath, versionTag))
 		if depID != "" {
 			_ = w.deps.Repo.UpdateDeploymentStatus(ctx, depID, "active", "blue", []domain.DeploymentStep{
@@ -489,11 +503,18 @@ func (w *Worker) runDeploy(ctx context.Context, job domain.Job) {
 		}
 
 		if aiErr != nil || aiRes == nil || !aiRes.Success {
-			depSess.Status = "failed"
-			if aiRes != nil && aiRes.StopReason == "canceled" {
+			canceled := (aiRes != nil && aiRes.StopReason == "canceled") || w.isRunCanceled(ctx, job.OrganizationID, reqID, job.ID)
+			cleanCtx, cleanCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			defer cleanCancel()
+			if canceled {
 				depSess.Status = "stopped"
+				depSess.PendingInteraction = nil
+				_, _ = w.deps.Repo.UpsertAgentSession(cleanCtx, depSess)
+				failDeploy("用户已停止部署任务")
+				return
 			}
-			_, _ = w.deps.Repo.UpsertAgentSession(ctx, depSess)
+			depSess.Status = "failed"
+			_, _ = w.deps.Repo.UpsertAgentSession(cleanCtx, depSess)
 			reason := ""
 			if aiRes != nil && aiRes.FailureReason != "" {
 				reason = aiRes.FailureReason
@@ -508,7 +529,10 @@ func (w *Worker) runDeploy(ctx context.Context, job domain.Job) {
 		depSess.Status = "completed"
 		depSess.PendingInteraction = nil
 		_, _ = w.deps.Repo.UpsertAgentSession(ctx, depSess)
-		if aiRes.AccessURL != "" {
+		accessURL := w.persistDeployAccessURL(ctx, job.OrganizationID, job.ProjectID, projDet.Project.Slug, envKind, providerName, aiRes.AccessURL)
+		if accessURL != "" {
+			logFn("ok", "✓ 项目访问地址："+accessURL)
+		} else if aiRes.AccessURL != "" {
 			logFn("ok", "✓ 访问地址："+aiRes.AccessURL)
 		}
 		if depID != "" {
@@ -522,7 +546,7 @@ func (w *Worker) runDeploy(ctx context.Context, job domain.Job) {
 			_ = w.deps.Repo.UpdateRequirementRuntime(ctx, job.OrganizationID, reqID, domain.StatusDeployed, commitSHA, "")
 		}
 		_ = w.deps.Repo.UpdateJobState(ctx, job.ID, "succeeded", 100, "")
-		w.notifyDeploySucceeded(ctx, job.OrganizationID, depID, projDet.Project.Name, versionTag, firstNonEmptyStr(aiRes.AccessURL, "应用已通过 AI 自主部署并完成健康验证"))
+		w.notifyDeploySucceeded(ctx, job.OrganizationID, depID, projDet.Project.Name, versionTag, firstNonEmptyStr(accessURL, aiRes.AccessURL, "应用已通过 AI 自主部署并完成健康验证"))
 		return
 	}
 
@@ -559,8 +583,9 @@ func (w *Worker) runDeploy(ctx context.Context, job domain.Job) {
 		failDeploy(err.Error())
 		return
 	}
-	if res.Endpoint != "" && w.deps.Preview != nil && isSafeStaticSlug(projDet.Project.Slug) {
-		_ = w.deps.Preview.Register(ctx, job.OrganizationID, preview.HostedAppKey(job.OrganizationID, projDet.Project.Slug), res.Endpoint)
+	accessURL := w.persistDeployAccessURL(ctx, job.OrganizationID, job.ProjectID, projDet.Project.Slug, envKind, providerName, res.Endpoint)
+	if accessURL != "" {
+		logFn("ok", "✓ 项目访问地址："+accessURL)
 	}
 	logFn("ok", res.Message)
 	if depID != "" {
@@ -575,6 +600,40 @@ func (w *Worker) runDeploy(ctx context.Context, job domain.Job) {
 	}
 	_ = w.deps.Repo.UpdateJobState(ctx, job.ID, "succeeded", 100, "")
 	w.notifyDeploySucceeded(ctx, job.OrganizationID, depID, projDet.Project.Name, versionTag, res.Message)
+}
+
+// persistDeployAccessURL 将部署产出的真实访问地址注册到平台托管反代并持久化至项目环境表，
+// 本机容器/回环地址自动挂载为 /apps/<slug>/ 供浏览器统一访问，外部服务器地址则直接保留。
+func (w *Worker) persistDeployAccessURL(ctx context.Context, orgID, projectID, slug, envKind, providerName, rawURL string) string {
+	rawURL = strings.TrimSpace(rawURL)
+	isPlatform := providerName == "" || providerName == "docker_local"
+	proxyRegistered := false
+	if rawURL != "" && w.deps.Preview != nil && isSafeStaticSlug(slug) && isPlatform &&
+		(strings.HasPrefix(strings.ToLower(rawURL), "http://") || strings.HasPrefix(strings.ToLower(rawURL), "https://")) {
+		if rerr := w.deps.Preview.Register(ctx, orgID, preview.HostedAppKey(orgID, slug), rawURL); rerr == nil {
+			proxyRegistered = true
+		}
+	}
+
+	persisted := rawURL
+	if proxyRegistered && isLoopbackURL(rawURL) {
+		persisted = "/apps/" + slug + "/"
+	} else if persisted == "" && isPlatform && isSafeStaticSlug(slug) {
+		persisted = "/apps/" + slug + "/"
+	}
+	if persisted != "" && w.deps.Repo != nil {
+		_ = w.deps.Repo.UpdateProjectEnvironmentURL(ctx, orgID, projectID, envKind, persisted)
+	}
+	return persisted
+}
+
+func isLoopbackURL(raw string) bool {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return false
+	}
+	h := strings.ToLower(strings.TrimSpace(u.Hostname()))
+	return h == "127.0.0.1" || h == "localhost" || h == "::1" || h == "0.0.0.0"
 }
 
 // notifyDeploySucceeded 在任意部署路径（静态托管 / AI 部署 / 适配器部署 / 回滚）成功后统一发送发布成功通知。

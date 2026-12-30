@@ -523,6 +523,7 @@ func registerApplyPatchTool(reg *harness.Registry, sbx sandbox.Provider, sandbox
 					if oldStr == "" {
 						return harness.ToolResult{Output: fmt.Sprintf("error: %s edits[%d].old_text 不能为空", relPath, eidx), IsError: true}
 					}
+					oldStr, newStr = adaptLineEndingsForEdit(updated, oldStr, newStr)
 					cnt := strings.Count(updated, oldStr)
 					if cnt == 0 {
 						hint := formatEditMismatchHint(updated, oldStr)

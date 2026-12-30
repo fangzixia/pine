@@ -11,12 +11,18 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"strings"
 	"time"
 
 	"pine/internal/sandbox"
 )
+
+// isWindowsPowerShellSandbox 判断目标沙箱是否为 Windows 本机 PowerShell 5.1 环境（不支持 POSIX && 语法）。
+func isWindowsPowerShellSandbox(sbx sandbox.Provider) bool {
+	return runtime.GOOS == "windows" && sbx != nil && sbx.Name() == "local"
+}
 
 // detectedCommands 汇总零配置自动探测得到的依赖安装、构建、测试命令与项目类型提示。
 type detectedCommands struct {
@@ -110,7 +116,8 @@ func workspaceCandidates(workDir string) []projectCandidate {
 // detectWorkspaceCommands 纯静态扫描工作区根目录及一、二层子目录，自动探测常见技术栈的安装、构建与测试命令。
 // 支持 monorepo/多包子项目组合（最多 4 个子项目）、Node 多包管理器与占位测试脚本识别、Python 测试框架与依赖安装方式，
 // 以及 Makefile、Maven、Gradle、.NET、PHP、Ruby、Rust 等常见工程结构；全程不执行任何外部命令。
-func detectWorkspaceCommands(workDir string) detectedCommands {
+// psMode=true 时生成兼容 Windows PowerShell 5.1 的目录切换与串行命令（避免 POSIX && 语法错误）。
+func detectWorkspaceCommands(workDir string, psMode bool) detectedCommands {
 	if strings.TrimSpace(workDir) == "" {
 		return detectedCommands{}
 	}
@@ -122,7 +129,7 @@ func detectWorkspaceCommands(workDir string) detectedCommands {
 	var entries []entry
 	var rootProject *detectedProject
 	for i, c := range candidates {
-		proj, ok := detectDirProject(c.dir)
+		proj, ok := detectDirProject(c.dir, psMode)
 		if !ok {
 			continue
 		}
@@ -140,10 +147,10 @@ func detectWorkspaceCommands(workDir string) detectedCommands {
 			var tests []string
 			for _, e := range entries[1:] {
 				if e.cmds.testCmd != "" {
-					tests = appendUnique(tests, wrapDirCommand(e.rel, e.cmds.testCmd))
+					tests = appendUnique(tests, wrapDirCommand(e.rel, e.cmds.testCmd, psMode))
 				}
 			}
-			root.testCmd = strings.Join(tests, " && ")
+			root.testCmd = joinCommandList(tests, psMode)
 		}
 		root.stackHint = "Node.js / Web"
 		return root
@@ -167,9 +174,9 @@ func detectWorkspaceCommands(workDir string) detectedCommands {
 
 	var installs, builds, tests, hints []string
 	for _, e := range entries {
-		installs = appendUnique(installs, wrapDirCommand(e.rel, e.cmds.installCmd))
-		builds = appendUnique(builds, wrapDirCommand(e.rel, e.cmds.buildCmd))
-		tests = appendUnique(tests, wrapDirCommand(e.rel, e.cmds.testCmd))
+		installs = appendUnique(installs, wrapDirCommand(e.rel, e.cmds.installCmd, psMode))
+		builds = appendUnique(builds, wrapDirCommand(e.rel, e.cmds.buildCmd, psMode))
+		tests = appendUnique(tests, wrapDirCommand(e.rel, e.cmds.testCmd, psMode))
 		for h := range strings.SplitSeq(e.cmds.stackHint, " + ") {
 			if h != "" {
 				hints = appendUnique(hints, h)
@@ -177,14 +184,14 @@ func detectWorkspaceCommands(workDir string) detectedCommands {
 		}
 	}
 	return detectedCommands{
-		installCmd: strings.Join(installs, " && "),
-		buildCmd:   strings.Join(builds, " && "),
-		testCmd:    strings.Join(tests, " && "),
+		installCmd: joinCommandList(installs, psMode),
+		buildCmd:   joinCommandList(builds, psMode),
+		testCmd:    joinCommandList(tests, psMode),
 		stackHint:  strings.Join(hints, " + "),
 	}
 }
 
-func wrapDirCommand(rel, cmd string) string {
+func wrapDirCommand(rel, cmd string, psMode bool) string {
 	cmd = strings.TrimSpace(cmd)
 	if cmd == "" {
 		return ""
@@ -192,7 +199,24 @@ func wrapDirCommand(rel, cmd string) string {
 	if rel == "" || rel == "." {
 		return cmd
 	}
+	if psMode {
+		escaped := strings.ReplaceAll(rel, "'", "''")
+		return "Push-Location -LiteralPath '" + escaped + "'; " + cmd + "; $pineExit = $LASTEXITCODE; Pop-Location; if ($pineExit -ne 0) { exit $pineExit }"
+	}
 	return "cd " + rel + " && " + cmd
+}
+
+func joinCommandList(cmds []string, psMode bool) string {
+	if len(cmds) == 0 {
+		return ""
+	}
+	if !psMode {
+		return strings.Join(cmds, " && ")
+	}
+	if len(cmds) == 1 {
+		return cmds[0]
+	}
+	return strings.Join(cmds, "; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; ")
 }
 
 func appendUnique(list []string, v string) []string {
@@ -203,12 +227,14 @@ func appendUnique(list []string, v string) []string {
 	return append(list, v)
 }
 
-func joinAnd(a, b string) string {
+func joinAnd(a, b string, psMode bool) string {
 	switch {
 	case a == "":
 		return b
 	case b == "", a == b:
 		return a
+	case psMode:
+		return a + "; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; " + b
 	default:
 		return a + " && " + b
 	}
@@ -230,18 +256,18 @@ func appendHint(existing, hint string) string {
 }
 
 // detectDirProject 探测单个目录内可识别的所有技术栈并合并命令；同一目录可同时包含多套工程（如 Go 后端 + Node 前端）。
-func detectDirProject(dir string) (detectedProject, bool) {
+func detectDirProject(dir string, psMode bool) (detectedProject, bool) {
 	var merged detectedCommands
 	workspace := false
 	merge := func(c detectedCommands) {
 		if c.installCmd != "" {
-			merged.installCmd = joinAnd(merged.installCmd, c.installCmd)
+			merged.installCmd = joinAnd(merged.installCmd, c.installCmd, psMode)
 		}
 		if c.buildCmd != "" {
-			merged.buildCmd = joinAnd(merged.buildCmd, c.buildCmd)
+			merged.buildCmd = joinAnd(merged.buildCmd, c.buildCmd, psMode)
 		}
 		if c.testCmd != "" {
-			merged.testCmd = joinAnd(merged.testCmd, c.testCmd)
+			merged.testCmd = joinAnd(merged.testCmd, c.testCmd, psMode)
 		}
 		for h := range strings.SplitSeq(c.stackHint, " + ") {
 			merged.stackHint = appendHint(merged.stackHint, h)
@@ -833,7 +859,7 @@ echo ""
 		}
 	}
 
-	detected := detectWorkspaceCommands(tmpDir)
+	detected := detectWorkspaceCommands(tmpDir, false)
 	if detected.staticHTML != "" {
 		raw, rerr := os.ReadFile(detected.staticHTML)
 		detected.staticHTMLChecked = true

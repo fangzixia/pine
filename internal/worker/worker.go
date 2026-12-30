@@ -3,6 +3,7 @@ package worker
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"strings"
@@ -64,6 +65,7 @@ type Worker struct {
 	processing     map[string]struct{}           // jobID 去重，避免同一进程内并发重复执行同一任务
 	runningCancels map[string]context.CancelFunc // jobID -> 运行中任务取消函数，支撑主动取消与组织停用实时中断
 	runningJobOrgs map[string]string             // jobID -> organizationID，支撑按组织批量中止在途任务
+	runningJobReqs map[string]string             // jobID -> requirementID，支撑按需求一键中止全部在途阶段任务
 	wg             sync.WaitGroup                // 追踪全部后台协程以便进程退出时优雅等待收尾
 	controls       *harness.ControlHub
 }
@@ -109,6 +111,7 @@ func New(deps Deps) *Worker {
 		processing:     make(map[string]struct{}),
 		runningCancels: make(map[string]context.CancelFunc),
 		runningJobOrgs: make(map[string]string),
+		runningJobReqs: make(map[string]string),
 		controls:       harness.NewControlHub(),
 	}
 }
@@ -157,6 +160,51 @@ func (w *Worker) CancelRunningJob(jobID string) bool {
 	if cancel != nil {
 		cancel()
 		return true
+	}
+	return false
+}
+
+// CancelRunningJobsByRequirement 主动取消当前进程内归属指定需求的全部运行中任务（覆盖分析、编码、测试、部署全阶段）。
+func (w *Worker) CancelRunningJobsByRequirement(reqID string) int {
+	reqID = strings.TrimSpace(reqID)
+	if w == nil || reqID == "" {
+		return 0
+	}
+	var cancels []context.CancelFunc
+	w.mu.Lock()
+	for jobID, rid := range w.runningJobReqs {
+		if rid == reqID {
+			if c := w.runningCancels[jobID]; c != nil {
+				cancels = append(cancels, c)
+			}
+		}
+	}
+	w.mu.Unlock()
+	for _, cancel := range cancels {
+		cancel()
+	}
+	return len(cancels)
+}
+
+// isRunCanceled 检查当前任务或所属需求是否已被用户主动取消；使用独立短超时上下文查询数据库，避免 ctx 已取消导致误判。
+func (w *Worker) isRunCanceled(ctx context.Context, orgID, reqID, jobID string) bool {
+	if errors.Is(ctx.Err(), context.Canceled) {
+		return true
+	}
+	if w == nil || w.deps.Repo == nil {
+		return false
+	}
+	checkCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+	defer cancel()
+	if jobID != "" {
+		if curJob, err := w.deps.Repo.GetJobByID(checkCtx, jobID); err == nil && curJob.Status == "canceled" {
+			return true
+		}
+	}
+	if orgID != "" && reqID != "" {
+		if curReq, err := w.deps.Repo.GetRequirementDetail(checkCtx, orgID, reqID); err == nil && curReq.Requirement.Status == domain.StatusCancelled {
+			return true
+		}
 	}
 	return false
 }
@@ -278,11 +326,15 @@ func (w *Worker) processByID(ctx context.Context, jobID string) {
 	w.mu.Lock()
 	w.runningCancels[jobID] = cancelJob
 	w.runningJobOrgs[jobID] = job.OrganizationID
+	if job.RequirementID != "" {
+		w.runningJobReqs[jobID] = job.RequirementID
+	}
 	w.mu.Unlock()
 	defer func() {
 		w.mu.Lock()
 		delete(w.runningCancels, jobID)
 		delete(w.runningJobOrgs, jobID)
+		delete(w.runningJobReqs, jobID)
 		w.mu.Unlock()
 		cancelJob()
 	}()

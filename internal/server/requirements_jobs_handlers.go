@@ -179,16 +179,41 @@ func (s *Server) handleTransitionRequirement(w http.ResponseWriter, r *http.Requ
 			s.worker.EnqueueLearn(r.Context(), org.OrganizationID, updated.ProjectID, updated.ID, "review_rejected", body.Note)
 		}
 	}
-	// 取消或停止进行中的分析/开发任务时，一并通知运行中 AgentSession 停止并取消在途 Job。
-	if body.TargetStatus == domain.StatusCancelled && s.worker != nil {
+	// 取消或停止进行中的分析/开发/测试/部署任务时，一并通知运行中 AgentSession 停止、取消数据库与内存中的全部在途 Job。
+	if body.TargetStatus == domain.StatusCancelled {
 		if sess, serr := s.repo.GetAgentSessionByScope(r.Context(), org.OrganizationID, "requirement", updated.ID); serr == nil {
-			s.worker.Controls().Stop(sess.ID)
+			if s.worker != nil {
+				s.worker.Controls().Stop(sess.ID)
+			}
 			sess.Status = "stopped"
 			sess.PendingInteraction = nil
 			_, _ = s.repo.UpsertAgentSession(r.Context(), sess)
 		}
+		// 若需求在部署中取消，同时尝试停止关联的部署 Agent 会话。
+		for _, dep := range curDet.Deployments {
+			if dep.Status == "deploying" {
+				if dsess, dserr := s.repo.GetAgentSessionByScope(r.Context(), org.OrganizationID, "deployment", dep.ID); dserr == nil {
+					if s.worker != nil {
+						s.worker.Controls().Stop(dsess.ID)
+					}
+					dsess.Status = "stopped"
+					dsess.PendingInteraction = nil
+					_, _ = s.repo.UpsertAgentSession(r.Context(), dsess)
+				}
+			}
+		}
+		canceledIDs, _ := s.repo.CancelActiveJobsByRequirement(r.Context(), org.OrganizationID, updated.ID)
 		if curDet.ActiveJobID != "" {
 			_ = s.repo.CancelJob(r.Context(), org.OrganizationID, curDet.ActiveJobID)
+		}
+		if s.worker != nil {
+			s.worker.CancelRunningJobsByRequirement(updated.ID)
+			if curDet.ActiveJobID != "" {
+				s.worker.CancelRunningJob(curDet.ActiveJobID)
+			}
+			for _, cid := range canceledIDs {
+				s.worker.CancelRunningJob(cid)
+			}
 		}
 	}
 
@@ -354,11 +379,17 @@ func (s *Server) handleGetJob(w http.ResponseWriter, r *http.Request, org *auth.
 
 func (s *Server) handleCancelJob(w http.ResponseWriter, r *http.Request, org *auth.OrgContext, reqID string) error {
 	jobID := r.PathValue("id")
+	job, _ := s.repo.GetJobByID(r.Context(), jobID)
 	if err := s.repo.CancelJob(r.Context(), org.OrganizationID, jobID); err != nil {
 		return err
 	}
 	if s.worker != nil {
 		s.worker.CancelRunningJob(jobID)
+		if job.OrganizationID == org.OrganizationID && job.RequirementID != "" {
+			if sess, serr := s.repo.GetAgentSessionByScope(r.Context(), org.OrganizationID, "requirement", job.RequirementID); serr == nil {
+				s.worker.Controls().Stop(sess.ID)
+			}
+		}
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{"canceled": true}, reqID)
 	return nil

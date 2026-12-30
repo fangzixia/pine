@@ -305,7 +305,7 @@ func buildCodingEnvSummary(req ExecuteRequest) string {
 	if req.SandboxDriver == "docker" {
 		sb.WriteString("- 沙箱环境：Linux Docker 隔离容器（Shell: sh）；预装通用编程工具链：git、curl、jq、rg（ripgrep）、fd、python3、ps/pkill、ss/nc/lsof、tar/unzip/zip、diff；已预配置国内依赖镜像加速（npm_config_registry / YARN_REGISTRY / GOPROXY / PIP_INDEX_URL / UV_DEFAULT_INDEX）与持久化依赖缓存卷。\n")
 	} else if runtime.GOOS == "windows" {
-		sb.WriteString("- 沙箱环境：Windows 本地隔离沙箱（Shell: PowerShell，注意避免 bash 专有语法如 &&）\n")
+		sb.WriteString("- 沙箱环境：Windows 本地隔离沙箱（Shell: PowerShell 5.1，不支持 bash 的 &&，多条命令请使用 ; 分隔；临时脚本请放在 $env:TEMP 而非 /tmp；本机 8080 端口已被控制面占用，如需本地探测 HTTP 服务请使用随机端口或非 8080 端口，且优先使用自动化单元测试/httptest 验证而非启动常驻后台进程）。\n")
 	} else {
 		sb.WriteString("- 沙箱环境：POSIX 隔离沙箱（Shell: sh）\n")
 	}
@@ -348,7 +348,11 @@ func buildCodingSystemPrompt(req ExecuteRequest) string {
 	sb.WriteString(buildCodingEnvSummary(req))
 
 	sb.WriteString("\n【期望目标】\n")
-	sb.WriteString("- 以简洁、最小必要改动满足需求与各条验收标准；构建与自动化测试全部通过后，立即清理仓库内临时验证文件（临时试探脚本请放 /tmp）并输出交付总结，不做超出验收范围的反复微调。\n")
+	tempDirHint := "/tmp"
+	if req.SandboxDriver != "docker" && runtime.GOOS == "windows" {
+		tempDirHint = "$env:TEMP"
+	}
+	fmt.Fprintf(&sb, "- 以简洁、最小必要改动满足需求与各条验收标准；构建与自动化测试全部通过后，立即清理仓库内临时验证文件（临时试探脚本请放 %s）并输出交付总结，不做超出验收范围的反复微调。\n", tempDirHint)
 	sb.WriteString("- 提交代码后，平台会自动执行确定性构建与测试门禁、启动预览环境并由独立验收层完成双端渲染与视觉核验；本阶段聚焦代码实现与工程级构建/自动化测试验证，无需重复搭建预览服务或执行全套多端截图验收。\n")
 	sb.WriteString("- 需求范围与验收标准已在分析阶段由用户确认，请保持高度自治完成交付；仅在存在无法自行决断的硬性阻断或缺失必要外部凭据时，才暂停向用户确认。\n")
 	if profile, ok := domain.ProfileForProjectType(req.ProjectType); ok {

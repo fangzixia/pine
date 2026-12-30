@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
@@ -253,9 +254,14 @@ func detectRuntimeStartSpec(ctx context.Context, sbx sandbox.Provider, sbxID str
 			addDir(slug)
 		}
 	}
+	psMode := runtime.GOOS == "windows" && sbx != nil && sbx.Name() == "local"
 	wrapDir := func(dir, cmd string) string {
 		if dir == "" {
 			return cmd
+		}
+		if psMode {
+			escaped := strings.ReplaceAll(dir, "'", "''")
+			return "Set-Location -LiteralPath '" + escaped + "'; " + cmd
 		}
 		return "cd " + shellQuote(dir) + " && " + cmd
 	}
@@ -310,7 +316,11 @@ func detectRuntimeStartSpec(ctx context.Context, sbx sandbox.Provider, sbxID str
 		}
 		for _, candidate := range []string{"app.py", "main.py", "server.py"} {
 			if _, err := sbx.ReadFile(ctx, sbxID, joinRel(dir, candidate)); err == nil {
-				return wrapDir(dir, "python3 "+candidate), appPort, healthPath
+				pyBin := "python3"
+				if psMode {
+					pyBin = "python"
+				}
+				return wrapDir(dir, pyBin+" "+candidate), appPort, healthPath
 			}
 		}
 	}

@@ -3,6 +3,7 @@ import { customElement, state } from 'lit/decorators.js';
 import {
   api,
   ApiClientError,
+  type LLMProviderType,
   type OrgLLMProvider,
   type OrgSettingsMap,
   type SecretMeta,
@@ -48,10 +49,17 @@ interface LLMPreset {
   id: string;
   label: string;
   icon: PineIconName;
-  providerType: 'openai_compat' | 'anthropic' | 'gemini';
+  providerType: LLMProviderType;
   baseUrl: string;
   models: string[];
 }
+
+const PROVIDER_TYPE_LABELS: Record<LLMProviderType, string> = {
+  openai_compat: 'Responses API',
+  openai_chat: 'Chat Completions',
+  anthropic: 'Anthropic',
+  gemini: 'Gemini',
+};
 
 const LLM_PRESETS: LLMPreset[] = [
   {
@@ -60,7 +68,7 @@ const LLM_PRESETS: LLMPreset[] = [
     icon: 'brand-openai',
     providerType: 'openai_compat',
     baseUrl: 'https://api.openai.com/v1',
-    models: ['gpt-4.1', 'gpt-4.1-mini', 'o4-mini', 'gpt-5'],
+    models: ['gpt-6.3-astra', 'gpt-6.2-sol', 'gpt-6.1-terra', 'gpt-6-luna'],
   },
   {
     id: 'anthropic',
@@ -68,7 +76,7 @@ const LLM_PRESETS: LLMPreset[] = [
     icon: 'brand-anthropic',
     providerType: 'anthropic',
     baseUrl: 'https://api.anthropic.com',
-    models: ['claude-sonnet-4-20250514', 'claude-3-7-sonnet-latest', 'claude-3-5-haiku-latest'],
+    models: ['claude-opus-5.6', 'claude-sonnet-5.6', 'claude-fable-5.2', 'claude-haiku-5.5'],
   },
   {
     id: 'gemini',
@@ -76,47 +84,47 @@ const LLM_PRESETS: LLMPreset[] = [
     icon: 'brand-gemini',
     providerType: 'gemini',
     baseUrl: 'https://generativelanguage.googleapis.com',
-    models: ['gemini-2.5-pro', 'gemini-2.5-flash', 'gemini-2.0-flash'],
+    models: ['gemini-4-carbon', 'gemini-4-neon', 'gemini-4-hydrogen', 'gemini-3.8-flash'],
   },
   {
     id: 'deepseek',
     label: 'DeepSeek',
     icon: 'brand-deepseek',
-    providerType: 'openai_compat',
+    providerType: 'openai_chat',
     baseUrl: 'https://api.deepseek.com/v1',
-    models: ['deepseek-chat', 'deepseek-reasoner'],
+    models: ['deepseek-flash', 'deepseek-v4-pro', 'deepseek-chat', 'deepseek-reasoner'],
   },
   {
     id: 'qwen',
     label: '通义千问',
     icon: 'brand-qwen',
-    providerType: 'openai_compat',
+    providerType: 'openai_chat',
     baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
-    models: ['qwen-coder-plus', 'qwen-max', 'qwen-plus'],
+    models: ['qwen3.8-max', 'qwen3.6-plus', 'qwen3.6-flash', 'qwen-deep-research'],
   },
   {
     id: 'zhipu',
     label: '智谱 GLM',
     icon: 'brand-zhipu',
-    providerType: 'openai_compat',
+    providerType: 'openai_chat',
     baseUrl: 'https://open.bigmodel.cn/api/paas/v4',
-    models: ['glm-4.5', 'glm-4-plus', 'glm-4-air'],
+    models: ['glm-5.3', 'glm-5.3-flash', 'glm-5.3-flashx', 'glm-5v-turbo'],
   },
   {
     id: 'moonshot',
     label: 'Kimi',
     icon: 'brand-moonshot',
-    providerType: 'openai_compat',
+    providerType: 'openai_chat',
     baseUrl: 'https://api.moonshot.cn/v1',
-    models: ['kimi-k2-0711-preview', 'moonshot-v1-128k', 'moonshot-v1-32k'],
+    models: ['kimi-k3.1-pro', 'kimi-k3.1-pro-highspeed', 'kimi-k3.2-flash', 'kimi-k3'],
   },
   {
     id: 'ollama',
     label: 'Ollama / 本地',
     icon: 'brand-ollama',
-    providerType: 'openai_compat',
+    providerType: 'openai_chat',
     baseUrl: 'http://localhost:11434/v1',
-    models: ['qwen2.5-coder:32b', 'deepseek-r1:14b', 'llama3.3'],
+    models: ['qwen3:32b', 'deepseek-r1:14b', 'llama4'],
   },
 ];
 
@@ -134,10 +142,10 @@ export class PineSettingsView extends LitElement {
   @state() private secrets: SecretMeta[] = [];
 
   @state() private llmPresetId = 'openai';
-  @state() private llmType: 'openai_compat' | 'anthropic' | 'gemini' = 'openai_compat';
+  @state() private llmType: LLMProviderType = 'openai_compat';
   @state() private llmName = 'OpenAI';
   @state() private llmBaseUrl = 'https://api.openai.com/v1';
-  @state() private llmModel = 'gpt-4.1';
+  @state() private llmModel = 'gpt-6.3-astra';
   @state() private llmKey = '';
   @state() private llmDefault = true;
   @state() private llmTesting = false;
@@ -411,9 +419,9 @@ export class PineSettingsView extends LitElement {
       if (appState.can('secret:manage')) {
         this.secrets = await api.listSecrets().catch(() => []);
       }
-      appState.showToast('模型渠道已添加', 'success');
+      appState.showToast('模型渠道已保存', 'success');
     } catch (err) {
-      appState.showToast(err instanceof ApiClientError ? err.message : '添加模型渠道失败', 'danger');
+      appState.showToast(err instanceof ApiClientError ? err.message : '保存模型渠道失败', 'danger');
     }
   }
 
@@ -579,13 +587,11 @@ export class PineSettingsView extends LitElement {
                         class="select"
                         .value=${this.llmType}
                         @change=${(e: Event) => {
-                          this.llmType = (e.target as HTMLSelectElement).value as
-                            | 'openai_compat'
-                            | 'anthropic'
-                            | 'gemini';
+                          this.llmType = (e.target as HTMLSelectElement).value as LLMProviderType;
                         }}
                       >
                         <option value="openai_compat">OpenAI Responses API / 兼容</option>
+                        <option value="openai_chat">OpenAI Chat Completions API / 兼容</option>
                         <option value="anthropic">Anthropic Messages</option>
                         <option value="gemini">Google Gemini</option>
                       </select>
@@ -682,7 +688,7 @@ export class PineSettingsView extends LitElement {
                         ${pineIcon('refresh', 14)} ${this.llmTesting ? '测试中...' : '测试连接'}
                       </button>
                       <button type="submit" class="btn btn-primary" ?disabled=${!canOrgManage}>
-                        ${pineIcon('plus', 14)} 添加渠道
+                        ${pineIcon('check', 14)} 保存渠道
                       </button>
                     </div>
                   </div>
@@ -702,6 +708,7 @@ export class PineSettingsView extends LitElement {
                   <thead>
                     <tr>
                       <th>渠道名称</th>
+                      <th>协议</th>
                       <th>默认模型</th>
                       <th>Endpoint</th>
                       <th>连通状态</th>
@@ -721,6 +728,9 @@ export class PineSettingsView extends LitElement {
                               <span style="font-weight:600;">${p.display_name}</span>
                               ${p.is_default ? html`<span class="badge st-info">默认</span>` : null}
                             </div>
+                          </td>
+                          <td>
+                            <span class="badge st-neutral">${PROVIDER_TYPE_LABELS[p.provider_type] ?? p.provider_type}</span>
                           </td>
                           <td class="mono">${p.default_model}</td>
                           <td class="mono muted" style="font-size:12px;">${p.base_url || '默认官方端点'}</td>

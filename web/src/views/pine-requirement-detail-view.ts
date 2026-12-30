@@ -567,12 +567,12 @@ export class PineRequirementDetailView extends LitElement {
   }
 
   /**
-   * 统一中止当前运行中的分析或编码任务（兼顾沙箱初始化期与 Agent 会话运行期）。
+   * 统一中止当前运行中的分析、编码、测试或部署任务（兼顾沙箱初始化期、自动化门禁期与 Agent 会话运行期）。
    * 对话框外独立停止按钮需要二次确认，对话框内停止按钮点击即停无需确认。
    */
   private async onStopRunningTask(requireConfirm: boolean): Promise<void> {
     const status = this.detail?.requirement.status;
-    if (status === 'planning' || status === 'developing') {
+    if (status === 'planning' || status === 'developing' || status === 'testing' || status === 'deploying') {
       await this.transition('cancelled', '', '停止', !requireConfirm);
       return;
     }
@@ -595,7 +595,7 @@ export class PineRequirementDetailView extends LitElement {
     this.busyAction = true;
     try {
       await api.stopAgentSession(this.agentSession.id);
-      appState.showToast('已发送停止信号并保存会话检查点', 'info');
+      appState.showToast('已停止当前任务并保存会话检查点', 'info');
       await this.load(false);
     } catch (err) {
       appState.showToast(err instanceof ApiClientError ? err.message : '停止任务失败', 'danger');
@@ -1174,6 +1174,28 @@ export class PineRequirementDetailView extends LitElement {
     await this.transition('planning', note, '按补充意见重新分析');
   }
 
+  private resolveDeployedAccessUrl(d: RequirementDetail, deployedSlug: string): string {
+    const raw = (d.project_access_url || (deployedSlug ? `/apps/${deployedSlug}/` : '')).trim();
+    if (!raw) return '';
+    if (raw.startsWith('http://') || raw.startsWith('https://')) {
+      return raw;
+    }
+    if (raw.startsWith('/') && typeof window !== 'undefined' && window.location?.origin) {
+      return `${window.location.origin}${raw}`;
+    }
+    return raw;
+  }
+
+  private async copyAccessUrl(url: string): Promise<void> {
+    if (!url) return;
+    try {
+      await navigator.clipboard.writeText(url);
+      appState.showToast('已复制项目访问地址', 'success');
+    } catch {
+      appState.showToast('复制失败，请手动选中复制', 'warning');
+    }
+  }
+
   private toggleAcceptanceDrawer(next: AcceptanceDrawer): void {
     this.acceptanceDrawer = this.acceptanceDrawer === next ? 'none' : next;
   }
@@ -1228,6 +1250,7 @@ export class PineRequirementDetailView extends LitElement {
     const isPipelineBusy = ['developing', 'planning', 'testing', 'deploying'].includes(r.status);
     const canSubmitFeedback = ['reviewing', 'accepted', 'deployed', 'failed'].includes(r.status);
     const deployedSlug = appState.projects.find((p) => p.id === this.projectId)?.slug || '';
+    const deployedAccessUrl = this.resolveDeployedAccessUrl(d, deployedSlug);
     const criteriaVerification = reports[0]?.gate_results?.['criteria_verification'] as
       | { passed?: boolean; status?: string; tier?: string; summary?: string; verification_method?: string; issues?: string[] }
       | undefined;
@@ -1284,6 +1307,52 @@ export class PineRequirementDetailView extends LitElement {
 
         <div slot="banner" class="stack-sm">
           <pine-status-stepper .status=${r.status} .failedPhase=${d.latest_job_kind ?? ''}></pine-status-stepper>
+          ${r.status === 'deployed' && canHostedDeploy && deployedAccessUrl
+            ? html`
+                <div
+                  class="card card-pad"
+                  style="display:flex;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap;border-color:var(--pine-success-border, var(--pine-border));background:var(--pine-surface);"
+                >
+                  <div style="display:flex;align-items:center;gap:12px;min-width:0;flex:1;">
+                    <div class="tile tile-sm tile-emerald">${pineIcon('globe', 15)}</div>
+                    <div style="min-width:0;flex:1;">
+                      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:2px;">
+                        <span style="font-size:13px;font-weight:600;color:var(--pine-text);">项目已上线 · 访问地址</span>
+                        ${r.release_tag
+                          ? html`<span class="badge st-ok mono">${r.release_tag}</span>`
+                          : html`<span class="badge st-ok">已上线</span>`}
+                      </div>
+                      <a
+                        class="mono truncate"
+                        style="display:inline-block;max-width:100%;font-size:12.5px;color:var(--pine-primary);text-decoration:none;"
+                        href=${deployedAccessUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                      >
+                        ${deployedAccessUrl}
+                      </a>
+                    </div>
+                  </div>
+                  <div class="row-gap" style="flex-shrink:0;">
+                    <button
+                      type="button"
+                      class="btn btn-outline btn-sm"
+                      @click=${() => void this.copyAccessUrl(deployedAccessUrl)}
+                    >
+                      ${pineIcon('copy', 13)} 复制地址
+                    </button>
+                    <a
+                      class="btn btn-primary btn-sm"
+                      href=${deployedAccessUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                    >
+                      ${pineIcon('external', 13)} 打开访问
+                    </a>
+                  </div>
+                </div>
+              `
+            : null}
           ${r.status === 'failed' &&
           (d.latest_job_error || this.logs.some((l) => l.kind === 'err' || l.kind === 'error'))
             ? html`
@@ -1559,11 +1628,11 @@ export class PineRequirementDetailView extends LitElement {
                                 </button>
                               `
                             : null}
-                          ${r.status === 'deployed' && deployedSlug && canHostedDeploy
+                          ${r.status === 'deployed' && deployedAccessUrl && canHostedDeploy
                             ? html`
                                 <a
                                   class="btn btn-secondary btn-sm"
-                                  href="/apps/${deployedSlug}/"
+                                  href=${deployedAccessUrl}
                                   target="_blank"
                                   rel="noopener noreferrer"
                                 >

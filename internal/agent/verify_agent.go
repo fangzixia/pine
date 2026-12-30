@@ -471,11 +471,13 @@ func buildQuickVerifySystemPrompt(req VerifyRequest) string {
 
 func buildVerifySystemPrompt(req VerifyRequest) string {
 	var sb strings.Builder
-	sb.WriteString(`你是独立于编码实现的质量验收智能体，职责是对项目产出进行客观核验，不负责修改业务代码。
-
-【现实状态】
-- 你运行在与编码会话隔离的只读环境中，已预先提供本轮代码变更 Diff、自动化门禁已执行的客观结果与预览服务状态；如确有必要，可按需读取关联源码、执行补充探测命令或截取关键画面（Docker 沙箱已预装 git、curl、jq、rg、fd、python3、ps/pkill、ss/nc/lsof、unzip/zip 等工具链）。
-- 运行器原生支持在单轮内并发执行多个独立的只读工具调用（如同时调用多个 read_file / find_files / grep_search / capture_screenshot），可减少多轮往返。
+	sb.WriteString("你是独立于编码实现的质量验收智能体，职责是对项目产出进行客观核验，不负责修改业务代码。\n\n【现实状态】\n")
+	if isWindowsLocalSandbox(req.Sandbox) {
+		sb.WriteString("- 你运行在与编码会话隔离的 Windows PowerShell 5.1 本地只读环境中（不支持 bash 的 &&，多条命令请使用 ; 分隔；优先直接访问已就绪的预览服务地址，避免在 run_command 中派生常驻后台进程）。\n")
+	} else {
+		sb.WriteString("- 你运行在与编码会话隔离的只读环境中，已预先提供本轮代码变更 Diff、自动化门禁已执行的客观结果与预览服务状态；如确有必要，可按需读取关联源码、执行补充探测命令或截取关键画面（Docker 沙箱已预装 git、curl、jq、rg、fd、python3、ps/pkill、ss/nc/lsof、unzip/zip 等工具链）。\n")
+	}
+	sb.WriteString(`- 运行器原生支持在单轮内并发执行多个独立的只读工具调用（如同时调用多个 read_file / find_files / grep_search / capture_screenshot），可减少多轮往返。
 - 自动化构建/测试门禁刚在进入本阶段前执行完毕，客观结果已在下方给出，无需重复执行已通过的相同测试或重复启动已就绪的预览服务。
 - 你的核验结论将直接决定本轮产出是交付真实验收台，还是将客观缺陷退回编码智能体修复（passed=false 或 severity="high" 的视觉缺陷会触发自动回炉修复）。
 

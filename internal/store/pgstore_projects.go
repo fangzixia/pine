@@ -706,6 +706,40 @@ func (p *PGStore) GetRequirementDetail(ctx context.Context, orgID, reqID string)
 		ORDER BY created_at DESC LIMIT 1
 	`, reqID, orgID).Scan(&det.LatestJobID, &det.LatestJobKind, &det.LatestJobStatus, &det.LatestJobError)
 
+	// 聚合项目已上线访问地址（优先已验证自定义域名，其次生产环境记录地址，最后平台托管入口 /apps/<slug>/）。
+	var projSlug, projType string
+	if p.pool.QueryRow(ctx, `
+		SELECT slug, project_type FROM projects WHERE id = $1::uuid AND organization_id = $2::uuid AND deleted_at IS NULL
+	`, r.ProjectID, orgID).Scan(&projSlug, &projType) == nil {
+		if profile, ok := domain.ProfileForProjectType(projType); ok && profile.SupportsHostedDeployment() {
+			var activeHost, tlsMode string
+			_ = p.pool.QueryRow(ctx, `
+				SELECT hostname, tls_mode FROM project_domains
+				WHERE project_id = $1::uuid AND organization_id = $2::uuid AND status = 'active'
+				ORDER BY created_at ASC LIMIT 1
+			`, r.ProjectID, orgID).Scan(&activeHost, &tlsMode)
+			if h := strings.TrimSpace(activeHost); h != "" {
+				scheme := "https://"
+				if strings.EqualFold(strings.TrimSpace(tlsMode), "http") {
+					scheme = "http://"
+				}
+				det.ProjectAccessURL = scheme + h
+			}
+			if det.ProjectAccessURL == "" {
+				var envURL string
+				_ = p.pool.QueryRow(ctx, `
+					SELECT COALESCE(url, '') FROM project_environments
+					WHERE project_id = $1::uuid AND organization_id = $2::uuid AND deleted_at IS NULL AND COALESCE(url, '') <> ''
+					ORDER BY CASE WHEN kind = 'production' THEN 0 ELSE 1 END, updated_at DESC LIMIT 1
+				`, r.ProjectID, orgID).Scan(&envURL)
+				det.ProjectAccessURL = strings.TrimSpace(envURL)
+			}
+			if det.ProjectAccessURL == "" && r.Status == domain.StatusDeployed && strings.TrimSpace(projSlug) != "" {
+				det.ProjectAccessURL = "/apps/" + strings.TrimSpace(projSlug) + "/"
+			}
+		}
+	}
+
 	// plan_review 状态下若存在未回答的业务澄清问题，禁止直接开放「确认并开始编码」动作。
 	if r.Status == domain.StatusPlanReview {
 		var pendingKind string
@@ -964,7 +998,7 @@ func (p *PGStore) CancelJob(ctx context.Context, orgID, jobID string) error {
 	var j domain.Job
 	err := p.pool.QueryRow(ctx, `
 		UPDATE jobs SET status = 'canceled', finished_at = NOW(), updated_at = NOW()
-		WHERE id = $1::uuid AND organization_id = $2::uuid
+		WHERE id = $1::uuid AND organization_id = $2::uuid AND status IN ('queued', 'running')
 		RETURNING id::text, organization_id::text, COALESCE(project_id::text, ''), COALESCE(requirement_id::text, ''),
 		          kind, title, status, progress, last_error
 	`, jobID, orgID).Scan(&j.ID, &j.OrganizationID, &j.ProjectID, &j.RequirementID, &j.Kind, &j.Title, &j.Status, &j.Progress, &j.LastError)
@@ -976,6 +1010,29 @@ func (p *PGStore) CancelJob(ctx context.Context, orgID, jobID string) error {
 	}
 	p.publishJobState(j)
 	return nil
+}
+
+// CancelActiveJobsByRequirement 批量取消指定需求下全部排队中或运行中的异步任务，并返回被取消的任务 ID 列表。
+func (p *PGStore) CancelActiveJobsByRequirement(ctx context.Context, orgID, reqID string) ([]string, error) {
+	rows, err := p.pool.Query(ctx, `
+		UPDATE jobs SET status = 'canceled', finished_at = NOW(), updated_at = NOW()
+		WHERE organization_id = $1::uuid AND requirement_id = $2::uuid AND status IN ('queued', 'running')
+		RETURNING id::text, organization_id::text, COALESCE(project_id::text, ''), COALESCE(requirement_id::text, ''),
+		          kind, title, status, progress, last_error
+	`, orgID, reqID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var ids []string
+	for rows.Next() {
+		var j domain.Job
+		if scanErr := rows.Scan(&j.ID, &j.OrganizationID, &j.ProjectID, &j.RequirementID, &j.Kind, &j.Title, &j.Status, &j.Progress, &j.LastError); scanErr == nil {
+			ids = append(ids, j.ID)
+			p.publishJobState(j)
+		}
+	}
+	return ids, rows.Err()
 }
 
 // CreateJob 持久化写入一条新的异步任务记录并广播初始状态事件。
@@ -1257,4 +1314,35 @@ func (p *PGStore) UpdateDeploymentStatus(ctx context.Context, depID, status, slo
 		WHERE id = $1::uuid
 	`, depID, status, slot, stepsBytes, durationMS)
 	return err
+}
+
+// UpdateProjectEnvironmentURL 在部署成功后回写项目运行环境的真实可访问地址。
+func (p *PGStore) UpdateProjectEnvironmentURL(ctx context.Context, orgID, projectID, envKind, accessURL string) error {
+	accessURL = strings.TrimSpace(accessURL)
+	if accessURL == "" {
+		return nil
+	}
+	envKind = strings.TrimSpace(envKind)
+	if envKind == "" {
+		envKind = "production"
+	}
+	tag, err := p.pool.Exec(ctx, `
+		UPDATE project_environments SET url = $4, status = 'running', updated_at = NOW()
+		WHERE organization_id = $1::uuid AND project_id = $2::uuid AND kind = $3 AND deleted_at IS NULL
+	`, orgID, projectID, envKind, accessURL)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		_, err = p.pool.Exec(ctx, `
+			UPDATE project_environments SET url = $3, status = 'running', updated_at = NOW()
+			WHERE id = (
+				SELECT id FROM project_environments
+				WHERE organization_id = $1::uuid AND project_id = $2::uuid AND deleted_at IS NULL
+				ORDER BY created_at DESC LIMIT 1
+			)
+		`, orgID, projectID, accessURL)
+		return err
+	}
+	return nil
 }

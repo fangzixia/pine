@@ -133,7 +133,7 @@ func buildCodingToolRegistry(sbx sandbox.Provider, sandboxID string, state *codi
 			var sb strings.Builder
 			fmt.Fprintf(&sb, "文件: %s（显示第 %d-%d 行，共 %d 行）\n", relPath, startLine, endLine, total)
 			for idx := startLine - 1; idx < endLine; idx++ {
-				fmt.Fprintf(&sb, "%d: %s\n", idx+1, lines[idx])
+				fmt.Fprintf(&sb, "%d: %s\n", idx+1, strings.TrimRight(lines[idx], "\r"))
 			}
 			if endLine < total {
 				fmt.Fprintf(&sb, "... 还有 %d 行未显示，可传入 start_line=%d 继续读取。\n", total-endLine, endLine+1)
@@ -566,11 +566,36 @@ func parseEditPairs(args map[string]any) ([]editPair, error) {
 	return []editPair{{OldText: oldText, NewText: newText}}, nil
 }
 
+// adaptLineEndingsForEdit 当目标文件使用 CRLF 而模型传入 LF 片段（或反之）导致精确匹配失败时，
+// 透明对齐换行符并保留原文件换行风格，避免 Windows 仓库编辑无谓失败重试。
+func adaptLineEndingsForEdit(content, oldText, newText string) (string, string) {
+	if strings.Count(content, oldText) > 0 {
+		return oldText, newText
+	}
+	if strings.Contains(content, "\r\n") && !strings.Contains(oldText, "\r\n") && strings.Contains(oldText, "\n") {
+		crlfOld := strings.ReplaceAll(oldText, "\n", "\r\n")
+		if strings.Count(content, crlfOld) > 0 {
+			crlfNew := strings.ReplaceAll(strings.ReplaceAll(newText, "\r\n", "\n"), "\n", "\r\n")
+			return crlfOld, crlfNew
+		}
+	}
+	if !strings.Contains(content, "\r\n") && strings.Contains(oldText, "\r\n") {
+		lfOld := strings.ReplaceAll(oldText, "\r\n", "\n")
+		if strings.Count(content, lfOld) > 0 {
+			lfNew := strings.ReplaceAll(newText, "\r\n", "\n")
+			return lfOld, lfNew
+		}
+	}
+	return oldText, newText
+}
+
 // applyExactEdits 对原文本执行原子精确替换：先全部校验存在且唯一，再按顺序替换；
-// 未命中时附带候选行号提示，减少模型额外 read_file 往返。
+// 兼容 Windows CRLF 与 LF 换行符差异，未命中时附带候选行号提示，减少模型额外 read_file 往返。
 func applyExactEdits(before string, edits []editPair) (string, error) {
+	resolved := make([]editPair, len(edits))
 	for i, ed := range edits {
-		count := strings.Count(before, ed.OldText)
+		oldStr, newStr := adaptLineEndingsForEdit(before, ed.OldText, ed.NewText)
+		count := strings.Count(before, oldStr)
 		if count == 0 {
 			hint := formatEditMismatchHint(before, ed.OldText)
 			if hint != "" {
@@ -581,9 +606,10 @@ func applyExactEdits(before string, edits []editPair) (string, error) {
 		if count > 1 {
 			return "", fmt.Errorf("第 %d 处编辑的 old_text 在文件中匹配到 %d 处，请补充更多前后文确保唯一性", i+1, count)
 		}
+		resolved[i] = editPair{OldText: oldStr, NewText: newStr}
 	}
 	current := before
-	for i, ed := range edits {
+	for i, ed := range resolved {
 		if strings.Count(current, ed.OldText) != 1 {
 			return "", fmt.Errorf("第 %d 处编辑与其他编辑存在重叠冲突，请合并为单处编辑", i+1)
 		}

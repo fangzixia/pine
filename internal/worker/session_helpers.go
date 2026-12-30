@@ -775,11 +775,12 @@ func captureRepoBaseSHAs(ctx context.Context, sbx sandbox.Provider, sandboxID st
 		}
 		cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 		res, err := sbx.Exec(cctx, sandboxID, sandbox.ExecCmd{
-			Command: fmt.Sprintf("cd %s && git rev-parse HEAD 2>/dev/null || true", shellQuote(mp)),
+			Command: "git rev-parse HEAD",
+			WorkDir: mp,
 			Timeout: 10 * time.Second,
 		}, nil)
 		cancel()
-		if err == nil && res != nil {
+		if err == nil && res != nil && res.ExitCode == 0 {
 			if sha := strings.TrimSpace(res.Stdout); len(sha) >= 7 {
 				out[mp] = sha
 			}
@@ -813,27 +814,53 @@ func collectRealGitFileChanges(
 		if baseSHA == "" {
 			continue
 		}
-		cctx, cancel := context.WithTimeout(ctx, 20*time.Second)
-		res, err := sbx.Exec(cctx, sandboxID, sandbox.ExecCmd{
-			Command: fmt.Sprintf(
-				`cd %s && cur=$(git rev-parse HEAD 2>/dev/null || true) && [ -n "$cur" ] && [ "$cur" != %s ] && git diff --name-status %s..HEAD && echo "===NUMSTAT===" && git diff --numstat %s..HEAD || true`,
-				shellQuote(mp), shellQuote(baseSHA), shellQuote(baseSHA), shellQuote(baseSHA),
-			),
-			Timeout: 20 * time.Second,
+		hctx, hcancel := context.WithTimeout(ctx, 10*time.Second)
+		hres, herr := sbx.Exec(hctx, sandboxID, sandbox.ExecCmd{
+			Command: "git rev-parse HEAD",
+			WorkDir: mp,
+			Timeout: 10 * time.Second,
 		}, nil)
-		cancel()
-		if err != nil || res == nil || res.ExitCode != 0 {
+		hcancel()
+		if herr != nil || hres == nil || hres.ExitCode != 0 {
 			continue
 		}
 		inspected = true
-		stdout := strings.TrimSpace(res.Stdout)
-		if stdout == "" {
+		curSHA := strings.TrimSpace(hres.Stdout)
+		if curSHA == "" || curSHA == baseSHA {
 			continue
 		}
-		statusPart, numstatPart, _ := strings.Cut(stdout, "===NUMSTAT===")
+
+		diffRange := baseSHA + "..HEAD"
+		sctx, scancel := context.WithTimeout(ctx, 15*time.Second)
+		sres, serr := sbx.Exec(sctx, sandboxID, sandbox.ExecCmd{
+			Command: "git diff --name-status " + diffRange,
+			WorkDir: mp,
+			Timeout: 15 * time.Second,
+		}, nil)
+		scancel()
+		if serr != nil || sres == nil || sres.ExitCode != 0 {
+			continue
+		}
+		statusPart := strings.TrimSpace(sres.Stdout)
+		if statusPart == "" {
+			continue
+		}
+
+		nctx, ncancel := context.WithTimeout(ctx, 15*time.Second)
+		nres, _ := sbx.Exec(nctx, sandboxID, sandbox.ExecCmd{
+			Command: "git diff --numstat " + diffRange,
+			WorkDir: mp,
+			Timeout: 15 * time.Second,
+		}, nil)
+		ncancel()
+		numstatPart := ""
+		if nres != nil && nres.ExitCode == 0 {
+			numstatPart = nres.Stdout
+		}
+
 		changeTypes := make(map[string]string)
 		var orderedFiles []string
-		for line := range strings.SplitSeq(strings.TrimSpace(statusPart), "\n") {
+		for line := range strings.SplitSeq(statusPart, "\n") {
 			fields := strings.Split(strings.TrimSpace(line), "\t")
 			if len(fields) < 2 {
 				continue
@@ -871,13 +898,17 @@ func collectRealGitFileChanges(
 		for _, fileRel := range orderedFiles {
 			pctx, pcancel := context.WithTimeout(ctx, 10*time.Second)
 			pres, _ := sbx.Exec(pctx, sandboxID, sandbox.ExecCmd{
-				Command: fmt.Sprintf("cd %s && git diff %s..HEAD -- %s | head -c 65536", shellQuote(mp), shellQuote(baseSHA), shellQuote(fileRel)),
+				Command: fmt.Sprintf("git diff %s -- %s", diffRange, shellQuote(fileRel)),
+				WorkDir: mp,
 				Timeout: 10 * time.Second,
 			}, nil)
 			pcancel()
 			patch := ""
 			if pres != nil {
 				patch = pres.Stdout
+				if len(patch) > 65536 {
+					patch = patch[:65536]
+				}
 			}
 			fullPath := strings.TrimSuffix(mp, "/") + "/" + strings.TrimPrefix(filepath.ToSlash(fileRel), "/")
 			a, d := addsMap[fileRel], delsMap[fileRel]
@@ -914,11 +945,12 @@ func (w *Worker) commitAndPushWorkspaceRepositories(
 		if !hasDirty && sbx != nil && inst != nil && inst.ID != "" {
 			sctx, scancel := context.WithTimeout(ctx, 10*time.Second)
 			sres, serr := sbx.Exec(sctx, inst.ID, sandbox.ExecCmd{
-				Command: fmt.Sprintf("cd %s && git status --porcelain 2>/dev/null | head -n 1", shellQuote(mp)),
+				Command: "git status --porcelain",
+				WorkDir: mp,
 				Timeout: 10 * time.Second,
 			}, nil)
 			scancel()
-			if serr == nil && sres != nil && strings.TrimSpace(sres.Stdout) != "" {
+			if serr == nil && sres != nil && sres.ExitCode == 0 && strings.TrimSpace(sres.Stdout) != "" {
 				hasDirty = true
 			}
 		}

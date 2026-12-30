@@ -65,6 +65,13 @@ func (w *Worker) runDevelop(ctx context.Context, job domain.Job) {
 	}
 	inst, _, err := w.ensureRequirementSandbox(ctx, sbx, job, &projDet.Project, projDet.Resources, envMap, reqDet.Requirement, logFn)
 	if err != nil {
+		if w.isRunCanceled(ctx, job.OrganizationID, job.RequirementID, job.ID) {
+			cleanCtx, cleanCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			defer cleanCancel()
+			_ = w.deps.Repo.CloseStaleRuns(cleanCtx, job.OrganizationID, job.RequirementID, "develop", "用户已停止开发任务")
+			_ = w.deps.Repo.UpdateJobState(cleanCtx, job.ID, "canceled", 100, "用户已停止开发任务")
+			return
+		}
 		logFn("err", "创建或复用隔离沙箱失败: "+err.Error())
 		_ = w.deps.Repo.CloseStaleRuns(ctx, job.OrganizationID, job.RequirementID, "develop", "创建或复用隔离沙箱失败: "+err.Error())
 		_ = w.deps.Repo.UpdateJobState(ctx, job.ID, "failed", 100, err.Error())
@@ -86,6 +93,13 @@ func (w *Worker) runDevelop(ctx context.Context, job domain.Job) {
 	if len(projDet.Project.Repositories) > 0 {
 		repoReady = w.syncWorkspaceRepositories(ctx, sbx, inst, projDet.Project, reqDet.Requirement.BranchName, gitToken, logFn)
 		if !repoReady {
+			if w.isRunCanceled(ctx, job.OrganizationID, job.RequirementID, job.ID) {
+				cleanCtx, cleanCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+				defer cleanCancel()
+				_ = w.deps.Repo.CloseStaleRuns(cleanCtx, job.OrganizationID, job.RequirementID, "develop", "用户已停止开发任务")
+				_ = w.deps.Repo.UpdateJobState(cleanCtx, job.ID, "canceled", 100, "用户已停止开发任务")
+				return
+			}
 			logFn("err", "✗ 项目仓库同步到隔离沙箱失败，已中止本轮编码：请检查仓库地址、访问令牌读写权限与沙箱网络连通性后重试")
 			_ = w.deps.Repo.CloseStaleRuns(ctx, job.OrganizationID, job.RequirementID, "develop", "项目仓库同步到隔离沙箱失败")
 			_ = w.deps.Repo.UpdateJobState(ctx, job.ID, "failed", 100, "项目仓库同步到隔离沙箱失败，请检查仓库地址、访问令牌权限与沙箱网络")
@@ -243,15 +257,20 @@ func (w *Worker) runDevelop(ctx context.Context, job domain.Job) {
 			_, _ = w.deps.Repo.AppendJobLogWithMeta(ctx, job.ID, ev.Kind, ev.Text, eventToLogMeta(sess.ID, ev))
 		},
 	})
-	if execErr != nil {
+	canceledByUser := (res != nil && res.StopReason == "canceled") || w.isRunCanceled(ctx, job.OrganizationID, job.RequirementID, job.ID)
+	if execErr != nil || canceledByUser {
+		cleanCtx, cleanCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cleanCancel()
 		sessMu.Lock()
-		sess.Status = "failed"
+		if canceledByUser {
+			sess.Status = "stopped"
+			sess.PendingInteraction = nil
+		} else {
+			sess.Status = "failed"
+		}
 		var failToolCalls, failAdds, failDels int
 		var failTokIn, failTokOut int64
 		if res != nil {
-			if res.StopReason == "canceled" {
-				sess.Status = "stopped"
-			}
 			if raw, merr := json.Marshal(res.Messages); merr == nil {
 				sess.MessagesJSON = raw
 			}
@@ -266,13 +285,18 @@ func (w *Worker) runDevelop(ctx context.Context, job domain.Job) {
 		}
 		snap := sess
 		sessMu.Unlock()
-		_, _ = w.deps.Repo.UpsertAgentSession(ctx, snap)
-		_ = w.deps.Repo.FinishRun(ctx, runRec.ID, "failed", "", execErr.Error(), "", failToolCalls, failAdds, failDels, failTokIn, failTokOut)
-		_ = w.deps.Repo.UpdateJobState(ctx, job.ID, "failed", 100, execErr.Error())
-		_ = w.deps.Repo.UpdateRequirementRuntime(ctx, job.OrganizationID, job.RequirementID, domain.StatusFailed, "", inst.ID)
-		if res == nil || res.StopReason != "canceled" {
-			w.EnqueueLearn(ctx, job.OrganizationID, job.ProjectID, job.RequirementID, "develop_failed", "")
+		_, _ = w.deps.Repo.UpsertAgentSession(cleanCtx, snap)
+		if canceledByUser {
+			_, _ = w.deps.Repo.AppendJobLog(cleanCtx, job.ID, "info", "任务已按用户请求停止，已保存会话检查点")
+			_ = w.deps.Repo.FinishRun(cleanCtx, runRec.ID, "cancelled", "", "用户已停止任务", "", failToolCalls, failAdds, failDels, failTokIn, failTokOut)
+			_ = w.deps.Repo.UpdateJobState(cleanCtx, job.ID, "canceled", 100, "用户已停止任务")
+			_ = w.deps.Repo.UpdateRequirementRuntime(cleanCtx, job.OrganizationID, job.RequirementID, domain.StatusCancelled, "", inst.ID)
+			return
 		}
+		_ = w.deps.Repo.FinishRun(cleanCtx, runRec.ID, "failed", "", execErr.Error(), "", failToolCalls, failAdds, failDels, failTokIn, failTokOut)
+		_ = w.deps.Repo.UpdateJobState(cleanCtx, job.ID, "failed", 100, execErr.Error())
+		_ = w.deps.Repo.UpdateRequirementRuntime(cleanCtx, job.OrganizationID, job.RequirementID, domain.StatusFailed, "", inst.ID)
+		w.EnqueueLearn(cleanCtx, job.OrganizationID, job.ProjectID, job.RequirementID, "develop_failed", "")
 		return
 	}
 
@@ -437,22 +461,20 @@ func (w *Worker) runAnalyze(ctx context.Context, job domain.Job) {
 		if analyzeRunCtx.Err() != nil && ctx.Err() == nil {
 			return true
 		}
-		if curJob, jerr := w.deps.Repo.GetJobByID(ctx, job.ID); jerr == nil && curJob.Status == "canceled" {
-			return true
-		}
-		if curReq, rerr := w.deps.Repo.GetRequirementDetail(ctx, job.OrganizationID, job.RequirementID); rerr == nil && curReq.Requirement.Status == domain.StatusCancelled {
-			return true
-		}
-		return false
+		return w.isRunCanceled(ctx, job.OrganizationID, job.RequirementID, job.ID)
 	}
 	handleCanceled := func(runID string) {
+		cleanCtx, cleanCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cleanCancel()
 		sess.Status = "stopped"
 		sess.PendingInteraction = nil
-		_, _ = w.deps.Repo.UpsertAgentSession(ctx, sess)
+		_, _ = w.deps.Repo.UpsertAgentSession(cleanCtx, sess)
 		if runID != "" {
-			_ = w.deps.Repo.FinishRun(ctx, runID, "failed", "", "用户已停止需求分析", "", 0, 0, 0, 0, 0)
+			_ = w.deps.Repo.FinishRun(cleanCtx, runID, "cancelled", "", "用户已停止需求分析", "", 0, 0, 0, 0, 0)
 		}
-		_ = w.deps.Repo.UpdateJobState(ctx, job.ID, "canceled", 100, "用户已停止需求分析")
+		_, _ = w.deps.Repo.AppendJobLog(cleanCtx, job.ID, "info", "需求分析已按用户请求停止")
+		_ = w.deps.Repo.UpdateJobState(cleanCtx, job.ID, "canceled", 100, "用户已停止需求分析")
+		_ = w.deps.Repo.UpdateRequirementRuntime(cleanCtx, job.OrganizationID, job.RequirementID, domain.StatusCancelled, "", sess.SandboxID)
 	}
 
 	driverName := w.resolveSandboxDriver(analyzeRunCtx, job.OrganizationID)

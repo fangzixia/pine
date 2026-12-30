@@ -65,7 +65,7 @@ type SecretMeta struct {
 type OrgLLMProvider struct {
 	ID             string    `json:"id"`
 	OrganizationID string    `json:"organization_id"`
-	ProviderType   string    `json:"provider_type"` // openai_compat | anthropic | gemini
+	ProviderType   string    `json:"provider_type"` // openai_compat | openai_chat | anthropic | gemini
 	DisplayName    string    `json:"display_name"`
 	BaseURL        string    `json:"base_url"`
 	DefaultModel   string    `json:"default_model"`

@@ -301,6 +301,8 @@ func (g *Gateway) Chat(ctx context.Context, req ChatRequest) (*ChatResponse, err
 	switch strings.ToLower(req.ProviderType) {
 	case "openai_compat", "openai":
 		resp, err = g.chatOpenAICompat(ctx, req)
+	case "openai_chat":
+		resp, err = g.chatOpenAIChatCompletions(ctx, req)
 	case "anthropic":
 		resp, err = g.chatAnthropic(ctx, req)
 	case "gemini":
@@ -331,6 +333,12 @@ func (g *Gateway) ChatStream(ctx context.Context, req ChatRequest, onDelta func(
 	switch strings.ToLower(req.ProviderType) {
 	case "openai_compat", "openai":
 		resp, err := g.chatOpenAICompatStream(ctx, req, onDelta)
+		if err == nil {
+			g.emitUsage(ctx, req, resp, start)
+		}
+		return resp, err
+	case "openai_chat":
+		resp, err := g.chatOpenAIChatCompletionsStream(ctx, req, onDelta)
 		if err == nil {
 			g.emitUsage(ctx, req, resp, start)
 		}

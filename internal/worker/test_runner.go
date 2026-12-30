@@ -26,6 +26,19 @@ func (w *Worker) runTest(ctx context.Context, job domain.Job) {
 	logFn := func(kind, text string) {
 		_, _ = w.deps.Repo.AppendJobLog(ctx, job.ID, kind, text)
 	}
+	handleTestCanceled := func() bool {
+		if !w.isRunCanceled(ctx, job.OrganizationID, job.RequirementID, job.ID) {
+			return false
+		}
+		cleanCtx, cleanCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cleanCancel()
+		_, _ = w.deps.Repo.AppendJobLog(cleanCtx, job.ID, "info", "测试与验收任务已按用户请求停止")
+		_ = w.deps.Repo.UpdateJobState(cleanCtx, job.ID, "canceled", 100, "用户已停止测试任务")
+		return true
+	}
+	if handleTestCanceled() {
+		return
+	}
 
 	projDet, err := w.deps.Repo.GetProjectDetail(ctx, job.OrganizationID, job.ProjectID)
 	if err != nil {
@@ -78,11 +91,17 @@ func (w *Worker) runTest(ctx context.Context, job domain.Job) {
 		// 无法获得可信基线或工作目录无法被宿主读取时返回空表，由门禁退回路径规则并在日志中说明。
 		baselineHashes := w.collectBaselineHashes(ctx, sbx, sbxID, workDir, projDet.Project, reqDet.Requirement, logFn)
 		report, err = w.deps.Gate.Run(ctx, sbx, buildGateSpec(sbxID, workDir, projDet, reqDet, baselineHashes), logFn)
+		if handleTestCanceled() {
+			return
+		}
 		if err != nil {
 			report = &testgate.GateReport{Passed: false, ErrorOutput: err.Error(), BusinessSummary: "自动化自测执行异常：" + err.Error()}
 		}
 	} else {
 		logFn("err", "未找到可用的隔离沙箱，验收门禁无法执行")
+	}
+	if handleTestCanceled() {
+		return
 	}
 
 	durMS := time.Since(start).Milliseconds()
@@ -403,6 +422,9 @@ func (w *Worker) runTest(ctx context.Context, job domain.Job) {
 					},
 				})
 				cancelVerify()
+				if handleTestCanceled() {
+					return
+				}
 				if verr != nil {
 					logFn("info", fmt.Sprintf("独立验收智能体执行遇到异常（已保留客观门禁结果）：%v", verr))
 				}
@@ -495,6 +517,10 @@ func (w *Worker) runTest(ctx context.Context, job domain.Job) {
 				return
 			}
 		}
+		// 进入人工验收阶段前再次检查用户是否已取消，防止竞态覆盖 cancelled 状态。
+		if handleTestCanceled() {
+			return
+		}
 		// 进入人工验收阶段：验收环境保活 7 天，确保验收期内不因空闲被回收。
 		w.retainSandbox(ctx, job.OrganizationID, job.RequirementID, sbxID, 7*24*time.Hour)
 		if sbxID != "" {
@@ -511,6 +537,9 @@ func (w *Worker) runTest(ctx context.Context, job domain.Job) {
 				"requirement", job.RequirementID)
 		}
 	} else {
+		if handleTestCanceled() {
+			return
+		}
 		// 测试失败自动修复策略：受统一轮次上限 maxAutoFixRounds 约束，达到上限后停止自动修复并标记失败，避免无限循环消耗额度。
 		roundNo := max(1, reqDet.Requirement.CurrentRound)
 		canAutoFix := w.shouldAutoFix(ctx, job.OrganizationID) && w.resolveLLMRequest(ctx, job.OrganizationID, projDet.Project).ProviderType != "mock"

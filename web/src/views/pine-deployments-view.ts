@@ -383,12 +383,23 @@ export class PineDeploymentsView extends LitElement {
     const envMap = new Map((d.env_vars ?? []).map((ev) => [ev.key, ev.value]));
     const sshHost = envMap.get('DEPLOY_SSH_HOST') ?? '';
     const sshUser = envMap.get('DEPLOY_SSH_USER') || 'root';
+    const activeDomain = (d.domains ?? []).find((dom) => dom.status === 'active');
+    const prodEnvUrl =
+      (d.environments ?? []).find((env) => env.kind === 'production' && env.url)?.url ||
+      (d.environments ?? []).find((env) => env.url)?.url ||
+      '';
+    const rawLiveUrl = activeDomain?.hostname
+      ? `${activeDomain.tls_mode === 'http' ? 'http' : 'https'}://${activeDomain.hostname}`
+      : prodEnvUrl ||
+        (provider === 'docker_ssh'
+          ? sshHost
+            ? `http://${sshHost}:8080`
+            : ''
+          : `/apps/${d.project.slug}/`);
     const liveUrl =
-      provider === 'docker_ssh'
-        ? sshHost
-          ? `http://${sshHost}:8080`
-          : ''
-        : `/apps/${d.project.slug}/`;
+      rawLiveUrl.startsWith('/') && typeof window !== 'undefined' && window.location?.origin
+        ? `${window.location.origin}${rawLiveUrl}`
+        : rawLiveUrl;
 
     return html`
       <pine-list-layout heading="上线发布">
@@ -434,9 +445,24 @@ export class PineDeploymentsView extends LitElement {
                 ${latestActive ? `线上版本 ${latestActive.version_tag}` : '尚未发布'}
               </span>
             </div>
-            ${provider === 'docker_ssh' && sshHost
-              ? html`<div class="muted" style="font-size:12.5px;margin-top:4px;">${sshHost}</div>`
-              : null}
+            ${latestActive && liveUrl
+              ? html`
+                  <div style="margin-top:4px;display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                    <span class="muted" style="font-size:12px;">访问地址：</span>
+                    <a
+                      class="mono"
+                      style="font-size:12px;color:var(--pine-primary);text-decoration:none;"
+                      href=${liveUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                    >
+                      ${liveUrl}
+                    </a>
+                  </div>
+                `
+              : provider === 'docker_ssh' && sshHost
+                ? html`<div class="muted" style="font-size:12.5px;margin-top:4px;">${sshHost}</div>`
+                : null}
           </div>
         </div>
 

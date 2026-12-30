@@ -35,21 +35,22 @@ type DashboardSummary struct {
 
 // RequirementDetail 聚合需求详情页 5 个 Tab 所需的完整视图数据。
 type RequirementDetail struct {
-	Requirement     domain.Requirement             `json:"requirement"`
-	Actions         []domain.ActionDescriptor      `json:"actions"`
-	Runs            []domain.RequirementRun        `json:"runs"`
-	FileChanges     []domain.FileChange            `json:"file_changes"`
-	TestRuns        []domain.TestRun               `json:"test_runs"`
-	Reports         []domain.AcceptanceReport      `json:"reports"`
-	Artifacts       []domain.AcceptanceArtifact    `json:"artifacts"`
-	Attachments     []domain.RequirementAttachment `json:"attachments"`
-	Annotations     []domain.PreviewAnnotation     `json:"annotations"`
-	Deployments     []domain.Deployment            `json:"deployments"`
-	ActiveJobID     string                         `json:"active_job_id,omitempty"`
-	LatestJobID     string                         `json:"latest_job_id,omitempty"`
-	LatestJobKind   string                         `json:"latest_job_kind,omitempty"`
-	LatestJobStatus string                         `json:"latest_job_status,omitempty"`
-	LatestJobError  string                         `json:"latest_job_error,omitempty"`
+	Requirement      domain.Requirement             `json:"requirement"`
+	Actions          []domain.ActionDescriptor      `json:"actions"`
+	Runs             []domain.RequirementRun        `json:"runs"`
+	FileChanges      []domain.FileChange            `json:"file_changes"`
+	TestRuns         []domain.TestRun               `json:"test_runs"`
+	Reports          []domain.AcceptanceReport      `json:"reports"`
+	Artifacts        []domain.AcceptanceArtifact    `json:"artifacts"`
+	Attachments      []domain.RequirementAttachment `json:"attachments"`
+	Annotations      []domain.PreviewAnnotation     `json:"annotations"`
+	Deployments      []domain.Deployment            `json:"deployments"`
+	ProjectAccessURL string                         `json:"project_access_url,omitempty"`
+	ActiveJobID      string                         `json:"active_job_id,omitempty"`
+	LatestJobID      string                         `json:"latest_job_id,omitempty"`
+	LatestJobKind    string                         `json:"latest_job_kind,omitempty"`
+	LatestJobStatus  string                         `json:"latest_job_status,omitempty"`
+	LatestJobError   string                         `json:"latest_job_error,omitempty"`
 }
 
 // ProjectDetail 聚合项目概览与资源配置所需的数据。
@@ -98,6 +99,7 @@ type Repository interface {
 	GetJobByID(ctx context.Context, jobID string) (domain.Job, error)
 	GetJobWithLogs(ctx context.Context, orgID, jobID string, sinceID int64) (domain.Job, []domain.JobLog, error)
 	CancelJob(ctx context.Context, orgID, jobID string) error
+	CancelActiveJobsByRequirement(ctx context.Context, orgID, reqID string) ([]string, error)
 	CreateJob(ctx context.Context, job domain.Job) (domain.Job, error)
 	AppendJobLog(ctx context.Context, jobID, kind, text string) (domain.JobLog, error)
 	AppendJobLogWithMeta(ctx context.Context, jobID, kind, text string, meta map[string]any) (domain.JobLog, error)
@@ -119,6 +121,7 @@ type Repository interface {
 	TriggerDeployment(ctx context.Context, orgID, projectID, envID, versionTag string, reqIDs []string, rollbackOf string) (domain.Deployment, error)
 	BindDeploymentJob(ctx context.Context, depID, jobID string) error
 	UpdateDeploymentStatus(ctx context.Context, depID, status, slot string, steps []domain.DeploymentStep, durationMS int64) error
+	UpdateProjectEnvironmentURL(ctx context.Context, orgID, projectID, envKind, accessURL string) error
 
 	ListLLMProviders(ctx context.Context, orgID string) ([]domain.OrgLLMProvider, error)
 	CreateLLMProvider(ctx context.Context, p domain.OrgLLMProvider) (domain.OrgLLMProvider, error)

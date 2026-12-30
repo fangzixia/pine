@@ -202,7 +202,12 @@ func (s *Server) handleStopAgentSession(w http.ResponseWriter, r *http.Request, 
 	}
 	stopped := false
 	if s.worker != nil {
-		stopped = s.worker.Controls().Stop(sess.ID)
+		if s.worker.Controls().Stop(sess.ID) {
+			stopped = true
+		}
+		if sess.JobID != "" && s.worker.CancelRunningJob(sess.JobID) {
+			stopped = true
+		}
 	}
 	sess.Status = "stopped"
 	sess.PendingInteraction = nil
@@ -210,10 +215,23 @@ func (s *Server) handleStopAgentSession(w http.ResponseWriter, r *http.Request, 
 	if sess.JobID != "" {
 		_ = s.repo.CancelJob(r.Context(), org.OrganizationID, sess.JobID)
 	}
-	// 同步把仍在运行中的需求（planning / developing）标记为 cancelled，防止界面永久卡在运行态轮询。
+	// 同步取消该需求下全部排队中/运行中的任务（含 analyze/develop/test/deploy）并标记需求为 cancelled，
+	// 避免开发阶段已结束但测试/验收/部署阶段仍在运行时停止按钮失效。
 	if sess.ScopeType == "requirement" {
+		if canceledIDs, cerr := s.repo.CancelActiveJobsByRequirement(r.Context(), org.OrganizationID, sess.ScopeID); cerr == nil && len(canceledIDs) > 0 {
+			stopped = true
+			if s.worker != nil {
+				for _, cid := range canceledIDs {
+					s.worker.CancelRunningJob(cid)
+				}
+			}
+		}
+		if s.worker != nil && s.worker.CancelRunningJobsByRequirement(sess.ScopeID) > 0 {
+			stopped = true
+		}
 		if det, derr := s.repo.GetRequirementDetail(r.Context(), org.OrganizationID, sess.ScopeID); derr == nil {
-			if det.Requirement.Status == domain.StatusPlanning || det.Requirement.Status == domain.StatusDeveloping {
+			switch det.Requirement.Status {
+			case domain.StatusPlanning, domain.StatusDeveloping, domain.StatusTesting, domain.StatusDeploying:
 				_ = s.repo.UpdateRequirementRuntime(r.Context(), org.OrganizationID, sess.ScopeID, domain.StatusCancelled, "", det.Requirement.ActiveSandboxID)
 			}
 		}

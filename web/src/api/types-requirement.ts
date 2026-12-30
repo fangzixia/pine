@@ -269,6 +269,7 @@ export interface RequirementDetail {
   attachments?: RequirementAttachment[];
   annotations?: PreviewAnnotation[];
   deployments: Deployment[];
+  project_access_url?: string;
   active_job_id?: string;
   latest_job_id?: string;
   latest_job_kind?: string;

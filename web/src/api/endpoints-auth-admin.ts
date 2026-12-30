@@ -16,6 +16,7 @@ import type {
   CreateAdminUserPayload,
   CreateOrgMemberAccountPayload,
   LoginResult,
+  LLMProviderType,
   OrgContext,
   OrgInvitation,
   OrgLLMProvider,
@@ -98,7 +99,7 @@ export const authAndAdminApi = {
     }),
   listLLMProviders: () => request<OrgLLMProvider[]>('/api/v1/org/llm-providers'),
   createLLMProvider: (payload: {
-    provider_type: 'openai_compat' | 'anthropic' | 'gemini';
+    provider_type: LLMProviderType;
     display_name: string;
     base_url: string;
     default_model: string;
@@ -115,7 +116,7 @@ export const authAndAdminApi = {
     }),
   testLLMProvider: (payload: {
     provider_id?: string;
-    provider_type?: 'openai_compat' | 'anthropic' | 'gemini';
+    provider_type?: LLMProviderType;
     base_url?: string;
     default_model?: string;
     api_key?: string;

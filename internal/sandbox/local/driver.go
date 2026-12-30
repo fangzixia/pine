@@ -4,6 +4,7 @@ package local
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io/fs"
 	"net"
@@ -17,6 +18,41 @@ import (
 
 	"pine/internal/sandbox"
 )
+
+// streamWriter 在缓存完整输出的同时实时回调增量分片，避免长耗时命令执行期无输出。
+type streamWriter struct {
+	mu       sync.Mutex
+	stream   string
+	buf      bytes.Buffer
+	maxBytes int
+	onOutput func(stream, chunk string)
+}
+
+func (w *streamWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	if w.maxBytes <= 0 || w.buf.Len() < w.maxBytes {
+		remain := len(p)
+		if w.maxBytes > 0 && w.buf.Len()+remain > w.maxBytes {
+			remain = w.maxBytes - w.buf.Len()
+		}
+		if remain > 0 {
+			w.buf.Write(p[:remain])
+		}
+	}
+	cb := w.onOutput
+	stream := w.stream
+	w.mu.Unlock()
+	if cb != nil && len(p) > 0 {
+		cb(stream, string(p))
+	}
+	return len(p), nil
+}
+
+func (w *streamWriter) String() string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.buf.String()
+}
 
 type localInstance struct {
 	meta    sandbox.Instance
@@ -151,6 +187,10 @@ func (d *Driver) Exec(ctx context.Context, id string, cmdSpec sandbox.ExecCmd, o
 	} else {
 		cmd = exec.CommandContext(runCtx, "sh", "-c", cmdSpec.Command)
 	}
+	configureCmdProcessGroup(cmd)
+	// 取消或超时时终止整棵进程树，并设置 WaitDelay 上限，防止后台子进程继承管道句柄导致 cmd.Run 永久阻塞。
+	cmd.Cancel = func() error { return killProcessTree(cmd) }
+	cmd.WaitDelay = 3 * time.Second
 	cmd.Dir = inst.meta.WorkDir
 	if wd := strings.TrimSpace(cmdSpec.WorkDir); wd != "" {
 		safeWD, wdErr := sandbox.SafeRelPath(strings.TrimPrefix(filepath.ToSlash(wd), "/"))
@@ -165,37 +205,42 @@ func (d *Driver) Exec(ctx context.Context, id string, cmdSpec sandbox.ExecCmd, o
 	}
 	cmd.Env = env
 
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
+	stdout := &streamWriter{stream: "stdout", onOutput: onOutput}
+	stderr := &streamWriter{stream: "stderr", onOutput: onOutput}
+	cmd.Stdout = stdout
+	cmd.Stderr = stderr
 
 	start := time.Now()
 	runErr := cmd.Run()
 	dur := time.Since(start)
 
-	if onOutput != nil {
-		if stdout.Len() > 0 {
-			onOutput("stdout", stdout.String())
-		}
-		if stderr.Len() > 0 {
-			onOutput("stderr", stderr.String())
-		}
-	}
-
 	exitCode := 0
+	stderrText := stderr.String()
 	if runErr != nil {
-		if exitErr, ok := runErr.(*exec.ExitError); ok {
+		if exitErr, ok := errors.AsType[*exec.ExitError](runErr); ok {
 			exitCode = exitErr.ExitCode()
 		} else {
 			exitCode = -1
 		}
+		if errors.Is(runCtx.Err(), context.DeadlineExceeded) && ctx.Err() == nil {
+			timeoutHint := fmt.Sprintf("命令执行超时（上限 %s），已强制终止进程树", timeout)
+			if stderrText != "" {
+				stderrText += "\n" + timeoutHint
+			} else {
+				stderrText = timeoutHint
+			}
+		}
 	}
-	return &sandbox.ExecResult{
+	res := &sandbox.ExecResult{
 		ExitCode: exitCode,
 		Stdout:   stdout.String(),
-		Stderr:   stderr.String(),
+		Stderr:   stderrText,
 		Duration: dur,
-	}, nil
+	}
+	if ctx.Err() != nil {
+		return res, ctx.Err()
+	}
+	return res, nil
 }
 
 // ReadFile 读取沙箱内指定相对路径的文件内容。
@@ -284,6 +329,7 @@ func (d *Driver) StartApp(ctx context.Context, id string, spec sandbox.StartAppS
 	} else {
 		cmd = exec.Command("sh", "-c", spec.StartCmd)
 	}
+	configureCmdProcessGroup(cmd)
 	cmd.Dir = inst.meta.WorkDir
 	env := append(sanitizedEnviron(), fmt.Sprintf("PORT=%d", port))
 	for k, v := range spec.Env {
@@ -291,10 +337,48 @@ func (d *Driver) StartApp(ctx context.Context, id string, spec sandbox.StartAppS
 	}
 	cmd.Env = env
 
+	bootLog := &streamWriter{maxBytes: 8192}
+	cmd.Stdout = bootLog
+	cmd.Stderr = bootLog
+
 	if err := cmd.Start(); err != nil {
 		return "", fmt.Errorf("启动预览应用失败: %w", err)
 	}
-	go func() { _ = cmd.Wait() }()
+	exitedCh := make(chan error, 1)
+	go func() {
+		exitedCh <- cmd.Wait()
+	}()
+
+	// 探测目标端口是否在短窗口内就绪；若进程提前退出则返回真实报错输出，避免把已崩溃进程包装成看似可用的地址。
+	addr := fmt.Sprintf("127.0.0.1:%d", port)
+	probeDeadline := time.NewTimer(15 * time.Second)
+	defer probeDeadline.Stop()
+	probeTicker := time.NewTicker(200 * time.Millisecond)
+	defer probeTicker.Stop()
+
+readyLoop:
+	for {
+		select {
+		case <-ctx.Done():
+			_ = killProcessTree(cmd)
+			return "", ctx.Err()
+		case waitErr := <-exitedCh:
+			detail := strings.TrimSpace(bootLog.String())
+			if detail != "" {
+				return "", fmt.Errorf("预览应用启动后立即退出（%v）：%s", waitErr, detail)
+			}
+			return "", fmt.Errorf("预览应用启动后立即退出: %w", waitErr)
+		case <-probeDeadline.C:
+			// 编译型服务（如 go run）首次启动可能稍慢，若进程仍存活且未退出，允许放行交由后续探测。
+			break readyLoop
+		case <-probeTicker.C:
+			conn, derr := net.DialTimeout("tcp", addr, 200*time.Millisecond)
+			if derr == nil {
+				_ = conn.Close()
+				break readyLoop
+			}
+		}
+	}
 
 	endpoint := fmt.Sprintf("http://127.0.0.1:%d", port)
 	d.mu.Lock()
@@ -304,7 +388,7 @@ func (d *Driver) StartApp(ctx context.Context, id string, spec sandbox.StartAppS
 	inst.meta.InternalEndpoint = endpoint
 	d.mu.Unlock()
 	if prevCmd != nil && prevCmd.Process != nil {
-		_ = prevCmd.Process.Kill()
+		_ = killProcessTree(prevCmd)
 	}
 	return endpoint, nil
 }
@@ -321,7 +405,7 @@ func (d *Driver) Destroy(_ context.Context, id string) error {
 		return nil
 	}
 	if inst.appCmd != nil && inst.appCmd.Process != nil {
-		_ = inst.appCmd.Process.Kill()
+		_ = killProcessTree(inst.appCmd)
 	}
 	return os.RemoveAll(inst.meta.WorkDir)
 }
@@ -329,11 +413,27 @@ func (d *Driver) Destroy(_ context.Context, id string) error {
 func (d *Driver) get(id string) (*localInstance, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	inst, ok := d.instances[id]
-	if !ok {
-		return nil, fmt.Errorf("沙箱实例不存在: %s", id)
+	if inst, ok := d.instances[id]; ok {
+		return inst, nil
 	}
-	return inst, nil
+	// 服务重启后若磁盘上沙箱工作目录仍存在，自动重新挂载实例，避免在途 test/trial 任务误报「沙箱实例不存在」。
+	if workDir, err := d.sandboxDir(id); err == nil {
+		if info, statErr := os.Stat(workDir); statErr == nil && info.IsDir() {
+			inst := &localInstance{
+				meta: sandbox.Instance{
+					ID:         id,
+					Driver:     d.Name(),
+					ExternalID: id,
+					WorkDir:    workDir,
+					Status:     "running",
+					StartedAt:  time.Now(),
+				},
+			}
+			d.instances[id] = inst
+			return inst, nil
+		}
+	}
+	return nil, fmt.Errorf("沙箱实例不存在: %s", id)
 }
 
 func pickFreePort() (int, error) {

@@ -18,10 +18,10 @@ var allowedTransitions = map[RequirementStatus][]RequirementStatus{
 	StatusPlanning:   {StatusPlanReview, StatusFailed, StatusCancelled},
 	StatusPlanReview: {StatusPlanning, StatusDeveloping, StatusCancelled},
 	StatusDeveloping: {StatusTesting, StatusFailed, StatusCancelled},
-	StatusTesting:    {StatusReviewing, StatusDeveloping, StatusFailed},
+	StatusTesting:    {StatusReviewing, StatusDeveloping, StatusFailed, StatusCancelled},
 	StatusReviewing:  {StatusPlanning, StatusAccepted, StatusCancelled},
 	StatusAccepted:   {StatusDeploying, StatusPlanning},
-	StatusDeploying:  {StatusDeployed, StatusAccepted, StatusFailed},
+	StatusDeploying:  {StatusDeployed, StatusAccepted, StatusFailed, StatusCancelled},
 	StatusDeployed:   {StatusPlanning},
 	StatusFailed:     {StatusPlanning, StatusDeveloping, StatusCancelled},
 	StatusCancelled:  {StatusDraft, StatusPlanning},
@@ -67,6 +67,11 @@ func AvailableActions(status RequirementStatus) []ActionDescriptor {
 	case StatusTesting:
 		return []ActionDescriptor{
 			{Action: "view_logs", Label: "查看测试日志", Style: "outline"},
+			{Action: "stop", Label: "停止", Style: "danger"},
+		}
+	case StatusDeploying:
+		return []ActionDescriptor{
+			{Action: "stop", Label: "停止", Style: "danger"},
 		}
 	case StatusReviewing:
 		return []ActionDescriptor{
