@@ -10,8 +10,13 @@ import type {
   AdminOverview,
   AdminUser,
   AdminUserPatch,
+  AntigravityAuthMode,
   AuthzMatrix,
   AuthzRevision,
+  CLIEnginesStatus,
+  CodexDevicePollResponse,
+  CodexDeviceStartResponse,
+  CodexImportResponse,
   CreateAdminOrgPayload,
   CreateAdminUserPayload,
   CreateOrgMemberAccountPayload,
@@ -130,6 +135,52 @@ export const authAndAdminApi = {
     }>('/api/v1/org/llm-providers/test', {
       method: 'POST',
       body: JSON.stringify(payload),
+    }),
+  /** 启动 OpenAI ChatGPT / Codex 订阅设备码授权 */
+  startCodexDeviceAuth: () =>
+    request<CodexDeviceStartResponse>('/api/v1/org/llm-providers/codex/device/start', {
+      method: 'POST',
+      body: JSON.stringify({}),
+    }),
+  /** 轮询 Codex 设备码授权状态，确认后自动加密入库并创建 openai_codex 渠道 */
+  pollCodexDeviceAuth: (payload: {
+    device_auth_id: string;
+    user_code: string;
+    display_name?: string;
+    default_model?: string;
+    is_default?: boolean;
+  }) =>
+    request<CodexDevicePollResponse>('/api/v1/org/llm-providers/codex/device/poll', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  /** 导入本机 ~/.codex/auth.json 并自动创建 openai_codex 渠道 */
+  importCodexAuthJson: (payload: {
+    auth_json: string;
+    display_name?: string;
+    default_model?: string;
+    is_default?: boolean;
+  }) =>
+    request<CodexImportResponse>('/api/v1/org/llm-providers/codex/import', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  /** 查询 Antigravity 与 Codex CLI 引擎的托管凭据状态 */
+  getCLIEnginesStatus: () => request<CLIEnginesStatus>('/api/v1/org/cli-engines/status'),
+  /** 加密保存 Antigravity CLI 订阅凭据包、GCP ADC 或 Gemini API Key */
+  saveAntigravityCredentials: (payload: {
+    auth_mode: AntigravityAuthMode;
+    credentials: string;
+    model?: string;
+  }) =>
+    request<CLIEnginesStatus>('/api/v1/org/cli-engines/antigravity/credentials', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  /** 解绑并删除指定 CLI 引擎的托管凭据 */
+  deleteCLIEngineCredentials: (driver: 'antigravity' | 'codex') =>
+    request<CLIEnginesStatus>(`/api/v1/org/cli-engines/${encodeURIComponent(driver)}/credentials`, {
+      method: 'DELETE',
     }),
   listSecrets: () => request<SecretMeta[]>('/api/v1/org/secrets'),
   upsertSecret: (payload: { scope: string; kind?: string; name: string; value: string }) =>

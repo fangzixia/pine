@@ -170,7 +170,56 @@ export interface AdminAuthzSavePayload {
 
 export type OrgSettingsMap = Record<string, unknown>;
 
-export type LLMProviderType = 'openai_compat' | 'openai_chat' | 'anthropic' | 'gemini';
+export type LLMProviderType = 'openai_compat' | 'openai_chat' | 'openai_codex' | 'anthropic' | 'gemini';
+
+export type AntigravityAuthMode = 'oauth_bundle' | 'adc' | 'api_key';
+
+export interface CodexDeviceStartResponse {
+  device_auth_id: string;
+  user_code: string;
+  verification_url: string;
+  interval_seconds: number;
+  expires_in: number;
+}
+
+export interface CodexDevicePollResponse {
+  status: 'pending' | 'authorized';
+  message: string;
+  provider?: OrgLLMProvider;
+  account_email?: string;
+  account_id?: string;
+  expires_at?: string;
+}
+
+export interface CodexImportResponse {
+  provider: OrgLLMProvider;
+  account_email?: string;
+  account_id?: string;
+  expires_at?: string;
+}
+
+export interface AntigravityEngineStatus {
+  configured: boolean;
+  auth_mode: AntigravityAuthMode;
+  source: string;
+  model: string;
+  updated_at: string;
+  has_gemini_api_key: boolean;
+}
+
+export interface CodexCLIEngineStatus {
+  configured: boolean;
+  source: string;
+  provider_name: string;
+  account_email: string;
+  expires_at: string;
+  model: string;
+}
+
+export interface CLIEnginesStatus {
+  antigravity: AntigravityEngineStatus;
+  codex: CodexCLIEngineStatus;
+}
 
 export interface OrgLLMProvider {
   id: string;

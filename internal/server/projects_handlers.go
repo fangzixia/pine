@@ -595,6 +595,20 @@ func (s *Server) handleUpdateProject(w http.ResponseWriter, r *http.Request, org
 	if db, ok := patch["default_branch"].(string); ok {
 		patch["default_branch"] = strings.TrimSpace(db)
 	}
+	if am, ok := patch["agent_mode"].(string); ok {
+		normalized := strings.ToLower(strings.TrimSpace(am))
+		if normalized != "builtin" && normalized != "cli" {
+			return apperr.Validation("无效的编码引擎模式，仅支持 builtin 或 cli", map[string]string{"agent_mode": "无效值"})
+		}
+		patch["agent_mode"] = normalized
+	}
+	if drv, ok := patch["agent_cli_driver"].(string); ok {
+		normalized := strings.ToLower(strings.TrimSpace(drv))
+		if normalized != "" && normalized != "antigravity" && normalized != "codex" {
+			return apperr.Validation("无效的外部 CLI 引擎驱动，仅支持 antigravity 或 codex", map[string]string{"agent_cli_driver": "无效值"})
+		}
+		patch["agent_cli_driver"] = normalized
+	}
 	if authType, ok := patch["repo_auth_type"].(string); ok {
 		switch strings.TrimSpace(authType) {
 		case "token", "ssh", "none":

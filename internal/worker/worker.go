@@ -68,6 +68,7 @@ type Worker struct {
 	runningJobReqs map[string]string             // jobID -> requirementID，支撑按需求一键中止全部在途阶段任务
 	wg             sync.WaitGroup                // 追踪全部后台协程以便进程退出时优雅等待收尾
 	controls       *harness.ControlHub
+	codexRefresher *llm.CodexTokenRefresher
 }
 
 // Controls 返回运行中 Agent 会话的实时控制中心（供 HTTP 层注入纠偏指令或发送停止信号）。
@@ -113,6 +114,7 @@ func New(deps Deps) *Worker {
 		runningJobOrgs: make(map[string]string),
 		runningJobReqs: make(map[string]string),
 		controls:       harness.NewControlHub(),
+		codexRefresher: llm.NewCodexTokenRefresher(),
 	}
 }
 

@@ -54,8 +54,10 @@ type ChatRequest struct {
 	BaseURL        string
 	Model          string
 	APIKey         string
-	EngineCode     string // 平台内置引擎编码；组织自有渠道或 Mock 时为空
-	PromptCacheKey string // 可选稳定缓存路由键（如会话 ID），用于提升 OpenAI Responses API Prompt Cache 命中率
+	AccountID      string            // 可选订阅工作区/账号 ID（如 Codex 订阅的 ChatGPT-Account-Id）
+	ExtraHeaders   map[string]string // 可选透传的协议扩展请求头
+	EngineCode     string            // 平台内置引擎编码；组织自有渠道或 Mock 时为空
+	PromptCacheKey string            // 可选稳定缓存路由键（如会话 ID），用于提升 OpenAI Responses API Prompt Cache 命中率
 	Messages       []Message
 	Tools          []ToolDef
 	MaxTokens      int
@@ -105,6 +107,28 @@ func (g *Gateway) emitUsage(ctx context.Context, req ChatRequest, resp *ChatResp
 		CachedInputTokens: resp.CachedInputTokens,
 		TokenOutput:       resp.TokenOutput,
 		DurationMS:        time.Since(start).Milliseconds(),
+		OccurredAt:        time.Now().UTC(),
+	})
+}
+
+// RecordExternalUsage 上报由外部官方 Coding CLI（如 Antigravity / Codex CLI）返回的 Token 用量，
+// 与内置网关共享同一套组织/项目/需求遥测统计管道。
+func (g *Gateway) RecordExternalUsage(ctx context.Context, provider, model string, tokIn, cachedIn, tokOut, durationMS int64) {
+	if g == nil || g.usageObserver == nil || (tokIn <= 0 && tokOut <= 0) {
+		return
+	}
+	scope, ok := UsageScopeFromContext(ctx)
+	if !ok || strings.TrimSpace(scope.OrganizationID) == "" {
+		return
+	}
+	g.usageObserver(ctx, UsageEvent{
+		Scope:             scope,
+		Provider:          provider,
+		Model:             model,
+		TokenInput:        tokIn,
+		CachedInputTokens: cachedIn,
+		TokenOutput:       tokOut,
+		DurationMS:        durationMS,
 		OccurredAt:        time.Now().UTC(),
 	})
 }
@@ -303,6 +327,8 @@ func (g *Gateway) Chat(ctx context.Context, req ChatRequest) (*ChatResponse, err
 		resp, err = g.chatOpenAICompat(ctx, req)
 	case "openai_chat":
 		resp, err = g.chatOpenAIChatCompletions(ctx, req)
+	case "openai_codex":
+		resp, err = g.chatOpenAICodexStream(ctx, req, nil)
 	case "anthropic":
 		resp, err = g.chatAnthropic(ctx, req)
 	case "gemini":
@@ -339,6 +365,12 @@ func (g *Gateway) ChatStream(ctx context.Context, req ChatRequest, onDelta func(
 		return resp, err
 	case "openai_chat":
 		resp, err := g.chatOpenAIChatCompletionsStream(ctx, req, onDelta)
+		if err == nil {
+			g.emitUsage(ctx, req, resp, start)
+		}
+		return resp, err
+	case "openai_codex":
+		resp, err := g.chatOpenAICodexStream(ctx, req, onDelta)
 		if err == nil {
 			g.emitUsage(ctx, req, resp, start)
 		}

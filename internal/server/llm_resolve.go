@@ -2,12 +2,13 @@ package server
 
 import (
 	"context"
+	"strings"
 
 	"pine/internal/llm"
 )
 
-// resolveOrgLLMRequest 解析指定组织可用的大模型调用配置（优先平台内置引擎，回退组织 BYOK 渠道）。
-// 若平台管理员为该组织设置了每日 Token 上限且今日已耗尽，则不再使用平台内置引擎，仅允许回退到组织自有 BYOK 渠道。
+// resolveOrgLLMRequest 解析指定组织可用的大模型调用配置（优先平台内置引擎，回退组织 BYOK/订阅渠道）。
+// 若平台管理员为该组织设置了每日 Token 上限且今日已耗尽，则不再使用平台内置引擎，仅允许回退到组织自有渠道。
 func (s *Server) resolveOrgLLMRequest(ctx context.Context, orgID string) llm.ChatRequest {
 	req := llm.ChatRequest{ProviderType: "mock", Model: "pine-default"}
 	allowPlatformEngine := true
@@ -37,6 +38,22 @@ func (s *Server) resolveOrgLLMRequest(ctx context.Context, orgID string) llm.Cha
 		if p.Enabled && p.IsDefault && p.SecretID != "" && s.cipher != nil {
 			if ct, nonce, err := s.repo.GetEncryptedSecret(ctx, orgID, p.SecretID); err == nil {
 				if raw, derr := s.cipher.DecryptSecret(ct, nonce); derr == nil && raw != "" {
+					if strings.EqualFold(p.ProviderType, "openai_codex") {
+						if payload, rerr := s.resolveCodexAccessToken(ctx, orgID, p.SecretID, raw); rerr == nil && payload.AccessToken != "" {
+							baseURL := p.BaseURL
+							if strings.TrimSpace(baseURL) == "" {
+								baseURL = llm.CodexDefaultBaseURL
+							}
+							return llm.ChatRequest{
+								ProviderType: p.ProviderType,
+								BaseURL:      baseURL,
+								Model:        p.DefaultModel,
+								APIKey:       payload.AccessToken,
+								AccountID:    payload.AccountID,
+							}
+						}
+						break
+					}
 					return llm.ChatRequest{
 						ProviderType: p.ProviderType,
 						BaseURL:      p.BaseURL,

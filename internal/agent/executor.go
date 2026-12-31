@@ -4,14 +4,12 @@ package agent
 import (
 	"context"
 	"fmt"
-	"net/http"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"pine/internal/agent/harness"
-	"pine/internal/apperr"
 	"pine/internal/domain"
 	"pine/internal/llm"
 	"pine/internal/mcp"
@@ -31,8 +29,9 @@ type Event struct {
 // ExecuteRequest 描述一次需求开发、追改或会话续跑请求。
 type ExecuteRequest struct {
 	SandboxID            string
-	AgentMode            string // builtin | cli
-	CLIDriver            string // claude | codex | opencode（预留 SDK 扩展口）
+	AgentMode            string    // builtin | cli
+	CLIDriver            string    // antigravity | codex
+	CLIConfig            CLIConfig // 外部官方 Coding CLI 配置与临时托管凭据
 	Title                string
 	Description          string
 	ClarifiedPRD         string // 已确认的需求说明（放入首条 User 消息，避免污染稳定 System 前缀缓存）
@@ -87,30 +86,24 @@ type ExecuteResult struct {
 	FileChanges      []domain.FileChange
 }
 
-// DualExecutor 依据项目或需求配置调度 Built-in Thin Harness 或预留外部 Coding CLI 驱动。
+// DualExecutor 依据项目或需求配置调度 Built-in Thin Harness 或外部官方 Coding CLI（Antigravity / Codex）。
 type DualExecutor struct {
-	runner *harness.Runner
+	runner  *harness.Runner
+	gateway *llm.Gateway
 }
 
 // NewDualExecutor 创建双模式执行器。
 func NewDualExecutor(gateway *llm.Gateway) *DualExecutor {
 	return &DualExecutor{
-		runner: harness.NewRunner(gateway),
+		runner:  harness.NewRunner(gateway),
+		gateway: gateway,
 	}
 }
 
 // Execute 在隔离沙箱内执行编码与自主验证任务。
 func (d *DualExecutor) Execute(ctx context.Context, sbx sandbox.Provider, req ExecuteRequest) (*ExecuteResult, error) {
 	if req.AgentMode == "cli" {
-		driver := strings.TrimSpace(req.CLIDriver)
-		if driver == "" {
-			driver = "default"
-		}
-		return nil, apperr.New(
-			http.StatusNotImplemented,
-			"CLI_DRIVER_NOT_IMPLEMENTED",
-			fmt.Sprintf("外部 Coding CLI SDK 驱动（%s）暂未实现，请切换使用内置编码引擎（builtin）", driver),
-		)
+		return d.executeCLI(ctx, sbx, req)
 	}
 
 	state := newCodingToolState()

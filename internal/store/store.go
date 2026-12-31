@@ -126,6 +126,8 @@ type Repository interface {
 	ListLLMProviders(ctx context.Context, orgID string) ([]domain.OrgLLMProvider, error)
 	CreateLLMProvider(ctx context.Context, p domain.OrgLLMProvider) (domain.OrgLLMProvider, error)
 	DeleteLLMProvider(ctx context.Context, orgID, providerID string) error
+	UpdateEncryptedSecret(ctx context.Context, orgID, secretID string, ciphertext, nonce []byte, expiresAt *time.Time) error
+	DeleteSecretsByKind(ctx context.Context, orgID, kind string) error
 	GetOrgSettings(ctx context.Context, orgID string) (map[string]any, error)
 	UpdateOrgSettings(ctx context.Context, orgID string, settings map[string]any) error
 

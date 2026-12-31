@@ -308,6 +308,7 @@ func (d *Driver) Create(ctx context.Context, spec sandbox.CreateSpec) (*sandbox.
 				{Type: mount.TypeVolume, Source: "pine-cache-playwright-" + cacheSuffix, Target: "/opt/ms-playwright"},
 				{Type: mount.TypeVolume, Source: "pine-cache-puppeteer-" + cacheSuffix, Target: "/opt/puppeteer"},
 				{Type: mount.TypeVolume, Source: "pine-cache-apt-" + cacheSuffix, Target: "/var/cache/apt/archives"},
+				{Type: mount.TypeVolume, Source: "pine-cache-cli-" + cacheSuffix, Target: "/opt/pine-cli"},
 			},
 			Resources: container.Resources{
 				Memory:    3 * 1024 * 1024 * 1024, // 单沙箱 3GB 内存上限，保障 Maven/Vite/Go 编译流畅
@@ -415,18 +416,35 @@ func (d *Driver) Exec(ctx context.Context, id string, cmdSpec sandbox.ExecCmd, o
 	defer attach.Close()
 
 	var stdout, stderr bytes.Buffer
-	_, _ = stdcopy.StdCopy(&stdout, &stderr, attach.Reader)
+	var outMu sync.Mutex
+	var outWriter io.Writer = &stdout
+	var errWriter io.Writer = &stderr
+	if onOutput != nil {
+		outWriter = &streamCaptureWriter{buf: &stdout, mu: &outMu, stream: "stdout", onOutput: onOutput}
+		errWriter = &streamCaptureWriter{buf: &stderr, mu: &outMu, stream: "stderr", onOutput: onOutput}
+	}
 
-	inspect, ierr := cli.ContainerExecInspect(ctx, execResp.ID)
+	// 当外部上下文取消或超时时立即关闭连接，解除 stdcopy 阻塞并让上层迅速响应用户停止信号。
+	copyDone := make(chan struct{})
+	go func() {
+		select {
+		case <-execCtx.Done():
+			attach.Close()
+		case <-copyDone:
+		}
+	}()
+	_, _ = stdcopy.StdCopy(outWriter, errWriter, attach.Reader)
+	close(copyDone)
+
+	inspectCtx, inspectCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer inspectCancel()
+	inspect, ierr := cli.ContainerExecInspect(inspectCtx, execResp.ID)
 	code := 0
 	if ierr == nil {
 		code = inspect.ExitCode
 	}
-	if onOutput != nil && stdout.Len() > 0 {
-		onOutput("stdout", stdout.String())
-	}
-	if onOutput != nil && stderr.Len() > 0 {
-		onOutput("stderr", stderr.String())
+	if execCtx.Err() != nil && code == 0 {
+		code = 130
 	}
 	return &sandbox.ExecResult{
 		ExitCode: code,
@@ -434,6 +452,29 @@ func (d *Driver) Exec(ctx context.Context, id string, cmdSpec sandbox.ExecCmd, o
 		Stderr:   stderr.String(),
 		Duration: time.Since(start),
 	}, nil
+}
+
+// streamCaptureWriter 在累积完整输出的同时，将每个字节块实时推送给 onOutput 回调，
+// 保障外部 Coding CLI（Antigravity / Codex）与长构建命令能够流式展示实时进度。
+type streamCaptureWriter struct {
+	buf      *bytes.Buffer
+	mu       *sync.Mutex
+	stream   string
+	onOutput func(stream, chunk string)
+}
+
+func (w *streamCaptureWriter) Write(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	chunk := string(p)
+	w.mu.Lock()
+	_, _ = w.buf.Write(p)
+	w.mu.Unlock()
+	if w.onOutput != nil {
+		w.onOutput(w.stream, chunk)
+	}
+	return len(p), nil
 }
 
 // ReadFile 读取容器内文件内容。

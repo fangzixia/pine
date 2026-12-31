@@ -203,6 +203,25 @@ func (p *PGStore) GetEncryptedSecret(ctx context.Context, orgID, secretID string
 	return ct, nonce, err
 }
 
+// UpdateEncryptedSecret 按组织与密钥 ID 原子覆盖密文、随机数与过期时间（用于 OAuth Token 刷新轮换）。
+func (p *PGStore) UpdateEncryptedSecret(ctx context.Context, orgID, secretID string, ciphertext, nonce []byte, expiresAt *time.Time) error {
+	_, err := p.pool.Exec(ctx, `
+		UPDATE secrets
+		SET ciphertext = $3, nonce = $4, expires_at = $5, last_used_at = NOW(), updated_at = NOW()
+		WHERE id = $1::uuid AND organization_id = $2::uuid AND deleted_at IS NULL
+	`, secretID, orgID, ciphertext, nonce, expiresAt)
+	return err
+}
+
+// DeleteSecretsByKind 软删除指定组织下某类敏感凭据（例如解绑 CLI 引擎订阅凭据）。
+func (p *PGStore) DeleteSecretsByKind(ctx context.Context, orgID, kind string) error {
+	_, err := p.pool.Exec(ctx, `
+		UPDATE secrets SET deleted_at = NOW(), updated_at = NOW()
+		WHERE organization_id = $1::uuid AND kind = $2 AND deleted_at IS NULL
+	`, orgID, kind)
+	return err
+}
+
 // GetOrgSettings 查询指定组织的 JSON 配置项。
 func (p *PGStore) GetOrgSettings(ctx context.Context, orgID string) (map[string]any, error) {
 	var raw []byte

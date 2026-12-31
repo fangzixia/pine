@@ -45,8 +45,9 @@ type Server struct {
 	spaFS      fs.FS
 	engine     *gin.Engine
 	authz      *authz.Service
-	mailer     mail.Sender
-	orgLimiter *orgRateLimiter
+	mailer         mail.Sender
+	orgLimiter     *orgRateLimiter
+	codexRefresher *llm.CodexTokenRefresher
 }
 
 // New 创建并注册完整 HTTP 路由表。
@@ -73,8 +74,9 @@ func New(
 		gateway:    llm.NewGateway(),
 		notifier:   notify.NewService(repo, logger),
 		spaFS:      spaFS,
-		mailer:     mail.New(cfg, logger),
-		orgLimiter: newOrgRateLimiter(),
+		mailer:         mail.New(cfg, logger),
+		orgLimiter:     newOrgRateLimiter(),
+		codexRefresher: llm.NewCodexTokenRefresher(),
 	}
 	az, err := authz.NewService(context.Background(), repo)
 	if err != nil {
@@ -182,6 +184,12 @@ func (s *Server) registerRoutes() {
 	s.api("POST /api/v1/org/llm-providers", authz.PermOrgManage, s.handleCreateLLMProvider)
 	s.api("POST /api/v1/org/llm-providers/test", authz.PermOrgManage, s.handleTestLLMProvider)
 	s.api("DELETE /api/v1/org/llm-providers/{id}", authz.PermOrgManage, s.handleDeleteLLMProvider)
+	s.api("POST /api/v1/org/llm-providers/codex/device/start", authz.PermOrgManage, s.handleCodexDeviceStart)
+	s.api("POST /api/v1/org/llm-providers/codex/device/poll", authz.PermOrgManage, s.handleCodexDevicePoll)
+	s.api("POST /api/v1/org/llm-providers/codex/import", authz.PermOrgManage, s.handleCodexImport)
+	s.api("GET /api/v1/org/cli-engines/status", authz.PermMemberRead, s.handleGetCLIEnginesStatus)
+	s.api("POST /api/v1/org/cli-engines/antigravity/credentials", authz.PermOrgManage, s.handleSaveAntigravityCredentials)
+	s.api("DELETE /api/v1/org/cli-engines/{driver}/credentials", authz.PermOrgManage, s.handleDeleteCLIEngineCredentials)
 	s.api("GET /api/v1/org/secrets", authz.PermSecretManage, s.handleListSecrets)
 	s.api("POST /api/v1/org/secrets", authz.PermSecretManage, s.handleCreateSecret)
 	s.api("GET /api/v1/org/members", authz.PermMemberRead, s.handleListMembers)
