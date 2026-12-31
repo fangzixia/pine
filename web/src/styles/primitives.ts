@@ -1021,6 +1021,16 @@ export const pineFormStyles = css`
     vertical-align: middle;
   }
 
+  table.pine-table th.col-right,
+  table.pine-table td.col-right {
+    text-align: right;
+  }
+
+  table.pine-table th.col-center,
+  table.pine-table td.col-center {
+    text-align: center;
+  }
+
   table.pine-table tr:last-child td {
     border-bottom: none;
   }

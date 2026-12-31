@@ -390,6 +390,13 @@ func (w *Worker) runDeploy(ctx context.Context, job domain.Job) {
 			deployNotes = managedHint
 		}
 	}
+	labelHint := fmt.Sprintf("平台受管容器归属标签（使用 docker run 启动服务容器时请附带）：--label pine.managed=true --label pine.deploy=true --label pine.organization_id=%s --label pine.project_slug=%s",
+		strings.TrimSpace(job.OrganizationID), strings.TrimSpace(projDet.Project.Slug))
+	if deployNotes != "" {
+		deployNotes += "\n\n" + labelHint
+	} else {
+		deployNotes = labelHint
+	}
 
 	engineCfg := w.resolveSystemEngine(ctx, job.OrganizationID, projDet.Project)
 	llmReq := w.resolveLLMRequestForEngine(ctx, job.OrganizationID, projDet.Project, engineCfg, "standard")

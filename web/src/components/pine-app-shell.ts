@@ -813,6 +813,15 @@ export class PineAppShell extends LitElement {
                     ${pineIcon('lock', 16)}<span class="nav-label">平台管理</span>
                     <span class="nav-count">系统</span>
                   </button>
+                  <button
+                    type="button"
+                    class="nav-item ${route.view === 'monitor' ? 'active' : ''}"
+                    title="资源监控"
+                    @click=${() => appState.navigate('/admin/monitor')}
+                  >
+                    ${pineIcon('server', 16)}<span class="nav-label">资源监控</span>
+                    <span class="nav-count">系统</span>
+                  </button>
                 `
               : null}
 

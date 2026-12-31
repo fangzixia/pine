@@ -14,6 +14,7 @@ const VIEW_LOADERS: Record<ViewName, () => Promise<unknown>> = {
   stats: () => import('./views/pine-stats-view'),
   settings: () => import('./views/pine-settings-view'),
   admin: () => import('./views/pine-admin-view'),
+  monitor: () => import('./views/pine-monitor-view'),
   account: () => import('./views/pine-account-view'),
   'project-overview': () => import('./views/pine-overview-view'),
   'project-requirements': () => import('./views/pine-requirements-view'),
@@ -96,6 +97,8 @@ export class PineApp extends LitElement {
         return '设置';
       case 'admin':
         return '平台管理';
+      case 'monitor':
+        return '资源监控';
       case 'account':
         return '账号管理';
       case 'project-overview':
@@ -138,6 +141,8 @@ export class PineApp extends LitElement {
         return html`<pine-settings-view></pine-settings-view>`;
       case 'admin':
         return html`<pine-admin-view .adminTab=${r.adminTab ?? 'overview'}></pine-admin-view>`;
+      case 'monitor':
+        return html`<pine-monitor-view .monitorTab=${r.monitorTab ?? 'overview'}></pine-monitor-view>`;
       case 'account':
         return html`<pine-account-view .accountTab=${r.accountTab ?? 'profile'}></pine-account-view>`;
       case 'project-overview':

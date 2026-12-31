@@ -44,6 +44,7 @@ export interface RouteMatch {
     | 'stats'
     | 'settings'
     | 'admin'
+    | 'monitor'
     | 'account'
     | 'project-overview'
     | 'project-requirements'
@@ -55,6 +56,7 @@ export interface RouteMatch {
   requirementId?: string;
   openNew?: boolean;
   adminTab?: 'overview' | 'orgs' | 'users' | 'authz' | 'audit';
+  monitorTab?: 'overview' | 'containers' | 'orgs' | 'alerts';
   accountTab?: 'profile' | 'members';
 }
 
@@ -175,6 +177,14 @@ class AppState extends EventTarget {
     }
     if (clean === '/settings') {
       return { view: 'settings' };
+    }
+    if (clean === '/admin/monitor' || clean.startsWith('/admin/monitor/')) {
+      const tab = clean.split('/')[3] ?? 'overview';
+      const allowed = ['overview', 'containers', 'orgs', 'alerts'] as const;
+      const monitorTab = (allowed as readonly string[]).includes(tab)
+        ? (tab as RouteMatch['monitorTab'])
+        : 'overview';
+      return { view: 'monitor', monitorTab };
     }
     if (clean === '/admin' || clean.startsWith('/admin/')) {
       const tab = clean.split('/')[2] ?? 'overview';

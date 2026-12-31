@@ -21,6 +21,8 @@ import (
 	"pine/internal/eventbus"
 	"pine/internal/gitops"
 	"pine/internal/llm"
+	"pine/internal/mail"
+	"pine/internal/monitor"
 	"pine/internal/netguard"
 	"pine/internal/preview"
 	"pine/internal/queue"
@@ -162,6 +164,9 @@ func main() {
 		}
 		srv.SetEventBus(bus)
 		srv.AttachRuntime(wk, gw, cipher)
+		monSvc := monitor.NewService(cfg, repo, cipher, mail.New(cfg, logger), logger)
+		monSvc.Start(ctx)
+		srv.SetMonitor(monSvc)
 		httpSrv = &http.Server{
 			Addr:              cfg.ListenAddr,
 			Handler:           srv.Handler(),

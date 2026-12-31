@@ -57,6 +57,7 @@ func (s *Server) registerAdminRoutes() {
 	s.adminAPI("GET /api/v1/admin/authz/revisions", s.handleAdminListAuthzRevisions)
 	s.adminAPI("POST /api/v1/admin/authz/revisions/{id}/rollback", s.handleAdminRollbackAuthz)
 	s.adminAPI("GET /api/v1/admin/audit", s.handleAdminListAudit)
+	s.registerAdminMonitorRoutes()
 
 	// 组织端只读角色权限说明（所有成员可查看，用于理解各角色能力；不可编辑）。
 	s.api("GET /api/v1/org/roles", authz.PermMemberRead, s.handleGetOrgRoles)

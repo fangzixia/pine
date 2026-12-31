@@ -246,4 +246,24 @@ type Repository interface {
 	UpdateProjectExportState(ctx context.Context, exportID, status string, manifest domain.ProjectExportManifest, filename, storagePath string, sizeBytes int64, errMsg string, expiresAt *time.Time) error
 	ListExpiredProjectExports(ctx context.Context, now time.Time) ([]domain.ProjectExport, error)
 	MarkProjectExportExpired(ctx context.Context, exportID string) error
+
+	// 平台级服务器资源监控采样与告警持久化
+	InsertServerMetricSample(ctx context.Context, sample domain.ServerMetricSample) error
+	PruneServerMetricSamples(ctx context.Context, before time.Time) (int64, error)
+	ListServerMetricSamples(ctx context.Context, since time.Time, maxPoints int) ([]domain.ServerMetricSample, error)
+	ListServerAlertRules(ctx context.Context) ([]domain.ServerAlertRule, error)
+	GetServerAlertRule(ctx context.Context, ruleID string) (*domain.ServerAlertRule, error)
+	CreateServerAlertRule(ctx context.Context, rule domain.ServerAlertRule, actorUserID string) (*domain.ServerAlertRule, error)
+	UpdateServerAlertRule(ctx context.Context, rule domain.ServerAlertRule, actorUserID string) (*domain.ServerAlertRule, error)
+	DeleteServerAlertRule(ctx context.Context, ruleID string) error
+	ListServerAlertEvents(ctx context.Context, limit int) ([]domain.ServerAlertEvent, error)
+	CountFiringServerAlerts(ctx context.Context) (int, error)
+	GetOpenServerAlertByRule(ctx context.Context, ruleID string) (*domain.ServerAlertEvent, error)
+	CreateServerAlertEvent(ctx context.Context, ev domain.ServerAlertEvent) (*domain.ServerAlertEvent, error)
+	UpdateServerAlertEvent(ctx context.Context, eventID string, currentValue float64, summary string, notifiedAt *time.Time) error
+	ResolveServerAlertEvent(ctx context.Context, eventID string, resolvedAt time.Time, summary string) error
+	ListSystemAdminEmails(ctx context.Context) ([]string, error)
+	GetDatabaseRuntimeSnapshot(ctx context.Context) (domain.DatabaseRuntimeSnapshot, error)
+	ListSandboxRuntimeBindings(ctx context.Context) (map[string]domain.SandboxRuntimeBinding, error)
+	ListHostedAppRouteTargets(ctx context.Context) ([]domain.HostedAppRouteTarget, error)
 }

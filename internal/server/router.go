@@ -23,6 +23,7 @@ import (
 	"pine/internal/eventbus"
 	"pine/internal/llm"
 	"pine/internal/mail"
+	"pine/internal/monitor"
 	"pine/internal/notify"
 	"pine/internal/preview"
 	"pine/internal/store"
@@ -50,6 +51,7 @@ type Server struct {
 	orgLimiter     *orgRateLimiter
 	codexRefresher *llm.CodexTokenRefresher
 	agOAuth        *agent.AntigravityOAuthManager
+	monitor        *monitor.Service
 }
 
 // New 创建并注册完整 HTTP 路由表。
@@ -110,6 +112,11 @@ func (s *Server) AttachRuntime(w *worker.Worker, gw *llm.Gateway, c *crypto.Ciph
 // SetEventBus 注入实时领域事件总线，供组织级概览流与单任务详情流统一订阅。
 func (s *Server) SetEventBus(bus *eventbus.Bus) {
 	s.bus = bus
+}
+
+// SetMonitor 注入服务器与容器资源监控服务，供系统管理员控制台接口使用。
+func (s *Server) SetMonitor(m *monitor.Service) {
+	s.monitor = m
 }
 
 // Handler 返回支持泛域名预览隔离与主控制面路由的根处理器。

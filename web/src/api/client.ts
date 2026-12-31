@@ -11,16 +11,19 @@ export {
   type ApiResponse,
 } from './http';
 export * from './types-admin';
+export * from './types-monitor';
 export * from './types-project';
 export * from './types-requirement';
 
 import { authAndAdminApi } from './endpoints-auth-admin';
+import { monitorApi } from './endpoints-monitor';
 import { projectsApi } from './endpoints-projects';
 import { requirementsAndJobsApi } from './endpoints-requirements';
 
 /** 统一聚合 REST & SSE API 客户端。 */
 export const api = {
   ...authAndAdminApi,
+  ...monitorApi,
   ...projectsApi,
   ...requirementsAndJobsApi,
 };

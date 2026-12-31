@@ -164,6 +164,10 @@ export class PineAreaTrend extends LitElement {
   ];
   @property({ type: Array }) labels: string[] = ['-', '-', '-', '-', '-', '-', '-'];
   @property({ type: Number }) height = 216;
+  /** 可选数值单位后缀（如 %、MB/s） */
+  @property({ type: String }) unit = '';
+  /** 可选固定 Y 轴最大值（如百分比指标可设为 100） */
+  @property({ type: Number }) maxValue = 0;
   @state() private hoverIdx: number | null = null;
 
   private readonly uid = ++chartUid;
@@ -231,14 +235,23 @@ export class PineAreaTrend extends LitElement {
   override render() {
     const w = 680;
     const h = this.height;
-    const left = 30;
+    const left = this.unit ? 44 : 30;
     const right = 12;
     const bottom = 26;
     const top = 12;
     const cw = w - left - right;
     const all = this.series.flatMap((s) => s.values);
-    const max = Math.max(4, Math.ceil((Math.max(...all, 1) * 1.2) / 4) * 4);
+    const computedMax = Math.max(4, Math.ceil((Math.max(...all, 1) * 1.2) / 4) * 4);
+    const max = this.maxValue > 0 ? this.maxValue : computedMax;
     const count = Math.max(1, this.labels.length);
+    const formatTick = (v: number): string => {
+      const n = Math.abs(v - Math.round(v)) < 0.05 ? String(Math.round(v)) : v.toFixed(1);
+      return this.unit ? `${n}${this.unit}` : n;
+    };
+    const formatTip = (v: number): string => {
+      const n = Math.abs(v - Math.round(v)) < 0.05 ? String(Math.round(v)) : v.toFixed(1);
+      return this.unit ? `${n} ${this.unit}` : n;
+    };
 
     const mapped = this.series.map((s) =>
       mapPoints(s.values, cw, h - bottom, top, 0, max).map(([x, y]): [number, number] => [x + left, y])
@@ -249,7 +262,7 @@ export class PineAreaTrend extends LitElement {
       activeIdx !== null
         ? Math.min(...mapped.map((pts) => pts[activeIdx]?.[1] ?? h - bottom))
         : top;
-    const tipLeftPct = Math.min(86, Math.max(14, (activeX / w) * 100));
+    const tipLeftPct = Math.min(84, Math.max(24, (activeX / w) * 100));
 
     return html`
       <div class="wrap">
@@ -278,7 +291,7 @@ export class PineAreaTrend extends LitElement {
               const y = top + ((h - top - bottom) * i) / 4;
               return svg`
                 <line x1="${left}" x2="${w - right}" y1="${y}" y2="${y}" stroke="var(--pine-chart-grid, var(--pine-border-subtle))" stroke-dasharray="${i === 4 ? '' : '3 4'}" />
-                <text x="${left - 8}" y="${y + 4}" text-anchor="end" font-size="11" fill="var(--pine-text-faint)">${Math.round(max - (max * i) / 4)}</text>
+                <text x="${left - 8}" y="${y + 4}" text-anchor="end" font-size="11" fill="var(--pine-text-faint)">${formatTick(max - (max * i) / 4)}</text>
               `;
             })}
             ${this.labels.map((l, i) => {
@@ -322,7 +335,7 @@ export class PineAreaTrend extends LitElement {
                         <span class="tip-dot" style="background:${s.color};"></span>
                         ${s.name ?? `序列 ${idx + 1}`}
                       </span>
-                      <strong class="tnum">${s.values[activeIdx] ?? 0}</strong>
+                      <strong class="tnum">${formatTip(s.values[activeIdx] ?? 0)}</strong>
                     </div>
                   `
                 )}
