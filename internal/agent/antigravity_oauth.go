@@ -76,6 +76,63 @@ func (s *agOAuthSession) outputSnapshot() string {
 	return strings.TrimSpace(s.outBuf.String())
 }
 
+func (s *agOAuthSession) outputLen() int {
+	s.outMu.Lock()
+	defer s.outMu.Unlock()
+	return s.outBuf.Len()
+}
+
+func (s *agOAuthSession) outputSince(offset int) string {
+	s.outMu.Lock()
+	defer s.outMu.Unlock()
+	raw := s.outBuf.String()
+	if offset < 0 || offset >= len(raw) {
+		return ""
+	}
+	return strings.TrimSpace(raw[offset:])
+}
+
+// extractAntigravityOAuthError 从 agy login --no-browser 输出中剔除前置授权 URL 提示，
+// 优先提取提交授权码之后的真实报错行（避免头部截断把真正的 Error 信息吞掉）。
+func extractAntigravityOAuthError(fullOut, postCodeOut string) string {
+	candidate := strings.TrimSpace(postCodeOut)
+	if candidate == "" {
+		candidate = strings.TrimSpace(fullOut)
+	}
+	var kept []string
+	for line := range strings.SplitSeq(candidate, "\n") {
+		t := strings.TrimSpace(line)
+		if t == "" {
+			continue
+		}
+		if strings.HasPrefix(t, "Open this URL in a browser") ||
+			strings.HasPrefix(t, "https://accounts.google.com/o/oauth2/auth") ||
+			strings.HasPrefix(t, "Paste the authorization code") {
+			continue
+		}
+		kept = append(kept, t)
+	}
+	detail := strings.TrimSpace(strings.Join(kept, " | "))
+	if detail == "" {
+		detail = candidate
+	}
+	// 取尾部而非头部，确保最后的 Error: ... 行始终完整保留。
+	if runes := []rune(detail); len(runes) > 360 {
+		detail = "..." + string(runes[len(runes)-360:])
+	}
+	lower := strings.ToLower(detail)
+	switch {
+	case strings.Contains(lower, "invalid_grant"):
+		return detail + "（授权码无效、已过期或与当前会话链接不匹配，请重新点击「开始 Google 订阅授权」）"
+	case strings.Contains(lower, "keyring") || strings.Contains(lower, "freedesktop/secrets") || strings.Contains(lower, "secret service"):
+		return detail + "（无头容器缺少系统密钥环无法保存个人 OAuth 令牌，建议改用「Google Cloud ADC」或手动导入凭据）"
+	case strings.Contains(lower, "x509") || strings.Contains(lower, "tls"):
+		return detail + "（容器 TLS 证书校验失败，请检查代理证书或 CA 配置）"
+	default:
+		return detail
+	}
+}
+
 func (s *agOAuthSession) cleanup() {
 	s.cleanupOnce.Do(func() {
 		s.hijack.Close()
@@ -169,6 +226,7 @@ func (m *AntigravityOAuthManager) Start(ctx context.Context, orgID string) (Anti
 			CapDrop:     []string{"ALL"},
 			CapAdd:      []string{"CHOWN", "DAC_OVERRIDE", "FOWNER", "SETGID", "SETUID"},
 			SecurityOpt: []string{"no-new-privileges:true"},
+			ExtraHosts:  []string{"host.docker.internal:host-gateway"},
 		},
 		nil, nil, ctrName,
 	)
@@ -194,7 +252,7 @@ func (m *AntigravityOAuthManager) Start(ctx context.Context, orgID string) (Anti
 set -e
 mkdir -p %s /opt/pine-cli/bin "$HOME/.local/bin"
 chmod 700 %s
-if ! command -v curl >/dev/null 2>&1 || ! command -v tar >/dev/null 2>&1; then
+if ! command -v curl >/dev/null 2>&1 || ! command -v tar >/dev/null 2>&1 || [ ! -s /etc/ssl/certs/ca-certificates.crt ]; then
   apt-get update -qq >/dev/null 2>&1
   apt-get install -y -qq --no-install-recommends curl ca-certificates tar >/dev/null 2>&1
 fi
@@ -277,14 +335,15 @@ command -v agy >/dev/null 2>&1
 	urlCh := make(chan string, 1)
 	pr, pw := io.Pipe()
 
-	// Docker 非 TTY attach 流采用 8 字节多路复用帧头，需使用 stdcopy.StdCopy 正确解复用。
+	// Docker 非 TTY attach 流采用 8 字节多路复用帧头，需使用 stdcopy.StdCopy 正确解复用；
+	// doneCh 必须在 scanner 读完全部管道数据后再关闭，防止尾部 Error 行在退出瞬间丢失。
 	go func() {
-		defer close(sess.doneCh)
 		defer func() { _ = pw.Close() }()
 		_, _ = stdcopy.StdCopy(pw, pw, hijack.Reader)
 	}()
 
 	go func() {
+		defer close(sess.doneCh)
 		scanner := bufio.NewScanner(pr)
 		scanner.Buffer(make([]byte, 0, 8*1024), 64*1024)
 		sentURL := false
@@ -384,6 +443,7 @@ func (m *AntigravityOAuthManager) Complete(ctx context.Context, orgID, sessionID
 		return "", errors.New("授权会话已过期，请重新发起授权")
 	}
 
+	postCodeOffset := sess.outputLen()
 	if _, err := io.WriteString(sess.hijack.Conn, authCode+"\n"); err != nil {
 		return "", fmt.Errorf("提交授权码失败: %w", err)
 	}
@@ -403,21 +463,22 @@ func (m *AntigravityOAuthManager) Complete(ctx context.Context, orgID, sessionID
 	defer cancel()
 	insp, ierr := sess.cli.ContainerExecInspect(inspectCtx, sess.execID)
 	if ierr != nil || insp.ExitCode != 0 {
-		out := sess.outputSnapshot()
+		out := extractAntigravityOAuthError(sess.outputSnapshot(), sess.outputSince(postCodeOffset))
 		if out == "" && ierr != nil {
 			out = ierr.Error()
 		}
-		return "", fmt.Errorf("Google 订阅授权校验未通过: %s", truncateCLIText(out, 320))
+		return "", fmt.Errorf("Google 订阅授权校验未通过: %s", out)
 	}
 
-	// 验证 `agy login --status` 并打包干净的 `.gemini` 目录（仅包含凭据与配置，排除任何临时文件）。
+	// 验证 `agy login --status`（输出重定向至 stderr，避免状态文案混入 stdout 的 Base64 归档流），
+	// 并打包干净的 `.gemini` 目录（仅包含凭据与配置，排除任何临时文件）。
 	exportCtx, exportCancel := context.WithTimeout(ctx, 20*time.Second)
 	defer exportCancel()
 	exportScript := fmt.Sprintf(`
 set -e
 export HOME=%s
 export PATH="/opt/pine-cli/bin:$HOME/.local/bin:$PATH"
-agy login --status
+agy login --status >&2
 if [ ! -d "$HOME/.gemini" ]; then
   echo "未在容器内检测到已保存的 .gemini 凭据目录" >&2
   exit 1

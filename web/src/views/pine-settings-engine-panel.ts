@@ -500,6 +500,9 @@ export class PineSettingsEnginePanel extends LitElement {
       this.emitStatus(next);
       appState.showToast('Google Antigravity 订阅授权成功并已加密托管', 'success');
     } catch (err) {
+      // 后端一次性授权容器在 Complete 失败后已被销毁，重置会话以便用户直接重新发起授权。
+      this.agOAuthSession = null;
+      this.agOAuthCode = '';
       this.agOAuthError = err instanceof ApiClientError ? err.message : '完成订阅授权失败';
     } finally {
       this.agOAuthCompleting = false;

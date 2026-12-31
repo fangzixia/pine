@@ -26,15 +26,25 @@ type AuthzRole struct {
 	IsSystem    bool   `json:"is_system"`
 }
 
-// AuthzMatrix 表示角色权限矩阵的完整视图（直接授权与生效授权）。
+// AuthzPermissionNode 表示角色权限矩阵中的树形节点：
+// kind="group" 表示模块或子领域分组节点；kind="permission" 表示具体权限点叶子节点。
+type AuthzPermissionNode struct {
+	Key            string                `json:"key"`
+	Kind           string                `json:"kind"`
+	Label          string                `json:"label"`
+	PermissionCode string                `json:"permission_code,omitempty"`
+	Children       []AuthzPermissionNode `json:"children,omitempty"`
+}
+
+// AuthzMatrix 表示角色权限矩阵的完整视图（直接授权、生效授权与权限层级树）。
 type AuthzMatrix struct {
-	Roles        []AuthzRole         `json:"roles"`
-	Permissions  []AuthzPermission   `json:"permissions"`
-	Direct       map[string][]string `json:"direct"`
-	Effective    map[string][]string `json:"effective"`
-	LockedOwner  []string            `json:"locked_owner"`
-	Version      int                 `json:"version"`
-	ModuleLabels map[string]string   `json:"module_labels,omitempty"`
+	Roles          []AuthzRole           `json:"roles"`
+	Permissions    []AuthzPermission     `json:"permissions"`
+	PermissionTree []AuthzPermissionNode `json:"permission_tree"`
+	Direct         map[string][]string   `json:"direct"`
+	Effective      map[string][]string   `json:"effective"`
+	LockedOwner    []string              `json:"locked_owner"`
+	Version        int                   `json:"version"`
 }
 
 // AuthzRevision 表示一次权限策略变更的快照。

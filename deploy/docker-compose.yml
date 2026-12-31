@@ -28,6 +28,8 @@ services:
       PINE_DATABASE_URL: "postgres://pine:pine_dev_password@postgres:5432/pine?sslmode=disable"
       PINE_ENV: "production"
       PINE_SANDBOX_DRIVER: "docker"
+      # 沙箱镜像内 APT 软件源：official 表示直接使用官方源，不重写为国内镜像。
+      PINE_SANDBOX_APT_MIRROR: "official"
       # 业务持久化数据根目录（托管仓库、已发布静态应用、验收产物、沙箱工作区），由 pinedata 卷持久化。
       PINE_DATA_DIR: "/var/lib/pine"
       # 主密钥必须由部署环境注入，禁止在编排文件中硬编码。

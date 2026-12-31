@@ -46,6 +46,7 @@ go run ./cmd/pine admin bootstrap --email admin@example.com --password "YourStro
 | `PINE_MASTER_KEY` | 必填，64 位十六进制（32 字节）AES-256-GCM 主密钥；缺失时启动失败 |
 | `PINE_ENV` | `production`（默认）或 `development` |
 | `PINE_SANDBOX_DRIVER` | `docker`（默认）或 `cloud`（远程云端沙箱，需同时配置 `PINE_CLOUD_SANDBOX_URL`） |
+| `PINE_SANDBOX_APT_MIRROR` | 可选，构建沙箱镜像时替换 APT 软件源的镜像域名（默认 `mirrors.aliyun.com`）；设为 `official` 时使用官方源，不替换；`deploy/docker-compose.yml` 已显式设为 `official` |
 | `PINE_CLOUD_SANDBOX_URL` / `PINE_CLOUD_SANDBOX_TOKEN` | 可选，远程云端沙箱网关地址与鉴权令牌（`PINE_SANDBOX_DRIVER=cloud` 时必填地址） |
 | `PINE_DATA_DIR` | 业务持久化数据根目录（托管仓库、已发布静态应用、验收产物）；默认 Unix `/var/lib/pine`、Windows `%ProgramData%\Pine`，默认位置不可创建时回退用户主目录 `.pine` |
 | `PINE_ENGINE_STANDARD_API_KEY` | 平台内置日常任务引擎（standard）密钥，可选 |

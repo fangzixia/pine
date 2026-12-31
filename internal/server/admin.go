@@ -644,12 +644,12 @@ func (s *Server) handleAdminResetOrgAuthz(w http.ResponseWriter, r *http.Request
 func (s *Server) handleGetOrgRoles(w http.ResponseWriter, _ *http.Request, org *auth.OrgContext, reqID string) error {
 	m, custom := s.authz.MatrixForOrg(org.OrganizationID)
 	writeJSON(w, http.StatusOK, map[string]any{
-		"roles":         m.Roles,
-		"permissions":   m.Permissions,
-		"effective":     m.Effective,
-		"module_labels": m.ModuleLabels,
-		"version":       m.Version,
-		"custom_policy": custom,
+		"roles":           m.Roles,
+		"permissions":     m.Permissions,
+		"permission_tree": m.PermissionTree,
+		"effective":       m.Effective,
+		"version":         m.Version,
+		"custom_policy":   custom,
 	}, reqID)
 	return nil
 }

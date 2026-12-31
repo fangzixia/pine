@@ -3,6 +3,7 @@ import { customElement, property, state } from 'lit/decorators.js';
 import {
   api,
   ApiClientError,
+  type AuthzPermissionNode,
   type OrgInvitation,
   type OrgMember,
   type OrgRolesReadonly,
@@ -205,6 +206,48 @@ export class PineAccountView extends LitElement {
         background: var(--pine-primary-soft);
       }
 
+      .perm-tree {
+        display: flex;
+        flex-direction: column;
+        gap: 10px;
+        padding: 10px 12px;
+        border: 1px solid var(--pine-border);
+        border-radius: var(--pine-radius-md);
+        background: var(--pine-surface-subtle);
+      }
+
+      .perm-tree-group {
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+      }
+
+      .perm-tree-title {
+        font-size: var(--pine-text-sm);
+        font-weight: 600;
+        color: var(--pine-text);
+      }
+
+      .perm-tree-branch {
+        padding-left: 12px;
+        border-left: 1px solid var(--pine-border-strong);
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+      }
+
+      .perm-tree-sub {
+        display: flex;
+        flex-direction: column;
+        gap: 4px;
+      }
+
+      .perm-tree-subtitle {
+        font-size: var(--pine-text-xs);
+        font-weight: 500;
+        color: var(--pine-text-muted);
+      }
+
       .perm-tags {
         display: flex;
         flex-wrap: wrap;
@@ -331,11 +374,31 @@ export class PineAccountView extends LitElement {
     return '成员';
   }
 
-  private rolePermissionLabels(role: string): string[] {
+  private rolePermissionTree(role: string): AuthzPermissionNode[] {
     const matrix = this.orgRoles;
     if (!matrix) return [];
+    const effSet = new Set(matrix.effective[role] ?? []);
+    if (effSet.size === 0) return [];
     const labelByCode = new Map(matrix.permissions.map((p) => [p.code, p.label]));
-    return (matrix.effective[role] ?? []).map((code) => labelByCode.get(code) ?? code);
+
+    const prune = (nodes: readonly AuthzPermissionNode[]): AuthzPermissionNode[] => {
+      const out: AuthzPermissionNode[] = [];
+      for (const node of nodes) {
+        if (node.kind === 'permission') {
+          const code = node.permission_code ?? node.key;
+          if (effSet.has(code)) {
+            out.push({ ...node, label: labelByCode.get(code) ?? node.label });
+          }
+          continue;
+        }
+        const children = prune(node.children ?? []);
+        if (children.length > 0) {
+          out.push({ ...node, children });
+        }
+      }
+      return out;
+    };
+    return prune(matrix.permission_tree ?? []);
   }
 
   private async openMemberCreate(): Promise<void> {
@@ -442,7 +505,7 @@ export class PineAccountView extends LitElement {
     const busy = this.memberBusy;
     const roleOptions = this.memberRoleOptions();
     const activeRole = roleOptions.includes(this.newMemberRole) ? this.newMemberRole : (roleOptions[0] ?? 'member');
-    const permLabels = this.rolePermissionLabels(activeRole);
+    const permTree = this.rolePermissionTree(activeRole);
     return html`
       <pine-modal
         ?open=${this.memberCreating}
@@ -502,11 +565,41 @@ export class PineAccountView extends LitElement {
           ></textarea>
         </pine-form-field>
 
-        ${permLabels.length > 0
+        ${permTree.length > 0
           ? html`
               <pine-form-field label="角色权限范围" style="margin-top:14px;" flush>
-                <div class="perm-tags">
-                  ${permLabels.map((label) => html`<span class="badge st-info">${label}</span>`)}
+                <div class="perm-tree">
+                  ${permTree.map(
+                    (root) => html`
+                      <div class="perm-tree-group">
+                        <div class="perm-tree-title">${root.label}</div>
+                        <div class="perm-tree-branch">
+                          ${(root.children ?? []).some((c) => c.kind === 'group')
+                            ? (root.children ?? []).map((child) =>
+                                child.kind === 'group'
+                                  ? html`
+                                      <div class="perm-tree-sub">
+                                        <div class="perm-tree-subtitle">${child.label}</div>
+                                        <div class="perm-tags">
+                                          ${(child.children ?? []).map(
+                                            (leaf) => html`<span class="badge st-info">${leaf.label}</span>`
+                                          )}
+                                        </div>
+                                      </div>
+                                    `
+                                  : html`<span class="badge st-info">${child.label}</span>`
+                              )
+                            : html`
+                                <div class="perm-tags">
+                                  ${(root.children ?? []).map(
+                                    (leaf) => html`<span class="badge st-info">${leaf.label}</span>`
+                                  )}
+                                </div>
+                              `}
+                        </div>
+                      </div>
+                    `
+                  )}
                 </div>
               </pine-form-field>
             `

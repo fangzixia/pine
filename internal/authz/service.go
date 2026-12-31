@@ -245,23 +245,23 @@ func (s *Service) MatrixForOrg(orgID string) (domain.AuthzMatrix, bool) {
 	}
 	if orgEntry := s.orgPolicies[strings.TrimSpace(orgID)]; orgEntry != nil {
 		return domain.AuthzMatrix{
-			Roles:        roles,
-			Permissions:  perms,
-			Direct:       cloneStringMap(orgEntry.direct),
-			Effective:    cloneStringMap(orgEntry.effective),
-			LockedOwner:  locked,
-			Version:      s.version,
-			ModuleLabels: ModuleLabels(),
+			Roles:          roles,
+			Permissions:    perms,
+			PermissionTree: PermissionTree(perms),
+			Direct:         cloneStringMap(orgEntry.direct),
+			Effective:      cloneStringMap(orgEntry.effective),
+			LockedOwner:    locked,
+			Version:        s.version,
 		}, true
 	}
 	return domain.AuthzMatrix{
-		Roles:        roles,
-		Permissions:  perms,
-		Direct:       cloneStringMap(s.direct),
-		Effective:    cloneStringMap(s.effective),
-		LockedOwner:  locked,
-		Version:      s.version,
-		ModuleLabels: ModuleLabels(),
+		Roles:          roles,
+		Permissions:    perms,
+		PermissionTree: PermissionTree(perms),
+		Direct:         cloneStringMap(s.direct),
+		Effective:      cloneStringMap(s.effective),
+		LockedOwner:    locked,
+		Version:        s.version,
 	}, false
 }
 
@@ -285,13 +285,13 @@ func (s *Service) Matrix() domain.AuthzMatrix {
 		}
 	}
 	return domain.AuthzMatrix{
-		Roles:        roles,
-		Permissions:  perms,
-		Direct:       cloneStringMap(s.direct),
-		Effective:    cloneStringMap(s.effective),
-		LockedOwner:  locked,
-		Version:      s.version,
-		ModuleLabels: ModuleLabels(),
+		Roles:          roles,
+		Permissions:    perms,
+		PermissionTree: PermissionTree(perms),
+		Direct:         cloneStringMap(s.direct),
+		Effective:      cloneStringMap(s.effective),
+		LockedOwner:    locked,
+		Version:        s.version,
 	}
 }
 

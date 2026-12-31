@@ -9,7 +9,6 @@ import {
   type AdminUser,
   type AdminUserPatch,
   type AuthzMatrix,
-  type AuthzPermission,
   type AuthzRevision,
   type PlatformAuditLog,
 } from '../api/client';
@@ -21,6 +20,7 @@ import {
   pineCardStyles,
   pineFormStyles,
 } from '../styles/primitives';
+import '../components/pine-authz-tree-matrix';
 import '../components/pine-empty-state';
 import '../components/ui';
 import type { PineKvItem, PineTabItem } from '../components/ui';
@@ -124,19 +124,6 @@ export class PineAdminView extends LitElement {
         margin-top: 18px;
         padding-top: 16px;
         border-top: 1px dashed var(--pine-border);
-      }
-      .perm-cell {
-        min-width: 140px;
-      }
-      .perm-code {
-        font-family: var(--pine-font-mono);
-        font-size: 11px;
-        color: var(--pine-text-muted);
-      }
-      .perm-check {
-        display: inline-flex;
-        align-items: center;
-        gap: 8px;
       }
       .reason-bar {
         margin-top: 16px;
@@ -608,22 +595,8 @@ export class PineAdminView extends LitElement {
 
   // --- 角色与权限矩阵 ---
 
-  private draftFor(role: string): string[] {
-    return this.draft[role] ?? [];
-  }
-
-  private isDirect(role: string, code: string): boolean {
-    return this.draftFor(role).includes(code);
-  }
-
-  private isEffective(role: string, code: string): boolean {
-    return (this.matrix?.effective[role] ?? []).includes(code);
-  }
-
-  private togglePermission(role: string, code: string): void {
-    const current = this.draftFor(role);
-    const next = current.includes(code) ? current.filter((c) => c !== code) : [...current, code];
-    this.draft = { ...this.draft, [role]: next };
+  private onAuthzDraftChange(nextDirect: Record<string, string[]>): void {
+    this.draft = nextDirect;
   }
 
   private isDirtyAuthz(): boolean {
@@ -1460,73 +1433,28 @@ export class PineAdminView extends LitElement {
     if (!m) {
       return html`<pine-empty-state compact icon="lock" title="暂无权限矩阵数据"></pine-empty-state>`;
     }
-    const roleOrder = [...m.roles].sort((a, b) => a.rank - b.rank);
-    const perms: AuthzPermission[] = [...m.permissions].sort((a, b) => a.sort_order - b.sort_order);
-    const moduleLabels = m.module_labels ?? {};
     const dirty = this.isDirtyAuthz();
     return html`
       <div class="stack-md">
         <div class="card card-pad">
           <div class="section-head">
             <h2>角色与权限矩阵</h2>
-            <span class="badge st-info mono">策略版本 v${m.version}</span>
+            <div class="inline-row">
+              ${dirty ? html`<span class="badge st-warn">有未保存修改</span>` : null}
+              <span class="badge st-info mono">策略版本 v${m.version}</span>
+            </div>
           </div>
-          <div class="table-wrap">
-            <table class="pine-table">
-              <thead>
-                <tr>
-                  <th>权限点</th>
-                  ${roleOrder.map(
-                    (r) => html`
-                      <th>
-                        ${r.name}
-                        <div class="perm-code">${r.code}${r.parent_code ? ` ← ${r.parent_code}` : ''}</div>
-                      </th>
-                    `
-                  )}
-                </tr>
-              </thead>
-              <tbody>
-                ${perms.map(
-                  (p) => html`
-                    <tr>
-                      <td class="perm-cell">
-                        <div style="font-weight:600;">
-                          ${p.label}
-                          ${p.risk === 'high' ? html`<span class="badge st-warn" style="margin-left:4px;">高风险</span>` : null}
-                          ${p.lock_owner ? html`<span class="badge st-neutral" style="margin-left:4px;">Owner 锁定</span>` : null}
-                        </div>
-                        <div class="perm-code">${p.code} · ${moduleLabels[p.module] ?? p.module}</div>
-                        ${p.description
-                          ? html`<div class="muted" style="font-size:12px;margin-top:2px;">${p.description}</div>`
-                          : null}
-                      </td>
-                      ${roleOrder.map((r) => {
-                        const direct = this.isDirect(r.code, p.code);
-                        const effective = this.isEffective(r.code, p.code);
-                        const locked = Boolean(p.lock_owner && r.code === 'owner');
-                        return html`
-                          <td>
-                            <div class="perm-check">
-                              <pine-checkbox
-                                ariaLabel="${r.name}-${p.label}"
-                                ?checked=${direct}
-                                ?disabled=${locked || this.saving}
-                                @change=${() => this.togglePermission(r.code, p.code)}
-                              ></pine-checkbox>
-                              <span class="badge ${effective ? (direct ? 'st-ok' : 'st-info') : 'st-neutral'}">
-                                ${effective ? (direct ? '直接' : '继承') : '无'}
-                              </span>
-                            </div>
-                          </td>
-                        `;
-                      })}
-                    </tr>
-                  `
-                )}
-              </tbody>
-            </table>
-          </div>
+
+          <pine-authz-tree-matrix
+            .roles=${m.roles}
+            .permissions=${m.permissions}
+            .permissionTree=${m.permission_tree}
+            .direct=${this.draft}
+            .savedDirect=${m.direct}
+            ?disabled=${this.saving}
+            @draft-change=${(e: CustomEvent<{ direct: Record<string, string[]> }>) =>
+              this.onAuthzDraftChange(e.detail.direct)}
+          ></pine-authz-tree-matrix>
 
           <div class="reason-bar">
             <pine-form-field label="权限变更原因" required width="lg" flush>

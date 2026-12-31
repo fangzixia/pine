@@ -37,14 +37,22 @@ export interface AuthzRole {
   is_system: boolean;
 }
 
+export interface AuthzPermissionNode {
+  key: string;
+  kind: 'group' | 'permission' | string;
+  label: string;
+  permission_code?: string;
+  children?: AuthzPermissionNode[];
+}
+
 export interface AuthzMatrix {
   roles: AuthzRole[];
   permissions: AuthzPermission[];
+  permission_tree: AuthzPermissionNode[];
   direct: Record<string, string[]>;
   effective: Record<string, string[]>;
   locked_owner: string[];
   version: number;
-  module_labels?: Record<string, string>;
 }
 
 export interface AuthzRevision {
@@ -60,8 +68,8 @@ export interface AuthzRevision {
 export interface OrgRolesReadonly {
   roles: AuthzRole[];
   permissions: AuthzPermission[];
+  permission_tree: AuthzPermissionNode[];
   effective: Record<string, string[]>;
-  module_labels?: Record<string, string>;
   version: number;
 }
 
