@@ -11,6 +11,8 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"pine/internal/timeutil"
 )
 
 //go:embed migrations/*.sql
@@ -25,9 +27,21 @@ func NewUUIDv7() string {
 	return id.String()
 }
 
-// Connect 初始化 pgx 连接池并验证数据库连通性。
+// Connect 初始化 pgx 连接池并验证数据库连通性，默认将连接会话时区统一为平台本地时区（UTC+8）。
 func Connect(ctx context.Context, databaseURL string) (*pgxpool.Pool, error) {
-	pool, err := pgxpool.New(ctx, databaseURL)
+	poolCfg, err := pgxpool.ParseConfig(databaseURL)
+	if err != nil {
+		return nil, fmt.Errorf("解析 PostgreSQL 连接字符串失败: %w", err)
+	}
+	if poolCfg.ConnConfig.RuntimeParams == nil {
+		poolCfg.ConnConfig.RuntimeParams = make(map[string]string)
+	}
+	if _, hasTZ := poolCfg.ConnConfig.RuntimeParams["TimeZone"]; !hasTZ {
+		if _, hasLower := poolCfg.ConnConfig.RuntimeParams["timezone"]; !hasLower {
+			poolCfg.ConnConfig.RuntimeParams["TimeZone"] = timeutil.TimezoneName()
+		}
+	}
+	pool, err := pgxpool.NewWithConfig(ctx, poolCfg)
 	if err != nil {
 		return nil, fmt.Errorf("创建 PostgreSQL 连接池失败: %w", err)
 	}

@@ -1,7 +1,7 @@
 import { LitElement, css, html } from 'lit';
 import { customElement, state } from 'lit/decorators.js';
 import { api, type Job, type JobLog, type Project } from '../api/client';
-import { appState, formatRelativeTime } from '../state/app-state';
+import { appState, formatLocalTime, formatRelativeTime } from '../state/app-state';
 import {
   pineBadgeStyles,
   pineBaseStyles,
@@ -350,9 +350,7 @@ export class PineJobsView extends LitElement {
   }
 
   private formatLogTime(ts: string): string {
-    const d = new Date(ts);
-    if (Number.isNaN(d.getTime())) return '--:--:--';
-    return d.toTimeString().slice(0, 8);
+    return formatLocalTime(ts);
   }
 
   override render() {

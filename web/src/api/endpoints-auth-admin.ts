@@ -246,7 +246,14 @@ export const authAndAdminApi = {
   listAuditLogs: () => request<AuditLogItem[]>('/api/v1/org/audit-logs'),
   /** 获取组织角色与权限矩阵说明（只读，所有成员可查看） */
   getOrgRoles: () => request<OrgRolesReadonly>('/api/v1/org/roles'),
-  getTokenSummary: () => request<TokenSummary>('/api/v1/tokens/summary'),
+  /** 获取组织指定自然日区间（YYYY-MM-DD，默认近 7 天）的 Token 统计汇总与调用明细 */
+  getTokenSummary: (range?: { start?: string; end?: string }) => {
+    const qs = new URLSearchParams();
+    if (range?.start) qs.set('start', range.start);
+    if (range?.end) qs.set('end', range.end);
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return request<TokenSummary>(`/api/v1/tokens/summary${suffix}`);
+  },
 
   /** 获取站内异步通知列表与未读数 */
   listNotifications: () => request<{ items: NotificationItem[]; unread_count: number }>('/api/v1/notifications'),

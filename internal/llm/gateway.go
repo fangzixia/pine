@@ -19,6 +19,7 @@ import (
 	openai "github.com/sashabaranov/go-openai"
 	"google.golang.org/genai"
 	"pine/internal/netguard"
+	"pine/internal/timeutil"
 )
 
 // ToolDef 描述提供给大模型调用的函数工具定义。
@@ -113,7 +114,7 @@ func (g *Gateway) emitUsage(ctx context.Context, req ChatRequest, resp *ChatResp
 		CachedInputTokens: resp.CachedInputTokens,
 		TokenOutput:       resp.TokenOutput,
 		DurationMS:        time.Since(start).Milliseconds(),
-		OccurredAt:        time.Now().UTC(),
+		OccurredAt:        timeutil.Now(),
 	})
 }
 
@@ -135,7 +136,7 @@ func (g *Gateway) RecordExternalUsage(ctx context.Context, provider, model strin
 		CachedInputTokens: cachedIn,
 		TokenOutput:       tokOut,
 		DurationMS:        durationMS,
-		OccurredAt:        time.Now().UTC(),
+		OccurredAt:        timeutil.Now(),
 	})
 }
 

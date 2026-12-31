@@ -22,6 +22,7 @@ import (
 	"pine/internal/sandbox/docker"
 	"pine/internal/storage"
 	"pine/internal/store"
+	"pine/internal/timeutil"
 )
 
 func (w *Worker) runDeploy(ctx context.Context, job domain.Job) {
@@ -118,7 +119,7 @@ func (w *Worker) runDeploy(ctx context.Context, job domain.Job) {
 				}
 				_ = os.Rename(tmpDir, backupDir)
 				manifest := fmt.Sprintf(`{"version_tag":%q,"commit_sha":%q,"requirement_id":%q,"rollback_of":%q,"deployed_at":%q}`,
-					targetTag, commitSHA, reqID, rollbackOf, time.Now().UTC().Format(time.RFC3339))
+					targetTag, commitSHA, reqID, rollbackOf, timeutil.Now().Format(time.RFC3339))
 				if werr := os.WriteFile(filepath.Join(liveDir, ".pine-release.json"), []byte(manifest), 0o644); werr != nil {
 					logFn("err", "写入回滚发布清单失败: "+werr.Error())
 				}
@@ -308,7 +309,7 @@ func (w *Worker) runDeploy(ctx context.Context, job domain.Job) {
 		}
 		// 写入版本清单，便于验收版本与上线版本一致性核对。
 		manifest := fmt.Sprintf(`{"version_tag":%q,"commit_sha":%q,"requirement_id":%q,"deployed_at":%q}`,
-			versionTag, commitSHA, reqID, time.Now().UTC().Format(time.RFC3339))
+			versionTag, commitSHA, reqID, timeutil.Now().Format(time.RFC3339))
 		if werr := os.WriteFile(filepath.Join(stagingDir, ".pine-release.json"), []byte(manifest), 0o644); werr != nil {
 			_ = os.RemoveAll(stagingDir)
 			failDeploy("写入发布清单失败: " + werr.Error())

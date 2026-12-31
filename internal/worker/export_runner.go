@@ -11,6 +11,7 @@ import (
 	"pine/internal/domain"
 	"pine/internal/exporter"
 	"pine/internal/storage"
+	"pine/internal/timeutil"
 )
 
 const (
@@ -71,7 +72,7 @@ func (w *Worker) runExport(ctx context.Context, job domain.Job) {
 		return
 	}
 
-	expiresAt := time.Now().UTC().Add(exportRetentionTTL)
+	expiresAt := timeutil.Now().Add(exportRetentionTTL)
 	if uerr := w.deps.Repo.UpdateProjectExportState(
 		ctx,
 		exportID,
@@ -111,7 +112,7 @@ func (w *Worker) cleanupExpiredExports(ctx context.Context) {
 	if w.deps.Repo == nil {
 		return
 	}
-	expired, err := w.deps.Repo.ListExpiredProjectExports(ctx, time.Now().UTC())
+	expired, err := w.deps.Repo.ListExpiredProjectExports(ctx, timeutil.Now())
 	if err != nil {
 		if w.deps.Logger != nil {
 			w.deps.Logger.WarnContext(ctx, "查询过期项目导出归档失败", "error", err)

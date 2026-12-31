@@ -2,6 +2,8 @@ services:
   postgres:
     image: postgres:17-alpine
     environment:
+      TZ: "Asia/Shanghai"
+      PGTZ: "Asia/Shanghai"
       POSTGRES_USER: pine
       POSTGRES_PASSWORD: pine_dev_password
       POSTGRES_DB: pine

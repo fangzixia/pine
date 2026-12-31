@@ -28,6 +28,7 @@ WORKDIR /app
 COPY --from=go-builder /out/pine /usr/local/bin/pine
 COPY deploy/sandbox/Dockerfile /app/deploy/sandbox/Dockerfile
 EXPOSE 8080
+ENV TZ=Asia/Shanghai
 ENV PINE_LISTEN_ADDR=:8080
 ENV CHROME_BIN=/usr/bin/chromium-browser
 ENTRYPOINT ["pine"]

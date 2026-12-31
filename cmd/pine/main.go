@@ -32,12 +32,17 @@ import (
 	"pine/internal/server"
 	"pine/internal/store"
 	"pine/internal/testgate"
+	"pine/internal/timeutil"
 	"pine/internal/tokens"
 	"pine/internal/worker"
 	"pine/web"
 )
 
 func main() {
+	// 启动入口统一校准进程默认时区为项目本地时区基准（默认 Asia/Shanghai，UTC+8），
+	// 使结构化日志、pgx 扫描时间与定时调度均保持同一时区基准。
+	time.Local = timeutil.Location()
+
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()

@@ -17,7 +17,7 @@ import {
   type ServerMetricSample,
   type ServerMonitorOverview,
 } from '../api/client';
-import { appState, formatRelativeTime } from '../state/app-state';
+import { appState, formatLocalDate, formatLocalTime, formatRelativeTime } from '../state/app-state';
 import {
   pineBadgeStyles,
   pineBaseStyles,
@@ -93,17 +93,18 @@ function formatSampleLabels(samples: ServerMetricSample[], range: MonitorHistory
   const first = new Date(samples[0]!.collected_at).getTime();
   const last = new Date(samples[samples.length - 1]!.collected_at).getTime();
   const shortSpan = Number.isFinite(first) && Number.isFinite(last) && last - first <= 15 * 60 * 1000;
-  const pad = (n: number): string => String(n).padStart(2, '0');
   return samples.map((s) => {
     const d = new Date(s.collected_at);
     if (Number.isNaN(d.getTime())) return '-';
+    const timeStr = formatLocalTime(s.collected_at);
     if (range === '7d') {
-      return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:00`;
+      const dateStr = formatLocalDate(s.collected_at);
+      return `${dateStr.slice(5)} ${timeStr.slice(0, 2)}:00`;
     }
     if (shortSpan) {
-      return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+      return timeStr;
     }
-    return `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+    return timeStr.slice(0, 5);
   });
 }
 

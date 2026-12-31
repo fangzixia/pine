@@ -19,6 +19,7 @@ import (
 	"pine/internal/domain"
 	"pine/internal/llm"
 	"pine/internal/sandbox"
+	"pine/internal/timeutil"
 )
 
 const (
@@ -632,7 +633,7 @@ func populateVerifyResult(res *VerifyResult, req VerifyRequest, payload *verifyS
 		if ur.Issues == nil {
 			ur.Issues = []domain.UIReviewIssue{}
 		}
-		ur.EvaluatedAt = time.Now().UTC()
+		ur.EvaluatedAt = timeutil.Now()
 		for _, iss := range ur.Issues {
 			if strings.EqualFold(strings.TrimSpace(iss.Severity), "high") {
 				res.HasHighVisualIssue = true

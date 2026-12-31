@@ -10,13 +10,14 @@ import (
 	"pine/internal/apperr"
 	"pine/internal/db"
 	"pine/internal/domain"
+	"pine/internal/timeutil"
 )
 
 // InsertServerMetricSample 写入一条 Pine 平台与受管容器资源汇总采样点。
 func (p *PGStore) InsertServerMetricSample(ctx context.Context, s domain.ServerMetricSample) error {
 	collectedAt := s.CollectedAt
 	if collectedAt.IsZero() {
-		collectedAt = time.Now().UTC()
+		collectedAt = timeutil.Now()
 	}
 	_, err := p.pool.Exec(ctx, `
 		INSERT INTO server_metric_samples (
@@ -337,7 +338,7 @@ func (p *PGStore) CreateServerAlertEvent(ctx context.Context, ev domain.ServerAl
 	}
 	firedAt := ev.FiredAt
 	if firedAt.IsZero() {
-		firedAt = time.Now().UTC()
+		firedAt = timeutil.Now()
 	}
 	row := p.pool.QueryRow(ctx, `
 		INSERT INTO server_alert_events (
@@ -457,7 +458,7 @@ func (p *PGStore) ListSandboxRuntimeBindings(ctx context.Context) (map[string]do
 		if sbxID == "" {
 			continue
 		}
-		t := exp.UTC()
+		t := timeutil.InLocal(exp)
 		b := out[sbxID]
 		b.SandboxID = sbxID
 		b.LeaseExpiresAt = &t

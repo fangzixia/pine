@@ -9,7 +9,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"time"
 
 	"pine/internal/apperr"
 	"pine/internal/auth"
@@ -17,6 +16,7 @@ import (
 	"pine/internal/domain"
 	"pine/internal/sandbox/docker"
 	"pine/internal/storage"
+	"pine/internal/timeutil"
 )
 
 func (s *Server) registerProjectExportRoutes() {
@@ -163,7 +163,7 @@ func (s *Server) handleDownloadProjectExport(w http.ResponseWriter, r *http.Requ
 	if exp.ProjectID != projID {
 		return apperr.NotFound("导出记录不存在")
 	}
-	if exp.Status == "expired" || (exp.ExpiresAt != nil && time.Now().UTC().After(*exp.ExpiresAt)) {
+	if exp.Status == "expired" || (exp.ExpiresAt != nil && timeutil.Now().After(*exp.ExpiresAt)) {
 		return apperr.BadRequest("EXPORT_EXPIRED", "该导出归档已过期并清理，请重新发起导出")
 	}
 	if exp.Status != "succeeded" {

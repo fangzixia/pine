@@ -15,6 +15,7 @@ import (
 	"pine/internal/db"
 	"pine/internal/domain"
 	"pine/internal/eventbus"
+	"pine/internal/timeutil"
 )
 
 // PGStore 基于 PostgreSQL pgxpool 实现全量多租户核心持久化仓储。
@@ -317,11 +318,12 @@ func (p *PGStore) GetDashboard(ctx context.Context, orgID string) (DashboardSumm
 		JOIN projects p ON p.id = r.project_id AND p.deleted_at IS NULL
 		WHERE r.organization_id = $1::uuid AND r.deleted_at IS NULL AND r.status = 'reviewing'
 	`, orgID).Scan(&sum.PendingReviewCount)
+	todayStart := timeutil.StartOfDay(timeutil.Now())
 	_ = p.pool.QueryRow(ctx, `
 		SELECT COUNT(*) FROM deployments d
 		JOIN projects p ON p.id = d.project_id AND p.deleted_at IS NULL
-		WHERE d.organization_id = $1::uuid AND d.created_at >= CURRENT_DATE
-	`, orgID).Scan(&sum.TodayDeployCount)
+		WHERE d.organization_id = $1::uuid AND d.created_at >= $2
+	`, orgID, todayStart).Scan(&sum.TodayDeployCount)
 
 	reqs, _ := p.ListRequirements(ctx, orgID, "")
 	for _, r := range reqs {
@@ -364,11 +366,12 @@ func (p *PGStore) GetDashboard(ctx context.Context, orgID string) (DashboardSumm
 	return sum, nil
 }
 
-// buildDashboardTelemetry 聚合近 30 天每日验收完成/发布交付趋势、交付成功与失败次数以及平均交付耗时（秒）。
+// buildDashboardTelemetry 按平台本地时区（默认 UTC+8）聚合近 30 天每日验收完成/发布交付趋势、交付成功与失败次数以及平均交付耗时（秒）。
 func buildDashboardTelemetry(reqs []domain.Requirement, deps []domain.Deployment) ([]DashboardTrendPoint, int, int, int) {
 	const windowDays = 30
-	now := time.Now()
-	today := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
+	loc := timeutil.Location()
+	now := time.Now().In(loc)
+	today := timeutil.StartOfDay(now)
 	start := today.AddDate(0, 0, -(windowDays - 1))
 
 	trend := make([]DashboardTrendPoint, windowDays)
@@ -384,7 +387,7 @@ func buildDashboardTelemetry(reqs []domain.Requirement, deps []domain.Deployment
 		if r.Status != domain.StatusAccepted && r.Status != domain.StatusDeployed {
 			continue
 		}
-		key := r.UpdatedAt.In(now.Location()).Format("2006-01-02")
+		key := r.UpdatedAt.In(loc).Format("2006-01-02")
 		if idx, ok := indexByDay[key]; ok {
 			trend[idx].CompletedCount++
 		}
@@ -394,7 +397,7 @@ func buildDashboardTelemetry(reqs []domain.Requirement, deps []domain.Deployment
 	var totalDurationMS int64
 	var durationSamples int64
 	for _, dep := range deps {
-		key := dep.CreatedAt.In(now.Location()).Format("2006-01-02")
+		key := dep.CreatedAt.In(loc).Format("2006-01-02")
 		idx, ok := indexByDay[key]
 		if !ok {
 			continue

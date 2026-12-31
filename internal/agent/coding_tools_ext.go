@@ -18,6 +18,7 @@ import (
 	"pine/internal/domain"
 	"pine/internal/llm"
 	"pine/internal/sandbox"
+	"pine/internal/timeutil"
 )
 
 func shellSingleQuote(s string) string {
@@ -650,7 +651,7 @@ func registerBackgroundTaskTools(reg *harness.Registry, sbx sandbox.Provider, sa
 				var sb strings.Builder
 				sb.WriteString("当前会话后台任务列表：\n")
 				for _, t := range tasks {
-					fmt.Fprintf(&sb, "- %s（启动于 %s）：%s\n", t.ID, t.StartedAt.Format("15:04:05"), t.Command)
+					fmt.Fprintf(&sb, "- %s（启动于 %s）：%s\n", t.ID, timeutil.InLocal(t.StartedAt).Format("15:04:05"), t.Command)
 				}
 				return harness.ToolResult{Output: sb.String()}
 			}

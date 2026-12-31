@@ -21,6 +21,7 @@ import (
 	"pine/internal/onboarding"
 	"pine/internal/preview"
 	"pine/internal/store"
+	"pine/internal/timeutil"
 )
 
 func (s *Server) registerRequirementCollabRoutes() {
@@ -565,7 +566,7 @@ func (s *Server) handlePublicSharePreview(w http.ResponseWriter, r *http.Request
 	setHTMLSecurityHeaders(w)
 	// 分享链接名称由用户输入，必须转义后再拼入 HTML，避免存储型 XSS。
 	safeLabel := html.EscapeString(link.Label)
-	_, _ = fmt.Fprintf(w, `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="theme-color" content="#0d2237"><title>%s - 外部预览</title><link rel="icon" href="/favicon.ico"><link rel="icon" type="image/png" sizes="32x32" href="/favicon-32x32.png"></head><body style="font-family:sans-serif;max-width:720px;margin:64px auto;padding:24px;color:#0f172a"><img src="/pine-icon.png" alt="" style="width:44px;height:44px;border-radius:12px;display:block;margin-bottom:14px"><h1>%s</h1><p>该分享链接有效（有效期至 %s），当前暂无运行中的沙箱预览实例，请等待最新一轮门禁构建完成。</p></body></html>`, safeLabel, safeLabel, link.ExpiresAt.Format("2006-01-02 15:04"))
+	_, _ = fmt.Fprintf(w, `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="theme-color" content="#0d2237"><title>%s - 外部预览</title><link rel="icon" href="/favicon.ico"><link rel="icon" type="image/png" sizes="32x32" href="/favicon-32x32.png"></head><body style="font-family:sans-serif;max-width:720px;margin:64px auto;padding:24px;color:#0f172a"><img src="/pine-icon.png" alt="" style="width:44px;height:44px;border-radius:12px;display:block;margin-bottom:14px"><h1>%s</h1><p>该分享链接有效（有效期至 %s），当前暂无运行中的沙箱预览实例，请等待最新一轮门禁构建完成。</p></body></html>`, safeLabel, safeLabel, timeutil.InLocal(link.ExpiresAt).Format("2006-01-02 15:04"))
 }
 
 func (s *Server) handleListNotifications(w http.ResponseWriter, r *http.Request, org *auth.OrgContext, reqID string) error {

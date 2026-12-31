@@ -14,6 +14,7 @@ import (
 	"pine/internal/auth"
 	"pine/internal/domain"
 	"pine/internal/llm"
+	"pine/internal/timeutil"
 )
 
 // handleGetAIEnginesStatus 返回当前组织三个平级系统 AI 引擎（builtin / codex / antigravity）的激活状态与脱敏就绪信息。
@@ -106,9 +107,9 @@ func (s *Server) buildAIEnginesStatus(ctx context.Context, orgID string) (map[st
 	codexExpiresAt := ""
 	codexUpdatedAt := ""
 	if codexSecret != nil {
-		codexUpdatedAt = codexSecret.CreatedAt.UTC().Format(time.RFC3339)
+		codexUpdatedAt = timeutil.InLocal(codexSecret.CreatedAt).Format(time.RFC3339)
 		if codexSecret.ExpiresAt != nil {
-			codexExpiresAt = codexSecret.ExpiresAt.UTC().Format(time.RFC3339)
+			codexExpiresAt = timeutil.InLocal(*codexSecret.ExpiresAt).Format(time.RFC3339)
 		}
 		if codexAuthMode == "oauth" && s.cipher != nil {
 			if ct, nonce, gerr := s.repo.GetEncryptedSecret(ctx, orgID, codexSecret.ID); gerr == nil {
@@ -116,7 +117,7 @@ func (s *Server) buildAIEnginesStatus(ctx context.Context, orgID string) (map[st
 					if parsed, perr := llm.ParseCodexCredential(raw); perr == nil {
 						codexEmail = parsed.Email
 						if !parsed.ExpiresAt.IsZero() {
-							codexExpiresAt = parsed.ExpiresAt.UTC().Format(time.RFC3339)
+							codexExpiresAt = timeutil.InLocal(parsed.ExpiresAt).Format(time.RFC3339)
 						}
 					}
 				}
@@ -143,7 +144,7 @@ func (s *Server) buildAIEnginesStatus(ctx context.Context, orgID string) (map[st
 	agUpdatedAt := ""
 	if agSecret != nil {
 		agSource = agAuthMode
-		agUpdatedAt = agSecret.CreatedAt.UTC().Format(time.RFC3339)
+		agUpdatedAt = timeutil.InLocal(agSecret.CreatedAt).Format(time.RFC3339)
 		if agAuthMode == "adc" && s.cipher != nil {
 			if ct, nonce, gerr := s.repo.GetEncryptedSecret(ctx, orgID, agSecret.ID); gerr == nil {
 				if raw, derr := s.cipher.DecryptSecret(ct, nonce); derr == nil {
@@ -243,7 +244,7 @@ func (s *Server) handleCodexEngineDevicePoll(w http.ResponseWriter, r *http.Requ
 	}
 	var exp *time.Time
 	if !pollRes.Payload.ExpiresAt.IsZero() {
-		t := pollRes.Payload.ExpiresAt.UTC()
+		t := timeutil.InLocal(pollRes.Payload.ExpiresAt)
 		exp = &t
 	}
 	if _, err := s.authSvc.StoreSecret(r.Context(), org, "", "org", "engine_codex_creds", "Codex Engine Credentials", string(encoded), exp); err != nil {
@@ -323,7 +324,7 @@ func (s *Server) handleSaveCodexEngineCredentials(w http.ResponseWriter, r *http
 		}
 		toStore = string(encoded)
 		if !payload.ExpiresAt.IsZero() {
-			t := payload.ExpiresAt.UTC()
+			t := timeutil.InLocal(payload.ExpiresAt)
 			exp = &t
 		}
 	case "api_key":

@@ -14,6 +14,7 @@ import (
 
 	"pine/internal/domain"
 	"pine/internal/netguard"
+	"pine/internal/timeutil"
 )
 
 // Store 定义通知服务消费侧所需的最小仓储接口。
@@ -124,7 +125,7 @@ func (s *Service) DispatchWebhook(ctx context.Context, ch domain.NotificationCha
 			"body":      body,
 			"ref_type":  refType,
 			"ref_id":    refID,
-			"timestamp": time.Now().UTC().Format(time.RFC3339),
+			"timestamp": timeutil.Now().Format(time.RFC3339),
 		}
 	}
 

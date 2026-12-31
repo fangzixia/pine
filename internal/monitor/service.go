@@ -33,6 +33,7 @@ import (
 	"pine/internal/apperr"
 	"pine/internal/config"
 	"pine/internal/crypto"
+	"pine/internal/timeutil"
 	"pine/internal/domain"
 	"pine/internal/mail"
 	"pine/internal/netguard"
@@ -163,7 +164,7 @@ func (s *Service) Start(ctx context.Context) {
 
 // CollectOverview 采集 Pine 控制面自身、受管容器工作负载、平台数据卷与数据库运行态总览。
 func (s *Service) CollectOverview(ctx context.Context) (domain.ServerMonitorOverview, error) {
-	now := time.Now().UTC()
+	now := timeutil.Now()
 	out := domain.ServerMonitorOverview{
 		CollectedAt: now,
 		DataDirs:    []domain.DataDirUsage{},
@@ -232,7 +233,7 @@ func (s *Service) GetHistory(ctx context.Context, rangeKey string) ([]domain.Ser
 // CollectContainers 采集 Pine 平台核心组件与受管容器实时指标及按组织聚合排行（自动过滤宿主机无关第三方容器）。
 func (s *Service) CollectContainers(ctx context.Context) (domain.ServerContainersReport, error) {
 	report := domain.ServerContainersReport{
-		CollectedAt:  time.Now().UTC(),
+		CollectedAt:  timeutil.Now(),
 		Containers:   []domain.ContainerMetric{},
 		OrgSummaries: []domain.OrgResourceSummary{},
 	}
@@ -732,7 +733,7 @@ func (s *Service) mergeSelfIntoDockerSummary(sum *domain.DockerSummarySnapshot, 
 }
 
 func (s *Service) collectSample(ctx context.Context) domain.ServerMetricSample {
-	now := time.Now().UTC()
+	now := timeutil.Now()
 	sample := domain.ServerMetricSample{
 		CollectedAt: now,
 	}
@@ -789,7 +790,7 @@ func (s *Service) evaluateAlerts(ctx context.Context, sample domain.ServerMetric
 		s.logger.WarnContext(ctx, "读取资源告警规则失败", "error", err)
 		return
 	}
-	now := time.Now().UTC()
+	now := timeutil.Now()
 
 	for _, rule := range rules {
 		if !rule.Enabled {
@@ -1115,7 +1116,7 @@ func buildContainerBaseMetric(c container.Summary, category, overrideOrgID strin
 		Managed:        managed,
 		OrganizationID: orgID,
 		Engine:         strings.TrimSpace(c.Labels["pine.engine"]),
-		CreatedAt:      time.Unix(c.Created, 0).UTC(),
+		CreatedAt:      timeutil.InLocal(time.Unix(c.Created, 0)),
 		CanStop:        canStop,
 		CanRemove:      canRemove,
 	}

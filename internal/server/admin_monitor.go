@@ -5,12 +5,12 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
-	"time"
 	"unicode/utf8"
 
 	"pine/internal/apperr"
 	"pine/internal/auth"
 	"pine/internal/domain"
+	"pine/internal/timeutil"
 )
 
 func (s *Server) registerAdminMonitorRoutes() {
@@ -358,7 +358,7 @@ func (s *Server) handleAdminMonitorResolveAlertEvent(w http.ResponseWriter, r *h
 	if reason != "" {
 		summary += "：" + reason
 	}
-	if err := s.repo.ResolveServerAlertEvent(r.Context(), eventID, time.Now().UTC(), summary); err != nil {
+	if err := s.repo.ResolveServerAlertEvent(r.Context(), eventID, timeutil.Now(), summary); err != nil {
 		return err
 	}
 	s.recordPlatformAudit(

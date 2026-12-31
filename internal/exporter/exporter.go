@@ -25,6 +25,7 @@ import (
 	"pine/internal/sandbox/docker"
 	"pine/internal/storage"
 	"pine/internal/store"
+	"pine/internal/timeutil"
 )
 
 // ManagedResourceExporter 抽象平台托管存储资源的导出能力（由 Docker 沙箱驱动实现）。
@@ -141,7 +142,7 @@ func (e *Exporter) Export(ctx context.Context, req Request) (*Result, error) {
 	}()
 
 	zw := zip.NewWriter(f)
-	now := time.Now().UTC()
+	now := timeutil.Now()
 
 	manifest := domain.ProjectExportManifest{
 		SchemaVersion: "1.0",
@@ -363,7 +364,7 @@ func (e *Exporter) exportRequirements(
 		return cmp.Compare(a.SeqNumber, b.SeqNumber)
 	})
 
-	now := time.Now().UTC()
+	now := timeutil.Now()
 	var indexBuf strings.Builder
 	fmt.Fprintf(&indexBuf, "# %s 需求列表\n\n", proj.Name)
 	fmt.Fprintf(&indexBuf, "- 项目标识：`%s`\n", proj.Slug)
@@ -428,7 +429,7 @@ func (e *Exporter) exportRequirements(
 			escapeMarkdownTableCell(r.Title),
 			r.Status,
 			escapeMarkdownTableCell(r.ReleaseTag),
-			r.CreatedAt.UTC().Format("2006-01-02 15:04"),
+			timeutil.InLocal(r.CreatedAt).Format("2006-01-02 15:04"),
 			mdFileName,
 			mdFileName,
 		)
@@ -547,7 +548,7 @@ func (e *Exporter) exportManagedData(
 			if engine != "postgres" {
 				target = path.Join(archiveRoot, strings.TrimPrefix(path.Clean("/"+relPath), "/"))
 			}
-			return writeZipStream(zw, target, r, time.Now().UTC())
+			return writeZipStream(zw, target, r, timeutil.Now())
 		})
 		if err != nil {
 			if errors.Is(err, docker.ErrResourceNotInitialized) {
@@ -580,12 +581,12 @@ func renderRequirementMarkdown(r domain.Requirement, atts []exportedAttachmentJS
 	var b strings.Builder
 	fmt.Fprintf(&b, "# #%d %s\n\n", r.SeqNumber, r.Title)
 	fmt.Fprintf(&b, "- **状态**：`%s`\n", r.Status)
-	fmt.Fprintf(&b, "- **创建时间**：%s\n", r.CreatedAt.UTC().Format(time.RFC3339))
+	fmt.Fprintf(&b, "- **创建时间**：%s\n", timeutil.InLocal(r.CreatedAt).Format(time.RFC3339))
 	if r.AcceptedAt != nil {
-		fmt.Fprintf(&b, "- **验收通过时间**：%s\n", r.AcceptedAt.UTC().Format(time.RFC3339))
+		fmt.Fprintf(&b, "- **验收通过时间**：%s\n", timeutil.InLocal(*r.AcceptedAt).Format(time.RFC3339))
 	}
 	if r.DeployedAt != nil {
-		fmt.Fprintf(&b, "- **上线时间**：%s\n", r.DeployedAt.UTC().Format(time.RFC3339))
+		fmt.Fprintf(&b, "- **上线时间**：%s\n", timeutil.InLocal(*r.DeployedAt).Format(time.RFC3339))
 	}
 	if strings.TrimSpace(r.BranchName) != "" {
 		fmt.Fprintf(&b, "- **关联分支**：`%s`\n", r.BranchName)
@@ -629,7 +630,9 @@ func writeZipBytes(zw *zip.Writer, name string, data []byte, modTime time.Time) 
 
 func writeZipStream(zw *zip.Writer, name string, r io.Reader, modTime time.Time) (int64, error) {
 	if modTime.IsZero() {
-		modTime = time.Now().UTC()
+		modTime = timeutil.Now()
+	} else {
+		modTime = timeutil.InLocal(modTime)
 	}
 	hdr := &zip.FileHeader{
 		Name:     strings.TrimPrefix(filepath.ToSlash(name), "/"),

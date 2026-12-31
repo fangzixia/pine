@@ -13,6 +13,7 @@ import (
 	"pine/internal/auth"
 	"pine/internal/domain"
 	"pine/internal/llm"
+	"pine/internal/tokens"
 )
 
 // allowedOrgSettingKeys 定义租户管理员可自行修改且在执行链路真实生效的组织设置白名单。
@@ -406,9 +407,13 @@ func (s *Server) handleListMembers(w http.ResponseWriter, r *http.Request, org *
 	return nil
 }
 
-// handleGetTokenSummary 返回组织 AI 调用 Token 统计汇总、近 7 天趋势、阶段分布与近期明细。
+// handleGetTokenSummary 返回组织 AI 调用 Token 统计汇总、每日趋势、阶段分布与近期明细，支持 start/end 自定义自然日范围（YYYY-MM-DD）。
 func (s *Server) handleGetTokenSummary(w http.ResponseWriter, r *http.Request, org *auth.OrgContext, reqID string) error {
-	summary, err := s.tokenSvc.Summary(r.Context(), org.OrganizationID)
+	q := r.URL.Query()
+	summary, err := s.tokenSvc.Summary(r.Context(), org.OrganizationID, tokens.SummaryRange{
+		StartDate: q.Get("start"),
+		EndDate:   q.Get("end"),
+	})
 	if err != nil {
 		return err
 	}

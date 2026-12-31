@@ -9,6 +9,7 @@ import (
 
 	"pine/internal/db"
 	"pine/internal/domain"
+	"pine/internal/timeutil"
 )
 
 // RecordAIUsage 持久化单次 AI 执行器调用的 Token 遥测明细，自动归属组织/项目/需求/阶段。
@@ -58,22 +59,23 @@ func (p *PGStore) GetRequirementTokenTotal(ctx context.Context, orgID, reqID str
 	return t.input, t.output, nil
 }
 
-// AggregateTokenStats 在数据库侧对组织全量 AI 调用事件聚合累计值、近 7 天趋势与阶段分布。
-func (p *PGStore) AggregateTokenStats(ctx context.Context, orgID string, since time.Time) (domain.TokenStatsAggregate, error) {
+// AggregateTokenStats 在数据库侧对指定时间区间 [start, end) 内的组织 AI 调用事件聚合总量、每日趋势与阶段分布。
+func (p *PGStore) AggregateTokenStats(ctx context.Context, orgID string, start, end time.Time) (domain.TokenStatsAggregate, error) {
 	out := domain.TokenStatsAggregate{DailyTrend: make([]domain.TokenDailyStat, 0), ByPhase: make([]domain.TokenPhaseStat, 0)}
 	if err := p.pool.QueryRow(ctx, `
 		SELECT COALESCE(SUM(token_input), 0), COALESCE(SUM(token_output), 0), COUNT(*)::int
-		FROM ai_usage_events WHERE organization_id = $1::uuid
-	`, orgID).Scan(&out.TotalInput, &out.TotalOutput, &out.CallCount); err != nil {
-		return domain.TokenStatsAggregate{}, fmt.Errorf("聚合组织 Token 累计值失败: %w", err)
+		FROM ai_usage_events
+		WHERE organization_id = $1::uuid AND created_at >= $2 AND created_at < $3
+	`, orgID, start, end).Scan(&out.TotalInput, &out.TotalOutput, &out.CallCount); err != nil {
+		return domain.TokenStatsAggregate{}, fmt.Errorf("聚合组织 Token 区间累计值失败: %w", err)
 	}
 	rows, err := p.pool.Query(ctx, `
-		SELECT to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD') AS day,
+		SELECT to_char(created_at AT TIME ZONE $4, 'YYYY-MM-DD') AS day,
 		       COUNT(*)::int, SUM(token_input), SUM(token_output)
 		FROM ai_usage_events
-		WHERE organization_id = $1::uuid AND created_at >= $2
+		WHERE organization_id = $1::uuid AND created_at >= $2 AND created_at < $3
 		GROUP BY day ORDER BY day
-	`, orgID, since)
+	`, orgID, start, end, timeutil.TimezoneName())
 	if err != nil {
 		return domain.TokenStatsAggregate{}, fmt.Errorf("聚合 Token 每日趋势失败: %w", err)
 	}
@@ -94,9 +96,10 @@ func (p *PGStore) AggregateTokenStats(ctx context.Context, orgID string, since t
 
 	phaseRows, err := p.pool.Query(ctx, `
 		SELECT phase, COUNT(*)::int, SUM(token_input), SUM(token_output)
-		FROM ai_usage_events WHERE organization_id = $1::uuid
+		FROM ai_usage_events
+		WHERE organization_id = $1::uuid AND created_at >= $2 AND created_at < $3
 		GROUP BY phase
-	`, orgID)
+	`, orgID, start, end)
 	if err != nil {
 		return domain.TokenStatsAggregate{}, fmt.Errorf("聚合 Token 阶段分布失败: %w", err)
 	}
@@ -115,8 +118,8 @@ func (p *PGStore) AggregateTokenStats(ctx context.Context, orgID string, since t
 	return out, nil
 }
 
-// ListTokenUsageEvents 返回组织近期 Token 统计明细（limit<=0 时最多返回 5000 条，按时间倒序）。
-func (p *PGStore) ListTokenUsageEvents(ctx context.Context, orgID string, limit int) ([]domain.TokenUsageEvent, error) {
+// ListTokenUsageEvents 返回组织指定时间区间 [start, end) 内的近期 Token 统计明细（limit<=0 时最多返回 5000 条，按时间倒序）。
+func (p *PGStore) ListTokenUsageEvents(ctx context.Context, orgID string, start, end time.Time, limit int) ([]domain.TokenUsageEvent, error) {
 	if limit <= 0 || limit > 5000 {
 		limit = 5000
 	}
@@ -124,10 +127,10 @@ func (p *PGStore) ListTokenUsageEvents(ctx context.Context, orgID string, limit 
 		SELECT id::text, organization_id::text, COALESCE(project_id::text, ''), COALESCE(requirement_id::text, ''),
 		       COALESCE(job_id::text, ''), phase, provider, model, token_input, token_output, duration_ms, created_at
 		FROM ai_usage_events
-		WHERE organization_id = $1::uuid
+		WHERE organization_id = $1::uuid AND created_at >= $2 AND created_at < $3
 		ORDER BY created_at DESC
-		LIMIT $2
-	`, orgID, limit)
+		LIMIT $4
+	`, orgID, start, end, limit)
 	if err != nil {
 		return nil, fmt.Errorf("查询 Token 统计明细失败: %w", err)
 	}
@@ -147,15 +150,16 @@ func (p *PGStore) ListTokenUsageEvents(ctx context.Context, orgID string, limit 
 	return out, nil
 }
 
-// GetOrgTodayTokens 返回指定组织今日（UTC 当日）累计 AI 调用 Token 总量，用于平台级租户配额校验。
+// GetOrgTodayTokens 返回指定组织今日（平台本地时区当日，默认 UTC+8）累计 AI 调用 Token 总量，用于平台级租户配额校验。
 func (p *PGStore) GetOrgTodayTokens(ctx context.Context, orgID string) (int64, error) {
 	var total int64
+	todayStart := timeutil.StartOfDay(timeutil.Now())
 	err := p.pool.QueryRow(ctx, `
 		SELECT COALESCE(SUM(token_input + token_output), 0)
 		FROM ai_usage_events
 		WHERE organization_id = $1::uuid
-		  AND created_at >= date_trunc('day', NOW() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'
-	`, orgID).Scan(&total)
+		  AND created_at >= $2
+	`, orgID, todayStart).Scan(&total)
 	if err != nil {
 		return 0, fmt.Errorf("查询组织今日 Token 用量失败: %w", err)
 	}

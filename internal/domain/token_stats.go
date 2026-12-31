@@ -62,10 +62,10 @@ type TokenStatsAggregate struct {
 	ByPhase     []TokenPhaseStat
 }
 
-// TokenSummary 汇总组织累计与近 7 天的 Token 统计及近期调用明细。
+// TokenSummary 汇总指定时间范围（默认近 7 天，按平台本地时区 UTC+8 自然日切分）的 Token 统计与调用明细。
 type TokenSummary struct {
-	PeriodStart string            `json:"period_start"` // 近 7 天起始日期 YYYY-MM-DD
-	PeriodEnd   string            `json:"period_end"`   // 当日 YYYY-MM-DD
+	PeriodStart string            `json:"period_start"` // 统计起始日期 YYYY-MM-DD（含）
+	PeriodEnd   string            `json:"period_end"`   // 统计结束日期 YYYY-MM-DD（含）
 	TotalInput  int64             `json:"total_input"`
 	TotalOutput int64             `json:"total_output"`
 	TotalTokens int64             `json:"total_tokens"`

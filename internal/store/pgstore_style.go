@@ -10,6 +10,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"pine/internal/domain"
+	"pine/internal/timeutil"
 )
 
 // GetProjectStyle 查询指定项目的产品风格与编译后的设计规范（未配置时返回 nil）。
@@ -57,7 +58,7 @@ func (p *PGStore) UpsertProjectStyle(ctx context.Context, style domain.ProjectSt
 	if s := strings.TrimSpace(style.SourceProjectID); s != "" {
 		srcPtr = &s
 	}
-	now := time.Now().UTC()
+	now := timeutil.Now()
 	var updatedAt time.Time
 	err = p.pool.QueryRow(ctx, `
 		INSERT INTO project_styles (

@@ -449,8 +449,38 @@ export function formatRelativeTime(iso?: string): string {
   return `${diffDay} 天前`;
 }
 
+/** 平台统一时间处理基准时区（东八区 UTC+8），与服务端保持自然日与展示口径一致 */
+export const PINE_TIMEZONE = 'Asia/Shanghai';
+
+const pineDatePartsFormatter = new Intl.DateTimeFormat('en-CA', {
+  timeZone: PINE_TIMEZONE,
+  year: 'numeric',
+  month: '2-digit',
+  day: '2-digit',
+});
+
+const pineTimeFormatter = new Intl.DateTimeFormat('zh-CN', {
+  timeZone: PINE_TIMEZONE,
+  hour12: false,
+  hour: '2-digit',
+  minute: '2-digit',
+  second: '2-digit',
+});
+
 /**
- * 将服务端 ISO 时间戳按浏览器本地时区格式化为 HH:mm:ss（避免直接截取 UTC 字符串导致 8 小时偏差）。
+ * 将服务端 ISO 时间戳按平台基准时区（UTC+8）格式化为 YYYY-MM-DD 自然日，用于图表与列表分桶。
+ */
+export function formatLocalDate(iso?: string): string {
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) {
+    return iso.slice(0, 10);
+  }
+  return pineDatePartsFormatter.format(d);
+}
+
+/**
+ * 将服务端 ISO 时间戳按平台基准时区（UTC+8）格式化为 HH:mm:ss（避免直接截取 UTC 字符串导致 8 小时偏差）。
  */
 export function formatLocalTime(iso?: string): string {
   if (!iso) return '--:--:--';
@@ -458,12 +488,19 @@ export function formatLocalTime(iso?: string): string {
   if (Number.isNaN(d.getTime())) {
     return iso.slice(11, 19) || '--:--:--';
   }
-  return d.toLocaleTimeString('zh-CN', {
-    hour12: false,
-    hour: '2-digit',
-    minute: '2-digit',
-    second: '2-digit',
-  });
+  return pineTimeFormatter.format(d);
+}
+
+/**
+ * 将服务端 ISO 时间戳按平台基准时区（UTC+8）格式化为 YYYY-MM-DD HH:mm:ss。
+ */
+export function formatLocalDateTime(iso?: string): string {
+  if (!iso) return '—';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) {
+    return iso;
+  }
+  return `${pineDatePartsFormatter.format(d)} ${pineTimeFormatter.format(d)}`;
 }
 
 /**

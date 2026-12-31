@@ -19,6 +19,7 @@ import (
 	"pine/internal/deploy"
 	"pine/internal/domain"
 	"pine/internal/llm"
+	"pine/internal/timeutil"
 )
 
 // DeployScriptStore 定义部署代理读写项目级部署脚本（部署经验）所需的最小存储契约。
@@ -375,7 +376,7 @@ func registerDeployTools(
 				fmt.Fprintf(&sb, "最近验证版本：%s\n", ds.LastVersionTag)
 			}
 			if ds.LastVerifiedAt != nil {
-				fmt.Fprintf(&sb, "最近验证时间：%s\n", ds.LastVerifiedAt.Format(time.RFC3339))
+				fmt.Fprintf(&sb, "最近验证时间：%s\n", timeutil.InLocal(*ds.LastVerifiedAt).Format(time.RFC3339))
 			}
 			if strings.TrimSpace(ds.Notes) != "" {
 				fmt.Fprintf(&sb, "部署说明：\n%s\n", strings.TrimSpace(ds.Notes))

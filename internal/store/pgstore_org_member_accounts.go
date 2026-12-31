@@ -14,6 +14,7 @@ import (
 	"pine/internal/auth"
 	"pine/internal/db"
 	"pine/internal/domain"
+	"pine/internal/timeutil"
 )
 
 // CreateOrgMemberAccount 由组织所有者/管理员按邮箱为本组织新增成员：
@@ -45,7 +46,7 @@ func (p *PGStore) CreateOrgMemberAccount(ctx context.Context, input domain.Creat
 		return nil, err
 	}
 
-	now := time.Now().UTC()
+	now := timeutil.Now()
 	var existingUserID string
 	err = tx.QueryRow(ctx, `
 		SELECT id::text FROM users WHERE lower(email) = $1 AND deleted_at IS NULL
@@ -181,7 +182,7 @@ func (p *PGStore) AcceptOrgInvitation(ctx context.Context, userID, email, invite
 		}
 		return nil, err
 	}
-	now := time.Now().UTC()
+	now := timeutil.Now()
 	if _, err := tx.Exec(ctx, `
 		INSERT INTO organization_members (organization_id, user_id, role, created_at, updated_at)
 		VALUES ($1::uuid, $2::uuid, $3, $4, $4)

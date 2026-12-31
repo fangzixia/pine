@@ -1,7 +1,13 @@
 import { LitElement, css, html } from 'lit';
 import { customElement, state } from 'lit/decorators.js';
-import { api, type Job, type TokenSummary } from '../api/client';
-import { appState, formatLocalTime, formatRelativeTime, formatTokens } from '../state/app-state';
+import { api, ApiClientError, type Job, type TokenSummary } from '../api/client';
+import {
+  appState,
+  formatLocalDate,
+  formatLocalDateTime,
+  formatRelativeTime,
+  formatTokens,
+} from '../state/app-state';
 import {
   pineBadgeStyles,
   pineBaseStyles,
@@ -13,16 +19,52 @@ import { pineIcon } from '../components/pine-icons';
 import '../components/pine-charts';
 import '../components/pine-empty-state';
 import '../components/ui';
+import type { PineSegmentedOption } from '../components/ui';
 import '../components/templates';
 
+type StatsRangePreset = 'today' | '7d' | '30d' | 'custom';
+
+const RANGE_PRESET_OPTIONS: readonly PineSegmentedOption[] = [
+  { value: 'today', label: '今天' },
+  { value: '7d', label: '近 7 天' },
+  { value: '30d', label: '近 30 天' },
+];
+
+const MAX_RANGE_DAYS = 366;
+
+/** 基于 YYYY-MM-DD 字符串向前或向后偏移指定天数，返回 YYYY-MM-DD */
+function shiftDateString(dateStr: string, offsetDays: number): string {
+  const [y, m, d] = dateStr.split('-').map(Number);
+  if (!y || !m || !d) return dateStr;
+  const dt = new Date(Date.UTC(y, m - 1, d + offsetDays));
+  const yy = dt.getUTCFullYear();
+  const mm = String(dt.getUTCMonth() + 1).padStart(2, '0');
+  const dd = String(dt.getUTCDate()).padStart(2, '0');
+  return `${yy}-${mm}-${dd}`;
+}
+
+/** 计算两个 YYYY-MM-DD 自然日（闭区间）包含的天数 */
+function diffDaysInclusive(startStr: string, endStr: string): number {
+  const [sy, sm, sd] = startStr.split('-').map(Number);
+  const [ey, em, ed] = endStr.split('-').map(Number);
+  if (!sy || !sm || !sd || !ey || !em || !ed) return 0;
+  const startMs = Date.UTC(sy, sm - 1, sd);
+  const endMs = Date.UTC(ey, em - 1, ed);
+  return Math.floor((endMs - startMs) / (24 * 3600 * 1000)) + 1;
+}
+
 /**
- * 用量统计视图：集中呈现当前组织的 Token 消耗概览、近 7 天趋势、平均任务耗时、阶段分布与调用明细。
+ * 用量统计视图：按平台基准时区（UTC+8）自然日呈现当前组织的 Token 消耗概览、趋势、平均任务耗时、阶段分布与调用明细，
+ * 支持快捷时间范围切换与自定义起止日期查询。
  */
 @customElement('pine-stats-view')
 export class PineStatsView extends LitElement {
   @state() private tokenSummary: TokenSummary | null = null;
   @state() private jobs: Job[] = [];
   @state() private loading = true;
+  @state() private preset: StatsRangePreset = '7d';
+  @state() private startDate = '';
+  @state() private endDate = '';
 
   static override styles = [
     pineBaseStyles,
@@ -37,44 +79,44 @@ export class PineStatsView extends LitElement {
         gap: 20px;
         padding-bottom: 48px;
       }
+      .range-toolbar {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        flex-wrap: wrap;
+        justify-content: flex-end;
+      }
+      .date-range-group {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        padding: 3px 6px;
+        border-radius: var(--pine-radius-md);
+        background: var(--pine-surface);
+        border: 1px solid var(--pine-border);
+      }
+      .date-input {
+        height: 26px;
+        padding: 0 6px;
+        border: none;
+        background: transparent;
+        color: var(--pine-text);
+        font-family: var(--pine-font-mono);
+        font-size: 12px;
+        outline: none;
+      }
+      .date-input:focus {
+        color: var(--pine-primary);
+      }
+      .date-sep {
+        font-size: 12px;
+        color: var(--pine-text-faint);
+        user-select: none;
+      }
       .kpi-grid {
         display: grid;
         grid-template-columns: repeat(3, minmax(0, 1fr));
         gap: 16px;
-      }
-      .kpi-card {
-        display: flex;
-        flex-direction: column;
-        justify-content: space-between;
-        overflow: hidden;
-      }
-      .kpi-body {
-        padding: 18px 20px 10px;
-      }
-      .kpi-head {
-        display: flex;
-        align-items: center;
-        gap: 10px;
-      }
-      .kpi-title {
-        font-size: 13.5px;
-        font-weight: 600;
-        color: var(--pine-text-secondary);
-      }
-      .kpi-val {
-        font-size: 26px;
-        font-weight: 700;
-        line-height: 1.15;
-        letter-spacing: -0.02em;
-        color: var(--pine-text);
-        margin: 12px 0 4px;
-      }
-      .kpi-sub {
-        font-size: 12px;
-        color: var(--pine-text-muted);
-      }
-      .kpi-spark {
-        padding: 0 12px 10px;
       }
       .num-col {
         text-align: right;
@@ -82,6 +124,10 @@ export class PineStatsView extends LitElement {
       }
       table.pine-table th.num-col {
         text-align: right;
+      }
+      .trend-scroll {
+        max-height: 440px;
+        overflow-y: auto;
       }
       .bar-cell {
         min-width: 110px;
@@ -139,6 +185,9 @@ export class PineStatsView extends LitElement {
         .kpi-grid {
           grid-template-columns: 1fr;
         }
+        .range-toolbar {
+          justify-content: flex-start;
+        }
       }
     `,
   ];
@@ -150,6 +199,7 @@ export class PineStatsView extends LitElement {
   override connectedCallback(): void {
     super.connectedCallback();
     appState.addEventListener('change', this.onAppStateChange);
+    this.initDefaultRange();
     void this.load();
   }
 
@@ -158,23 +208,93 @@ export class PineStatsView extends LitElement {
     appState.removeEventListener('change', this.onAppStateChange);
   }
 
+  private todayDate(): string {
+    return formatLocalDate(new Date().toISOString());
+  }
+
+  private initDefaultRange(): void {
+    if (this.startDate && this.endDate) return;
+    const today = this.todayDate();
+    this.preset = '7d';
+    this.startDate = shiftDateString(today, -6);
+    this.endDate = today;
+  }
+
+  private applyPreset(preset: StatsRangePreset): void {
+    if (preset === 'custom') return;
+    const today = this.todayDate();
+    const offset = preset === 'today' ? 0 : preset === '30d' ? -29 : -6;
+    this.preset = preset;
+    this.startDate = shiftDateString(today, offset);
+    this.endDate = today;
+    void this.load();
+  }
+
+  private onDateInput(kind: 'start' | 'end', value: string): void {
+    if (kind === 'start') {
+      this.startDate = value;
+    } else {
+      this.endDate = value;
+    }
+    this.preset = this.detectPreset(this.startDate, this.endDate);
+  }
+
+  private detectPreset(start: string, end: string): StatsRangePreset {
+    const today = this.todayDate();
+    if (end === today) {
+      if (start === today) return 'today';
+      if (start === shiftDateString(today, -6)) return '7d';
+      if (start === shiftDateString(today, -29)) return '30d';
+    }
+    return 'custom';
+  }
+
+  private handleCustomQuery(): void {
+    if (!this.startDate || !this.endDate) {
+      appState.showToast('请选择完整的开始日期与结束日期', 'warning');
+      return;
+    }
+    if (this.startDate > this.endDate) {
+      appState.showToast('开始日期不能晚于结束日期', 'warning');
+      return;
+    }
+    const span = diffDaysInclusive(this.startDate, this.endDate);
+    if (span > MAX_RANGE_DAYS) {
+      appState.showToast(`单次查询跨度不能超过 ${MAX_RANGE_DAYS} 天`, 'warning');
+      return;
+    }
+    this.preset = this.detectPreset(this.startDate, this.endDate);
+    void this.load();
+  }
+
   private async load(): Promise<void> {
     this.loading = true;
     await appState.ready;
     try {
       const canTokenStats = appState.can('tokens:read');
+      const range = this.startDate && this.endDate ? { start: this.startDate, end: this.endDate } : undefined;
       const [summary, jobs] = await Promise.all([
-        canTokenStats ? api.getTokenSummary().catch(() => null) : Promise.resolve(null),
+        canTokenStats ? api.getTokenSummary(range) : Promise.resolve(null),
         api.listJobs().catch(() => [] as Job[]),
       ]);
       this.tokenSummary = summary ?? null;
-      appState.tokenSummary = this.tokenSummary;
+      if (this.preset === '7d' && this.tokenSummary) {
+        appState.tokenSummary = this.tokenSummary;
+      }
       this.jobs = jobs ?? [];
-    } catch {
-      appState.showToast('加载用量统计失败', 'danger');
+    } catch (err) {
+      const msg = err instanceof ApiClientError ? err.message : '加载用量统计失败';
+      appState.showToast(msg, 'danger');
     } finally {
       this.loading = false;
     }
+  }
+
+  private rangeLabel(days: number): string {
+    if (this.preset === 'today' || days <= 1) return '今日';
+    if (this.preset === '7d') return '近 7 天';
+    if (this.preset === '30d') return '近 30 天';
+    return `${days} 天内`;
   }
 
   private phaseLabel(phase: string): string {
@@ -188,6 +308,7 @@ export class PineStatsView extends LitElement {
       style: '风格分析',
       diagnose: '故障诊断',
       ui_review: '界面审查',
+      learn: '经验沉淀',
     };
     return names[phase] ?? (phase || '其他');
   }
@@ -202,18 +323,35 @@ export class PineStatsView extends LitElement {
     const canTokenStats = appState.can('tokens:read');
     const summary = this.tokenSummary;
     const trend = summary?.daily_trend ?? [];
-    const weekTokens = trend.reduce((sum, d) => sum + d.token_total, 0);
-    const weekCalls = trend.reduce((sum, d) => sum + (d.calls ?? 0), 0);
+    const periodStart = summary?.period_start || this.startDate;
+    const periodEnd = summary?.period_end || this.endDate;
+    const rangeDays = Math.max(trend.length, 1);
+    const rangeLabel = this.rangeLabel(rangeDays);
+    const periodBadge =
+      periodStart && periodEnd
+        ? periodStart === periodEnd
+          ? periodStart
+          : `${periodStart} 至 ${periodEnd}`
+        : '';
+
+    const rangeTokens = summary?.total_tokens ?? 0;
+    const rangeCalls = summary?.call_count ?? 0;
+    const avgDailyTokens = Math.round(rangeTokens / rangeDays);
     const maxDailyTokens = Math.max(...trend.map((d) => d.token_total), 1);
 
-    const tokenSpark = trend.length > 0 ? trend.map((d) => d.token_total) : [0, 0, 0, 0, 0, 0, 0];
-    const callSpark = trend.length > 0 ? trend.map((d) => d.calls ?? 0) : [0, 0, 0, 0, 0, 0, 0];
+    const tokenSpark = trend.length > 1 ? trend.map((d) => d.token_total) : [0, rangeTokens];
+    const callSpark = trend.length > 1 ? trend.map((d) => d.calls ?? 0) : [0, rangeCalls];
 
-    const sevenDaysAgo = Date.now() - 7 * 24 * 3600 * 1000;
-    const completedRecent = this.jobs.filter(
-      (j) => j.started_at && j.finished_at && new Date(j.created_at).getTime() >= sevenDaysAgo
-    );
-    const recentDurs = completedRecent.map((j) =>
+    // 按当前查询区间（UTC+8 自然日闭区间）过滤已完成任务并按自然日分桶，确保平均耗时与统计范围严格一致。
+    const completedInRange = this.jobs.filter((j) => {
+      if (!j.started_at || !j.finished_at) return false;
+      const day = formatLocalDate(j.created_at);
+      if (!day) return false;
+      if (periodStart && day < periodStart) return false;
+      if (periodEnd && day > periodEnd) return false;
+      return true;
+    });
+    const recentDurs = completedInRange.map((j) =>
       Math.max(
         1,
         Math.round((new Date(j.finished_at!).getTime() - new Date(j.started_at!).getTime()) / 1000)
@@ -225,10 +363,10 @@ export class PineStatsView extends LitElement {
         : 0;
     const avgLabel = recentDurs.length === 0 ? '—' : this.formatDuration(avgSec);
 
-    // 按近 7 天日期分桶计算每日平均耗时，确保耗时趋势与自然日严格对齐。
     const durByDay = new Map<string, { sum: number; count: number }>();
-    for (const j of completedRecent) {
-      const day = new Date(j.created_at).toISOString().slice(0, 10);
+    for (const j of completedInRange) {
+      const day = formatLocalDate(j.created_at);
+      if (!day) continue;
       const sec = Math.max(
         1,
         Math.round((new Date(j.finished_at!).getTime() - new Date(j.started_at!).getTime()) / 1000)
@@ -239,29 +377,83 @@ export class PineStatsView extends LitElement {
       durByDay.set(day, cur);
     }
     const durSpark =
-      trend.length > 0
+      trend.length > 1
         ? trend.map((d) => {
             const b = durByDay.get(d.date);
             return b && b.count > 0 ? Math.round(b.sum / b.count) : 0;
           })
-        : [0, 0, 0, 0, 0, 0, 0];
+        : [0, avgSec];
 
     const phaseTotalTokens = (summary?.by_phase ?? []).reduce((s, p) => s + p.token_total, 0) || 1;
+    const isDirty = Boolean(
+      summary && (this.startDate !== summary.period_start || this.endDate !== summary.period_end)
+    );
+    const todayMax = this.todayDate();
+    const eventsCount = (summary?.events ?? []).length;
 
     return html`
       <pine-dashboard-layout heading="用量统计">
-        ${summary
-          ? html`<span slot="header-meta" class="badge st-info tnum">${summary.period_start} 至 ${summary.period_end}</span>`
+        ${periodBadge
+          ? html`<span slot="header-meta" class="badge st-info tnum">${periodBadge}</span>`
           : null}
-        <button
-          slot="header-actions"
-          type="button"
-          class="btn btn-outline btn-sm"
-          ?disabled=${this.loading}
-          @click=${() => this.load()}
-        >
-          ${pineIcon('refresh', 14)} 刷新
-        </button>
+
+        <div slot="header-actions" class="range-toolbar">
+          <pine-segmented
+            size="sm"
+            ariaLabel="统计时间范围快捷切换"
+            .options=${RANGE_PRESET_OPTIONS}
+            .value=${this.preset === 'custom' ? '' : this.preset}
+            ?disabled=${this.loading}
+            @change=${(e: CustomEvent<{ value: string }>) =>
+              this.applyPreset(e.detail.value as StatsRangePreset)}
+          ></pine-segmented>
+
+          <div class="date-range-group">
+            <input
+              type="date"
+              class="date-input"
+              aria-label="开始日期"
+              .value=${this.startDate}
+              max=${this.endDate || todayMax}
+              ?disabled=${this.loading}
+              @input=${(e: Event) => this.onDateInput('start', (e.target as HTMLInputElement).value)}
+              @keydown=${(e: KeyboardEvent) => {
+                if (e.key === 'Enter') this.handleCustomQuery();
+              }}
+            />
+            <span class="date-sep">至</span>
+            <input
+              type="date"
+              class="date-input"
+              aria-label="结束日期"
+              .value=${this.endDate}
+              min=${this.startDate || ''}
+              max=${todayMax}
+              ?disabled=${this.loading}
+              @input=${(e: Event) => this.onDateInput('end', (e.target as HTMLInputElement).value)}
+              @keydown=${(e: KeyboardEvent) => {
+                if (e.key === 'Enter') this.handleCustomQuery();
+              }}
+            />
+            <button
+              type="button"
+              class=${isDirty ? 'btn btn-primary btn-xs' : 'btn btn-outline btn-xs'}
+              ?disabled=${this.loading}
+              @click=${() => this.handleCustomQuery()}
+            >
+              查询
+            </button>
+          </div>
+
+          <button
+            type="button"
+            class="btn btn-outline btn-sm"
+            ?disabled=${this.loading}
+            @click=${() => this.load()}
+          >
+            ${pineIcon('refresh', 14)} 刷新
+          </button>
+        </div>
 
         ${!canTokenStats
           ? html`
@@ -278,8 +470,8 @@ export class PineStatsView extends LitElement {
             : html`
                 <div slot="kpis" class="kpi-grid">
                   <pine-stat-card
-                    label="累计 Token 总量"
-                    value=${summary ? formatTokens(summary.total_tokens) : '—'}
+                    label=${`${rangeLabel} Token 总量`}
+                    value=${summary ? formatTokens(rangeTokens) : '—'}
                     sub=${summary
                       ? `输入 ${formatTokens(summary.total_input)} · 输出 ${formatTokens(summary.total_output)}`
                       : '—'}
@@ -290,9 +482,11 @@ export class PineStatsView extends LitElement {
                   </pine-stat-card>
 
                   <pine-stat-card
-                    label="累计 AI 调用次数"
-                    value=${summary ? `${summary.call_count.toLocaleString('zh-CN')} 次` : '—'}
-                    sub=${`近 7 天 ${weekCalls.toLocaleString('zh-CN')} 次 · ${formatTokens(weekTokens)} Token`}
+                    label=${`${rangeLabel} AI 调用次数`}
+                    value=${summary ? `${rangeCalls.toLocaleString('zh-CN')} 次` : '—'}
+                    sub=${rangeDays > 1
+                      ? `日均 ${formatTokens(avgDailyTokens)} Token · 共 ${rangeDays} 天`
+                      : `当日合计 ${formatTokens(rangeTokens)} Token`}
                     icon="sparkles"
                     tone="ai"
                   >
@@ -300,9 +494,9 @@ export class PineStatsView extends LitElement {
                   </pine-stat-card>
 
                   <pine-stat-card
-                    label="近 7 天平均耗时"
+                    label=${`${rangeLabel}平均耗时`}
                     value=${avgLabel}
-                    sub=${`近 7 天完成 ${recentDurs.length} 次任务`}
+                    sub=${`${rangeLabel}完成 ${recentDurs.length} 次任务`}
                     icon="jobs"
                     tone="ok"
                   >
@@ -313,47 +507,49 @@ export class PineStatsView extends LitElement {
                 <div class="grid-2" style="align-items:start;">
                   <pine-data-table ?empty=${trend.length === 0} emptyIcon="trending-up" emptyTitle="暂无趋势数据">
                     <div slot="header" class="section-head">
-                      <h2>近 7 天 Token 趋势</h2>
-                      <span class="header-meta tnum">合计 ${formatTokens(weekTokens)}</span>
+                      <h2>${rangeDays > 1 ? `${rangeLabel} Token 趋势` : '当日 Token 统计'}</h2>
+                      <span class="header-meta tnum">合计 ${formatTokens(rangeTokens)}</span>
                     </div>
-                    <table class="pine-table">
-                      <thead>
-                        <tr>
-                          <th>日期</th>
-                          <th class="num-col">调用</th>
-                          <th class="num-col">输入</th>
-                          <th class="num-col">输出</th>
-                          <th class="num-col">合计</th>
-                          <th class="bar-cell">趋势</th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        ${trend.map((d) => {
-                          const pct =
-                            d.token_total > 0 ? Math.max(4, Math.round((d.token_total / maxDailyTokens) * 100)) : 0;
-                          return html`
-                            <tr>
-                              <td class="mono tnum" style="font-size:12.5px;">${d.date}</td>
-                              <td class="num-col tnum muted">${d.calls ?? 0}</td>
-                              <td class="num-col tnum muted">${formatTokens(d.token_input)}</td>
-                              <td class="num-col tnum muted">${formatTokens(d.token_output)}</td>
-                              <td class="num-col tnum" style="font-weight:600;">${formatTokens(d.token_total)}</td>
-                              <td class="bar-cell">
-                                <div class="bar-track">
-                                  <div class="bar-fill" style="width:${pct}%;"></div>
-                                </div>
-                              </td>
-                            </tr>
-                          `;
-                        })}
-                      </tbody>
-                    </table>
+                    <div class="trend-scroll">
+                      <table class="pine-table">
+                        <thead>
+                          <tr>
+                            <th>日期</th>
+                            <th class="num-col">调用</th>
+                            <th class="num-col">输入</th>
+                            <th class="num-col">输出</th>
+                            <th class="num-col">合计</th>
+                            <th class="bar-cell">趋势</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          ${trend.map((d) => {
+                            const pct =
+                              d.token_total > 0 ? Math.max(4, Math.round((d.token_total / maxDailyTokens) * 100)) : 0;
+                            return html`
+                              <tr>
+                                <td class="mono tnum" style="font-size:12.5px;">${d.date}</td>
+                                <td class="num-col tnum muted">${d.calls ?? 0}</td>
+                                <td class="num-col tnum muted">${formatTokens(d.token_input)}</td>
+                                <td class="num-col tnum muted">${formatTokens(d.token_output)}</td>
+                                <td class="num-col tnum" style="font-weight:600;">${formatTokens(d.token_total)}</td>
+                                <td class="bar-cell">
+                                  <div class="bar-track">
+                                    <div class="bar-fill" style="width:${pct}%;"></div>
+                                  </div>
+                                </td>
+                              </tr>
+                            `;
+                          })}
+                        </tbody>
+                      </table>
+                    </div>
                   </pine-data-table>
 
                   <pine-data-table
                     ?empty=${(summary?.by_phase ?? []).length === 0}
                     emptyIcon="layers"
-                    emptyTitle="暂无阶段统计"
+                    emptyTitle="所选时间范围内暂无阶段统计"
                   >
                     <div slot="header" class="section-head">
                       <h2>按执行阶段分布</h2>
@@ -399,13 +595,13 @@ export class PineStatsView extends LitElement {
                 </div>
 
                 <pine-data-table
-                  ?empty=${(summary?.events ?? []).length === 0}
+                  ?empty=${eventsCount === 0}
                   emptyIcon="file-text"
-                  emptyTitle="暂无 AI 调用记录"
+                  emptyTitle="所选时间范围内暂无 AI 调用记录"
                 >
                   <div slot="header" class="section-head">
                     <h2>Token 统计明细</h2>
-                    <span class="header-meta tnum">近 ${(summary?.events ?? []).length} 条</span>
+                    <span class="header-meta tnum">${eventsCount >= 50 ? '最新 50 条' : `共 ${eventsCount} 条`}</span>
                   </div>
                   <table class="pine-table">
                     <thead>
@@ -424,7 +620,7 @@ export class PineStatsView extends LitElement {
                         const total = (ev.token_input ?? 0) + (ev.token_output ?? 0);
                         return html`
                           <tr>
-                            <td class="muted tnum" style="white-space:nowrap;" title=${formatLocalTime(ev.created_at)}>
+                            <td class="muted tnum" style="white-space:nowrap;" title=${formatLocalDateTime(ev.created_at)}>
                               ${formatRelativeTime(ev.created_at)}
                             </td>
                             <td><span class="badge st-neutral">${this.phaseLabel(ev.phase)}</span></td>
