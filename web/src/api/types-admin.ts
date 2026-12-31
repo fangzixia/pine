@@ -170,8 +170,12 @@ export interface AdminAuthzSavePayload {
 
 export type OrgSettingsMap = Record<string, unknown>;
 
-export type LLMProviderType = 'openai_compat' | 'openai_chat' | 'openai_codex' | 'anthropic' | 'gemini';
+export type LLMProviderType = 'openai_compat' | 'openai_chat' | 'anthropic' | 'gemini';
 
+/** 系统级 AI 引擎类型（三者平级，可互相替换） */
+export type SystemAIEngine = 'builtin' | 'codex' | 'antigravity';
+
+export type CodexAuthMode = 'oauth' | 'api_key';
 export type AntigravityAuthMode = 'oauth_bundle' | 'adc' | 'api_key';
 
 export interface CodexDeviceStartResponse {
@@ -182,24 +186,24 @@ export interface CodexDeviceStartResponse {
   expires_in: number;
 }
 
-export interface CodexDevicePollResponse {
-  status: 'pending' | 'authorized';
-  message: string;
-  provider?: OrgLLMProvider;
-  account_email?: string;
-  account_id?: string;
-  expires_at?: string;
+export interface BuiltinEngineStatus {
+  ready: boolean;
+  provider_name: string;
+  model: string;
+  provider_count: number;
 }
 
-export interface CodexImportResponse {
-  provider: OrgLLMProvider;
-  account_email?: string;
-  account_id?: string;
-  expires_at?: string;
+export interface CodexEngineStatus {
+  ready: boolean;
+  auth_mode: CodexAuthMode;
+  account_email: string;
+  expires_at: string;
+  updated_at: string;
+  model: string;
 }
 
 export interface AntigravityEngineStatus {
-  configured: boolean;
+  ready: boolean;
   auth_mode: AntigravityAuthMode;
   source: string;
   model: string;
@@ -207,18 +211,18 @@ export interface AntigravityEngineStatus {
   has_gemini_api_key: boolean;
 }
 
-export interface CodexCLIEngineStatus {
-  configured: boolean;
-  source: string;
-  provider_name: string;
-  account_email: string;
-  expires_at: string;
-  model: string;
+export interface AIEnginesStatus {
+  active_engine: SystemAIEngine;
+  builtin: BuiltinEngineStatus;
+  codex: CodexEngineStatus;
+  antigravity: AntigravityEngineStatus;
 }
 
-export interface CLIEnginesStatus {
-  antigravity: AntigravityEngineStatus;
-  codex: CodexCLIEngineStatus;
+export interface CodexDevicePollResponse {
+  status: 'pending' | 'authorized';
+  message: string;
+  account_email?: string;
+  engines?: AIEnginesStatus;
 }
 
 export interface OrgLLMProvider {

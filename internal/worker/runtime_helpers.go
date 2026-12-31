@@ -69,7 +69,6 @@ func (w *Worker) resolveLLMRequestTier(ctx context.Context, orgID string, proj d
 		return req
 	}
 	var apiKey string
-	var accountID string
 	if chosen.SecretID != "" && w.deps.Cipher != nil {
 		if ct, nonce, err := w.deps.Repo.GetEncryptedSecret(ctx, orgID, chosen.SecretID); err == nil {
 			if raw, derr := w.deps.Cipher.DecryptSecret(ct, nonce); derr == nil {
@@ -78,20 +77,7 @@ func (w *Worker) resolveLLMRequestTier(ctx context.Context, orgID string, proj d
 		}
 	}
 	baseURL := llm.RewriteLocalEndpointForContainer(chosen.BaseURL)
-	if strings.EqualFold(chosen.ProviderType, "openai_codex") {
-		if strings.TrimSpace(apiKey) == "" {
-			return req
-		}
-		payload, rerr := w.refreshCodexSecret(ctx, orgID, chosen.SecretID, apiKey)
-		if rerr != nil || strings.TrimSpace(payload.AccessToken) == "" {
-			return req
-		}
-		apiKey = payload.AccessToken
-		accountID = payload.AccountID
-		if strings.TrimSpace(baseURL) == "" {
-			baseURL = llm.CodexDefaultBaseURL
-		}
-	} else if strings.TrimSpace(apiKey) == "" && !llm.IsLocalEndpoint(baseURL) {
+	if strings.TrimSpace(apiKey) == "" && !llm.IsLocalEndpoint(baseURL) {
 		return req
 	}
 	model := chosen.DefaultModel
@@ -103,7 +89,6 @@ func (w *Worker) resolveLLMRequestTier(ctx context.Context, orgID string, proj d
 		BaseURL:      baseURL,
 		Model:        model,
 		APIKey:       apiKey,
-		AccountID:    accountID,
 	}
 }
 
@@ -125,37 +110,57 @@ func (w *Worker) refreshCodexSecret(ctx context.Context, orgID, secretID, rawCre
 	return w.codexRefresher.EnsureFresh(ctx, orgID+":"+secretID, rawCred, persist)
 }
 
-// resolveEffectiveAgentExecution 解析本次编码任务生效的执行模式（builtin | cli）与外部 CLI 驱动配置（Antigravity / Codex）。
-// 项目级显式配置优先，其次继承组织默认编码引擎配置。
-func (w *Worker) resolveEffectiveAgentExecution(ctx context.Context, orgID string, proj domain.Project) (string, agent.CLIConfig) {
+// resolveSystemEngine 解析当前组织与项目生效的系统级 AI 引擎配置（builtin | codex | antigravity 三者平级可互相替换）。
+// 项目显式指定了非 builtin 引擎时优先使用项目覆盖，否则使用组织默认系统引擎 ai_engine。
+func (w *Worker) resolveSystemEngine(ctx context.Context, orgID string, proj domain.Project) agent.EngineConfig {
 	settings, _ := w.deps.Repo.GetOrgSettings(ctx, orgID)
-	mode := strings.ToLower(strings.TrimSpace(proj.AgentMode))
-	driver := strings.ToLower(strings.TrimSpace(proj.AgentCLIDriver))
 
-	// 若项目未显式切换到 cli，则继承组织默认引擎设置。
-	if mode != "cli" {
-		if orgMode, ok := settings["agent_mode"].(string); ok && strings.EqualFold(strings.TrimSpace(orgMode), "cli") {
-			mode = "cli"
-			if driver == "" {
-				if orgDriver, ok := settings["agent_cli_driver"].(string); ok {
-					driver = strings.ToLower(strings.TrimSpace(orgDriver))
-				}
+	engineType := domain.NormalizeSystemEngine(proj.AgentMode)
+	if engineType == "" && strings.EqualFold(strings.TrimSpace(proj.AgentMode), "cli") {
+		engineType = domain.NormalizeSystemEngine(proj.AgentCLIDriver)
+	}
+	if engineType == "" || engineType == domain.SystemEngineBuiltin {
+		if orgEngine, ok := settings["ai_engine"].(string); ok {
+			if norm := domain.NormalizeSystemEngine(orgEngine); norm != "" {
+				engineType = norm
 			}
+		}
+	}
+	if engineType == "" {
+		engineType = domain.SystemEngineBuiltin
+	}
+
+	cfg := agent.EngineConfig{Type: engineType}
+	switch engineType {
+	case domain.SystemEngineCodex:
+		if am, ok := settings["codex_auth_mode"].(string); ok && strings.TrimSpace(am) != "" {
+			cfg.AuthMode = strings.ToLower(strings.TrimSpace(am))
 		} else {
-			mode = "builtin"
+			cfg.AuthMode = "oauth"
 		}
-	}
-	if mode != "cli" {
-		return "builtin", agent.CLIConfig{}
-	}
-	if driver == "" {
-		if orgDriver, ok := settings["agent_cli_driver"].(string); ok {
-			driver = strings.ToLower(strings.TrimSpace(orgDriver))
+		if m, ok := settings["codex_model"].(string); ok {
+			cfg.Model = strings.TrimSpace(m)
 		}
-	}
-	cfg := agent.CLIConfig{Driver: driver}
-	switch driver {
-	case "antigravity":
+		if proj.LLMModelOverride != "" {
+			cfg.Model = proj.LLMModelOverride
+		}
+		secretID, raw := w.resolveLatestSecretWithIDByKind(ctx, orgID, "engine_codex_creds")
+		if raw != "" {
+			if cfg.AuthMode == "oauth" {
+				if refreshed, rerr := w.refreshCodexSecret(ctx, orgID, secretID, raw); rerr == nil {
+					if b, merr := json.Marshal(refreshed); merr == nil {
+						cfg.CredentialsPayload = string(b)
+					} else {
+						cfg.CredentialsPayload = raw
+					}
+				} else {
+					cfg.CredentialsPayload = raw
+				}
+			} else {
+				cfg.CredentialsPayload = raw
+			}
+		}
+	case domain.SystemEngineAntigravity:
 		if am, ok := settings["antigravity_auth_mode"].(string); ok && strings.TrimSpace(am) != "" {
 			cfg.AuthMode = strings.ToLower(strings.TrimSpace(am))
 		} else {
@@ -167,8 +172,8 @@ func (w *Worker) resolveEffectiveAgentExecution(ctx context.Context, orgID strin
 		if proj.LLMModelOverride != "" {
 			cfg.Model = proj.LLMModelOverride
 		}
-		cfg.CredentialsPayload = w.resolveLatestSecretPlainByKind(ctx, orgID, "cli_antigravity_creds")
-		// 当认证方式为 api_key 且未单独上传 Antigravity 密钥时，自动复用组织已配置的 Gemini API Key 渠道。
+		_, cfg.CredentialsPayload = w.resolveLatestSecretWithIDByKind(ctx, orgID, "engine_antigravity_creds")
+		// 当认证方式为 api_key 且未单独托管 Antigravity 密钥时，自动复用组织已配置的 Gemini API Key 渠道。
 		if cfg.CredentialsPayload == "" && cfg.AuthMode == "api_key" {
 			if providers, err := w.deps.Repo.ListLLMProviders(ctx, orgID); err == nil {
 				for _, p := range providers {
@@ -183,61 +188,77 @@ func (w *Worker) resolveEffectiveAgentExecution(ctx context.Context, orgID strin
 				}
 			}
 		}
-	case "codex":
-		cfg.AuthMode = "oauth"
-		if m, ok := settings["codex_cli_model"].(string); ok {
-			cfg.Model = strings.TrimSpace(m)
-		}
-		if proj.LLMModelOverride != "" {
-			cfg.Model = proj.LLMModelOverride
-		}
-		// 优先复用组织已绑定的 openai_codex 订阅渠道（自动检查并刷新令牌），其次回退独立托管的 cli_codex_creds。
-		if providers, err := w.deps.Repo.ListLLMProviders(ctx, orgID); err == nil {
-			for _, p := range providers {
-				if p.Enabled && strings.EqualFold(p.ProviderType, "openai_codex") && p.SecretID != "" && w.deps.Cipher != nil {
-					if ct, nonce, gerr := w.deps.Repo.GetEncryptedSecret(ctx, orgID, p.SecretID); gerr == nil {
-						if raw, derr := w.deps.Cipher.DecryptSecret(ct, nonce); derr == nil && strings.TrimSpace(raw) != "" {
-							if refreshed, rerr := w.refreshCodexSecret(ctx, orgID, p.SecretID, raw); rerr == nil {
-								if b, merr := json.Marshal(refreshed); merr == nil {
-									cfg.CredentialsPayload = string(b)
-									if cfg.Model == "" {
-										cfg.Model = p.DefaultModel
-									}
-									break
-								}
-							}
-							cfg.CredentialsPayload = raw
-							break
-						}
-					}
+	}
+	return cfg
+}
+
+// resolveLLMRequestForEngine 为需要直接调用 LLM 网关的阶段（内置引擎、控制面部署/记忆整理等）解析模型请求：
+// 当当前系统引擎为 codex（OAuth / API Key）或 antigravity（API Key）时自动派生可用网关请求，否则走标准模型渠道解析。
+func (w *Worker) resolveLLMRequestForEngine(ctx context.Context, orgID string, proj domain.Project, engine agent.EngineConfig, preferTier string) llm.ChatRequest {
+	switch engine.EffectiveType() {
+	case domain.SystemEngineCodex:
+		if cred := strings.TrimSpace(engine.CredentialsPayload); cred != "" {
+			model := strings.TrimSpace(engine.Model)
+			if model == "" {
+				model = "gpt-5.3-codex"
+			}
+			if engine.AuthMode == "api_key" {
+				return llm.ChatRequest{
+					ProviderType: "openai_compat",
+					Model:        model,
+					APIKey:       cred,
+				}
+			}
+			if parsed, err := llm.ParseCodexCredential(cred); err == nil && strings.TrimSpace(parsed.AccessToken) != "" {
+				return llm.ChatRequest{
+					ProviderType: "openai_codex",
+					BaseURL:      llm.CodexDefaultBaseURL,
+					Model:        model,
+					APIKey:       parsed.AccessToken,
+					AccountID:    parsed.AccountID,
 				}
 			}
 		}
-		if cfg.CredentialsPayload == "" {
-			cfg.CredentialsPayload = w.resolveLatestSecretPlainByKind(ctx, orgID, "cli_codex_creds")
+	case domain.SystemEngineAntigravity:
+		if engine.AuthMode == "api_key" && strings.TrimSpace(engine.CredentialsPayload) != "" {
+			model := strings.TrimSpace(engine.Model)
+			if model == "" {
+				model = "gemini-2.5-pro"
+			}
+			return llm.ChatRequest{
+				ProviderType: "gemini",
+				Model:        model,
+				APIKey:       strings.TrimSpace(engine.CredentialsPayload),
+			}
 		}
 	}
-	return mode, cfg
+	return w.resolveLLMRequestTier(ctx, orgID, proj, preferTier)
 }
 
-func (w *Worker) resolveLatestSecretPlainByKind(ctx context.Context, orgID, kind string) string {
+func (w *Worker) hasReadySystemEngine(ctx context.Context, orgID string, proj domain.Project) bool {
+	engine := w.resolveSystemEngine(ctx, orgID, proj)
+	llmReq := w.resolveLLMRequestForEngine(ctx, orgID, proj, engine, "standard")
+	return engine.IsReady(llmReq)
+}
+
+func (w *Worker) resolveLatestSecretWithIDByKind(ctx context.Context, orgID, kind string) (string, string) {
 	if w.deps.Cipher == nil {
-		return ""
+		return "", ""
 	}
 	secrets, err := w.deps.Repo.ListSecrets(ctx, orgID)
 	if err != nil {
-		return ""
+		return "", ""
 	}
 	for _, s := range secrets {
 		if s.Kind == kind {
 			if ct, nonce, gerr := w.deps.Repo.GetEncryptedSecret(ctx, orgID, s.ID); gerr == nil {
 				if raw, derr := w.deps.Cipher.DecryptSecret(ct, nonce); derr == nil && strings.TrimSpace(raw) != "" {
-					return strings.TrimSpace(raw)
+					return s.ID, strings.TrimSpace(raw)
 				}
 			}
 		}
 	}
-	return ""
+	return "", ""
 }
 
 // resolveSandboxDriver 统一返回平台部署配置的隔离沙箱驱动（docker / cloud）。

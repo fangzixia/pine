@@ -1,0 +1,430 @@
+// 系统 AI 引擎（builtin | codex | antigravity 三者平级）状态查询、Codex 设备码授权与托管凭据管理接口。
+package server
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"strings"
+	"time"
+
+	"pine/internal/agent"
+	"pine/internal/apperr"
+	"pine/internal/auth"
+	"pine/internal/domain"
+	"pine/internal/llm"
+)
+
+// handleGetAIEnginesStatus 返回当前组织三个平级系统 AI 引擎（builtin / codex / antigravity）的激活状态与脱敏就绪信息。
+func (s *Server) handleGetAIEnginesStatus(w http.ResponseWriter, r *http.Request, org *auth.OrgContext, reqID string) error {
+	status, err := s.buildAIEnginesStatus(r.Context(), org.OrganizationID)
+	if err != nil {
+		return err
+	}
+	writeJSON(w, http.StatusOK, status, reqID)
+	return nil
+}
+
+func (s *Server) buildAIEnginesStatus(ctx context.Context, orgID string) (map[string]any, error) {
+	settings, _ := s.repo.GetOrgSettings(ctx, orgID)
+	secrets, _ := s.repo.ListSecrets(ctx, orgID)
+	providers, _ := s.repo.ListLLMProviders(ctx, orgID)
+
+	activeEngine := domain.SystemEngineBuiltin
+	if raw, ok := settings["ai_engine"].(string); ok {
+		if norm := domain.NormalizeSystemEngine(raw); norm != "" {
+			activeEngine = norm
+		}
+	}
+
+	// 1. 内置 Thin Harness 就绪态（平台内置引擎或组织已启用模型渠道）
+	builtinReady := false
+	builtinProviderName := ""
+	builtinModel := ""
+	if engines, err := s.repo.ListAIEngines(ctx); err == nil {
+		if eng, _, ok := llm.SelectPlatformEngine(engines, "standard"); ok {
+			builtinReady = true
+			builtinProviderName = "平台内置引擎 (" + eng.Code + ")"
+			builtinModel = eng.Model
+		}
+	}
+	enabledProviders := 0
+	hasGeminiProvider := false
+	for i := range providers {
+		p := providers[i]
+		if !p.Enabled {
+			continue
+		}
+		enabledProviders++
+		if strings.EqualFold(p.ProviderType, "gemini") && p.SecretID != "" {
+			hasGeminiProvider = true
+		}
+		if p.IsDefault && (p.SecretID != "" || llm.IsLocalEndpoint(p.BaseURL)) {
+			builtinReady = true
+			builtinProviderName = p.DisplayName
+			builtinModel = p.DefaultModel
+		}
+	}
+	if !builtinReady && enabledProviders > 0 {
+		for i := range providers {
+			p := providers[i]
+			if p.Enabled && (p.SecretID != "" || llm.IsLocalEndpoint(p.BaseURL)) {
+				builtinReady = true
+				builtinProviderName = p.DisplayName
+				builtinModel = p.DefaultModel
+				break
+			}
+		}
+	}
+
+	// 2. OpenAI Codex 与 Google Antigravity 独立系统引擎托管凭据状态
+	var codexSecret, agSecret *domain.SecretMeta
+	for i := range secrets {
+		switch secrets[i].Kind {
+		case "engine_codex_creds":
+			if codexSecret == nil {
+				codexSecret = &secrets[i]
+			}
+		case "engine_antigravity_creds":
+			if agSecret == nil {
+				agSecret = &secrets[i]
+			}
+		}
+	}
+
+	codexAuthMode, _ := settings["codex_auth_mode"].(string)
+	if codexAuthMode == "" {
+		codexAuthMode = "oauth"
+	}
+	codexModel, _ := settings["codex_model"].(string)
+	codexEmail := ""
+	codexExpiresAt := ""
+	codexUpdatedAt := ""
+	if codexSecret != nil {
+		codexUpdatedAt = codexSecret.CreatedAt.UTC().Format(time.RFC3339)
+		if codexSecret.ExpiresAt != nil {
+			codexExpiresAt = codexSecret.ExpiresAt.UTC().Format(time.RFC3339)
+		}
+		if codexAuthMode == "oauth" && s.cipher != nil {
+			if ct, nonce, gerr := s.repo.GetEncryptedSecret(ctx, orgID, codexSecret.ID); gerr == nil {
+				if raw, derr := s.cipher.DecryptSecret(ct, nonce); derr == nil {
+					if parsed, perr := llm.ParseCodexCredential(raw); perr == nil {
+						codexEmail = parsed.Email
+						if !parsed.ExpiresAt.IsZero() {
+							codexExpiresAt = parsed.ExpiresAt.UTC().Format(time.RFC3339)
+						}
+					}
+				}
+			}
+		}
+	}
+
+	agAuthMode, _ := settings["antigravity_auth_mode"].(string)
+	if agAuthMode == "" {
+		agAuthMode = "oauth_bundle"
+	}
+	agModel, _ := settings["antigravity_model"].(string)
+	agReady := agSecret != nil || (agAuthMode == "api_key" && hasGeminiProvider)
+	agSource := ""
+	agUpdatedAt := ""
+	if agSecret != nil {
+		agSource = agAuthMode
+		agUpdatedAt = agSecret.CreatedAt.UTC().Format(time.RFC3339)
+	} else if agAuthMode == "api_key" && hasGeminiProvider {
+		agSource = "reused_gemini_provider"
+	}
+
+	return map[string]any{
+		"active_engine": activeEngine,
+		"builtin": map[string]any{
+			"ready":          builtinReady,
+			"provider_name":  builtinProviderName,
+			"model":          builtinModel,
+			"provider_count": enabledProviders,
+		},
+		"codex": map[string]any{
+			"ready":         codexSecret != nil,
+			"auth_mode":     codexAuthMode,
+			"account_email": codexEmail,
+			"expires_at":    codexExpiresAt,
+			"updated_at":    codexUpdatedAt,
+			"model":         codexModel,
+		},
+		"antigravity": map[string]any{
+			"ready":              agReady,
+			"auth_mode":          agAuthMode,
+			"source":             agSource,
+			"model":              agModel,
+			"updated_at":         agUpdatedAt,
+			"has_gemini_api_key": hasGeminiProvider,
+		},
+	}, nil
+}
+
+// handleCodexEngineDeviceStart 启动 OpenAI Codex 系统引擎的设备码 OAuth 授权流程（无需本机回环回调）。
+func (s *Server) handleCodexEngineDeviceStart(w http.ResponseWriter, r *http.Request, _ *auth.OrgContext, reqID string) error {
+	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
+	defer cancel()
+	res, err := llm.StartCodexDeviceAuth(ctx, nil)
+	if err != nil {
+		return apperr.BadRequest("CODEX_DEVICE_START_FAILED", err.Error())
+	}
+	writeJSON(w, http.StatusOK, res, reqID)
+	return nil
+}
+
+// handleCodexEngineDevicePoll 轮询 Codex 设备码授权状态；授权成功后加密托管凭据并返回三引擎最新状态。
+func (s *Server) handleCodexEngineDevicePoll(w http.ResponseWriter, r *http.Request, org *auth.OrgContext, reqID string) error {
+	var body struct {
+		DeviceAuthID string `json:"device_auth_id"`
+		UserCode     string `json:"user_code"`
+		Model        string `json:"model"`
+		Activate     bool   `json:"activate"`
+	}
+	if err := decodeJSON(r, &body); err != nil {
+		return err
+	}
+	if strings.TrimSpace(body.DeviceAuthID) == "" || strings.TrimSpace(body.UserCode) == "" {
+		return apperr.Validation("缺少设备授权标识或用户验证码", map[string]string{"device_auth_id": "必填", "user_code": "必填"})
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
+	defer cancel()
+	pollRes, err := llm.PollCodexDeviceAuth(ctx, nil, body.DeviceAuthID, body.UserCode)
+	if err != nil {
+		return apperr.BadRequest("CODEX_DEVICE_POLL_FAILED", err.Error())
+	}
+	if pollRes.Status != "authorized" {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"status":  "pending",
+			"message": pollRes.Message,
+		}, reqID)
+		return nil
+	}
+
+	encoded, err := json.Marshal(pollRes.Payload)
+	if err != nil {
+		return err
+	}
+	var exp *time.Time
+	if !pollRes.Payload.ExpiresAt.IsZero() {
+		t := pollRes.Payload.ExpiresAt.UTC()
+		exp = &t
+	}
+	if _, err := s.authSvc.StoreSecret(r.Context(), org, "", "org", "engine_codex_creds", "Codex Engine Credentials", string(encoded), exp); err != nil {
+		return err
+	}
+
+	patch := map[string]any{"codex_auth_mode": "oauth"}
+	if strings.TrimSpace(body.Model) != "" {
+		patch["codex_model"] = strings.TrimSpace(body.Model)
+	}
+	if body.Activate {
+		patch["ai_engine"] = domain.SystemEngineCodex
+	}
+	if err := s.repo.UpdateOrgSettings(r.Context(), org.OrganizationID, patch); err != nil {
+		return err
+	}
+	s.recordAudit(r.Context(), org, "ai_engine.codex_connect", "org", org.OrganizationID,
+		"通过设备码授权绑定 OpenAI Codex 系统引擎",
+		map[string]any{"auth_mode": "oauth", "model": strings.TrimSpace(body.Model), "activate": body.Activate})
+
+	status, err := s.buildAIEnginesStatus(r.Context(), org.OrganizationID)
+	if err != nil {
+		return err
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status":        "authorized",
+		"message":       "OpenAI Codex 订阅授权成功并已加密托管",
+		"account_email": pollRes.Payload.Email,
+		"engines":       status,
+	}, reqID)
+	return nil
+}
+
+// handleSaveCodexEngineCredentials 校验并加密保存 OpenAI Codex 系统引擎凭据（支持导入 ~/.codex/auth.json 或 OpenAI API Key）。
+func (s *Server) handleSaveCodexEngineCredentials(w http.ResponseWriter, r *http.Request, org *auth.OrgContext, reqID string) error {
+	var body struct {
+		AuthMode    string `json:"auth_mode"` // oauth | api_key
+		Credentials string `json:"credentials"`
+		Model       string `json:"model"`
+		Activate    bool   `json:"activate"`
+	}
+	if err := decodeJSON(r, &body); err != nil {
+		return err
+	}
+	authMode := strings.ToLower(strings.TrimSpace(body.AuthMode))
+	if authMode == "" {
+		authMode = "oauth"
+	}
+	switch authMode {
+	case "oauth", "api_key":
+	default:
+		return apperr.Validation("不支持的 Codex 认证方式："+authMode, map[string]string{"auth_mode": "仅支持 oauth | api_key"})
+	}
+	trimmed := strings.TrimSpace(body.Credentials)
+	if trimmed == "" {
+		return apperr.Validation("凭据内容不能为空", map[string]string{"credentials": "必填"})
+	}
+
+	toStore := trimmed
+	var exp *time.Time
+	if authMode == "oauth" {
+		payload, err := llm.ParseCodexCredential(trimmed)
+		if err != nil {
+			return apperr.Validation("Codex auth.json 凭据格式无效："+err.Error(), map[string]string{"credentials": err.Error()})
+		}
+		encoded, err := json.Marshal(payload)
+		if err != nil {
+			return err
+		}
+		toStore = string(encoded)
+		if !payload.ExpiresAt.IsZero() {
+			t := payload.ExpiresAt.UTC()
+			exp = &t
+		}
+	} else if len(trimmed) < 10 {
+		return apperr.Validation("OpenAI API Key 长度无效", map[string]string{"credentials": "无效密钥"})
+	}
+
+	if _, err := s.authSvc.StoreSecret(r.Context(), org, "", "org", "engine_codex_creds", "Codex Engine Credentials", toStore, exp); err != nil {
+		return err
+	}
+	patch := map[string]any{"codex_auth_mode": authMode}
+	if strings.TrimSpace(body.Model) != "" {
+		patch["codex_model"] = strings.TrimSpace(body.Model)
+	}
+	if body.Activate {
+		patch["ai_engine"] = domain.SystemEngineCodex
+	}
+	if err := s.repo.UpdateOrgSettings(r.Context(), org.OrganizationID, patch); err != nil {
+		return err
+	}
+	s.recordAudit(r.Context(), org, "ai_engine.codex_credentials", "org", org.OrganizationID,
+		fmt.Sprintf("更新 OpenAI Codex 系统引擎凭据（认证方式：%s）", authMode),
+		map[string]any{"auth_mode": authMode, "model": strings.TrimSpace(body.Model)})
+
+	status, err := s.buildAIEnginesStatus(r.Context(), org.OrganizationID)
+	if err != nil {
+		return err
+	}
+	writeJSON(w, http.StatusOK, status, reqID)
+	return nil
+}
+
+// handleSaveAntigravityEngineCredentials 校验并加密托管 Google Antigravity 系统引擎凭据（订阅凭据包 / GCP ADC / Gemini API Key）。
+func (s *Server) handleSaveAntigravityEngineCredentials(w http.ResponseWriter, r *http.Request, org *auth.OrgContext, reqID string) error {
+	var body struct {
+		AuthMode    string `json:"auth_mode"` // oauth_bundle | adc | api_key
+		Credentials string `json:"credentials"`
+		Model       string `json:"model"`
+		Activate    bool   `json:"activate"`
+	}
+	if err := decodeJSON(r, &body); err != nil {
+		return err
+	}
+	authMode := strings.ToLower(strings.TrimSpace(body.AuthMode))
+	if authMode == "" {
+		authMode = "oauth_bundle"
+	}
+	switch authMode {
+	case "oauth_bundle", "adc", "api_key":
+	default:
+		return apperr.Validation("不支持的 Antigravity 认证方式："+authMode, map[string]string{"auth_mode": "仅支持 oauth_bundle | adc | api_key"})
+	}
+	trimmed := strings.TrimSpace(body.Credentials)
+	if trimmed == "" {
+		return apperr.Validation("凭据内容不能为空", map[string]string{"credentials": "必填"})
+	}
+
+	toStore := trimmed
+	switch authMode {
+	case "oauth_bundle":
+		_, normalized, err := agent.ValidateAntigravityBundle(trimmed)
+		if err != nil {
+			return apperr.Validation(err.Error(), map[string]string{"credentials": err.Error()})
+		}
+		toStore = normalized
+	case "adc":
+		var obj map[string]any
+		if err := json.Unmarshal([]byte(trimmed), &obj); err != nil {
+			return apperr.Validation("Google Cloud ADC 凭据必须为有效 JSON（application_default_credentials.json）", map[string]string{"credentials": "JSON 格式无效"})
+		}
+		if _, hasType := obj["type"]; !hasType {
+			return apperr.Validation("ADC JSON 缺少 type 字段，请确认上传的是 application_default_credentials.json", map[string]string{"credentials": "缺少 type 字段"})
+		}
+	case "api_key":
+		if len(trimmed) < 10 {
+			return apperr.Validation("Gemini API Key 长度无效", map[string]string{"credentials": "无效密钥"})
+		}
+	}
+
+	if _, err := s.authSvc.StoreSecret(r.Context(), org, "", "org", "engine_antigravity_creds", "Antigravity Engine Credentials", toStore, nil); err != nil {
+		return err
+	}
+	patch := map[string]any{"antigravity_auth_mode": authMode}
+	if strings.TrimSpace(body.Model) != "" {
+		patch["antigravity_model"] = strings.TrimSpace(body.Model)
+	}
+	if body.Activate {
+		patch["ai_engine"] = domain.SystemEngineAntigravity
+	}
+	if err := s.repo.UpdateOrgSettings(r.Context(), org.OrganizationID, patch); err != nil {
+		return err
+	}
+	s.recordAudit(r.Context(), org, "ai_engine.antigravity_credentials", "org", org.OrganizationID,
+		fmt.Sprintf("更新 Google Antigravity 系统引擎凭据（认证方式：%s）", authMode),
+		map[string]any{"auth_mode": authMode, "model": strings.TrimSpace(body.Model)})
+
+	status, err := s.buildAIEnginesStatus(r.Context(), org.OrganizationID)
+	if err != nil {
+		return err
+	}
+	writeJSON(w, http.StatusOK, status, reqID)
+	return nil
+}
+
+// handleDeleteAIEngineCredentials 解绑并软删除指定系统 AI 引擎（codex / antigravity）的托管凭据。
+func (s *Server) handleDeleteAIEngineCredentials(w http.ResponseWriter, r *http.Request, org *auth.OrgContext, reqID string) error {
+	engine := strings.ToLower(strings.TrimSpace(r.PathValue("engine")))
+	var kind string
+	switch engine {
+	case domain.SystemEngineCodex:
+		kind = "engine_codex_creds"
+	case domain.SystemEngineAntigravity:
+		kind = "engine_antigravity_creds"
+	default:
+		return apperr.Validation("不支持解绑该引擎凭据："+engine, map[string]string{"engine": "仅支持 codex | antigravity"})
+	}
+	if err := s.repo.DeleteSecretsByKind(r.Context(), org.OrganizationID, kind); err != nil {
+		return err
+	}
+	s.recordAudit(r.Context(), org, "ai_engine.delete_credentials", "org", org.OrganizationID,
+		"解绑 "+engine+" 系统引擎托管凭据", map[string]any{"engine": engine})
+
+	status, err := s.buildAIEnginesStatus(r.Context(), org.OrganizationID)
+	if err != nil {
+		return err
+	}
+	writeJSON(w, http.StatusOK, status, reqID)
+	return nil
+}
+
+// resolveCodexAccessToken 在控制面侧解析并按需并发安全刷新 Codex 订阅令牌，刷新后写回加密密钥库。
+func (s *Server) resolveCodexAccessToken(ctx context.Context, orgID, secretID, rawCred string) (llm.CodexTokenPayload, error) {
+	if s.codexRefresher == nil {
+		return llm.ParseCodexCredential(rawCred)
+	}
+	persist := func(pCtx context.Context, encoded string, expiresAt *time.Time) error {
+		if secretID == "" || s.cipher == nil {
+			return nil
+		}
+		ct, nonce, err := s.cipher.EncryptSecret(encoded)
+		if err != nil {
+			return err
+		}
+		return s.repo.UpdateEncryptedSecret(pCtx, orgID, secretID, ct, nonce, expiresAt)
+	}
+	return s.codexRefresher.EnsureFresh(ctx, orgID+":"+secretID, rawCred, persist)
+}

@@ -40,6 +40,7 @@ type AnalyzeRequest struct {
 	WorkspaceTreeIndex       string // 预扫描的工作区目录树索引
 	Sandbox                  sandbox.Provider
 	SandboxID                string
+	Engine                   EngineConfig
 	LLMRequest               llm.ChatRequest
 	Timeout                  time.Duration
 	MaxTotalTokens           int64 // 可选分析阶段 Token 预算上限，<=0 时默认 800,000
@@ -62,21 +63,26 @@ type AnalyzeResult struct {
 	DurationMS         int64
 }
 
-// AnalyzeAgent 封装基于统一 Thin Harness 的只读深度需求分析智能体（Analyze Profile）：
-// 仅授予只读代码浏览与检索工具，严禁写入或修改代码，并强制通过结构化工具提交分析结论。
+// AnalyzeAgent 封装只读深度需求分析智能体（Analyze Profile）：
+// 支持 builtin（Thin Harness）、codex 与 antigravity 三个平级系统 AI 引擎。
 type AnalyzeAgent struct {
-	runner *harness.Runner
+	runner  *harness.Runner
+	gateway *llm.Gateway
 }
 
 // NewAnalyzeAgent 创建只读深度需求分析智能体。
 func NewAnalyzeAgent(gw *llm.Gateway) *AnalyzeAgent {
 	return &AnalyzeAgent{
-		runner: harness.NewRunner(gw),
+		runner:  harness.NewRunner(gw),
+		gateway: gw,
 	}
 }
 
 // Execute 启动只读代码感知分析会话，返回经结构化校验的优化方案、只读验收标准与待确认问题。
 func (a *AnalyzeAgent) Execute(ctx context.Context, req AnalyzeRequest) (*AnalyzeResult, error) {
+	if req.Engine.IsExternal() {
+		return a.executeWithExternalEngine(ctx, req)
+	}
 	if req.LLMRequest.ProviderType == "" || req.LLMRequest.ProviderType == "mock" {
 		return nil, errors.New("尚未配置可用的真实 AI 模型渠道，无法执行需求分析")
 	}
@@ -464,4 +470,83 @@ func truncateAnalyzeRunes(s string, maxLen int) string {
 		return s
 	}
 	return string(rs[:maxLen]) + "..."
+}
+
+// executeWithExternalEngine 使用与内置 Harness 同级的系统引擎（OpenAI Codex / Google Antigravity）
+// 在只读代码沙箱中完成需求分析优化，并解析结构化 JSON 结论。
+func (a *AnalyzeAgent) executeWithExternalEngine(ctx context.Context, req AnalyzeRequest) (*AnalyzeResult, error) {
+	start := time.Now()
+	emit := func(ev Event) {
+		if req.OnEvent != nil && strings.TrimSpace(ev.Text) != "" {
+			req.OnEvent(ev)
+		}
+	}
+	emit(Event{
+		Kind: "ai",
+		Text: fmt.Sprintf("深度需求分析已启动（系统引擎：%s，只读代码环境），开始结合代码库分析需求...", req.Engine.DisplayLabel()),
+	})
+
+	sysCtx := buildAnalyzeSystemPrompt(req)
+	userCtx := buildAnalyzeUserPrompt(req, false)
+	prompt := fmt.Sprintf(`%s
+
+---
+
+%s
+
+---
+
+【只读分析与输出契约】
+1. 当前处于只读需求分析阶段，严禁修改、创建或删除代码仓库中的任何文件。
+2. 请结合当前工作区真实代码完成分析后，在最终回复末尾输出一个合法的 JSON 对象（可使用 `+"```json"+` 代码块），严格包含以下字段：
+{
+  "summary": "面向产品用户的一句话中文摘要",
+  "refined_prd": "面向产品用户的精炼需求说明（Markdown）",
+  "acceptance_criteria": "精炼的核心验收要点（Markdown 列表，2~5 条）",
+  "codebase_handoff": "面向后续编码阶段的内部代码交接摘要（文件路径、关键符号与测试入口，800 字以内）",
+  "ready": true,
+  "questions": []
+}
+当存在直接影响交付的关键业务歧义时，将 ready 设为 false，并在 questions 中提供 1~3 条包含 id、question、options、recommended 的中文选择题。
+`, sysCtx, userCtx)
+
+	timeout := req.Timeout
+	if timeout <= 0 {
+		timeout = 3 * time.Minute
+	}
+	runRes, err := runSandboxEngine(ctx, a.gateway, req.Sandbox, req.SandboxID, req.Engine, sandboxEngineRunOpts{
+		Prompt:   prompt,
+		ReadOnly: true,
+		Timeout:  timeout,
+		OnEvent:  req.OnEvent,
+	})
+	if err != nil {
+		return nil, err
+	}
+	res := &AnalyzeResult{
+		Turns:       max(1, runRes.Turns),
+		ToolCalls:   runRes.ToolCalls,
+		TokenInput:  runRes.TokenInput,
+		TokenOutput: runRes.TokenOutput,
+		DurationMS:  time.Since(start).Milliseconds(),
+	}
+	if ctx.Err() != nil {
+		return res, ctx.Err()
+	}
+
+	var payload analyzeSubmissionPayload
+	if perr := extractStructuredJSON(runRes.Output, &payload); perr != nil {
+		return res, fmt.Errorf("%s 未返回有效的结构化需求分析 JSON: %w", req.Engine.DisplayLabel(), perr)
+	}
+	if strings.TrimSpace(payload.Summary) == "" || strings.TrimSpace(payload.RefinedPRD) == "" || strings.TrimSpace(payload.AcceptanceCriteria) == "" {
+		return res, fmt.Errorf("%s 返回的需求分析缺少必填字段（summary / refined_prd / acceptance_criteria）", req.Engine.DisplayLabel())
+	}
+
+	res.Summary = strings.TrimSpace(payload.Summary)
+	res.RefinedPRD = strings.TrimSpace(payload.RefinedPRD)
+	res.AcceptanceCriteria = strings.TrimSpace(payload.AcceptanceCriteria)
+	res.CodebaseHandoff = truncateAnalyzeRunes(strings.TrimSpace(payload.CodebaseHandoff), 3500)
+	res.Questions = normalizeAnalysisQuestions(payload.Questions)
+	res.Ready = payload.Ready && len(res.Questions) == 0
+	return res, nil
 }

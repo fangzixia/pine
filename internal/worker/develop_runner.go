@@ -35,19 +35,20 @@ func (w *Worker) runDevelop(ctx context.Context, job domain.Job) {
 		return
 	}
 
-	// 解析生效的编码引擎模式（内置 Thin Harness 或外部官方订阅 CLI：Antigravity / Codex）与模型渠道。
-	effectiveAgentMode, cliCfg := w.resolveEffectiveAgentExecution(ctx, job.OrganizationID, projDet.Project)
-	llmReq := w.resolveLLMRequestTier(ctx, job.OrganizationID, projDet.Project, "enhanced")
-	if effectiveAgentMode == "cli" {
-		if strings.TrimSpace(cliCfg.CredentialsPayload) == "" {
-			msg := fmt.Sprintf("当前编码引擎已设为 %s CLI，但尚未配置有效订阅凭据。请前往「平台设置 → AI 引擎」按指引完成配置后重试。", cliCfg.Driver)
+	// 解析当前生效的系统 AI 引擎（builtin | codex | antigravity 三者平级可互相替换）。
+	engineCfg := w.resolveSystemEngine(ctx, job.OrganizationID, projDet.Project)
+	llmReq := w.resolveLLMRequestForEngine(ctx, job.OrganizationID, projDet.Project, engineCfg, "enhanced")
+	if !engineCfg.IsReady(llmReq) {
+		if engineCfg.IsExternal() {
+			msg := fmt.Sprintf("当前系统 AI 引擎已设为 %s，但尚未配置有效凭据。请前往「平台设置 → AI 引擎」按引导完成配置后重试。", engineCfg.DisplayLabel())
 			logFn("err", "✗ "+msg)
 			_ = w.deps.Repo.UpdateJobState(ctx, job.ID, "failed", 100, msg)
 			_ = w.deps.Repo.UpdateRequirementRuntime(ctx, job.OrganizationID, job.RequirementID, domain.StatusFailed, "", "")
 			return
 		}
-	} else if w.failIfMockLLM(ctx, job, llmReq, logFn) {
-		return
+		if w.failIfMockLLM(ctx, job, llmReq, logFn) {
+			return
+		}
 	}
 	round := reqDet.Requirement.CurrentRound
 	if round <= 0 {
@@ -119,13 +120,13 @@ func (w *Worker) runDevelop(ctx context.Context, job domain.Job) {
 
 	runProviderLabel := llmReq.ProviderType
 	runModelLabel := llmReq.Model
-	if effectiveAgentMode == "cli" {
-		runProviderLabel = "cli_" + cliCfg.Driver
-		runModelLabel = cliCfg.Model
+	if engineCfg.IsExternal() {
+		runProviderLabel = engineCfg.EffectiveType()
+		runModelLabel = engineCfg.Model
 		if runModelLabel == "" {
-			runModelLabel = cliCfg.Driver + "-subscription"
+			runModelLabel = engineCfg.EffectiveType()
 		}
-		logFn("info", fmt.Sprintf("已选用外部官方订阅引擎 %s CLI（认证方式：%s）", cliCfg.Driver, cliCfg.AuthMode))
+		logFn("info", fmt.Sprintf("已选用系统 AI 引擎 %s（认证方式：%s）", engineCfg.DisplayLabel(), engineCfg.AuthMode))
 	} else if llmReq.EngineCode != "" {
 		logFn("info", fmt.Sprintf("已选用平台内置引擎 %s（模型 %s），本次执行 Token 用量将计入统计", llmReq.EngineCode, llmReq.Model))
 	}
@@ -143,7 +144,7 @@ func (w *Worker) runDevelop(ctx context.Context, job domain.Job) {
 		Phase:          "develop",
 		Instruction:    instruction,
 		CurrentAction:  "AI 分析需求与编码中",
-		AgentMode:      effectiveAgentMode,
+		AgentMode:      engineCfg.EffectiveType(),
 		LLMProvider:    runProviderLabel,
 		LLMModel:       runModelLabel,
 		Status:         "running",
@@ -218,9 +219,7 @@ func (w *Worker) runDevelop(ctx context.Context, job domain.Job) {
 	}
 	res, execErr := w.deps.Executor.Execute(runCtx, sbx, agent.ExecuteRequest{
 		SandboxID:          inst.ID,
-		AgentMode:          effectiveAgentMode,
-		CLIDriver:          cliCfg.Driver,
-		CLIConfig:          cliCfg,
+		Engine:             engineCfg,
 		Title:              reqDet.Requirement.Title,
 		Description:        reqDet.Requirement.Description,
 		ClarifiedPRD:       clarifiedPRD,
@@ -448,11 +447,18 @@ func (w *Worker) runAnalyze(ctx context.Context, job domain.Job) {
 		return
 	}
 
-	llmReq := w.resolveLLMRequestTier(ctx, job.OrganizationID, projDet.Project, "enhanced")
-	if w.failIfMockLLM(ctx, job, llmReq, logFn) {
-		return
+	engineCfg := w.resolveSystemEngine(ctx, job.OrganizationID, projDet.Project)
+	llmReq := w.resolveLLMRequestForEngine(ctx, job.OrganizationID, projDet.Project, engineCfg, "enhanced")
+	if !engineCfg.IsReady(llmReq) {
+		if engineCfg.IsExternal() {
+			failAnalyze("", "", fmt.Sprintf("当前系统 AI 引擎已设为 %s，但尚未配置有效凭据。请前往「平台设置 → AI 引擎」按引导完成配置后重试。", engineCfg.DisplayLabel()))
+			return
+		}
+		if w.failIfMockLLM(ctx, job, llmReq, logFn) {
+			return
+		}
 	}
-	if w.deps.Gateway == nil {
+	if !engineCfg.IsExternal() && w.deps.Gateway == nil {
 		failAnalyze("", "", "AI 模型网关未初始化，无法执行需求分析")
 		return
 	}
@@ -559,6 +565,15 @@ func (w *Worker) runAnalyze(ctx context.Context, job domain.Job) {
 	round := max(1, reqDet.Requirement.CurrentRound)
 	instruction, _ := job.Payload["instruction"].(string)
 
+	analyzeProvider := llmReq.ProviderType
+	analyzeModel := llmReq.Model
+	if engineCfg.IsExternal() {
+		analyzeProvider = engineCfg.EffectiveType()
+		analyzeModel = engineCfg.Model
+		if analyzeModel == "" {
+			analyzeModel = engineCfg.EffectiveType()
+		}
+	}
 	runRec, runErr := w.deps.Repo.CreateRun(ctx, domain.RequirementRun{
 		OrganizationID: job.OrganizationID,
 		RequirementID:  job.RequirementID,
@@ -567,9 +582,9 @@ func (w *Worker) runAnalyze(ctx context.Context, job domain.Job) {
 		Phase:          "analyze",
 		Instruction:    instruction,
 		CurrentAction:  "AI 只读分析代码库与优化需求中",
-		AgentMode:      projDet.Project.AgentMode,
-		LLMProvider:    llmReq.ProviderType,
-		LLMModel:       llmReq.Model,
+		AgentMode:      engineCfg.EffectiveType(),
+		LLMProvider:    analyzeProvider,
+		LLMModel:       analyzeModel,
 		Status:         "running",
 	})
 	if runErr != nil {
@@ -616,6 +631,7 @@ func (w *Worker) runAnalyze(ctx context.Context, job domain.Job) {
 		WorkspaceTreeIndex:       treeIdx,
 		Sandbox:                  sbx,
 		SandboxID:                inst.ID,
+		Engine:                   engineCfg,
 		LLMRequest:               llmReq,
 		Timeout:                  3 * time.Minute,
 		SteerProvider: func() []string {

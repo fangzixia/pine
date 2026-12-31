@@ -100,7 +100,7 @@ export interface Project {
   managed_mode?: boolean;
   template_id?: string;
   detected_summary?: string;
-  agent_mode: 'builtin' | 'cli';
+  agent_mode: 'builtin' | 'codex' | 'antigravity' | 'cli';
   agent_cli_driver?: string;
   llm_provider_id?: string;
   llm_model_override?: string;

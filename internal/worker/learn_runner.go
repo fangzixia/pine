@@ -62,7 +62,8 @@ func (w *Worker) runLearn(ctx context.Context, job domain.Job) {
 		return
 	}
 
-	llmReq := w.resolveLLMRequestTier(ctx, job.OrganizationID, projDet.Project, "standard")
+	engineCfg := w.resolveSystemEngine(ctx, job.OrganizationID, projDet.Project)
+	llmReq := w.resolveLLMRequestForEngine(ctx, job.OrganizationID, projDet.Project, engineCfg, "standard")
 	if llmReq.ProviderType == "" || llmReq.ProviderType == "mock" {
 		logFn("info", "未配置真实大模型渠道，已跳过本次后台记忆整理")
 		_ = w.deps.Repo.UpdateJobState(ctx, job.ID, "succeeded", 100, "")

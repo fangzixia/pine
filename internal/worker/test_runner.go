@@ -370,7 +370,9 @@ func (w *Worker) runTest(ctx context.Context, job domain.Job) {
 				if projDet.Style != nil {
 					styleSpecMD = projDet.Style.CompiledSpecMD
 				}
-				llmReq := w.resolveLLMRequestTier(ctx, job.OrganizationID, projDet.Project, "standard")
+				engineCfg := w.resolveSystemEngine(ctx, job.OrganizationID, projDet.Project)
+				llmReq := w.resolveLLMRequestForEngine(ctx, job.OrganizationID, projDet.Project, engineCfg, "standard")
+				engineReady := engineCfg.IsReady(llmReq)
 				const verifyTimeout = 3 * time.Minute
 				verifyCtx, cancelVerify := context.WithTimeout(ctx, verifyTimeout+10*time.Second)
 				verifyCtx = llm.WithUsageScope(verifyCtx, llm.UsageScope{
@@ -411,6 +413,7 @@ func (w *Worker) runTest(ctx context.Context, job domain.Job) {
 					RequirementID:          job.RequirementID,
 					MemoryIndex:            verifyMemIndex,
 					MemoryStore:            w.deps.Repo,
+					Engine:                 engineCfg,
 					LLMRequest:             llmReq,
 					Timeout:                verifyTimeout,
 					OnEvent: func(ev agent.Event) {
@@ -424,7 +427,7 @@ func (w *Worker) runTest(ctx context.Context, job domain.Job) {
 				if verr != nil {
 					logFn("info", fmt.Sprintf("独立验收智能体执行遇到异常（已保留客观门禁结果）：%v", verr))
 				}
-				if llmReq.ProviderType != "mock" {
+				if engineReady {
 					if verifyRes != nil && verifyRes.Report != nil {
 						gateResults["criteria_verification"] = verifyRes.Report
 						logFn("ok", "✓ 独立验收智能体核验完成："+verifyRes.Report.Summary)
@@ -476,7 +479,7 @@ func (w *Worker) runTest(ctx context.Context, job domain.Job) {
 			// 自动退回编码智能体修复；两条自动修复分支统一受 maxAutoFixRounds 限制并逐轮递增轮次，达到上限后标记失败交人工处理。
 			if verifyRes != nil && (verifyRes.HasFailedChecks || verifyRes.HasHighVisualIssue) &&
 				w.shouldAutoFix(ctx, job.OrganizationID) &&
-				w.resolveLLMRequest(ctx, job.OrganizationID, projDet.Project).ProviderType != "mock" {
+				w.hasReadySystemEngine(ctx, job.OrganizationID, projDet.Project) {
 				roundNo := max(1, reqDet.Requirement.CurrentRound)
 				nextRound, allowed := nextAutoFixRound(verifyAutoFixRound)
 				if !allowed {
@@ -538,7 +541,7 @@ func (w *Worker) runTest(ctx context.Context, job domain.Job) {
 		}
 		// 测试失败自动修复策略：受统一轮次上限 maxAutoFixRounds 约束，达到上限后停止自动修复并标记失败，避免无限循环消耗额度。
 		roundNo := max(1, reqDet.Requirement.CurrentRound)
-		canAutoFix := w.shouldAutoFix(ctx, job.OrganizationID) && w.resolveLLMRequest(ctx, job.OrganizationID, projDet.Project).ProviderType != "mock"
+		canAutoFix := w.shouldAutoFix(ctx, job.OrganizationID) && w.hasReadySystemEngine(ctx, job.OrganizationID, projDet.Project)
 		if canAutoFix {
 			nextRound, allowed := nextAutoFixRound(verifyAutoFixRound)
 			if !allowed {

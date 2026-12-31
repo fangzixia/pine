@@ -213,7 +213,15 @@ export class PineProjectsView extends LitElement {
                           >
                             ${formatTokens(p.token_total)}
                           </td>
-                          <td><span class="badge badge-primary">${p.agent_mode}</span></td>
+                          <td>
+                            <span class="badge badge-primary">
+                              ${p.agent_mode === 'codex'
+                                ? 'Codex'
+                                : p.agent_mode === 'antigravity'
+                                  ? 'Antigravity'
+                                  : 'Pine 内置'}
+                            </span>
+                          </td>
                           <td class="muted tnum" style="text-align:right;">${formatRelativeTime(p.updated_at)}</td>
                         </tr>
                       `

@@ -3,7 +3,7 @@ import { customElement, state } from 'lit/decorators.js';
 import {
   api,
   ApiClientError,
-  type CLIEnginesStatus,
+  type AIEnginesStatus,
   type LLMProviderType,
   type OrgLLMProvider,
   type OrgSettingsMap,
@@ -23,7 +23,7 @@ import type { PineOptionItem, PineSegmentedOption } from '../components/ui';
 import '../components/templates';
 import type { PineSettingsNavItem } from '../components/templates';
 import './pine-settings-integrations-panel';
-import './pine-settings-subscription-panel';
+import './pine-settings-engine-panel';
 
 const CONCURRENCY_OPTIONS: readonly PineSegmentedOption[] = [
   { value: '1', label: '1 并发' },
@@ -59,20 +59,11 @@ interface LLMPreset {
 const PROVIDER_TYPE_LABELS: Record<LLMProviderType, string> = {
   openai_compat: 'Responses API',
   openai_chat: 'Chat Completions',
-  openai_codex: 'Codex 订阅',
   anthropic: 'Anthropic',
   gemini: 'Gemini',
 };
 
 const LLM_PRESETS: LLMPreset[] = [
-  {
-    id: 'openai_codex',
-    label: 'Codex 订阅',
-    icon: 'brand-openai',
-    providerType: 'openai_codex',
-    baseUrl: 'https://chatgpt.com/backend-api/codex',
-    models: ['gpt-5.3-codex', 'gpt-5.2-codex', 'o3'],
-  },
   {
     id: 'openai',
     label: 'OpenAI',
@@ -151,7 +142,7 @@ export class PineSettingsView extends LitElement {
 
   @state() private providers: OrgLLMProvider[] = [];
   @state() private secrets: SecretMeta[] = [];
-  @state() private cliStatus: CLIEnginesStatus | null = null;
+  @state() private enginesStatus: AIEnginesStatus | null = null;
 
   @state() private llmPresetId = 'openai';
   @state() private llmType: LLMProviderType = 'openai_compat';
@@ -280,29 +271,29 @@ export class PineSettingsView extends LitElement {
     await appState.ready;
     try {
       const canSecret = appState.can('secret:manage');
-      const [settings, providers, secrets, cliStatus] = await Promise.all([
+      const [settings, providers, secrets, enginesStatus] = await Promise.all([
         api.getOrgSettings(),
         api.listLLMProviders(),
         canSecret ? api.listSecrets().catch(() => [] as SecretMeta[]) : Promise.resolve([] as SecretMeta[]),
-        api.getCLIEnginesStatus().catch(() => null),
+        api.getAIEnginesStatus().catch(() => null),
       ]);
       const base: OrgSettingsMap = {
         auto_fix_tests: true,
         auto_preview: true,
         task_timeout_min: 20,
         max_concurrency: 3,
-        agent_mode: 'builtin',
-        agent_cli_driver: '',
+        ai_engine: 'builtin',
+        codex_auth_mode: 'oauth',
+        codex_model: '',
         antigravity_auth_mode: 'oauth_bundle',
         antigravity_model: '',
-        codex_cli_model: '',
         ...settings,
       };
       this.savedSettings = { ...base };
       this.draftSettings = { ...base };
       this.providers = providers ?? [];
       this.secrets = secrets ?? [];
-      this.cliStatus = cliStatus;
+      this.enginesStatus = enginesStatus;
     } catch {
       appState.showToast('加载平台设置失败', 'danger');
     }
@@ -333,7 +324,7 @@ export class PineSettingsView extends LitElement {
     try {
       await api.updateOrgSettings(this.draftSettings);
       this.savedSettings = { ...this.draftSettings };
-      this.cliStatus = await api.getCLIEnginesStatus().catch(() => this.cliStatus);
+      this.enginesStatus = await api.getAIEnginesStatus().catch(() => this.enginesStatus);
       appState.showToast('平台配置已保存生效', 'success');
     } catch (err) {
       appState.showToast(err instanceof ApiClientError ? err.message : '保存失败', 'danger');
@@ -417,24 +408,16 @@ export class PineSettingsView extends LitElement {
     }
   }
 
-  private async refreshProvidersAndCLI(): Promise<void> {
-    const [providers, cliStatus] = await Promise.all([
+  private async refreshProvidersAndEngines(): Promise<void> {
+    const [providers, enginesStatus] = await Promise.all([
       api.listLLMProviders().catch(() => this.providers),
-      api.getCLIEnginesStatus().catch(() => this.cliStatus),
+      api.getAIEnginesStatus().catch(() => this.enginesStatus),
     ]);
     this.providers = providers ?? [];
-    this.cliStatus = cliStatus;
+    this.enginesStatus = enginesStatus;
     if (appState.can('secret:manage')) {
       this.secrets = await api.listSecrets().catch(() => this.secrets);
     }
-  }
-
-  private openCodexChannelSetup(): void {
-    const preset = LLM_PRESETS.find((x) => x.id === 'openai_codex');
-    if (preset) {
-      this.selectPreset(preset);
-    }
-    this.section = 'llm';
   }
 
   private async addLLMProvider(e: Event): Promise<void> {
@@ -455,10 +438,7 @@ export class PineSettingsView extends LitElement {
       });
       this.llmName = '';
       this.llmKey = '';
-      this.providers = await api.listLLMProviders();
-      if (appState.can('secret:manage')) {
-        this.secrets = await api.listSecrets().catch(() => []);
-      }
+      await this.refreshProvidersAndEngines();
       appState.showToast('模型渠道已保存', 'success');
     } catch (err) {
       appState.showToast(err instanceof ApiClientError ? err.message : '保存模型渠道失败', 'danger');
@@ -479,7 +459,7 @@ export class PineSettingsView extends LitElement {
     if (!ok) return;
     try {
       await api.deleteLLMProvider(id);
-      await this.refreshProvidersAndCLI();
+      await this.refreshProvidersAndEngines();
       appState.showToast('已删除模型渠道', 'info');
     } catch {
       appState.showToast('删除失败', 'danger');
@@ -534,21 +514,23 @@ export class PineSettingsView extends LitElement {
       >
         ${this.section === 'engine'
           ? html`
-              <pine-engine-config-panel
+              <pine-settings-engine-panel
                 .draftSettings=${this.draftSettings}
                 ?canManage=${canOrgManage}
-                .cliStatus=${this.cliStatus}
+                .enginesStatus=${this.enginesStatus}
                 @draft-patch=${(e: CustomEvent<OrgSettingsMap>) => this.patchDraft(e.detail)}
-                @cli-status-change=${(e: CustomEvent<CLIEnginesStatus>) => {
-                  this.cliStatus = e.detail;
+                @engines-status-change=${(e: CustomEvent<AIEnginesStatus>) => {
+                  this.enginesStatus = e.detail;
                   if (canSecretManage) {
                     void api.listSecrets().then((s) => {
                       this.secrets = s ?? [];
                     });
                   }
                 }}
-                @open-codex-channel=${this.openCodexChannelSetup}
-              ></pine-engine-config-panel>
+                @open-llm-channels=${() => {
+                  this.section = 'llm';
+                }}
+              ></pine-settings-engine-panel>
 
               <div class="card card-pad">
                 <div class="section-head">
@@ -622,14 +604,6 @@ export class PineSettingsView extends LitElement {
                   )}
                 </div>
 
-                ${this.llmType === 'openai_codex'
-                  ? html`
-                      <pine-codex-connect-panel
-                        ?canManage=${canOrgManage}
-                        @codex-connected=${() => void this.refreshProvidersAndCLI()}
-                      ></pine-codex-connect-panel>
-                    `
-                  : html`
                 <form @submit=${this.addLLMProvider}>
                   <div class="grid-3" style="gap:12px;">
                     <pine-form-field label="协议类型" flush>
@@ -640,7 +614,6 @@ export class PineSettingsView extends LitElement {
                           this.llmType = (e.target as HTMLSelectElement).value as LLMProviderType;
                         }}
                       >
-                        <option value="openai_codex">OpenAI Codex 订阅（ChatGPT OAuth）</option>
                         <option value="openai_compat">OpenAI Responses API / 兼容</option>
                         <option value="openai_chat">OpenAI Chat Completions API / 兼容</option>
                         <option value="anthropic">Anthropic Messages</option>
@@ -744,7 +717,6 @@ export class PineSettingsView extends LitElement {
                     </div>
                   </div>
                 </form>
-                `}
               </div>
 
               <pine-data-table

@@ -391,7 +391,8 @@ func (w *Worker) runDeploy(ctx context.Context, job domain.Job) {
 		}
 	}
 
-	llmReq := w.resolveLLMRequest(ctx, job.OrganizationID, projDet.Project)
+	engineCfg := w.resolveSystemEngine(ctx, job.OrganizationID, projDet.Project)
+	llmReq := w.resolveLLMRequestForEngine(ctx, job.OrganizationID, projDet.Project, engineCfg, "standard")
 	if w.deps.Gateway != nil && llmReq.ProviderType != "mock" {
 		scopeID := depID
 		if scopeID == "" {
@@ -414,7 +415,7 @@ func (w *Worker) runDeploy(ctx context.Context, job domain.Job) {
 		baseDepOut := depSess.TotalOutputTokens
 		var depSessMu sync.Mutex
 		var deployCompactLLM *llm.ChatRequest
-		if stdLLM := w.resolveLLMRequestTier(ctx, job.OrganizationID, projDet.Project, "standard"); stdLLM.ProviderType != "" && stdLLM.ProviderType != "mock" {
+		if stdLLM := w.resolveLLMRequestForEngine(ctx, job.OrganizationID, projDet.Project, engineCfg, "standard"); stdLLM.ProviderType != "" && stdLLM.ProviderType != "mock" {
 			deployCompactLLM = &stdLLM
 		}
 		deployMemIndex := agent.BuildMemoryIndex(ctx, w.deps.Repo, job.OrganizationID, job.ProjectID, "deploy")

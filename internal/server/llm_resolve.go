@@ -4,13 +4,56 @@ import (
 	"context"
 	"strings"
 
+	"pine/internal/domain"
 	"pine/internal/llm"
 )
 
-// resolveOrgLLMRequest 解析指定组织可用的大模型调用配置（优先平台内置引擎，回退组织 BYOK/订阅渠道）。
-// 若平台管理员为该组织设置了每日 Token 上限且今日已耗尽，则不再使用平台内置引擎，仅允许回退到组织自有渠道。
+// resolveOrgLLMRequest 解析指定组织在控制面可用的大模型调用配置：
+// 当组织激活了 codex 或 antigravity(api_key) 系统引擎时优先派生其模型请求；否则走平台内置引擎或组织自有模型渠道。
 func (s *Server) resolveOrgLLMRequest(ctx context.Context, orgID string) llm.ChatRequest {
 	req := llm.ChatRequest{ProviderType: "mock", Model: "pine-default"}
+
+	// 若组织已将系统 AI 引擎切换为 codex 或 antigravity(api_key)，控制面轻调用直接复用当前系统引擎凭据。
+	if settings, serr := s.repo.GetOrgSettings(ctx, orgID); serr == nil && s.cipher != nil {
+		active, _ := settings["ai_engine"].(string)
+		switch domain.NormalizeSystemEngine(active) {
+		case domain.SystemEngineCodex:
+			authMode, _ := settings["codex_auth_mode"].(string)
+			if authMode == "" {
+				authMode = "oauth"
+			}
+			model, _ := settings["codex_model"].(string)
+			if strings.TrimSpace(model) == "" {
+				model = "gpt-5.3-codex"
+			}
+			if secID, raw := s.findOrgSecretPlainByKind(ctx, orgID, "engine_codex_creds"); raw != "" {
+				if authMode == "api_key" {
+					return llm.ChatRequest{ProviderType: "openai_compat", Model: model, APIKey: raw}
+				}
+				if payload, rerr := s.resolveCodexAccessToken(ctx, orgID, secID, raw); rerr == nil && payload.AccessToken != "" {
+					return llm.ChatRequest{
+						ProviderType: "openai_codex",
+						BaseURL:      llm.CodexDefaultBaseURL,
+						Model:        model,
+						APIKey:       payload.AccessToken,
+						AccountID:    payload.AccountID,
+					}
+				}
+			}
+		case domain.SystemEngineAntigravity:
+			authMode, _ := settings["antigravity_auth_mode"].(string)
+			if authMode == "api_key" {
+				if _, raw := s.findOrgSecretPlainByKind(ctx, orgID, "engine_antigravity_creds"); raw != "" {
+					model, _ := settings["antigravity_model"].(string)
+					if strings.TrimSpace(model) == "" {
+						model = "gemini-2.5-pro"
+					}
+					return llm.ChatRequest{ProviderType: "gemini", Model: model, APIKey: raw}
+				}
+			}
+		}
+	}
+
 	allowPlatformEngine := true
 	if quotas, qerr := s.repo.GetOrgQuotas(ctx, orgID); qerr == nil && quotas.DailyTokenLimit > 0 {
 		if todayUsed, uerr := s.repo.GetOrgTodayTokens(ctx, orgID); uerr == nil && todayUsed >= quotas.DailyTokenLimit {
@@ -38,22 +81,6 @@ func (s *Server) resolveOrgLLMRequest(ctx context.Context, orgID string) llm.Cha
 		if p.Enabled && p.IsDefault && p.SecretID != "" && s.cipher != nil {
 			if ct, nonce, err := s.repo.GetEncryptedSecret(ctx, orgID, p.SecretID); err == nil {
 				if raw, derr := s.cipher.DecryptSecret(ct, nonce); derr == nil && raw != "" {
-					if strings.EqualFold(p.ProviderType, "openai_codex") {
-						if payload, rerr := s.resolveCodexAccessToken(ctx, orgID, p.SecretID, raw); rerr == nil && payload.AccessToken != "" {
-							baseURL := p.BaseURL
-							if strings.TrimSpace(baseURL) == "" {
-								baseURL = llm.CodexDefaultBaseURL
-							}
-							return llm.ChatRequest{
-								ProviderType: p.ProviderType,
-								BaseURL:      baseURL,
-								Model:        p.DefaultModel,
-								APIKey:       payload.AccessToken,
-								AccountID:    payload.AccountID,
-							}
-						}
-						break
-					}
 					return llm.ChatRequest{
 						ProviderType: p.ProviderType,
 						BaseURL:      p.BaseURL,
@@ -66,4 +93,24 @@ func (s *Server) resolveOrgLLMRequest(ctx context.Context, orgID string) llm.Cha
 		}
 	}
 	return req
+}
+
+func (s *Server) findOrgSecretPlainByKind(ctx context.Context, orgID, kind string) (string, string) {
+	if s.cipher == nil {
+		return "", ""
+	}
+	secrets, err := s.repo.ListSecrets(ctx, orgID)
+	if err != nil {
+		return "", ""
+	}
+	for _, sec := range secrets {
+		if sec.Kind == kind {
+			if ct, nonce, gerr := s.repo.GetEncryptedSecret(ctx, orgID, sec.ID); gerr == nil {
+				if raw, derr := s.cipher.DecryptSecret(ct, nonce); derr == nil && strings.TrimSpace(raw) != "" {
+					return sec.ID, strings.TrimSpace(raw)
+				}
+			}
+		}
+	}
+	return "", ""
 }

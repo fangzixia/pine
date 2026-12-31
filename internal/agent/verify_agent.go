@@ -55,6 +55,7 @@ type VerifyRequest struct {
 	RequirementID          string
 	MemoryIndex            string
 	MemoryStore            MemoryStore
+	Engine                 EngineConfig
 	LLMRequest             llm.ChatRequest
 	Timeout                time.Duration
 	OnEvent                func(Event)
@@ -84,15 +85,17 @@ type VerifyResult struct {
 	DurationMS         int64
 }
 
-// VerifyAgent 封装运行在统一 Thin Harness 上的独立验收测试智能体（Verify Profile）。
+// VerifyAgent 封装独立验收测试智能体（Verify Profile），支持 builtin、codex 与 antigravity 三个平级系统引擎。
 type VerifyAgent struct {
-	runner *harness.Runner
+	runner  *harness.Runner
+	gateway *llm.Gateway
 }
 
 // NewVerifyAgent 创建独立验收测试智能体。
 func NewVerifyAgent(gw *llm.Gateway) *VerifyAgent {
 	return &VerifyAgent{
-		runner: harness.NewRunner(gw),
+		runner:  harness.NewRunner(gw),
+		gateway: gw,
 	}
 }
 
@@ -113,6 +116,10 @@ func (v *VerifyAgent) Execute(ctx context.Context, req VerifyRequest) (*VerifyRe
 		if req.OnEvent != nil && strings.TrimSpace(ev.Text) != "" {
 			req.OnEvent(ev)
 		}
+	}
+
+	if req.Engine.IsExternal() {
+		return v.executeWithExternalEngine(ctx, req)
 	}
 
 	// Mock 或未配置真实模型时返回确定性基础结论，保证离线演示与自动化测试稳定。
@@ -779,4 +786,116 @@ func parseRepoPorcelainPaths(raw string) map[string]map[string]string {
 		}
 	}
 	return out
+}
+
+// executeWithExternalEngine 使用与内置 Harness 同级的系统引擎（OpenAI Codex / Google Antigravity）
+// 在隔离沙箱中执行只读独立验收核验，并解析结构化验收结论与自检自修信号。
+func (v *VerifyAgent) executeWithExternalEngine(ctx context.Context, req VerifyRequest) (*VerifyResult, error) {
+	start := time.Now()
+	emit := func(ev Event) {
+		if req.OnEvent != nil && strings.TrimSpace(ev.Text) != "" {
+			req.OnEvent(ev)
+		}
+	}
+	emit(Event{
+		Kind: "ai",
+		Text: fmt.Sprintf("独立验收核验已启动（系统引擎：%s，只读核验模式）...", req.Engine.DisplayLabel()),
+	})
+
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "# 独立验收核验任务\n\n")
+	fmt.Fprintf(&sb, "- 项目：%s（类型：%s）\n", strings.TrimSpace(req.ProjectName), strings.TrimSpace(req.ProjectType))
+	fmt.Fprintf(&sb, "- 需求标题：%s\n", strings.TrimSpace(req.RequirementTitle))
+	if req.PreviewServiceURL != "" {
+		fmt.Fprintf(&sb, "- 预览服务地址：%s\n", req.PreviewServiceURL)
+	}
+	if len(req.ChangedFiles) > 0 {
+		fmt.Fprintf(&sb, "- 变更文件：%s\n", strings.Join(req.ChangedFiles, ", "))
+	}
+	sb.WriteString("\n## 需求说明\n\n" + strings.TrimSpace(req.RequirementDescription) + "\n\n")
+	if ac := strings.TrimSpace(req.AcceptanceCriteria); ac != "" {
+		sb.WriteString("## 验收标准\n\n" + ac + "\n\n")
+	}
+	if gs := strings.TrimSpace(req.GateSummary); gs != "" {
+		sb.WriteString("## 客观门禁摘要\n\n" + gs + "\n\n")
+	}
+	if ge := strings.TrimSpace(req.GateEvidence); ge != "" {
+		sb.WriteString("## 客观门禁证据\n\n" + truncateCLIText(ge, 4000) + "\n\n")
+	}
+	if diff := strings.TrimSpace(req.CodeDiff); diff != "" {
+		sb.WriteString("## 本轮代码 Diff\n\n```diff\n" + diff + "\n```\n\n")
+	}
+	sb.WriteString(`【只读验收与输出契约】
+1. 严禁修改、创建或删除业务代码文件；可按需读取仓库代码核实关键逻辑。
+2. 核验完成后，在回复末尾输出一个合法的 JSON 对象（可使用 ` + "```json" + ` 代码块），字段如下：
+{
+  "passed": true,
+  "summary": "简明中文验收总评",
+  "verification_method": "unit_test | api_probe | cli_check | web_preview | mixed",
+  "issues": ["仅在发现真实阻塞/未达标项时列出"],
+  "fix_instruction": "若 passed 为 false，给出明确可执行的修复方向；通过时留空"
+}
+`)
+
+	timeout := req.Timeout
+	if timeout <= 0 {
+		timeout = 3 * time.Minute
+	}
+	runRes, err := runSandboxEngine(ctx, v.gateway, req.Sandbox, req.SandboxID, req.Engine, sandboxEngineRunOpts{
+		Prompt:   sb.String(),
+		ReadOnly: true,
+		Timeout:  timeout,
+		OnEvent:  req.OnEvent,
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	var parsed struct {
+		Passed             bool     `json:"passed"`
+		Summary            string   `json:"summary"`
+		VerificationMethod string   `json:"verification_method"`
+		Issues             []string `json:"issues"`
+		FixInstruction     string   `json:"fix_instruction"`
+	}
+	if perr := extractStructuredJSON(runRes.Output, &parsed); perr != nil {
+		return nil, fmt.Errorf("%s 未返回有效的结构化验收 JSON: %w", req.Engine.DisplayLabel(), perr)
+	}
+	method := strings.TrimSpace(parsed.VerificationMethod)
+	if method == "" {
+		method = "mixed"
+	}
+	status := "passed"
+	if !parsed.Passed {
+		status = "failed"
+	}
+	summary := strings.TrimSpace(parsed.Summary)
+	if summary == "" {
+		if parsed.Passed {
+			summary = "独立验收核验通过。"
+		} else {
+			summary = "独立验收发现未达标项，需要修复。"
+		}
+	}
+	fixInstr := strings.TrimSpace(parsed.FixInstruction)
+	if !parsed.Passed && fixInstr == "" && len(parsed.Issues) > 0 {
+		fixInstr = "请修复以下独立验收发现的问题：\n- " + strings.Join(parsed.Issues, "\n- ")
+	}
+	return &VerifyResult{
+		Report: &VerifyReportSummary{
+			Passed:             parsed.Passed,
+			Status:             status,
+			Tier:               "deep_verify",
+			Summary:            summary,
+			VerificationMethod: method,
+			Issues:             parsed.Issues,
+		},
+		HasFailedChecks: !parsed.Passed,
+		FixInstruction:  fixInstr,
+		Rounds:          max(1, runRes.Turns),
+		ToolCalls:       runRes.ToolCalls,
+		TokenInput:      runRes.TokenInput,
+		TokenOutput:     runRes.TokenOutput,
+		DurationMS:      time.Since(start).Milliseconds(),
+	}, nil
 }

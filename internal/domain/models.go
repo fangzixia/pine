@@ -61,11 +61,32 @@ type SecretMeta struct {
 	CreatedAt      time.Time  `json:"created_at"`
 }
 
-// OrgLLMProvider 表示组织级自有模型渠道配置。
+// 系统 AI 引擎常量：内置 Thin Harness、OpenAI Codex 与 Google Antigravity 三者平级，可互相替换。
+const (
+	SystemEngineBuiltin     = "builtin"
+	SystemEngineCodex       = "codex"
+	SystemEngineAntigravity = "antigravity"
+)
+
+// NormalizeSystemEngine 将引擎标识规范化为合法的系统 AI 引擎枚举（非法值返回空串）。
+func NormalizeSystemEngine(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case SystemEngineBuiltin:
+		return SystemEngineBuiltin
+	case SystemEngineCodex:
+		return SystemEngineCodex
+	case SystemEngineAntigravity:
+		return SystemEngineAntigravity
+	default:
+		return ""
+	}
+}
+
+// OrgLLMProvider 表示组织级自有模型渠道配置（供内置 Harness 使用）。
 type OrgLLMProvider struct {
 	ID             string    `json:"id"`
 	OrganizationID string    `json:"organization_id"`
-	ProviderType   string    `json:"provider_type"` // openai_compat | openai_chat | openai_codex | anthropic | gemini
+	ProviderType   string    `json:"provider_type"` // openai_compat | openai_chat | anthropic | gemini
 	DisplayName    string    `json:"display_name"`
 	BaseURL        string    `json:"base_url"`
 	DefaultModel   string    `json:"default_model"`

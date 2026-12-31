@@ -3,7 +3,6 @@ package server
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"net/http"
 	"strings"
@@ -17,17 +16,17 @@ import (
 
 // allowedOrgSettingKeys 定义租户管理员可自行修改且在执行链路真实生效的组织设置白名单。
 // 沙箱隔离级别（sandbox_mode）等平台级安全配置只能由部署环境变量 PINE_SANDBOX_DRIVER 决定；
-// 编码引擎支持内置 Thin Harness（builtin）与外部官方订阅制 CLI（antigravity / codex）。
+// 系统 AI 引擎（ai_engine）支持 builtin（内置 Harness）、codex（OpenAI Codex）与 antigravity（Google Antigravity）三者平级互换。
 var allowedOrgSettingKeys = map[string]struct{}{
 	"auto_fix_tests":        {},
 	"auto_preview":          {},
 	"task_timeout_min":      {},
 	"max_concurrency":       {},
-	"agent_mode":            {},
-	"agent_cli_driver":      {},
+	"ai_engine":             {},
+	"codex_auth_mode":       {},
+	"codex_model":           {},
 	"antigravity_auth_mode": {},
 	"antigravity_model":     {},
-	"codex_cli_model":       {},
 }
 
 // filterOrgSettings 仅保留白名单内的设置项（GET 返回时剔除历史遗留的 sandbox_mode / ai_engine 等字段）。
@@ -63,18 +62,18 @@ func validateOrgSettings(in map[string]any) (map[string]any, error) {
 			if !ok || n < 1 || n > 5 || n != float64(int(n)) {
 				return nil, apperr.Validation("max_concurrency 取值范围为 1-5 的整数", map[string]string{k: "超出范围"})
 			}
-		case "agent_mode":
+		case "ai_engine":
 			s, ok := v.(string)
-			s = strings.ToLower(strings.TrimSpace(s))
-			if !ok || (s != "builtin" && s != "cli") {
-				return nil, apperr.Validation("agent_mode 仅支持 builtin 或 cli", map[string]string{k: "无效值"})
+			norm := domain.NormalizeSystemEngine(s)
+			if !ok || norm == "" {
+				return nil, apperr.Validation("ai_engine 仅支持 builtin | codex | antigravity", map[string]string{k: "无效值"})
 			}
-			v = s
-		case "agent_cli_driver":
+			v = norm
+		case "codex_auth_mode":
 			s, ok := v.(string)
 			s = strings.ToLower(strings.TrimSpace(s))
-			if !ok || (s != "" && s != "antigravity" && s != "codex") {
-				return nil, apperr.Validation("agent_cli_driver 仅支持 antigravity 或 codex", map[string]string{k: "无效值"})
+			if !ok || (s != "oauth" && s != "api_key") {
+				return nil, apperr.Validation("codex_auth_mode 仅支持 oauth 或 api_key", map[string]string{k: "无效值"})
 			}
 			v = s
 		case "antigravity_auth_mode":
@@ -84,7 +83,7 @@ func validateOrgSettings(in map[string]any) (map[string]any, error) {
 				return nil, apperr.Validation("antigravity_auth_mode 仅支持 oauth_bundle | adc | api_key", map[string]string{k: "无效值"})
 			}
 			v = s
-		case "antigravity_model", "codex_cli_model":
+		case "antigravity_model", "codex_model":
 			s, ok := v.(string)
 			if !ok || len(strings.TrimSpace(s)) > 120 {
 				return nil, apperr.Validation(k+" 必须为长度不超过 120 的字符串", map[string]string{k: "格式不合法"})
@@ -149,36 +148,17 @@ func (s *Server) handleCreateLLMProvider(w http.ResponseWriter, r *http.Request,
 		body.ProviderType = "openai_compat"
 	}
 	switch body.ProviderType {
-	case "openai_compat", "openai_chat", "openai_codex", "anthropic", "gemini":
+	case "openai_compat", "openai_chat", "anthropic", "gemini":
 	default:
 		return apperr.Validation("不支持的模型协议类型："+body.ProviderType, map[string]string{"provider_type": "无效的协议类型"})
 	}
 	trimmedKey := strings.TrimSpace(body.APIKey)
-	if body.ProviderType == "openai_codex" {
-		payload, perr := llm.ParseCodexCredential(trimmedKey)
-		if perr != nil {
-			return apperr.Validation("Codex 订阅凭据无效："+perr.Error(), map[string]string{"api_key": perr.Error()})
-		}
-		encoded, _ := json.Marshal(payload)
-		trimmedKey = string(encoded)
-		if strings.TrimSpace(body.BaseURL) == "" {
-			body.BaseURL = llm.CodexDefaultBaseURL
-		}
-	} else if trimmedKey == "" && !llm.IsLocalEndpoint(body.BaseURL) {
+	if trimmedKey == "" && !llm.IsLocalEndpoint(body.BaseURL) {
 		return apperr.Validation("远端模型渠道必须填写 API Key（仅本地 Ollama 等回环端点允许留空）", map[string]string{"api_key": "必填"})
 	}
 	var secretID string
 	if trimmedKey != "" {
-		kind := "llm_byok"
-		var exp *time.Time
-		if body.ProviderType == "openai_codex" {
-			kind = "llm_codex_oauth"
-			if parsed, perr := llm.ParseCodexCredential(trimmedKey); perr == nil && !parsed.ExpiresAt.IsZero() {
-				t := parsed.ExpiresAt.UTC()
-				exp = &t
-			}
-		}
-		meta, err := s.authSvc.StoreSecret(r.Context(), org, "", "org", kind, body.DisplayName+" Key", trimmedKey, exp)
+		meta, err := s.authSvc.StoreSecret(r.Context(), org, "", "org", "llm_byok", body.DisplayName+" Key", trimmedKey, nil)
 		if err != nil {
 			return err
 		}
@@ -228,7 +208,6 @@ func (s *Server) handleTestLLMProvider(w http.ResponseWriter, r *http.Request, o
 	baseURL := strings.TrimSpace(body.BaseURL)
 	model := strings.TrimSpace(body.DefaultModel)
 	apiKey := strings.TrimSpace(body.APIKey)
-	var savedSecretID string
 
 	if pid := strings.TrimSpace(body.ProviderID); pid != "" {
 		providers, err := s.repo.ListLLMProviders(r.Context(), org.OrganizationID)
@@ -245,7 +224,6 @@ func (s *Server) handleTestLLMProvider(w http.ResponseWriter, r *http.Request, o
 		if found == nil {
 			return apperr.NotFound("模型渠道不存在")
 		}
-		savedSecretID = found.SecretID
 		if pType == "" {
 			pType = found.ProviderType
 		}
@@ -268,40 +246,14 @@ func (s *Server) handleTestLLMProvider(w http.ResponseWriter, r *http.Request, o
 		pType = "openai_compat"
 	}
 	switch pType {
-	case "openai_compat", "openai_chat", "openai_codex", "anthropic", "gemini":
+	case "openai_compat", "openai_chat", "anthropic", "gemini":
 	default:
 		return apperr.Validation("不支持的模型协议类型："+pType, map[string]string{"provider_type": "无效的协议类型"})
 	}
 	if model == "" {
 		return apperr.Validation("默认模型不能为空", map[string]string{"default_model": "必填"})
 	}
-	var accountID string
-	if pType == "openai_codex" {
-		if apiKey == "" {
-			writeJSON(w, http.StatusOK, map[string]any{
-				"ok":         false,
-				"latency_ms": 0,
-				"model":      model,
-				"message":    "缺少 Codex 订阅凭据，请先完成设备码授权或导入 ~/.codex/auth.json",
-			}, reqID)
-			return nil
-		}
-		payload, rerr := s.resolveCodexAccessToken(r.Context(), org.OrganizationID, savedSecretID, apiKey)
-		if rerr != nil {
-			writeJSON(w, http.StatusOK, map[string]any{
-				"ok":         false,
-				"latency_ms": 0,
-				"model":      model,
-				"message":    "Codex 订阅令牌解析或刷新失败：" + rerr.Error(),
-			}, reqID)
-			return nil
-		}
-		apiKey = payload.AccessToken
-		accountID = payload.AccountID
-		if baseURL == "" {
-			baseURL = llm.CodexDefaultBaseURL
-		}
-	} else if apiKey == "" && !llm.IsLocalEndpoint(baseURL) {
+	if apiKey == "" && !llm.IsLocalEndpoint(baseURL) {
 		writeJSON(w, http.StatusOK, map[string]any{
 			"ok":         false,
 			"latency_ms": 0,
@@ -322,7 +274,6 @@ func (s *Server) handleTestLLMProvider(w http.ResponseWriter, r *http.Request, o
 		BaseURL:      baseURL,
 		Model:        model,
 		APIKey:       apiKey,
-		AccountID:    accountID,
 		Messages:     []llm.Message{{Role: "user", Content: "Reply with OK only."}},
 	})
 	latency := time.Since(start).Milliseconds()

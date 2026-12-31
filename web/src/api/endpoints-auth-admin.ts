@@ -4,6 +4,7 @@
 
 import { request } from './http';
 import type {
+  AIEnginesStatus,
   AdminAuthzSavePayload,
   AdminOrg,
   AdminOrgPatch,
@@ -13,10 +14,9 @@ import type {
   AntigravityAuthMode,
   AuthzMatrix,
   AuthzRevision,
-  CLIEnginesStatus,
+  CodexAuthMode,
   CodexDevicePollResponse,
   CodexDeviceStartResponse,
-  CodexImportResponse,
   CreateAdminOrgPayload,
   CreateAdminUserPayload,
   CreateOrgMemberAccountPayload,
@@ -136,50 +136,50 @@ export const authAndAdminApi = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
-  /** 启动 OpenAI ChatGPT / Codex 订阅设备码授权 */
-  startCodexDeviceAuth: () =>
-    request<CodexDeviceStartResponse>('/api/v1/org/llm-providers/codex/device/start', {
+  /** 查询三个平级系统 AI 引擎（builtin / codex / antigravity）的激活与就绪状态 */
+  getAIEnginesStatus: () => request<AIEnginesStatus>('/api/v1/org/ai-engines/status'),
+  /** 启动 OpenAI Codex 系统引擎的设备码 OAuth 授权 */
+  startCodexEngineDeviceAuth: () =>
+    request<CodexDeviceStartResponse>('/api/v1/org/ai-engines/codex/device/start', {
       method: 'POST',
       body: JSON.stringify({}),
     }),
-  /** 轮询 Codex 设备码授权状态，确认后自动加密入库并创建 openai_codex 渠道 */
-  pollCodexDeviceAuth: (payload: {
+  /** 轮询 OpenAI Codex 设备码授权状态，确认后自动加密托管凭据 */
+  pollCodexEngineDeviceAuth: (payload: {
     device_auth_id: string;
     user_code: string;
-    display_name?: string;
-    default_model?: string;
-    is_default?: boolean;
+    model?: string;
+    activate?: boolean;
   }) =>
-    request<CodexDevicePollResponse>('/api/v1/org/llm-providers/codex/device/poll', {
+    request<CodexDevicePollResponse>('/api/v1/org/ai-engines/codex/device/poll', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
-  /** 导入本机 ~/.codex/auth.json 并自动创建 openai_codex 渠道 */
-  importCodexAuthJson: (payload: {
-    auth_json: string;
-    display_name?: string;
-    default_model?: string;
-    is_default?: boolean;
+  /** 加密保存 OpenAI Codex 系统引擎凭据（导入 auth.json 或 OpenAI API Key） */
+  saveCodexEngineCredentials: (payload: {
+    auth_mode: CodexAuthMode;
+    credentials: string;
+    model?: string;
+    activate?: boolean;
   }) =>
-    request<CodexImportResponse>('/api/v1/org/llm-providers/codex/import', {
+    request<AIEnginesStatus>('/api/v1/org/ai-engines/codex/credentials', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
-  /** 查询 Antigravity 与 Codex CLI 引擎的托管凭据状态 */
-  getCLIEnginesStatus: () => request<CLIEnginesStatus>('/api/v1/org/cli-engines/status'),
-  /** 加密保存 Antigravity CLI 订阅凭据包、GCP ADC 或 Gemini API Key */
-  saveAntigravityCredentials: (payload: {
+  /** 加密保存 Google Antigravity 系统引擎凭据（订阅凭据包 / GCP ADC / Gemini API Key） */
+  saveAntigravityEngineCredentials: (payload: {
     auth_mode: AntigravityAuthMode;
     credentials: string;
     model?: string;
+    activate?: boolean;
   }) =>
-    request<CLIEnginesStatus>('/api/v1/org/cli-engines/antigravity/credentials', {
+    request<AIEnginesStatus>('/api/v1/org/ai-engines/antigravity/credentials', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
-  /** 解绑并删除指定 CLI 引擎的托管凭据 */
-  deleteCLIEngineCredentials: (driver: 'antigravity' | 'codex') =>
-    request<CLIEnginesStatus>(`/api/v1/org/cli-engines/${encodeURIComponent(driver)}/credentials`, {
+  /** 解绑并删除指定系统 AI 引擎（codex / antigravity）的托管凭据 */
+  deleteAIEngineCredentials: (engine: 'codex' | 'antigravity') =>
+    request<AIEnginesStatus>(`/api/v1/org/ai-engines/${encodeURIComponent(engine)}/credentials`, {
       method: 'DELETE',
     }),
   listSecrets: () => request<SecretMeta[]>('/api/v1/org/secrets'),

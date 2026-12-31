@@ -29,9 +29,7 @@ type Event struct {
 // ExecuteRequest 描述一次需求开发、追改或会话续跑请求。
 type ExecuteRequest struct {
 	SandboxID            string
-	AgentMode            string    // builtin | cli
-	CLIDriver            string    // antigravity | codex
-	CLIConfig            CLIConfig // 外部官方 Coding CLI 配置与临时托管凭据
+	Engine               EngineConfig // 系统 AI 引擎配置（builtin | codex | antigravity，三者平级可互相替换）
 	Title                string
 	Description          string
 	ClarifiedPRD         string // 已确认的需求说明（放入首条 User 消息，避免污染稳定 System 前缀缓存）
@@ -100,10 +98,10 @@ func NewDualExecutor(gateway *llm.Gateway) *DualExecutor {
 	}
 }
 
-// Execute 在隔离沙箱内执行编码与自主验证任务。
+// Execute 在隔离沙箱内按当前系统 AI 引擎（builtin | codex | antigravity）执行编码与自主验证任务。
 func (d *DualExecutor) Execute(ctx context.Context, sbx sandbox.Provider, req ExecuteRequest) (*ExecuteResult, error) {
-	if req.AgentMode == "cli" {
-		return d.executeCLI(ctx, sbx, req)
+	if req.Engine.IsExternal() {
+		return d.executeWithEngine(ctx, sbx, req)
 	}
 
 	state := newCodingToolState()
