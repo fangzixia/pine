@@ -175,14 +175,21 @@ export type LLMProviderType = 'openai_compat' | 'openai_chat' | 'anthropic' | 'g
 /** 系统级 AI 引擎类型（三者平级，可互相替换） */
 export type SystemAIEngine = 'builtin' | 'codex' | 'antigravity';
 
-export type CodexAuthMode = 'oauth' | 'api_key';
+export type CodexAuthMode = 'oauth' | 'api_key' | 'azure';
 export type AntigravityAuthMode = 'oauth_bundle' | 'adc' | 'api_key';
+export type AntigravityGCPLocation = 'global' | 'us' | 'eu';
 
 export interface CodexDeviceStartResponse {
   device_auth_id: string;
   user_code: string;
   verification_url: string;
   interval_seconds: number;
+  expires_in: number;
+}
+
+export interface AntigravityOAuthStartResponse {
+  session_id: string;
+  auth_url: string;
   expires_in: number;
 }
 
@@ -200,6 +207,10 @@ export interface CodexEngineStatus {
   expires_at: string;
   updated_at: string;
   model: string;
+  base_url?: string;
+  openai_org?: string;
+  openai_project?: string;
+  azure_api_version?: string;
 }
 
 export interface AntigravityEngineStatus {
@@ -209,6 +220,10 @@ export interface AntigravityEngineStatus {
   model: string;
   updated_at: string;
   has_gemini_api_key: boolean;
+  gcp_project?: string;
+  gcp_location?: AntigravityGCPLocation;
+  adc_type?: string;
+  adc_account?: string;
 }
 
 export interface AIEnginesStatus {

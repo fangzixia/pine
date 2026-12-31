@@ -187,9 +187,10 @@ func (v *VerifyAgent) Execute(ctx context.Context, req VerifyRequest) (*VerifyRe
 	defer restoreWorkspace()
 
 	tools := harness.NewRegistry()
+	var verifyToolState *codingToolState
 	if req.Sandbox != nil && strings.TrimSpace(req.SandboxID) != "" {
 		// 角色职责隔离：移除文件写入工具，保留代码读取与命令执行能力供智能体自主验证。
-		verifyToolState := newCodingToolState()
+		verifyToolState = newCodingToolState()
 		baseTools := buildCodingToolRegistry(req.Sandbox, req.SandboxID, verifyToolState)
 		tools = baseTools.CloneExcluding("edit_file", "write_file", "apply_patch")
 		if strings.EqualFold(strings.TrimSpace(req.ProjectType), "web") {
@@ -222,16 +223,25 @@ func (v *VerifyAgent) Execute(ctx context.Context, req VerifyRequest) (*VerifyRe
 
 	runWithImages := func(imgs []llm.ImagePart) (*harness.RunResult, error) {
 		userPrompt := buildVerifyUserPrompt(req, len(imgs) > 0, deepFocus)
+		var restoreFn func() string
+		if verifyToolState != nil {
+			restoreFn = func() string {
+				return verifyToolState.fileCache.buildPostCompactRestore(ctx, req.Sandbox, req.SandboxID)
+			}
+		}
 		return v.runner.Run(ctx, harness.RunRequest{
-			AgentID:          "verifier",
-			LLMRequest:       verifyLLM,
-			SystemPrompt:     sysPrompt,
-			Messages:         []llm.Message{{Role: "user", Content: userPrompt, Images: imgs}},
-			Tools:            tools,
-			Timeout:          remaining,
-			SoftDeadlineLead: softLead,
-			MaxTotalTokens:   800_000,
-			RequireToolStop:  true,
+			AgentID:                    "verifier",
+			ContextWindowTokens:        llm.ResolveContextWindowTokens(verifyLLM.Model),
+			LLMRequest:                 verifyLLM,
+			SystemPrompt:               sysPrompt,
+			Messages:                   []llm.Message{{Role: "user", Content: userPrompt, Images: imgs}},
+			Tools:                      tools,
+			Timeout:                    remaining,
+			SoftDeadlineLead:           softLead,
+			MaxTotalTokens:             800_000,
+			RequireToolStop:            true,
+			PostCompactRestoreProvider: restoreFn,
+			ToolResultPersister:        buildSandboxToolResultPersister(req.Sandbox, req.SandboxID),
 			OnEvent: func(ev harness.Event) {
 				emit(Event{
 					Kind:          ev.Kind,
@@ -302,9 +312,10 @@ func (v *VerifyAgent) runQuickReview(
 	runOnce := func(imgs []llm.ImagePart) (*harness.RunResult, error) {
 		userPrompt := buildVerifyUserPrompt(req, len(imgs) > 0, "")
 		return v.runner.Run(ctx, harness.RunRequest{
-			AgentID:         "verifier",
-			LLMRequest:      quickLLM,
-			SystemPrompt:    sysPrompt,
+			AgentID:             "verifier",
+			ContextWindowTokens: llm.ResolveContextWindowTokens(quickLLM.Model),
+			LLMRequest:          quickLLM,
+			SystemPrompt:        sysPrompt,
 			Messages:        []llm.Message{{Role: "user", Content: userPrompt, Images: imgs}},
 			Tools:           tools,
 			Timeout:         timeout,

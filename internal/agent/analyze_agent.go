@@ -98,7 +98,7 @@ func (a *AnalyzeAgent) Execute(ctx context.Context, req AnalyzeRequest) (*Analyz
 	if req.Sandbox != nil && strings.TrimSpace(req.SandboxID) != "" {
 		// 角色职责隔离：只授予只读代码探索工具，严禁编辑文件或执行会产生副作用的命令。
 		baseTools := buildCodingToolRegistry(req.Sandbox, req.SandboxID, newCodingToolState())
-		tools = baseTools.CloneExcluding("edit_file", "write_file", "apply_patch", "run_command")
+		tools = baseTools.CloneExcluding("edit_file", "write_file", "apply_patch", "run_command", "task_output", "task_stop")
 	}
 
 	var submitted atomic.Pointer[analyzeSubmissionPayload]
@@ -136,17 +136,19 @@ func (a *AnalyzeAgent) Execute(ctx context.Context, req AnalyzeRequest) (*Analyz
 	runWithImages := func(imgs []llm.ImagePart) (*harness.RunResult, error) {
 		userPrompt := buildAnalyzeUserPrompt(req, len(imgs) > 0)
 		return a.runner.Run(ctx, harness.RunRequest{
-			AgentID:      "analyzer",
-			LLMRequest:   analyzeLLM,
-			SystemPrompt: sysPrompt,
+			AgentID:             "analyzer",
+			ContextWindowTokens: llm.ResolveContextWindowTokens(analyzeLLM.Model),
+			LLMRequest:          analyzeLLM,
+			SystemPrompt:        sysPrompt,
 			Messages: []llm.Message{
 				{Role: "user", Content: userPrompt, Images: imgs},
 			},
-			Tools:           tools,
-			Timeout:         timeout,
-			MaxTotalTokens:  maxTokens,
-			RequireToolStop: true,
-			SteerProvider:   req.SteerProvider,
+			Tools:               tools,
+			Timeout:             timeout,
+			MaxTotalTokens:      maxTokens,
+			RequireToolStop:     true,
+			SteerProvider:       req.SteerProvider,
+			ToolResultPersister: buildSandboxToolResultPersister(req.Sandbox, req.SandboxID),
 			OnEvent: func(ev harness.Event) {
 				emit(Event{
 					Kind:          ev.Kind,

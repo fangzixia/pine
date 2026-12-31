@@ -13,6 +13,7 @@ import (
 	"io"
 	"maps"
 	"net/http"
+	"net/url"
 	"os"
 	"path"
 	"strconv"
@@ -25,6 +26,7 @@ import (
 	imagetypes "github.com/docker/docker/api/types/image"
 	"github.com/docker/docker/api/types/mount"
 	"github.com/docker/docker/api/types/network"
+	"github.com/docker/docker/api/types/volume"
 	"github.com/docker/docker/client"
 	"github.com/docker/docker/pkg/stdcopy"
 	"github.com/docker/go-connections/nat"
@@ -86,9 +88,21 @@ func defaultSandboxEnv() map[string]string {
 		"HF_ENDPOINT":      "https://hf-mirror.com",
 		"DEBIAN_FRONTEND":  "noninteractive",
 	}
-	// 仅透传不含凭据的代理配置，避免把代理账号密码泄露进沙箱环境。
+	// 仅透传不含凭据的代理配置，避免把代理账号密码泄露进沙箱环境；
+	// 宿主机代理若为回环地址（127.0.0.1/localhost），改写为 host.docker.internal 以便沙箱容器可达。
 	for _, key := range []string{"HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy"} {
 		if val := strings.TrimSpace(os.Getenv(key)); val != "" && !strings.Contains(val, "@") {
+			if u, perr := url.Parse(val); perr == nil {
+				host := strings.ToLower(strings.TrimSpace(u.Hostname()))
+				if host == "127.0.0.1" || host == "localhost" || host == "::1" {
+					if p := u.Port(); p != "" {
+						u.Host = "host.docker.internal:" + p
+					} else {
+						u.Host = "host.docker.internal"
+					}
+					val = u.String()
+				}
+			}
 			env[key] = val
 		}
 	}
@@ -268,6 +282,42 @@ func (d *Driver) Create(ctx context.Context, spec sandbox.CreateSpec) (*sandbox.
 	if tenant := strings.TrimSpace(spec.OrganizationID); tenant != "" {
 		cacheSuffix = stableShortHash(tenant, 16)
 	}
+	mounts := []mount.Mount{
+		{Type: mount.TypeVolume, Source: "pine-cache-m2-" + cacheSuffix, Target: "/root/.m2"},
+		{Type: mount.TypeVolume, Source: "pine-cache-npm-" + cacheSuffix, Target: "/root/.npm"},
+		{Type: mount.TypeVolume, Source: "pine-cache-gomod-" + cacheSuffix, Target: "/go/pkg/mod"},
+		{Type: mount.TypeVolume, Source: "pine-cache-pip-" + cacheSuffix, Target: "/root/.cache/pip"},
+		{Type: mount.TypeVolume, Source: "pine-cache-playwright-" + cacheSuffix, Target: "/opt/ms-playwright"},
+		{Type: mount.TypeVolume, Source: "pine-cache-puppeteer-" + cacheSuffix, Target: "/opt/puppeteer"},
+		{Type: mount.TypeVolume, Source: "pine-cache-apt-" + cacheSuffix, Target: "/var/cache/apt/archives"},
+		{Type: mount.TypeVolume, Source: "pine-cache-cli-" + cacheSuffix, Target: "/opt/pine-cli"},
+	}
+	// 为每个项目挂载专属持久化系统引擎实例卷（Antigravity + Codex）：
+	// 不同项目彼此物理隔离（独立配置、会话与缓存），同项目并发多个需求时自动复用同一个实例卷。
+	if projID := strings.TrimSpace(spec.ProjectID); projID != "" {
+		agyVol, verr := ensureProjectAntigravityVolume(ctx, cli, spec.OrganizationID, projID)
+		if verr != nil {
+			_ = d.Destroy(ctx, spec.SandboxID)
+			return nil, fmt.Errorf("准备项目 Antigravity 实例卷失败: %w", verr)
+		}
+		codexVol, cerr := ensureProjectCodexVolume(ctx, cli, spec.OrganizationID, projID)
+		if cerr != nil {
+			_ = d.Destroy(ctx, spec.SandboxID)
+			return nil, fmt.Errorf("准备项目 Codex 实例卷失败: %w", cerr)
+		}
+		mounts = append(mounts,
+			mount.Mount{
+				Type:   mount.TypeVolume,
+				Source: agyVol,
+				Target: sandbox.ProjectAntigravityHomeDir,
+			},
+			mount.Mount{
+				Type:   mount.TypeVolume,
+				Source: codexVol,
+				Target: sandbox.ProjectCodexHomeDir,
+			},
+		)
+	}
 	// 当控制面直接运行在宿主机（如 Windows/macOS Docker Desktop）时，容器桥接 IP 在宿主机不可直连；
 	// 仅绑定 127.0.0.1 随机宿主端口，既保证预览代理与后端体检可达，又绝不对局域网/外网暴露。
 	var exposedPorts nat.PortSet
@@ -300,16 +350,7 @@ func (d *Driver) Create(ctx context.Context, spec sandbox.CreateSpec) (*sandbox.
 		},
 		&container.HostConfig{
 			PortBindings: portBindings,
-			Mounts: []mount.Mount{
-				{Type: mount.TypeVolume, Source: "pine-cache-m2-" + cacheSuffix, Target: "/root/.m2"},
-				{Type: mount.TypeVolume, Source: "pine-cache-npm-" + cacheSuffix, Target: "/root/.npm"},
-				{Type: mount.TypeVolume, Source: "pine-cache-gomod-" + cacheSuffix, Target: "/go/pkg/mod"},
-				{Type: mount.TypeVolume, Source: "pine-cache-pip-" + cacheSuffix, Target: "/root/.cache/pip"},
-				{Type: mount.TypeVolume, Source: "pine-cache-playwright-" + cacheSuffix, Target: "/opt/ms-playwright"},
-				{Type: mount.TypeVolume, Source: "pine-cache-puppeteer-" + cacheSuffix, Target: "/opt/puppeteer"},
-				{Type: mount.TypeVolume, Source: "pine-cache-apt-" + cacheSuffix, Target: "/var/cache/apt/archives"},
-				{Type: mount.TypeVolume, Source: "pine-cache-cli-" + cacheSuffix, Target: "/opt/pine-cli"},
-			},
+			Mounts:       mounts,
 			Resources: container.Resources{
 				Memory:    3 * 1024 * 1024 * 1024, // 单沙箱 3GB 内存上限，保障 Maven/Vite/Go 编译流畅
 				NanoCPUs:  2_000_000_000,          // 最多 2 vCPU，防止多沙箱并发时互相拖垮
@@ -762,7 +803,97 @@ func (d *Driver) CleanupOrgContainers(ctx context.Context, orgID string, include
 			_ = cli.NetworkRemove(ctx, n.ID)
 		}
 	}
+	if includePersistent {
+		for _, resKind := range []string{"antigravity_home", "codex_home"} {
+			volArgs := filters.NewArgs(
+				filters.Arg("label", "pine.managed=true"),
+				filters.Arg("label", "pine.organization_id="+orgID),
+				filters.Arg("label", "pine.resource="+resKind),
+			)
+			if vlist, verr := cli.VolumeList(ctx, volume.ListOptions{Filters: volArgs}); verr == nil {
+				for _, v := range vlist.Volumes {
+					_ = cli.VolumeRemove(ctx, v.Name, true)
+				}
+			}
+		}
+	}
 	return nil
+}
+
+// projectAntigravityVolumeName 基于组织 ID 与项目 ID 生成全局唯一的项目级 Antigravity 实例卷名。
+func projectAntigravityVolumeName(orgID, projectID string) string {
+	key := strings.TrimSpace(orgID) + ":" + strings.TrimSpace(projectID)
+	return "pine-agy-proj-" + stableShortHash(key, 16)
+}
+
+func ensureProjectAntigravityVolume(ctx context.Context, cli *client.Client, orgID, projectID string) (string, error) {
+	volName := projectAntigravityVolumeName(orgID, projectID)
+	if _, err := cli.VolumeInspect(ctx, volName); err == nil {
+		return volName, nil
+	}
+	_, err := cli.VolumeCreate(ctx, volume.CreateOptions{
+		Name: volName,
+		Labels: map[string]string{
+			"pine.managed":         "true",
+			"pine.organization_id": strings.TrimSpace(orgID),
+			"pine.project_id":      strings.TrimSpace(projectID),
+			"pine.resource":        "antigravity_home",
+		},
+	})
+	if err != nil {
+		return "", fmt.Errorf("创建项目 Antigravity 实例卷 %s 失败: %w", volName, err)
+	}
+	return volName, nil
+}
+
+// CleanupProjectAntigravityVolume 清理指定项目的持久化 Antigravity 实例卷（项目删除或重置时调用）。
+func (d *Driver) CleanupProjectAntigravityVolume(ctx context.Context, orgID, projectID string) error {
+	if strings.TrimSpace(projectID) == "" {
+		return nil
+	}
+	cli, err := d.getClient()
+	if err != nil {
+		return nil
+	}
+	return cli.VolumeRemove(ctx, projectAntigravityVolumeName(orgID, projectID), true)
+}
+
+// projectCodexVolumeName 基于组织 ID 与项目 ID 生成全局唯一的项目级 OpenAI Codex 实例卷名。
+func projectCodexVolumeName(orgID, projectID string) string {
+	key := strings.TrimSpace(orgID) + ":" + strings.TrimSpace(projectID)
+	return "pine-codex-proj-" + stableShortHash(key, 16)
+}
+
+func ensureProjectCodexVolume(ctx context.Context, cli *client.Client, orgID, projectID string) (string, error) {
+	volName := projectCodexVolumeName(orgID, projectID)
+	if _, err := cli.VolumeInspect(ctx, volName); err == nil {
+		return volName, nil
+	}
+	_, err := cli.VolumeCreate(ctx, volume.CreateOptions{
+		Name: volName,
+		Labels: map[string]string{
+			"pine.managed":         "true",
+			"pine.organization_id": strings.TrimSpace(orgID),
+			"pine.project_id":      strings.TrimSpace(projectID),
+			"pine.resource":        "codex_home",
+		},
+	})
+	if err != nil {
+		return "", fmt.Errorf("创建项目 Codex 实例卷 %s 失败: %w", volName, err)
+	}
+	return volName, nil
+}
+
+// CleanupProjectCodexVolume 清理指定项目的持久化 OpenAI Codex 实例卷（项目删除或重置时调用）。
+func (d *Driver) CleanupProjectCodexVolume(ctx context.Context, orgID, projectID string) error {
+	if strings.TrimSpace(projectID) == "" {
+		return nil
+	}
+	cli, err := d.getClient()
+	if err != nil {
+		return nil
+	}
+	return cli.VolumeRemove(ctx, projectCodexVolumeName(orgID, projectID), true)
 }
 
 // TailOrgContainerLogs 使用官方 Docker SDK 校验容器 pine.organization_id 标签归属当前组织后再拉取最近 N 行日志，

@@ -12,6 +12,8 @@ import type {
   AdminUser,
   AdminUserPatch,
   AntigravityAuthMode,
+  AntigravityGCPLocation,
+  AntigravityOAuthStartResponse,
   AuthzMatrix,
   AuthzRevision,
   CodexAuthMode,
@@ -155,22 +157,51 @@ export const authAndAdminApi = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
-  /** 加密保存 OpenAI Codex 系统引擎凭据（导入 auth.json 或 OpenAI API Key） */
+  /** 加密保存 OpenAI Codex 系统引擎凭据（ChatGPT auth.json / OpenAI API Key / Azure OpenAI） */
   saveCodexEngineCredentials: (payload: {
     auth_mode: CodexAuthMode;
     credentials: string;
     model?: string;
+    base_url?: string;
+    openai_org?: string;
+    openai_project?: string;
+    azure_api_version?: string;
     activate?: boolean;
   }) =>
     request<AIEnginesStatus>('/api/v1/org/ai-engines/codex/credentials', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
+  /** 启动 Google Antigravity 无头 OAuth 订阅授权，返回官方 Google 授权链接 */
+  startAntigravityOAuth: () =>
+    request<AntigravityOAuthStartResponse>('/api/v1/org/ai-engines/antigravity/oauth/start', {
+      method: 'POST',
+      body: JSON.stringify({}),
+    }),
+  /** 提交 Google OAuth 授权码（或完整回调 URL），自动校验并加密托管订阅凭据 */
+  completeAntigravityOAuth: (payload: {
+    session_id: string;
+    code: string;
+    model?: string;
+    activate?: boolean;
+  }) =>
+    request<AIEnginesStatus>('/api/v1/org/ai-engines/antigravity/oauth/complete', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  /** 取消进行中的 Google Antigravity 无头 OAuth 授权并销毁临时容器 */
+  cancelAntigravityOAuth: (sessionId: string) =>
+    request<{ canceled: boolean }>('/api/v1/org/ai-engines/antigravity/oauth/cancel', {
+      method: 'POST',
+      body: JSON.stringify({ session_id: sessionId }),
+    }),
   /** 加密保存 Google Antigravity 系统引擎凭据（订阅凭据包 / GCP ADC / Gemini API Key） */
   saveAntigravityEngineCredentials: (payload: {
     auth_mode: AntigravityAuthMode;
     credentials: string;
     model?: string;
+    gcp_project?: string;
+    gcp_location?: AntigravityGCPLocation;
     activate?: boolean;
   }) =>
     request<AIEnginesStatus>('/api/v1/org/ai-engines/antigravity/credentials', {

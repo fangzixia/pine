@@ -127,9 +127,10 @@ type AuditLog struct {
 
 // MCPToolMeta 表示从远端 MCP Server 自动发现的工具元信息。
 type MCPToolMeta struct {
-	Name        string         `json:"name"`
-	Description string         `json:"description"`
-	InputSchema map[string]any `json:"input_schema,omitempty"`
+	Name         string         `json:"name"`
+	Description  string         `json:"description"`
+	InputSchema  map[string]any `json:"input_schema,omitempty"`
+	ReadOnlyHint bool           `json:"read_only_hint,omitempty"` // 对应 MCP ToolAnnotations.ReadOnlyHint；未声明时默认 false 保守按写工具串行处理
 }
 
 // MCPResourceMeta 表示从远端 MCP Server 自动发现的资源元信息。

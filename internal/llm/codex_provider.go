@@ -148,6 +148,9 @@ func (g *Gateway) chatOpenAICodexStream(ctx context.Context, req ChatRequest, on
 	maxAttempts := max(1, g.maxRetries+1)
 	var lastErr error
 	for attempt := range maxAttempts {
+		if attempt > 0 {
+			onDelta(StreamDelta{Kind: "stream_reset"})
+		}
 		resp, err := g.chatOpenAICodexStreamOnce(ctx, req, onDelta)
 		if err == nil {
 			return resp, nil
@@ -157,14 +160,17 @@ func (g *Gateway) chatOpenAICodexStream(ctx context.Context, req ChatRequest, on
 			return nil, err
 		}
 		lastErr = err
-		if attempt+1 >= maxAttempts || !isRetryableOpenAIError(err) {
+		if req.Background && isOverloaded529Error(err) {
+			break
+		}
+		if attempt+1 >= maxAttempts || !isRetryableError(err) {
 			break
 		}
 		onDelta(StreamDelta{
 			Kind: "retry",
 			Text: fmt.Sprintf("Codex 订阅接口遇到瞬时异常（%v），正在进行第 %d/%d 次退避重试...", err, attempt+1, g.maxRetries),
 		})
-		if sleepErr := g.sleepRetry(ctx, attempt); sleepErr != nil {
+		if sleepErr := g.sleepRetry(ctx, attempt, extractRetryAfter(err)); sleepErr != nil {
 			return nil, sleepErr
 		}
 	}
@@ -366,6 +372,21 @@ func parseCodexResponsesSSE(r io.Reader, origMsgs []Message, onDelta func(Stream
 				if ev.Item.Arguments != "" {
 					pc.args.Reset()
 					pc.args.WriteString(ev.Item.Arguments)
+				}
+				if pc.name != "" {
+					args := make(map[string]any)
+					if raw := strings.TrimSpace(pc.args.String()); raw != "" {
+						if uerr := json.Unmarshal([]byte(raw), &args); uerr != nil {
+							args["_raw_arguments"] = raw
+							args["_parse_error"] = uerr.Error()
+						}
+					}
+					readyCall := ToolCall{
+						ID:        pc.callID,
+						Name:      pc.name,
+						Arguments: args,
+					}
+					onDelta(StreamDelta{Kind: "tool_call_ready", ToolName: readyCall.Name, ToolCall: &readyCall})
 				}
 			}
 		case "response.completed", "response.incomplete":

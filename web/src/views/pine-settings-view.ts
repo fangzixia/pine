@@ -285,8 +285,14 @@ export class PineSettingsView extends LitElement {
         ai_engine: 'builtin',
         codex_auth_mode: 'oauth',
         codex_model: '',
+        codex_base_url: '',
+        codex_openai_org: '',
+        codex_openai_project: '',
+        codex_azure_api_version: '',
         antigravity_auth_mode: 'oauth_bundle',
         antigravity_model: '',
+        antigravity_gcp_project: '',
+        antigravity_gcp_location: 'global',
         ...settings,
       };
       this.savedSettings = { ...base };
@@ -520,7 +526,22 @@ export class PineSettingsView extends LitElement {
                 .enginesStatus=${this.enginesStatus}
                 @draft-patch=${(e: CustomEvent<OrgSettingsMap>) => this.patchDraft(e.detail)}
                 @engines-status-change=${(e: CustomEvent<AIEnginesStatus>) => {
-                  this.enginesStatus = e.detail;
+                  const next = e.detail;
+                  this.enginesStatus = next;
+                  const ag = next.antigravity;
+                  const cx = next.codex;
+                  const syncedPatch: OrgSettingsMap = {
+                    codex_auth_mode: cx.auth_mode,
+                    ...(cx.base_url !== undefined ? { codex_base_url: cx.base_url } : {}),
+                    ...(cx.openai_org !== undefined ? { codex_openai_org: cx.openai_org } : {}),
+                    ...(cx.openai_project !== undefined ? { codex_openai_project: cx.openai_project } : {}),
+                    ...(cx.azure_api_version !== undefined ? { codex_azure_api_version: cx.azure_api_version } : {}),
+                    antigravity_auth_mode: ag.auth_mode,
+                    ...(ag.gcp_project !== undefined ? { antigravity_gcp_project: ag.gcp_project } : {}),
+                    ...(ag.gcp_location ? { antigravity_gcp_location: ag.gcp_location } : {}),
+                  };
+                  this.savedSettings = { ...this.savedSettings, ...syncedPatch };
+                  this.draftSettings = { ...this.draftSettings, ...syncedPatch };
                   if (canSecretManage) {
                     void api.listSecrets().then((s) => {
                       this.secrets = s ?? [];

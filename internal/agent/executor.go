@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"pine/internal/agent/harness"
@@ -50,6 +49,7 @@ type ExecuteRequest struct {
 	MaxTotalTokens       int64         // 可选财务/Token 预算熔断上限，<=0 时默认 4,000,000
 	PromptCacheKey       string        // 可选稳定缓存路由键（如会话 ID）
 	ResumeMessages       []llm.Message // 若从历史 AgentSession 恢复，传入完整检查点消息
+	LastActivityAt       time.Time     // 可选：会话检查点上次活跃时间，用于冷缓存恢复微压缩
 	SteerProvider        harness.SteerProvider
 	OnTodosUpdate        func([]domain.AgentTodo)
 	OnTurnComplete       func(turn int, toolCalls int, msgs []llm.Message, totalIn, totalOut, lastIn int64)
@@ -137,7 +137,6 @@ func (d *DualExecutor) Execute(ctx context.Context, sbx sandbox.Provider, req Ex
 
 	var todosMu sync.Mutex
 	var latestTodos []domain.AgentTodo
-	var subTokIn, subTokOut atomic.Int64
 	harness.RegisterCollabTools(tools, harness.CollabOptions{
 		Runner:               d.runner,
 		ParentAgentID:        "main",
@@ -154,10 +153,6 @@ func (d *DualExecutor) Execute(ctx context.Context, sbx sandbox.Provider, req Ex
 			if req.OnTodosUpdate != nil {
 				req.OnTodosUpdate(todos)
 			}
-		},
-		OnSubagentUsage: func(inTok, outTok int64) {
-			subTokIn.Add(inTok)
-			subTokOut.Add(outTok)
 		},
 	})
 
@@ -194,15 +189,21 @@ func (d *DualExecutor) Execute(ctx context.Context, sbx sandbox.Provider, req Ex
 
 	runRes, err := d.runner.Run(ctx, harness.RunRequest{
 		AgentID:              "main",
+		ContextWindowTokens:  llm.ResolveContextWindowTokens(mainLLM.Model),
 		LLMRequest:           mainLLM,
 		CompactionLLMRequest: compactLLM,
 		SystemPrompt:         sysPrompt,
 		Messages:             initialMsgs,
+		LastActivityAt:       req.LastActivityAt,
 		Tools:                tools,
 		Timeout:              req.Timeout,
 		MaxTotalTokens:       maxTokens,
 		SteerProvider:        req.SteerProvider,
 		StateAnchorProvider:  stateAnchorProvider,
+		PostCompactRestoreProvider: func() string {
+			return state.fileCache.buildPostCompactRestore(ctx, sbx, req.SandboxID)
+		},
+		ToolResultPersister: buildSandboxToolResultPersister(sbx, req.SandboxID),
 		OnTurnComplete: func(turn int, toolCalls int, msgs []llm.Message, totalIn, totalOut, lastIn int64) {
 			if req.OnTurnComplete != nil {
 				req.OnTurnComplete(turn, toolCalls, msgs, totalIn, totalOut, lastIn)
@@ -256,8 +257,8 @@ func (d *DualExecutor) Execute(ctx context.Context, sbx sandbox.Provider, req Ex
 				ToolCalls:        runRes.ToolCalls,
 				Additions:        adds,
 				Deletions:        dels,
-				TokenInput:       runRes.TokenInput + subTokIn.Load(),
-				TokenOutput:      runRes.TokenOutput + subTokOut.Load(),
+				TokenInput:       runRes.TokenInput,
+				TokenOutput:      runRes.TokenOutput,
 				LastInputTokens:  runRes.LastInputTokens,
 				StopReason:       runRes.StopReason,
 				FileChanges:      changes,
@@ -279,8 +280,8 @@ func (d *DualExecutor) Execute(ctx context.Context, sbx sandbox.Provider, req Ex
 		ToolCalls:        runRes.ToolCalls,
 		Additions:        adds,
 		Deletions:        dels,
-		TokenInput:       runRes.TokenInput + subTokIn.Load(),
-		TokenOutput:      runRes.TokenOutput + subTokOut.Load(),
+		TokenInput:       runRes.TokenInput,
+		TokenOutput:      runRes.TokenOutput,
 		LastInputTokens:  runRes.LastInputTokens,
 		StopReason:       runRes.StopReason,
 		SuspendKind:      runRes.SuspendKind,
@@ -297,7 +298,7 @@ func buildCodingEnvSummary(req ExecuteRequest) string {
 	} else {
 		sb.WriteString("- 沙箱环境：Linux Docker 隔离容器（Shell: sh）；预装通用编程工具链：git、curl、jq、rg（ripgrep）、fd、python3、ps/pkill、ss/nc/lsof、tar/unzip/zip、diff；已预配置国内依赖镜像加速（npm_config_registry / YARN_REGISTRY / GOPROXY / PIP_INDEX_URL / UV_DEFAULT_INDEX）与持久化依赖缓存卷。\n")
 	}
-	sb.WriteString("- 并发与高效工具能力：运行器原生支持单轮并发执行多个独立只读调用（read_file / find_files / grep_search / memory_read）以及互不重叠路径的并行文件写入（edit_file / write_file）；跨多文件联动改动可使用 apply_patch 一次原子提交；edit_file / write_file / apply_patch 写入后会自动附带轻量语法诊断。\n")
+	sb.WriteString("- 并发与高效工具能力：运行器原生支持单轮并发执行多个独立只读调用（read_file / find_files / grep_search / memory_read / 纯只读 run_command）以及互不重叠路径的并行文件写入（edit_file / write_file）；跨多文件联动改动可使用 apply_patch 一次原子提交；常驻服务可通过 run_command(background=true) 搭配 task_output / task_stop 托管启停；edit_file / write_file / apply_patch 写入后会自动附带轻量语法诊断。\n")
 	if len(req.TechStack) > 0 {
 		sb.WriteString("- 技术栈：" + strings.Join(req.TechStack, ", ") + "\n")
 	}

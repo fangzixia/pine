@@ -14,11 +14,23 @@ import (
 
 // defaultAnthropicMaxTokens 为 Anthropic 协议必填的 max_tokens 选择模型原生安全输出上限（不人为卡死 4096）。
 func defaultAnthropicMaxTokens(model string) int64 {
-	low := strings.ToLower(strings.TrimSpace(model))
-	if strings.Contains(low, "claude-3-5") || strings.Contains(low, "claude-3.5") || strings.Contains(low, "claude-3-opus") {
-		return 8192
+	return int64(DefaultMaxOutputTokens(model))
+}
+
+func appendAnthropicMessage(msgs []anthropic.MessageParam, role anthropic.MessageParamRole, blocks []anthropic.ContentBlockParamUnion) []anthropic.MessageParam {
+	if len(blocks) == 0 {
+		return msgs
 	}
-	return 32768
+	// Anthropic Messages API 要求 user / assistant 严格交替；将相邻同角色消息（如多条并发 tool_result、
+	// 紧跟的截图/系统提示/用户纠偏）合并进同一条消息，避免 400 错误并保护缓存断点位置。
+	if len(msgs) > 0 && msgs[len(msgs)-1].Role == role {
+		msgs[len(msgs)-1].Content = append(msgs[len(msgs)-1].Content, blocks...)
+		return msgs
+	}
+	if role == anthropic.MessageParamRoleAssistant {
+		return append(msgs, anthropic.NewAssistantMessage(blocks...))
+	}
+	return append(msgs, anthropic.NewUserMessage(blocks...))
 }
 
 func (g *Gateway) buildAnthropicParams(req ChatRequest) (anthropic.Client, anthropic.MessageNewParams) {
@@ -50,9 +62,9 @@ func (g *Gateway) buildAnthropicParams(req ChatRequest) (anthropic.Client, anthr
 				systemBlocks = append(systemBlocks, anthropic.TextBlockParam{Text: m.Content})
 			}
 		case "tool":
-			msgs = append(msgs, anthropic.NewUserMessage(
-				anthropic.NewToolResultBlock(m.ToolCallID, m.Content, false),
-			))
+			msgs = appendAnthropicMessage(msgs, anthropic.MessageParamRoleUser, []anthropic.ContentBlockParamUnion{
+				anthropic.NewToolResultBlock(m.ToolCallID, m.Content, m.IsError),
+			})
 		case "assistant":
 			blocks := make([]anthropic.ContentBlockParamUnion, 0, len(m.ToolCalls)+1)
 			if strings.TrimSpace(m.Content) != "" {
@@ -61,9 +73,7 @@ func (g *Gateway) buildAnthropicParams(req ChatRequest) (anthropic.Client, anthr
 			for _, tc := range m.ToolCalls {
 				blocks = append(blocks, anthropic.NewToolUseBlock(tc.ID, tc.Arguments, tc.Name))
 			}
-			if len(blocks) > 0 {
-				msgs = append(msgs, anthropic.NewAssistantMessage(blocks...))
-			}
+			msgs = appendAnthropicMessage(msgs, anthropic.MessageParamRoleAssistant, blocks)
 		default: // user
 			blocks := make([]anthropic.ContentBlockParamUnion, 0, len(m.Images)+1)
 			if strings.TrimSpace(m.Content) != "" {
@@ -75,9 +85,7 @@ func (g *Gateway) buildAnthropicParams(req ChatRequest) (anthropic.Client, anthr
 					blocks = append(blocks, anthropic.NewImageBlockBase64(mime, rawB64))
 				}
 			}
-			if len(blocks) > 0 {
-				msgs = append(msgs, anthropic.NewUserMessage(blocks...))
-			}
+			msgs = appendAnthropicMessage(msgs, anthropic.MessageParamRoleUser, blocks)
 		}
 	}
 
@@ -174,33 +182,55 @@ func parseAnthropicMessage(resp *anthropic.Message) *ChatResponse {
 }
 
 // chatAnthropic 使用官方 github.com/anthropics/anthropic-sdk-go 调用 Claude Messages API，
-// 支持 Prompt Caching、多模态图像输入与 429/5xx 指数退避重试。
+// 支持 Prompt Caching、多模态图像输入、529 过载退避与备用模型自动降级。
 func (g *Gateway) chatAnthropic(ctx context.Context, req ChatRequest) (*ChatResponse, error) {
-	client, params := g.buildAnthropicParams(req)
+	curReq := req
+	client, params := g.buildAnthropicParams(curReq)
 	maxAttempts := max(1, g.maxRetries+1)
 	var lastErr error
+	consecutive529 := 0
+	fallbackUsed := false
 	for attempt := range maxAttempts {
 		resp, err := client.Messages.New(ctx, params)
 		if err == nil {
 			return parseAnthropicMessage(resp), nil
 		}
 		lastErr = err
-		if attempt+1 >= maxAttempts || !isRetryableOpenAIError(err) {
+		if isOverloaded529Error(err) {
+			if curReq.Background {
+				break
+			}
+			consecutive529++
+			if !fallbackUsed && consecutive529 >= 2 && strings.TrimSpace(curReq.FallbackModel) != "" && curReq.FallbackModel != curReq.Model {
+				fallbackUsed = true
+				curReq.Model = strings.TrimSpace(curReq.FallbackModel)
+				client, params = g.buildAnthropicParams(curReq)
+				continue
+			}
+		}
+		if attempt+1 >= maxAttempts || !isRetryableError(err) {
 			break
 		}
-		if sleepErr := g.sleepRetry(ctx, attempt); sleepErr != nil {
+		if sleepErr := g.sleepRetry(ctx, attempt, extractRetryAfter(err)); sleepErr != nil {
 			return nil, sleepErr
 		}
 	}
 	return nil, fmt.Errorf("调用官方 Anthropic SDK 失败: %w", lastErr)
 }
 
-// chatAnthropicStream 使用官方 Anthropic SDK 流式接口实时推送文本与工具调用增量，内置瞬时错误重试。
+// chatAnthropicStream 使用官方 Anthropic SDK 流式接口实时推送文本与工具调用增量，
+// 支持工具块流结束即时通知（tool_call_ready）、529 过载退避与备用模型切换。
 func (g *Gateway) chatAnthropicStream(ctx context.Context, req ChatRequest, onDelta func(StreamDelta)) (*ChatResponse, error) {
-	client, params := g.buildAnthropicParams(req)
+	curReq := req
+	client, params := g.buildAnthropicParams(curReq)
 	maxAttempts := max(1, g.maxRetries+1)
 	var lastErr error
+	consecutive529 := 0
+	fallbackUsed := false
 	for attempt := range maxAttempts {
+		if attempt > 0 {
+			onDelta(StreamDelta{Kind: "stream_reset"})
+		}
 		stream := client.Messages.NewStreaming(ctx, params)
 		var acc anthropic.Message
 		for stream.Next() {
@@ -215,6 +245,25 @@ func (g *Gateway) chatAnthropicStream(ctx context.Context, req ChatRequest, onDe
 				if tu, ok := v.ContentBlock.AsAny().(anthropic.ToolUseBlock); ok && tu.Name != "" {
 					onDelta(StreamDelta{Kind: "tool_call", ToolName: tu.Name})
 				}
+			case anthropic.ContentBlockStopEvent:
+				idx := int(v.Index)
+				if idx >= 0 && idx < len(acc.Content) {
+					if tu, ok := acc.Content[idx].AsAny().(anthropic.ToolUseBlock); ok && tu.Name != "" {
+						args := make(map[string]any)
+						if len(tu.Input) > 0 {
+							if uerr := json.Unmarshal(tu.Input, &args); uerr != nil {
+								args["_raw_arguments"] = string(tu.Input)
+								args["_parse_error"] = uerr.Error()
+							}
+						}
+						readyCall := ToolCall{
+							ID:        tu.ID,
+							Name:      tu.Name,
+							Arguments: args,
+						}
+						onDelta(StreamDelta{Kind: "tool_call_ready", ToolName: readyCall.Name, ToolCall: &readyCall})
+					}
+				}
 			}
 		}
 		err := stream.Err()
@@ -223,18 +272,58 @@ func (g *Gateway) chatAnthropicStream(ctx context.Context, req ChatRequest, onDe
 			return parseAnthropicMessage(&acc), nil
 		}
 		lastErr = err
-		if attempt+1 >= maxAttempts || !isRetryableOpenAIError(err) {
+		if isOverloaded529Error(err) {
+			if curReq.Background {
+				break
+			}
+			consecutive529++
+			if !fallbackUsed && consecutive529 >= 2 && strings.TrimSpace(curReq.FallbackModel) != "" && curReq.FallbackModel != curReq.Model {
+				fallbackUsed = true
+				orig := curReq.Model
+				curReq.Model = strings.TrimSpace(curReq.FallbackModel)
+				client, params = g.buildAnthropicParams(curReq)
+				onDelta(StreamDelta{
+					Kind: "retry",
+					Text: fmt.Sprintf("Anthropic 模型 %s 持续过载（529），已自动切换备用模型 %s 重试...", orig, curReq.Model),
+				})
+				continue
+			}
+		}
+		if attempt+1 >= maxAttempts || !isRetryableError(err) {
 			break
 		}
 		onDelta(StreamDelta{
 			Kind: "retry",
 			Text: fmt.Sprintf("Anthropic 接口遇到瞬时异常（%v），正在进行第 %d/%d 次退避重试...", err, attempt+1, g.maxRetries),
 		})
-		if sleepErr := g.sleepRetry(ctx, attempt); sleepErr != nil {
+		if sleepErr := g.sleepRetry(ctx, attempt, extractRetryAfter(err)); sleepErr != nil {
 			return nil, sleepErr
 		}
 	}
 	return nil, fmt.Errorf("调用官方 Anthropic 流式接口失败: %w", lastErr)
+}
+
+func appendGeminiContent(contents []*genai.Content, role genai.Role, parts []*genai.Part) []*genai.Content {
+	if len(parts) == 0 {
+		return contents
+	}
+	roleStr := string(role)
+	if len(contents) > 0 && contents[len(contents)-1].Role == roleStr {
+		contents[len(contents)-1].Parts = append(contents[len(contents)-1].Parts, parts...)
+		return contents
+	}
+	return append(contents, &genai.Content{Role: roleStr, Parts: parts})
+}
+
+func mapGeminiFinishReason(r genai.FinishReason) string {
+	switch r {
+	case genai.FinishReasonMaxTokens, genai.FinishReasonContinuation:
+		return "max_tokens"
+	case genai.FinishReasonStop, genai.FinishReasonUnspecified, "":
+		return "stop"
+	default:
+		return strings.ToLower(string(r))
+	}
 }
 
 func (g *Gateway) buildGeminiRequest(ctx context.Context, req ChatRequest) (*genai.Client, string, []*genai.Content, *genai.GenerateContentConfig, error) {
@@ -256,6 +345,16 @@ func (g *Gateway) buildGeminiRequest(ctx context.Context, req ChatRequest) (*gen
 		model = "gemini-2.5-pro"
 	}
 
+	// 建立 callID -> toolName 索引，避免历史检查点中缺失 ToolName 时无法匹配 FunctionDeclaration.name。
+	callIDToName := make(map[string]string)
+	for _, m := range req.Messages {
+		for _, tc := range m.ToolCalls {
+			if tc.ID != "" && tc.Name != "" {
+				callIDToName[tc.ID] = tc.Name
+			}
+		}
+	}
+
 	var sysTexts []string
 	contents := make([]*genai.Content, 0, len(req.Messages))
 	for _, m := range req.Messages {
@@ -265,23 +364,35 @@ func (g *Gateway) buildGeminiRequest(ctx context.Context, req ChatRequest) (*gen
 				sysTexts = append(sysTexts, m.Content)
 			}
 		case "tool":
-			contents = append(contents, &genai.Content{
-				Role: genai.RoleUser,
-				Parts: []*genai.Part{
-					genai.NewPartFromFunctionResponse(m.ToolCallID, map[string]any{"output": m.Content}),
-				},
-			})
+			fnName := strings.TrimSpace(m.ToolName)
+			if fnName == "" {
+				fnName = callIDToName[m.ToolCallID]
+			}
+			if fnName == "" {
+				fnName = m.ToolCallID
+			}
+			respPayload := map[string]any{"output": m.Content}
+			if m.IsError {
+				respPayload = map[string]any{"error": m.Content}
+			}
+			part := genai.NewPartFromFunctionResponse(fnName, respPayload)
+			if part.FunctionResponse != nil && m.ToolCallID != "" {
+				part.FunctionResponse.ID = m.ToolCallID
+			}
+			contents = appendGeminiContent(contents, genai.RoleUser, []*genai.Part{part})
 		case "assistant":
 			parts := make([]*genai.Part, 0, len(m.ToolCalls)+1)
 			if strings.TrimSpace(m.Content) != "" {
 				parts = append(parts, genai.NewPartFromText(m.Content))
 			}
 			for _, tc := range m.ToolCalls {
-				parts = append(parts, genai.NewPartFromFunctionCall(tc.Name, tc.Arguments))
+				fcPart := genai.NewPartFromFunctionCall(tc.Name, tc.Arguments)
+				if fcPart.FunctionCall != nil && tc.ID != "" {
+					fcPart.FunctionCall.ID = tc.ID
+				}
+				parts = append(parts, fcPart)
 			}
-			if len(parts) > 0 {
-				contents = append(contents, &genai.Content{Role: genai.RoleModel, Parts: parts})
-			}
+			contents = appendGeminiContent(contents, genai.RoleModel, parts)
 		default: // user
 			parts := make([]*genai.Part, 0, len(m.Images)+1)
 			if strings.TrimSpace(m.Content) != "" {
@@ -293,9 +404,7 @@ func (g *Gateway) buildGeminiRequest(ctx context.Context, req ChatRequest) (*gen
 					parts = append(parts, genai.NewPartFromBytes(rawBytes, mime))
 				}
 			}
-			if len(parts) > 0 {
-				contents = append(contents, &genai.Content{Role: genai.RoleUser, Parts: parts})
-			}
+			contents = appendGeminiContent(contents, genai.RoleUser, parts)
 		}
 	}
 
@@ -335,31 +444,40 @@ func (g *Gateway) chatGemini(ctx context.Context, req ChatRequest) (*ChatRespons
 		if err == nil {
 			break
 		}
-		if attempt+1 >= maxAttempts || !isRetryableOpenAIError(err) {
+		if req.Background && isOverloaded529Error(err) {
 			return nil, fmt.Errorf("调用官方 Gemini SDK 失败: %w", err)
 		}
-		if sleepErr := g.sleepRetry(ctx, attempt); sleepErr != nil {
+		if attempt+1 >= maxAttempts || !isRetryableError(err) {
+			return nil, fmt.Errorf("调用官方 Gemini SDK 失败: %w", err)
+		}
+		if sleepErr := g.sleepRetry(ctx, attempt, extractRetryAfter(err)); sleepErr != nil {
 			return nil, sleepErr
 		}
 	}
 
 	var textParts []string
 	var toolCalls []ToolCall
-	if len(resp.Candidates) > 0 && resp.Candidates[0].Content != nil {
-		for idx, p := range resp.Candidates[0].Content.Parts {
-			if p.Text != "" {
-				textParts = append(textParts, p.Text)
-			}
-			if p.FunctionCall != nil {
-				callID := p.FunctionCall.ID
-				if callID == "" {
-					callID = fmt.Sprintf("gemini_call_%d", idx+1)
+	finish := "stop"
+	if len(resp.Candidates) > 0 {
+		if resp.Candidates[0].FinishReason != "" {
+			finish = mapGeminiFinishReason(resp.Candidates[0].FinishReason)
+		}
+		if resp.Candidates[0].Content != nil {
+			for idx, p := range resp.Candidates[0].Content.Parts {
+				if p.Text != "" {
+					textParts = append(textParts, p.Text)
 				}
-				toolCalls = append(toolCalls, ToolCall{
-					ID:        callID,
-					Name:      p.FunctionCall.Name,
-					Arguments: p.FunctionCall.Args,
-				})
+				if p.FunctionCall != nil {
+					callID := p.FunctionCall.ID
+					if callID == "" {
+						callID = fmt.Sprintf("gemini_call_%d", idx+1)
+					}
+					toolCalls = append(toolCalls, ToolCall{
+						ID:        callID,
+						Name:      p.FunctionCall.Name,
+						Arguments: p.FunctionCall.Args,
+					})
+				}
 			}
 		}
 	}
@@ -376,7 +494,7 @@ func (g *Gateway) chatGemini(ctx context.Context, req ChatRequest) (*ChatRespons
 		TokenInput:        tokIn,
 		CachedInputTokens: cachedIn,
 		TokenOutput:       tokOut,
-		FinishReason:      "stop",
+		FinishReason:      finish,
 	}, nil
 }
 
@@ -389,10 +507,14 @@ func (g *Gateway) chatGeminiStream(ctx context.Context, req ChatRequest, onDelta
 	maxAttempts := max(1, g.maxRetries+1)
 	var lastErr error
 	for attempt := range maxAttempts {
+		if attempt > 0 {
+			onDelta(StreamDelta{Kind: "stream_reset"})
+		}
 		var textBuf strings.Builder
 		var toolCalls []ToolCall
 		var tokIn, cachedIn, tokOut int64
 		var streamErr error
+		finish := "stop"
 		callSeq := 0
 		for chunk, cerr := range client.Models.GenerateContentStream(ctx, model, contents, cfg) {
 			if cerr != nil {
@@ -407,24 +529,31 @@ func (g *Gateway) chatGeminiStream(ctx context.Context, req ChatRequest, onDelta
 				cachedIn = int64(chunk.UsageMetadata.CachedContentTokenCount)
 				tokOut = int64(chunk.UsageMetadata.CandidatesTokenCount)
 			}
-			if len(chunk.Candidates) > 0 && chunk.Candidates[0].Content != nil {
-				for _, p := range chunk.Candidates[0].Content.Parts {
-					if p.Text != "" {
-						textBuf.WriteString(p.Text)
-						onDelta(StreamDelta{Kind: "text", Text: p.Text})
-					}
-					if p.FunctionCall != nil {
-						callSeq++
-						callID := p.FunctionCall.ID
-						if callID == "" {
-							callID = fmt.Sprintf("gemini_call_%d", callSeq)
+			if len(chunk.Candidates) > 0 {
+				if chunk.Candidates[0].FinishReason != "" {
+					finish = mapGeminiFinishReason(chunk.Candidates[0].FinishReason)
+				}
+				if chunk.Candidates[0].Content != nil {
+					for _, p := range chunk.Candidates[0].Content.Parts {
+						if p.Text != "" {
+							textBuf.WriteString(p.Text)
+							onDelta(StreamDelta{Kind: "text", Text: p.Text})
 						}
-						onDelta(StreamDelta{Kind: "tool_call", ToolName: p.FunctionCall.Name})
-						toolCalls = append(toolCalls, ToolCall{
-							ID:        callID,
-							Name:      p.FunctionCall.Name,
-							Arguments: p.FunctionCall.Args,
-						})
+						if p.FunctionCall != nil {
+							callSeq++
+							callID := p.FunctionCall.ID
+							if callID == "" {
+								callID = fmt.Sprintf("gemini_call_%d", callSeq)
+							}
+							onDelta(StreamDelta{Kind: "tool_call", ToolName: p.FunctionCall.Name})
+							tc := ToolCall{
+								ID:        callID,
+								Name:      p.FunctionCall.Name,
+								Arguments: p.FunctionCall.Args,
+							}
+							toolCalls = append(toolCalls, tc)
+							onDelta(StreamDelta{Kind: "tool_call_ready", ToolName: tc.Name, ToolCall: &tc})
+						}
 					}
 				}
 			}
@@ -436,18 +565,21 @@ func (g *Gateway) chatGeminiStream(ctx context.Context, req ChatRequest, onDelta
 				TokenInput:        tokIn,
 				CachedInputTokens: cachedIn,
 				TokenOutput:       tokOut,
-				FinishReason:      "stop",
+				FinishReason:      finish,
 			}, nil
 		}
 		lastErr = streamErr
-		if attempt+1 >= maxAttempts || !isRetryableOpenAIError(streamErr) {
+		if req.Background && isOverloaded529Error(streamErr) {
+			break
+		}
+		if attempt+1 >= maxAttempts || !isRetryableError(streamErr) {
 			break
 		}
 		onDelta(StreamDelta{
 			Kind: "retry",
 			Text: fmt.Sprintf("Gemini 接口遇到瞬时异常（%v），正在进行第 %d/%d 次退避重试...", streamErr, attempt+1, g.maxRetries),
 		})
-		if sleepErr := g.sleepRetry(ctx, attempt); sleepErr != nil {
+		if sleepErr := g.sleepRetry(ctx, attempt, extractRetryAfter(streamErr)); sleepErr != nil {
 			return nil, sleepErr
 		}
 	}

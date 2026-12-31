@@ -35,6 +35,7 @@ type DeployAgentRequest struct {
 	SSHKey               string
 	Instruction          string        // 审批/提问恢复或追改指令
 	ResumeMessages       []llm.Message // 若从挂起的部署 AgentSession 续跑，传入历史消息
+	LastActivityAt       time.Time     // 可选：会话检查点上次活跃时间，用于冷缓存恢复微压缩
 	Timeout              time.Duration
 	MaxTotalTokens       int64  // 可选部署阶段 Token 预算上限，<=0 时默认 2,000,000
 	PromptCacheKey       string // 可选稳定缓存路由键
@@ -140,7 +141,6 @@ func (d *DeployAgent) Execute(ctx context.Context, req DeployAgentRequest) (*Dep
 	}
 	var todosMu sync.Mutex
 	var latestTodos []domain.AgentTodo
-	var subTokIn, subTokOut atomic.Int64
 	harness.RegisterCollabTools(tools, harness.CollabOptions{
 		Runner:               d.runner,
 		ParentAgentID:        "main",
@@ -156,10 +156,6 @@ func (d *DeployAgent) Execute(ctx context.Context, req DeployAgentRequest) (*Dep
 			if req.OnTodosUpdate != nil {
 				req.OnTodosUpdate(todos)
 			}
-		},
-		OnSubagentUsage: func(inTok, outTok int64) {
-			subTokIn.Add(inTok)
-			subTokOut.Add(outTok)
 		},
 	})
 
@@ -196,16 +192,21 @@ func (d *DeployAgent) Execute(ctx context.Context, req DeployAgentRequest) (*Dep
 
 	runRes, err := d.runner.Run(ctx, harness.RunRequest{
 		AgentID:              "main",
+		ContextWindowTokens:  llm.ResolveContextWindowTokens(deployLLM.Model),
 		LLMRequest:           deployLLM,
 		CompactionLLMRequest: req.CompactionLLMRequest,
 		SystemPrompt:         sysPrompt,
 		Messages:             initialMsgs,
+		LastActivityAt:       req.LastActivityAt,
 		Tools:                tools,
 		Timeout:              req.Timeout,
 		MaxTotalTokens:       maxTokens,
 		SteerProvider:        req.SteerProvider,
 		StateAnchorProvider:  stateAnchorProvider,
-		OnTurnComplete:       req.OnTurnComplete,
+		PostCompactRestoreProvider: func() string {
+			return wsState.fileCache.buildPostCompactRestore(ctx, wsSbx, deployWorkspaceFSName)
+		},
+		OnTurnComplete: req.OnTurnComplete,
 		OnEvent: func(ev harness.Event) {
 			emit(Event{
 				Kind:          ev.Kind,
@@ -219,16 +220,14 @@ func (d *DeployAgent) Execute(ctx context.Context, req DeployAgentRequest) (*Dep
 	})
 
 	durMS := time.Since(start).Milliseconds()
-	totalIn := subTokIn.Load()
-	totalOut := subTokOut.Load()
-	var lastIn int64
+	var totalIn, totalOut, lastIn int64
 	var turns, toolCalls int
 	var msgs []llm.Message
 	var compactedSummary, stopReason, suspendKind string
 	var suspendData map[string]any
 	if runRes != nil {
-		totalIn += runRes.TokenInput
-		totalOut += runRes.TokenOutput
+		totalIn = runRes.TokenInput
+		totalOut = runRes.TokenOutput
 		lastIn = runRes.LastInputTokens
 		turns = runRes.Turns
 		toolCalls = runRes.ToolCalls

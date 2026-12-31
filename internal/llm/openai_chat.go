@@ -145,10 +145,13 @@ func (g *Gateway) chatOpenAIChatCompletions(ctx context.Context, req ChatRequest
 		if err == nil {
 			break
 		}
-		if attempt+1 >= maxAttempts || !isRetryableOpenAIError(err) {
+		if req.Background && isOverloaded529Error(err) {
 			return nil, fmt.Errorf("调用 OpenAI Chat Completions API 失败: %w", err)
 		}
-		if sleepErr := g.sleepRetry(ctx, attempt); sleepErr != nil {
+		if attempt+1 >= maxAttempts || !isRetryableError(err) {
+			return nil, fmt.Errorf("调用 OpenAI Chat Completions API 失败: %w", err)
+		}
+		if sleepErr := g.sleepRetry(ctx, attempt, extractRetryAfter(err)); sleepErr != nil {
 			return nil, sleepErr
 		}
 	}
@@ -203,11 +206,15 @@ func (g *Gateway) chatOpenAIChatCompletionsStream(ctx context.Context, req ChatR
 	maxAttempts := max(1, g.maxRetries+1)
 	var lastErr error
 	for attempt := range maxAttempts {
+		if attempt > 0 {
+			onDelta(StreamDelta{Kind: "stream_reset"})
+		}
 		resp, fallbackNonStream, err := g.chatOpenAIChatCompletionsStreamOnce(ctx, req, onDelta)
 		if err == nil {
 			return resp, nil
 		}
 		if fallbackNonStream {
+			onDelta(StreamDelta{Kind: "stream_reset"})
 			fallbackResp, fallbackErr := g.chatOpenAIChatCompletions(ctx, req)
 			if fallbackErr != nil {
 				return nil, fallbackErr
@@ -221,14 +228,17 @@ func (g *Gateway) chatOpenAIChatCompletionsStream(ctx context.Context, req ChatR
 			return fallbackResp, nil
 		}
 		lastErr = err
-		if attempt+1 >= maxAttempts || !isRetryableOpenAIError(err) {
+		if req.Background && isOverloaded529Error(err) {
+			break
+		}
+		if attempt+1 >= maxAttempts || !isRetryableError(err) {
 			break
 		}
 		onDelta(StreamDelta{
 			Kind: "retry",
 			Text: fmt.Sprintf("模型接口遇到瞬时异常（%v），正在进行第 %d/%d 次退避重试...", err, attempt+1, g.maxRetries),
 		})
-		if sleepErr := g.sleepRetry(ctx, attempt); sleepErr != nil {
+		if sleepErr := g.sleepRetry(ctx, attempt, extractRetryAfter(err)); sleepErr != nil {
 			return nil, sleepErr
 		}
 	}
@@ -239,7 +249,7 @@ func (g *Gateway) chatOpenAIChatCompletionsStreamOnce(ctx context.Context, req C
 	client, chatReq := g.buildOpenAIChatCompletionReq(req, true)
 	stream, err := client.CreateChatCompletionStream(ctx, chatReq)
 	if err != nil {
-		if isRetryableOpenAIError(err) {
+		if isRetryableError(err) {
 			return nil, false, fmt.Errorf("调用 OpenAI Chat Completions Stream 失败: %w", err)
 		}
 		// 部分兼容网关不支持 stream_options 或流式 SSE，回退非流式保证可用性。

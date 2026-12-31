@@ -10,6 +10,14 @@ import (
 	"pine/internal/domain"
 )
 
+// ProjectAntigravityHomeDir 是沙箱容器内挂载项目级持久化 Antigravity 实例卷的标准路径：
+// 不同项目挂载各自独立的 Docker 卷实现物理隔离；同一项目同时运行多个需求时复用同一个实例卷。
+const ProjectAntigravityHomeDir = "/opt/pine-agy-home"
+
+// ProjectCodexHomeDir 是沙箱容器内挂载项目级持久化 OpenAI Codex 实例卷的标准路径：
+// 不同项目挂载各自独立的 Docker 卷实现物理隔离；同一项目同时运行多个需求时复用同一个实例卷。
+const ProjectCodexHomeDir = "/opt/pine-codex-home"
+
 // CreateSpec 描述创建一个隔离沙箱所需的配置与资源依赖。
 type CreateSpec struct {
 	SandboxID      string

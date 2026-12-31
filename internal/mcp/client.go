@@ -4,6 +4,7 @@ package mcp
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -19,6 +20,11 @@ import (
 	"pine/internal/llm"
 	"pine/internal/netguard"
 	"pine/internal/sysenv"
+)
+
+const (
+	mcpToolCallTimeout       = 60 * time.Second
+	deferredMCPToolThreshold = 12 // 当所有已连接 MCP Server 工具总数超过该阈值时，切换为延迟加载 + tool_search 按需激活
 )
 
 // Credentials 表示经 AES-256-GCM 密钥库解密后的 MCP 运行期敏感凭据（绝不落明文或回显前端）。
@@ -185,9 +191,10 @@ func (c *Client) Discover(ctx context.Context, srv domain.MCPServer, creds Crede
 			}
 		}
 		tools = append(tools, domain.MCPToolMeta{
-			Name:        tool.Name,
-			Description: tool.Description,
-			InputSchema: schema,
+			Name:         tool.Name,
+			Description:  tool.Description,
+			InputSchema:  schema,
+			ReadOnlyHint: tool.Annotations != nil && tool.Annotations.ReadOnlyHint,
 		})
 	}
 
@@ -251,9 +258,10 @@ func (c *Client) OpenPool(ctx context.Context, servers []domain.MCPServer, creds
 					}
 				}
 				tools = append(tools, domain.MCPToolMeta{
-					Name:        t.Name,
-					Description: t.Description,
-					InputSchema: schema,
+					Name:         t.Name,
+					Description:  t.Description,
+					InputSchema:  schema,
+					ReadOnlyHint: t.Annotations != nil && t.Annotations.ReadOnlyHint,
 				})
 			}
 			listCancel()
@@ -303,10 +311,17 @@ func (p *SessionPool) Close() {
 }
 
 // RegisterIntoHarness 将会话池中所有已连接 MCP Server 的 Tools 与 Resources 读取原语注册到 Thin Harness。
+// 当外部 MCP 工具总数超过阈值时，自动以 Deferred 模式注册并启用 tool_search，避免 Schema 膨胀与工具路由劣化。
 func (p *SessionPool) RegisterIntoHarness(reg *harness.Registry) int {
 	if p == nil || reg == nil || len(p.sessions) == 0 {
 		return 0
 	}
+	totalMCPTools := 0
+	for _, as := range p.sessions {
+		totalMCPTools += len(as.tools)
+	}
+	deferTools := totalMCPTools > deferredMCPToolThreshold
+
 	count := 0
 	hasResources := false
 
@@ -323,8 +338,12 @@ func (p *SessionPool) RegisterIntoHarness(reg *harness.Registry) int {
 			if len(params) == 0 {
 				params = map[string]any{"type": "object", "properties": map[string]any{}}
 			}
+			// 仅当远端 MCP 显式声明 ReadOnlyHint=true 时才允许并发与被只读子 Agent 继承；
+			// 未声明时保守按非只读串行处理，防止写/删型外部工具越权或并发脏写。
 			reg.Register(harness.Tool{
-				ReadOnly: true,
+				ReadOnly:   targetTool.ReadOnlyHint,
+				Deferred:   deferTools,
+				SearchHint: fmt.Sprintf("mcp %s %s", active.server.Name, targetTool.Name),
 				Def: llm.ToolDef{
 					Name:        fullName,
 					Description: fmt.Sprintf("[MCP:%s] %s", active.server.Name, targetTool.Description),
@@ -335,15 +354,17 @@ func (p *SessionPool) RegisterIntoHarness(reg *harness.Registry) int {
 						Kind: "info",
 						Text: fmt.Sprintf("调用 MCP 工具 %s/%s", active.server.Name, targetTool.Name),
 					})
-					res, err := active.session.CallTool(ctx, &sdkmcp.CallToolParams{
+					callCtx, cancel := context.WithTimeout(ctx, mcpToolCallTimeout)
+					defer cancel()
+					res, err := active.session.CallTool(callCtx, &sdkmcp.CallToolParams{
 						Name:      targetTool.Name,
 						Arguments: args,
 					})
 					if err != nil {
 						return harness.ToolResult{Output: "MCP 调用失败: " + err.Error(), IsError: true}
 					}
-					text := formatCallToolResult(res)
-					return harness.ToolResult{Output: text, IsError: res.IsError}
+					text, images := formatCallToolResult(res)
+					return harness.ToolResult{Output: text, Images: images, IsError: res.IsError}
 				},
 			})
 			count++
@@ -373,7 +394,9 @@ func (p *SessionPool) RegisterIntoHarness(reg *harness.Registry) int {
 					return harness.ToolResult{Output: "未找到已连接的 MCP Server: " + srvName, IsError: true}
 				}
 				emit(harness.Event{Kind: "read", Text: fmt.Sprintf("读取 MCP 资源 %s (%s)", uri, as.server.Name)})
-				res, err := as.session.ReadResource(ctx, &sdkmcp.ReadResourceParams{URI: uri})
+				callCtx, cancel := context.WithTimeout(ctx, mcpToolCallTimeout)
+				defer cancel()
+				res, err := as.session.ReadResource(callCtx, &sdkmcp.ReadResourceParams{URI: uri})
 				if err != nil {
 					return harness.ToolResult{Output: "读取 MCP 资源失败: " + err.Error(), IsError: true}
 				}
@@ -393,14 +416,18 @@ func (p *SessionPool) RegisterIntoHarness(reg *harness.Registry) int {
 		})
 		count++
 	}
+	if deferTools {
+		reg.RegisterToolSearchTool()
+	}
 	return count
 }
 
-func formatCallToolResult(res *sdkmcp.CallToolResult) string {
+func formatCallToolResult(res *sdkmcp.CallToolResult) (string, []llm.ImagePart) {
 	if res == nil {
-		return ""
+		return "", nil
 	}
 	var sb strings.Builder
+	var images []llm.ImagePart
 	for _, c := range res.Content {
 		switch v := c.(type) {
 		case *sdkmcp.TextContent:
@@ -409,6 +436,21 @@ func formatCallToolResult(res *sdkmcp.CallToolResult) string {
 					sb.WriteString("\n")
 				}
 				sb.WriteString(v.Text)
+			}
+		case *sdkmcp.ImageContent:
+			if len(v.Data) > 0 {
+				mime := strings.TrimSpace(v.MIMEType)
+				if mime == "" {
+					mime = "image/png"
+				}
+				images = append(images, llm.ImagePart{
+					MimeType:   mime,
+					DataBase64: base64.StdEncoding.EncodeToString(v.Data),
+				})
+				if sb.Len() > 0 {
+					sb.WriteString("\n")
+				}
+				fmt.Fprintf(&sb, "[MCP 返回图片：%s，%d 字节]", mime, len(v.Data))
 			}
 		case *sdkmcp.EmbeddedResource:
 			if v.Resource != nil && v.Resource.Text != "" {
@@ -431,7 +473,7 @@ func formatCallToolResult(res *sdkmcp.CallToolResult) string {
 			sb.Write(raw)
 		}
 	}
-	return sb.String()
+	return sb.String(), images
 }
 
 func sanitizeMCPName(s string) string {

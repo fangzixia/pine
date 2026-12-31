@@ -98,6 +98,10 @@ func (s *Server) buildAIEnginesStatus(ctx context.Context, orgID string) (map[st
 		codexAuthMode = "oauth"
 	}
 	codexModel, _ := settings["codex_model"].(string)
+	codexBaseURL, _ := settings["codex_base_url"].(string)
+	codexOpenAIOrg, _ := settings["codex_openai_org"].(string)
+	codexOpenAIProject, _ := settings["codex_openai_project"].(string)
+	codexAzureAPIVersion, _ := settings["codex_azure_api_version"].(string)
 	codexEmail := ""
 	codexExpiresAt := ""
 	codexUpdatedAt := ""
@@ -125,12 +129,34 @@ func (s *Server) buildAIEnginesStatus(ctx context.Context, orgID string) (map[st
 		agAuthMode = "oauth_bundle"
 	}
 	agModel, _ := settings["antigravity_model"].(string)
+	agGCPProject, _ := settings["antigravity_gcp_project"].(string)
+	agGCPProject = strings.TrimSpace(agGCPProject)
+	agGCPLocationRaw, _ := settings["antigravity_gcp_location"].(string)
+	agGCPLocation := agent.NormalizeAntigravityGCPLocation(agGCPLocationRaw)
+	if agGCPLocation == "" {
+		agGCPLocation = "global"
+	}
+	agADCType := ""
+	agADCAccount := ""
 	agReady := agSecret != nil || (agAuthMode == "api_key" && hasGeminiProvider)
 	agSource := ""
 	agUpdatedAt := ""
 	if agSecret != nil {
 		agSource = agAuthMode
 		agUpdatedAt = agSecret.CreatedAt.UTC().Format(time.RFC3339)
+		if agAuthMode == "adc" && s.cipher != nil {
+			if ct, nonce, gerr := s.repo.GetEncryptedSecret(ctx, orgID, agSecret.ID); gerr == nil {
+				if raw, derr := s.cipher.DecryptSecret(ct, nonce); derr == nil {
+					if meta, _, verr := agent.ValidateAntigravityADC(raw, agGCPProject); verr == nil {
+						agADCType = meta.Type
+						agADCAccount = meta.ClientEmail
+						if agGCPProject == "" {
+							agGCPProject = meta.ProjectID
+						}
+					}
+				}
+			}
+		}
 	} else if agAuthMode == "api_key" && hasGeminiProvider {
 		agSource = "reused_gemini_provider"
 	}
@@ -144,12 +170,16 @@ func (s *Server) buildAIEnginesStatus(ctx context.Context, orgID string) (map[st
 			"provider_count": enabledProviders,
 		},
 		"codex": map[string]any{
-			"ready":         codexSecret != nil,
-			"auth_mode":     codexAuthMode,
-			"account_email": codexEmail,
-			"expires_at":    codexExpiresAt,
-			"updated_at":    codexUpdatedAt,
-			"model":         codexModel,
+			"ready":             codexSecret != nil,
+			"auth_mode":         codexAuthMode,
+			"account_email":     codexEmail,
+			"expires_at":        codexExpiresAt,
+			"updated_at":        codexUpdatedAt,
+			"model":             codexModel,
+			"base_url":          strings.TrimSpace(codexBaseURL),
+			"openai_org":        strings.TrimSpace(codexOpenAIOrg),
+			"openai_project":    strings.TrimSpace(codexOpenAIProject),
+			"azure_api_version": strings.TrimSpace(codexAzureAPIVersion),
 		},
 		"antigravity": map[string]any{
 			"ready":              agReady,
@@ -158,6 +188,10 @@ func (s *Server) buildAIEnginesStatus(ctx context.Context, orgID string) (map[st
 			"model":              agModel,
 			"updated_at":         agUpdatedAt,
 			"has_gemini_api_key": hasGeminiProvider,
+			"gcp_project":        agGCPProject,
+			"gcp_location":       agGCPLocation,
+			"adc_type":           agADCType,
+			"adc_account":        agADCAccount,
 		},
 	}, nil
 }
@@ -243,13 +277,17 @@ func (s *Server) handleCodexEngineDevicePoll(w http.ResponseWriter, r *http.Requ
 	return nil
 }
 
-// handleSaveCodexEngineCredentials 校验并加密保存 OpenAI Codex 系统引擎凭据（支持导入 ~/.codex/auth.json 或 OpenAI API Key）。
+// handleSaveCodexEngineCredentials 校验并加密保存 OpenAI Codex 系统引擎凭据（ChatGPT auth.json / OpenAI API Key / Azure OpenAI）。
 func (s *Server) handleSaveCodexEngineCredentials(w http.ResponseWriter, r *http.Request, org *auth.OrgContext, reqID string) error {
 	var body struct {
-		AuthMode    string `json:"auth_mode"` // oauth | api_key
-		Credentials string `json:"credentials"`
-		Model       string `json:"model"`
-		Activate    bool   `json:"activate"`
+		AuthMode        string `json:"auth_mode"` // oauth | api_key | azure
+		Credentials     string `json:"credentials"`
+		Model           string `json:"model"`
+		BaseURL         string `json:"base_url"`
+		OpenAIOrg       string `json:"openai_org"`
+		OpenAIProject   string `json:"openai_project"`
+		AzureAPIVersion string `json:"azure_api_version"`
+		Activate        bool   `json:"activate"`
 	}
 	if err := decodeJSON(r, &body); err != nil {
 		return err
@@ -259,9 +297,9 @@ func (s *Server) handleSaveCodexEngineCredentials(w http.ResponseWriter, r *http
 		authMode = "oauth"
 	}
 	switch authMode {
-	case "oauth", "api_key":
+	case "oauth", "api_key", "azure":
 	default:
-		return apperr.Validation("不支持的 Codex 认证方式："+authMode, map[string]string{"auth_mode": "仅支持 oauth | api_key"})
+		return apperr.Validation("不支持的 Codex 认证方式："+authMode, map[string]string{"auth_mode": "仅支持 oauth | api_key | azure"})
 	}
 	trimmed := strings.TrimSpace(body.Credentials)
 	if trimmed == "" {
@@ -270,7 +308,11 @@ func (s *Server) handleSaveCodexEngineCredentials(w http.ResponseWriter, r *http
 
 	toStore := trimmed
 	var exp *time.Time
-	if authMode == "oauth" {
+	patch := map[string]any{"codex_auth_mode": authMode}
+	auditMeta := map[string]any{"auth_mode": authMode, "model": strings.TrimSpace(body.Model)}
+
+	switch authMode {
+	case "oauth":
 		payload, err := llm.ParseCodexCredential(trimmed)
 		if err != nil {
 			return apperr.Validation("Codex auth.json 凭据格式无效："+err.Error(), map[string]string{"credentials": err.Error()})
@@ -284,14 +326,66 @@ func (s *Server) handleSaveCodexEngineCredentials(w http.ResponseWriter, r *http
 			t := payload.ExpiresAt.UTC()
 			exp = &t
 		}
-	} else if len(trimmed) < 10 {
-		return apperr.Validation("OpenAI API Key 长度无效", map[string]string{"credentials": "无效密钥"})
+	case "api_key":
+		if len(trimmed) < 10 {
+			return apperr.Validation("OpenAI API Key 长度无效", map[string]string{"credentials": "无效密钥"})
+		}
+		baseURL, berr := agent.NormalizeCodexBaseURL(body.BaseURL, false)
+		if berr != nil {
+			return apperr.Validation(berr.Error(), map[string]string{"base_url": berr.Error()})
+		}
+		orgIDHeader, oerr := agent.ValidateCodexIdentifier(body.OpenAIOrg, "OpenAI Organization ID")
+		if oerr != nil {
+			return apperr.Validation(oerr.Error(), map[string]string{"openai_org": oerr.Error()})
+		}
+		projIDHeader, perr := agent.ValidateCodexIdentifier(body.OpenAIProject, "OpenAI Project ID")
+		if perr != nil {
+			return apperr.Validation(perr.Error(), map[string]string{"openai_project": perr.Error()})
+		}
+		patch["codex_base_url"] = baseURL
+		patch["codex_openai_org"] = orgIDHeader
+		patch["codex_openai_project"] = projIDHeader
+		patch["codex_azure_api_version"] = ""
+		if baseURL != "" {
+			auditMeta["base_url"] = baseURL
+		}
+		if orgIDHeader != "" {
+			auditMeta["openai_org"] = orgIDHeader
+		}
+		if projIDHeader != "" {
+			auditMeta["openai_project"] = projIDHeader
+		}
+	case "azure":
+		if len(trimmed) < 10 {
+			return apperr.Validation("Azure OpenAI API Key 长度无效", map[string]string{"credentials": "无效密钥"})
+		}
+		baseURL, berr := agent.NormalizeCodexBaseURL(body.BaseURL, true)
+		if berr != nil {
+			return apperr.Validation(berr.Error(), map[string]string{"base_url": berr.Error()})
+		}
+		if baseURL == "" {
+			return apperr.Validation("请填写 Azure OpenAI 端点地址（例如 https://your-resource.openai.azure.com/openai/v1）", map[string]string{"base_url": "必填"})
+		}
+		if strings.TrimSpace(body.Model) == "" {
+			return apperr.Validation("Azure OpenAI 模式必须填写模型部署名（Deployment Name）", map[string]string{"model": "必填"})
+		}
+		apiVer, verr := agent.ValidateCodexIdentifier(body.AzureAPIVersion, "Azure API Version")
+		if verr != nil {
+			return apperr.Validation(verr.Error(), map[string]string{"azure_api_version": verr.Error()})
+		}
+		patch["codex_base_url"] = baseURL
+		patch["codex_azure_api_version"] = apiVer
+		patch["codex_openai_org"] = ""
+		patch["codex_openai_project"] = ""
+		auditMeta["base_url"] = baseURL
+		if apiVer != "" {
+			auditMeta["azure_api_version"] = apiVer
+		}
 	}
 
 	if _, err := s.authSvc.StoreSecret(r.Context(), org, "", "org", "engine_codex_creds", "Codex Engine Credentials", toStore, exp); err != nil {
 		return err
 	}
-	patch := map[string]any{"codex_auth_mode": authMode}
 	if strings.TrimSpace(body.Model) != "" {
 		patch["codex_model"] = strings.TrimSpace(body.Model)
 	}
@@ -302,8 +396,7 @@ func (s *Server) handleSaveCodexEngineCredentials(w http.ResponseWriter, r *http
 		return err
 	}
 	s.recordAudit(r.Context(), org, "ai_engine.codex_credentials", "org", org.OrganizationID,
-		fmt.Sprintf("更新 OpenAI Codex 系统引擎凭据（认证方式：%s）", authMode),
-		map[string]any{"auth_mode": authMode, "model": strings.TrimSpace(body.Model)})
+		fmt.Sprintf("更新 OpenAI Codex 系统引擎凭据（认证方式：%s）", authMode), auditMeta)
 
 	status, err := s.buildAIEnginesStatus(r.Context(), org.OrganizationID)
 	if err != nil {
@@ -313,12 +406,90 @@ func (s *Server) handleSaveCodexEngineCredentials(w http.ResponseWriter, r *http
 	return nil
 }
 
+// handleAntigravityOAuthStart 启动一次性无头容器执行 `agy login --no-browser`，返回官方 Google 订阅授权链接与短期会话 ID。
+func (s *Server) handleAntigravityOAuthStart(w http.ResponseWriter, r *http.Request, org *auth.OrgContext, reqID string) error {
+	if s.agOAuth == nil {
+		return apperr.New(http.StatusServiceUnavailable, "ANTIGRAVITY_OAUTH_UNAVAILABLE", "当前控制面未启用 Antigravity 无头授权管理器")
+	}
+	res, err := s.agOAuth.Start(r.Context(), org.OrganizationID)
+	if err != nil {
+		return apperr.BadRequest("ANTIGRAVITY_OAUTH_START_FAILED", err.Error())
+	}
+	writeJSON(w, http.StatusOK, res, reqID)
+	return nil
+}
+
+// handleAntigravityOAuthComplete 提交 Google OAuth 授权码（或完整回调 URL），校验登录成功后自动打包加密托管组织级订阅凭据。
+func (s *Server) handleAntigravityOAuthComplete(w http.ResponseWriter, r *http.Request, org *auth.OrgContext, reqID string) error {
+	if s.agOAuth == nil {
+		return apperr.New(http.StatusServiceUnavailable, "ANTIGRAVITY_OAUTH_UNAVAILABLE", "当前控制面未启用 Antigravity 无头授权管理器")
+	}
+	var body struct {
+		SessionID string `json:"session_id"`
+		Code      string `json:"code"`
+		Model     string `json:"model"`
+		Activate  bool   `json:"activate"`
+	}
+	if err := decodeJSON(r, &body); err != nil {
+		return err
+	}
+	if strings.TrimSpace(body.SessionID) == "" || strings.TrimSpace(body.Code) == "" {
+		return apperr.Validation("请填写授权码或完整回调 URL", map[string]string{"session_id": "必填", "code": "必填"})
+	}
+
+	bundleB64, err := s.agOAuth.Complete(r.Context(), org.OrganizationID, body.SessionID, body.Code)
+	if err != nil {
+		return apperr.BadRequest("ANTIGRAVITY_OAUTH_COMPLETE_FAILED", err.Error())
+	}
+
+	if _, err := s.authSvc.StoreSecret(r.Context(), org, "", "org", "engine_antigravity_creds", "Antigravity Engine Credentials", bundleB64, nil); err != nil {
+		return err
+	}
+	patch := map[string]any{"antigravity_auth_mode": "oauth_bundle"}
+	if strings.TrimSpace(body.Model) != "" {
+		patch["antigravity_model"] = strings.TrimSpace(body.Model)
+	}
+	if body.Activate {
+		patch["ai_engine"] = domain.SystemEngineAntigravity
+	}
+	if err := s.repo.UpdateOrgSettings(r.Context(), org.OrganizationID, patch); err != nil {
+		return err
+	}
+	s.recordAudit(r.Context(), org, "ai_engine.antigravity_oauth_connect", "org", org.OrganizationID,
+		"通过无头 OAuth 授权绑定 Google Antigravity 组织级订阅凭据",
+		map[string]any{"auth_mode": "oauth_bundle", "model": strings.TrimSpace(body.Model), "activate": body.Activate})
+
+	status, err := s.buildAIEnginesStatus(r.Context(), org.OrganizationID)
+	if err != nil {
+		return err
+	}
+	writeJSON(w, http.StatusOK, status, reqID)
+	return nil
+}
+
+// handleAntigravityOAuthCancel 取消并立即销毁进行中的临时 Antigravity 授权容器。
+func (s *Server) handleAntigravityOAuthCancel(w http.ResponseWriter, r *http.Request, org *auth.OrgContext, reqID string) error {
+	var body struct {
+		SessionID string `json:"session_id"`
+	}
+	if err := decodeJSON(r, &body); err != nil {
+		return err
+	}
+	if s.agOAuth != nil && strings.TrimSpace(body.SessionID) != "" {
+		s.agOAuth.Cancel(org.OrganizationID, body.SessionID)
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"canceled": true}, reqID)
+	return nil
+}
+
 // handleSaveAntigravityEngineCredentials 校验并加密托管 Google Antigravity 系统引擎凭据（订阅凭据包 / GCP ADC / Gemini API Key）。
 func (s *Server) handleSaveAntigravityEngineCredentials(w http.ResponseWriter, r *http.Request, org *auth.OrgContext, reqID string) error {
 	var body struct {
 		AuthMode    string `json:"auth_mode"` // oauth_bundle | adc | api_key
 		Credentials string `json:"credentials"`
 		Model       string `json:"model"`
+		GCPProject  string `json:"gcp_project"`
+		GCPLocation string `json:"gcp_location"`
 		Activate    bool   `json:"activate"`
 	}
 	if err := decodeJSON(r, &body); err != nil {
@@ -339,6 +510,9 @@ func (s *Server) handleSaveAntigravityEngineCredentials(w http.ResponseWriter, r
 	}
 
 	toStore := trimmed
+	patch := map[string]any{"antigravity_auth_mode": authMode}
+	auditMeta := map[string]any{"auth_mode": authMode, "model": strings.TrimSpace(body.Model)}
+
 	switch authMode {
 	case "oauth_bundle":
 		_, normalized, err := agent.ValidateAntigravityBundle(trimmed)
@@ -347,12 +521,25 @@ func (s *Server) handleSaveAntigravityEngineCredentials(w http.ResponseWriter, r
 		}
 		toStore = normalized
 	case "adc":
-		var obj map[string]any
-		if err := json.Unmarshal([]byte(trimmed), &obj); err != nil {
-			return apperr.Validation("Google Cloud ADC 凭据必须为有效 JSON（application_default_credentials.json）", map[string]string{"credentials": "JSON 格式无效"})
+		adcMeta, normalizedADC, err := agent.ValidateAntigravityADC(trimmed, body.GCPProject)
+		if err != nil {
+			return apperr.Validation(err.Error(), map[string]string{"credentials": err.Error()})
 		}
-		if _, hasType := obj["type"]; !hasType {
-			return apperr.Validation("ADC JSON 缺少 type 字段，请确认上传的是 application_default_credentials.json", map[string]string{"credentials": "缺少 type 字段"})
+		if adcMeta.ProjectID == "" {
+			return apperr.Validation("请填写 Google Cloud Project ID，或上传包含 project_id / quota_project_id 的 ADC JSON", map[string]string{"gcp_project": "必填"})
+		}
+		loc := agent.NormalizeAntigravityGCPLocation(body.GCPLocation)
+		if loc == "" {
+			return apperr.Validation("antigravity_gcp_location 仅支持 global | us | eu", map[string]string{"gcp_location": "无效值"})
+		}
+		toStore = normalizedADC
+		patch["antigravity_gcp_project"] = adcMeta.ProjectID
+		patch["antigravity_gcp_location"] = loc
+		auditMeta["gcp_project"] = adcMeta.ProjectID
+		auditMeta["gcp_location"] = loc
+		auditMeta["adc_type"] = adcMeta.Type
+		if adcMeta.ClientEmail != "" {
+			auditMeta["adc_account"] = adcMeta.ClientEmail
 		}
 	case "api_key":
 		if len(trimmed) < 10 {
@@ -363,7 +550,6 @@ func (s *Server) handleSaveAntigravityEngineCredentials(w http.ResponseWriter, r
 	if _, err := s.authSvc.StoreSecret(r.Context(), org, "", "org", "engine_antigravity_creds", "Antigravity Engine Credentials", toStore, nil); err != nil {
 		return err
 	}
-	patch := map[string]any{"antigravity_auth_mode": authMode}
 	if strings.TrimSpace(body.Model) != "" {
 		patch["antigravity_model"] = strings.TrimSpace(body.Model)
 	}
@@ -374,8 +560,7 @@ func (s *Server) handleSaveAntigravityEngineCredentials(w http.ResponseWriter, r
 		return err
 	}
 	s.recordAudit(r.Context(), org, "ai_engine.antigravity_credentials", "org", org.OrganizationID,
-		fmt.Sprintf("更新 Google Antigravity 系统引擎凭据（认证方式：%s）", authMode),
-		map[string]any{"auth_mode": authMode, "model": strings.TrimSpace(body.Model)})
+		fmt.Sprintf("更新 Google Antigravity 系统引擎凭据（认证方式：%s）", authMode), auditMeta)
 
 	status, err := s.buildAIEnginesStatus(r.Context(), org.OrganizationID)
 	if err != nil {

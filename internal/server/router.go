@@ -14,6 +14,7 @@ import (
 	"strings"
 
 	"github.com/gin-gonic/gin"
+	"pine/internal/agent"
 	"pine/internal/apperr"
 	"pine/internal/auth"
 	"pine/internal/authz"
@@ -48,6 +49,7 @@ type Server struct {
 	mailer         mail.Sender
 	orgLimiter     *orgRateLimiter
 	codexRefresher *llm.CodexTokenRefresher
+	agOAuth        *agent.AntigravityOAuthManager
 }
 
 // New 创建并注册完整 HTTP 路由表。
@@ -77,6 +79,7 @@ func New(
 		mailer:         mail.New(cfg, logger),
 		orgLimiter:     newOrgRateLimiter(),
 		codexRefresher: llm.NewCodexTokenRefresher(),
+		agOAuth:        agent.NewAntigravityOAuthManager(),
 	}
 	az, err := authz.NewService(context.Background(), repo)
 	if err != nil {
@@ -188,6 +191,9 @@ func (s *Server) registerRoutes() {
 	s.api("POST /api/v1/org/ai-engines/codex/device/start", authz.PermOrgManage, s.handleCodexEngineDeviceStart)
 	s.api("POST /api/v1/org/ai-engines/codex/device/poll", authz.PermOrgManage, s.handleCodexEngineDevicePoll)
 	s.api("POST /api/v1/org/ai-engines/codex/credentials", authz.PermOrgManage, s.handleSaveCodexEngineCredentials)
+	s.api("POST /api/v1/org/ai-engines/antigravity/oauth/start", authz.PermOrgManage, s.handleAntigravityOAuthStart)
+	s.api("POST /api/v1/org/ai-engines/antigravity/oauth/complete", authz.PermOrgManage, s.handleAntigravityOAuthComplete)
+	s.api("POST /api/v1/org/ai-engines/antigravity/oauth/cancel", authz.PermOrgManage, s.handleAntigravityOAuthCancel)
 	s.api("POST /api/v1/org/ai-engines/antigravity/credentials", authz.PermOrgManage, s.handleSaveAntigravityEngineCredentials)
 	s.api("DELETE /api/v1/org/ai-engines/{engine}/credentials", authz.PermOrgManage, s.handleDeleteAIEngineCredentials)
 	s.api("GET /api/v1/org/secrets", authz.PermSecretManage, s.handleListSecrets)

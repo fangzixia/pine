@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"pine/internal/agent"
 	"pine/internal/apperr"
 	"pine/internal/auth"
 	"pine/internal/domain"
@@ -23,10 +24,16 @@ var allowedOrgSettingKeys = map[string]struct{}{
 	"task_timeout_min":      {},
 	"max_concurrency":       {},
 	"ai_engine":             {},
-	"codex_auth_mode":       {},
-	"codex_model":           {},
-	"antigravity_auth_mode": {},
-	"antigravity_model":     {},
+	"codex_auth_mode":          {},
+	"codex_model":              {},
+	"codex_base_url":           {},
+	"codex_openai_org":         {},
+	"codex_openai_project":     {},
+	"codex_azure_api_version":  {},
+	"antigravity_auth_mode":    {},
+	"antigravity_model":        {},
+	"antigravity_gcp_project":  {},
+	"antigravity_gcp_location": {},
 }
 
 // filterOrgSettings 仅保留白名单内的设置项（GET 返回时剔除历史遗留的 sandbox_mode / ai_engine 等字段）。
@@ -72,10 +79,34 @@ func validateOrgSettings(in map[string]any) (map[string]any, error) {
 		case "codex_auth_mode":
 			s, ok := v.(string)
 			s = strings.ToLower(strings.TrimSpace(s))
-			if !ok || (s != "oauth" && s != "api_key") {
-				return nil, apperr.Validation("codex_auth_mode 仅支持 oauth 或 api_key", map[string]string{k: "无效值"})
+			if !ok || (s != "oauth" && s != "api_key" && s != "azure") {
+				return nil, apperr.Validation("codex_auth_mode 仅支持 oauth | api_key | azure", map[string]string{k: "无效值"})
 			}
 			v = s
+		case "codex_base_url":
+			s, ok := v.(string)
+			if !ok {
+				return nil, apperr.Validation("codex_base_url 必须为字符串", map[string]string{k: "格式不合法"})
+			}
+			isAzure := false
+			if am, ok := in["codex_auth_mode"].(string); ok && strings.EqualFold(strings.TrimSpace(am), "azure") {
+				isAzure = true
+			}
+			norm, err := agent.NormalizeCodexBaseURL(s, isAzure)
+			if err != nil {
+				return nil, apperr.Validation(err.Error(), map[string]string{k: err.Error()})
+			}
+			v = norm
+		case "codex_openai_org", "codex_openai_project", "codex_azure_api_version":
+			s, ok := v.(string)
+			if !ok {
+				return nil, apperr.Validation(k+" 必须为字符串", map[string]string{k: "格式不合法"})
+			}
+			norm, err := agent.ValidateCodexIdentifier(s, k)
+			if err != nil {
+				return nil, apperr.Validation(err.Error(), map[string]string{k: err.Error()})
+			}
+			v = norm
 		case "antigravity_auth_mode":
 			s, ok := v.(string)
 			s = strings.ToLower(strings.TrimSpace(s))
@@ -89,6 +120,33 @@ func validateOrgSettings(in map[string]any) (map[string]any, error) {
 				return nil, apperr.Validation(k+" 必须为长度不超过 120 的字符串", map[string]string{k: "格式不合法"})
 			}
 			v = strings.TrimSpace(s)
+		case "antigravity_gcp_project":
+			s, ok := v.(string)
+			if !ok {
+				return nil, apperr.Validation("antigravity_gcp_project 必须为字符串", map[string]string{k: "格式不合法"})
+			}
+			s = strings.TrimSpace(s)
+			if len(s) > 120 {
+				return nil, apperr.Validation("antigravity_gcp_project 长度不能超过 120", map[string]string{k: "格式不合法"})
+			}
+			if s != "" {
+				for _, r := range s {
+					if !((r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '-' || r == ':' || r == '.') {
+						return nil, apperr.Validation("Google Cloud Project ID 仅支持小写字母、数字、连字符及域名分隔符", map[string]string{k: "格式不合法"})
+					}
+				}
+			}
+			v = s
+		case "antigravity_gcp_location":
+			s, ok := v.(string)
+			if !ok {
+				return nil, apperr.Validation("antigravity_gcp_location 必须为字符串", map[string]string{k: "格式不合法"})
+			}
+			norm := agent.NormalizeAntigravityGCPLocation(s)
+			if norm == "" {
+				return nil, apperr.Validation("antigravity_gcp_location 仅支持 global | us | eu", map[string]string{k: "无效值"})
+			}
+			v = norm
 		}
 		out[k] = v
 	}

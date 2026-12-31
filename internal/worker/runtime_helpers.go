@@ -144,6 +144,18 @@ func (w *Worker) resolveSystemEngine(ctx context.Context, orgID string, proj dom
 		if proj.LLMModelOverride != "" {
 			cfg.Model = proj.LLMModelOverride
 		}
+		if u, ok := settings["codex_base_url"].(string); ok {
+			cfg.BaseURL = strings.TrimSpace(u)
+		}
+		if o, ok := settings["codex_openai_org"].(string); ok {
+			cfg.OpenAIOrg = strings.TrimSpace(o)
+		}
+		if p, ok := settings["codex_openai_project"].(string); ok {
+			cfg.OpenAIProject = strings.TrimSpace(p)
+		}
+		if v, ok := settings["codex_azure_api_version"].(string); ok {
+			cfg.AzureAPIVersion = strings.TrimSpace(v)
+		}
 		secretID, raw := w.resolveLatestSecretWithIDByKind(ctx, orgID, "engine_codex_creds")
 		if raw != "" {
 			if cfg.AuthMode == "oauth" {
@@ -168,6 +180,12 @@ func (w *Worker) resolveSystemEngine(ctx context.Context, orgID string, proj dom
 		}
 		if m, ok := settings["antigravity_model"].(string); ok {
 			cfg.Model = strings.TrimSpace(m)
+		}
+		if p, ok := settings["antigravity_gcp_project"].(string); ok {
+			cfg.GCPProject = strings.TrimSpace(p)
+		}
+		if loc, ok := settings["antigravity_gcp_location"].(string); ok {
+			cfg.GCPLocation = agent.NormalizeAntigravityGCPLocation(loc)
 		}
 		if proj.LLMModelOverride != "" {
 			cfg.Model = proj.LLMModelOverride

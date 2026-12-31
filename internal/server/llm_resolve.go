@@ -27,16 +27,29 @@ func (s *Server) resolveOrgLLMRequest(ctx context.Context, orgID string) llm.Cha
 				model = "gpt-5.3-codex"
 			}
 			if secID, raw := s.findOrgSecretPlainByKind(ctx, orgID, "engine_codex_creds"); raw != "" {
-				if authMode == "api_key" {
-					return llm.ChatRequest{ProviderType: "openai_compat", Model: model, APIKey: raw}
-				}
-				if payload, rerr := s.resolveCodexAccessToken(ctx, orgID, secID, raw); rerr == nil && payload.AccessToken != "" {
-					return llm.ChatRequest{
-						ProviderType: "openai_codex",
-						BaseURL:      llm.CodexDefaultBaseURL,
-						Model:        model,
-						APIKey:       payload.AccessToken,
-						AccountID:    payload.AccountID,
+				baseURL, _ := settings["codex_base_url"].(string)
+				baseURL = strings.TrimSpace(baseURL)
+				switch authMode {
+				case "api_key":
+					if baseURL != "" {
+						baseURL = llm.RewriteLocalEndpointForContainer(baseURL)
+					}
+					return llm.ChatRequest{ProviderType: "openai_compat", BaseURL: baseURL, Model: model, APIKey: raw}
+				case "azure":
+					// Azure OpenAI v1 端点（.../openai/v1）兼容标准 OpenAI 协议；若使用旧版 query api-version 路径则回退平台/组织模型渠道。
+					apiVer, _ := settings["codex_azure_api_version"].(string)
+					if baseURL != "" && strings.TrimSpace(apiVer) == "" {
+						return llm.ChatRequest{ProviderType: "openai_compat", BaseURL: baseURL, Model: model, APIKey: raw}
+					}
+				default:
+					if payload, rerr := s.resolveCodexAccessToken(ctx, orgID, secID, raw); rerr == nil && payload.AccessToken != "" {
+						return llm.ChatRequest{
+							ProviderType: "openai_codex",
+							BaseURL:      llm.CodexDefaultBaseURL,
+							Model:        model,
+							APIKey:       payload.AccessToken,
+							AccountID:    payload.AccountID,
+						}
 					}
 				}
 			}

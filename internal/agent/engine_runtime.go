@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"path"
 	"strings"
 	"sync"
@@ -30,13 +31,25 @@ type EngineConfig struct {
 	// Type 为系统 AI 引擎类型：builtin | codex | antigravity。
 	Type string
 	// AuthMode 为引擎认证方式：
-	// - codex: oauth | api_key
+	// - codex: oauth | api_key | azure
 	// - antigravity: oauth_bundle | adc | api_key
 	AuthMode string
 	// CredentialsPayload 为解密后的敏感凭据内容（仅在执行期间临时注入隔离环境并立即销毁）。
 	CredentialsPayload string
-	// Model 为可选覆盖模型名称，留空使用引擎默认模型。
+	// Model 为可选覆盖模型名称，留空使用引擎默认模型（Azure OpenAI 模式下对应部署名 Deployment Name）。
 	Model string
+	// BaseURL 为 Codex 在 api_key（自定义企业网关）或 azure（Azure OpenAI 端点）模式下的服务地址。
+	BaseURL string
+	// OpenAIOrg 为 Codex api_key 模式可选绑定的 OpenAI Organization ID（OPENAI_ORGANIZATION）。
+	OpenAIOrg string
+	// OpenAIProject 为 Codex api_key 模式可选绑定的 OpenAI Project ID（OPENAI_PROJECT）。
+	OpenAIProject string
+	// AzureAPIVersion 为 Codex azure 模式可选的 api-version 查询参数（使用 GA /openai/v1 端点时留空）。
+	AzureAPIVersion string
+	// GCPProject 为 Antigravity ADC 模式使用的 Google Cloud Project ID（留空时自动从 ADC JSON 提取）。
+	GCPProject string
+	// GCPLocation 为 Antigravity ADC 模式使用的多区域端点：global | us | eu（默认 global）。
+	GCPLocation string
 }
 
 // EffectiveType 返回规范化后的系统 AI 引擎类型（默认 builtin）。
@@ -155,6 +168,187 @@ func ValidateAntigravityBundle(raw string) (kind string, normalized string, err 
 	return "tar_gz_b64", cleanB64, nil
 }
 
+// AntigravityADCMeta 描述从 Google Cloud ADC JSON 提取的非敏感元数据，用于状态展示与运行时路由。
+type AntigravityADCMeta struct {
+	Type        string // service_account | authorized_user | external_account | impersonated_service_account
+	ProjectID   string // 最终生效的 GCP Project ID（显式覆盖 > quota_project_id > project_id）
+	ClientEmail string // 服务账号邮箱（仅 service_account 非空，脱敏展示用）
+}
+
+// NormalizeAntigravityGCPLocation 规范化 Google Cloud 多区域端点，支持 global / us / eu，缺省返回 global。
+func NormalizeAntigravityGCPLocation(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "us", "united states":
+		return "us"
+	case "eu", "europe":
+		return "eu"
+	case "", "global":
+		return "global"
+	default:
+		return ""
+	}
+}
+
+// ValidateAntigravityADC 严格校验 Google Cloud ADC JSON（同时支持团队推荐的 service_account 密钥与 gcloud authorized_user），
+// 并提取非敏感项目/账号元数据；若显式传入 projectOverride，则覆盖作为最终计费与配额项目 ID。
+func ValidateAntigravityADC(raw, projectOverride string) (AntigravityADCMeta, string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return AntigravityADCMeta{}, "", errors.New("Google Cloud ADC 凭据内容不能为空")
+	}
+	var obj map[string]any
+	if err := json.Unmarshal([]byte(trimmed), &obj); err != nil {
+		return AntigravityADCMeta{}, "", fmt.Errorf("Google Cloud ADC 必须为有效 JSON: %w", err)
+	}
+	credType, _ := obj["type"].(string)
+	credType = strings.TrimSpace(credType)
+	if credType == "" {
+		return AntigravityADCMeta{}, "", errors.New("ADC JSON 缺少 type 字段，请确认上传的是服务账号 JSON 或 application_default_credentials.json")
+	}
+
+	strField := func(k string) string {
+		s, _ := obj[k].(string)
+		return strings.TrimSpace(s)
+	}
+
+	switch credType {
+	case "service_account":
+		if strField("client_email") == "" || strField("private_key") == "" {
+			return AntigravityADCMeta{}, "", errors.New("GCP Service Account JSON 缺少 client_email 或 private_key 字段")
+		}
+	case "authorized_user":
+		if strField("client_id") == "" || strField("refresh_token") == "" {
+			return AntigravityADCMeta{}, "", errors.New("authorized_user ADC JSON 缺少 client_id 或 refresh_token 字段")
+		}
+	case "external_account", "impersonated_service_account":
+		// 企业 Workforce Identity / 模拟服务账号格式，保留完整 JSON 透传。
+	default:
+		return AntigravityADCMeta{}, "", fmt.Errorf("不支持的 Google Cloud ADC 凭据类型: %s", credType)
+	}
+
+	projectID := strings.TrimSpace(projectOverride)
+	if projectID == "" {
+		projectID = strField("quota_project_id")
+	}
+	if projectID == "" {
+		projectID = strField("project_id")
+	}
+
+	meta := AntigravityADCMeta{
+		Type:        credType,
+		ProjectID:   projectID,
+		ClientEmail: strField("client_email"),
+	}
+	return meta, trimmed, nil
+}
+
+// NormalizeCodexBaseURL 校验并规范化 Codex 的自定义 API 网关或 Azure OpenAI 端点地址：
+// 拒绝非 http/https、内嵌凭据（user:pass@）或包含控制字符的地址；
+// 当 azure=true 且仅填写了标准 Azure 根域名时自动补齐 `/openai/v1`。
+func NormalizeCodexBaseURL(raw string, azure bool) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", nil
+	}
+	if len(trimmed) > 512 {
+		return "", errors.New("API 端点地址长度不能超过 512 个字符")
+	}
+	for _, r := range trimmed {
+		if r <= 0x20 || r == 0x7f {
+			return "", errors.New("API 端点地址不能包含空白或控制字符")
+		}
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return "", fmt.Errorf("API 端点 URL 格式无效: %w", err)
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "https" && scheme != "http" {
+		return "", errors.New("API 端点仅支持 http:// 或 https:// 协议")
+	}
+	if strings.TrimSpace(u.Host) == "" {
+		return "", errors.New("API 端点缺少有效主机名")
+	}
+	if u.User != nil {
+		return "", errors.New("API 端点不允许内嵌用户名或密码，请通过加密凭据字段提交密钥")
+	}
+	if azure && scheme != "https" {
+		return "", errors.New("Azure OpenAI 端点必须使用 https:// 协议")
+	}
+	u.Path = strings.TrimRight(u.Path, "/")
+	if azure && u.Path == "" {
+		host := strings.ToLower(u.Hostname())
+		if strings.HasSuffix(host, ".openai.azure.com") ||
+			strings.HasSuffix(host, ".services.ai.azure.com") ||
+			strings.HasSuffix(host, ".cognitiveservices.azure.com") {
+			u.Path = "/openai/v1"
+		}
+	}
+	return strings.TrimRight(u.String(), "/"), nil
+}
+
+// ValidateCodexIdentifier 校验 OpenAI Organization ID / Project ID / Azure API Version 等非敏感标识符。
+func ValidateCodexIdentifier(raw, fieldLabel string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", nil
+	}
+	if len(trimmed) > 120 {
+		return "", fmt.Errorf("%s 长度不能超过 120", fieldLabel)
+	}
+	for _, r := range trimmed {
+		if !((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' || r == '.') {
+			return "", fmt.Errorf("%s 仅支持字母、数字及 - _ . 字符", fieldLabel)
+		}
+	}
+	return trimmed, nil
+}
+
+func tomlStringLiteral(s string) string {
+	b, _ := json.Marshal(s)
+	return string(b)
+}
+
+// BuildCodexConfigTOML 为 Codex 企业端点模式（Azure OpenAI 或自定义 OpenAI 兼容网关）生成托管 config.toml；
+// 密钥本身绝不写入 TOML，仅通过 env_key 引用运行时环境变量。返回空字符串表示无需写入托管配置。
+func BuildCodexConfigTOML(authMode, baseURL, azureAPIVersion string) string {
+	mode := strings.ToLower(strings.TrimSpace(authMode))
+	endpoint := strings.TrimSpace(baseURL)
+	switch mode {
+	case "azure":
+		if endpoint == "" {
+			return ""
+		}
+		var sb strings.Builder
+		sb.WriteString("# managed-by: pine\n")
+		sb.WriteString("model_provider = \"azure\"\n\n")
+		sb.WriteString("[model_providers.azure]\n")
+		sb.WriteString("name = \"Azure OpenAI\"\n")
+		fmt.Fprintf(&sb, "base_url = %s\n", tomlStringLiteral(endpoint))
+		sb.WriteString("env_key = \"AZURE_OPENAI_API_KEY\"\n")
+		sb.WriteString("wire_api = \"responses\"\n")
+		if ver := strings.TrimSpace(azureAPIVersion); ver != "" {
+			fmt.Fprintf(&sb, "query_params = { api-version = %s }\n", tomlStringLiteral(ver))
+		}
+		return sb.String()
+	case "api_key":
+		if endpoint == "" {
+			return ""
+		}
+		var sb strings.Builder
+		sb.WriteString("# managed-by: pine\n")
+		sb.WriteString("model_provider = \"pine_gateway\"\n\n")
+		sb.WriteString("[model_providers.pine_gateway]\n")
+		sb.WriteString("name = \"OpenAI Compatible Gateway\"\n")
+		fmt.Fprintf(&sb, "base_url = %s\n", tomlStringLiteral(endpoint))
+		sb.WriteString("env_key = \"OPENAI_API_KEY\"\n")
+		sb.WriteString("wire_api = \"responses\"\n")
+		return sb.String()
+	default:
+		return ""
+	}
+}
+
 type sandboxEngineRunOpts struct {
 	Prompt        string
 	ReadOnly      bool
@@ -258,7 +452,7 @@ func runAntigravityEngine(
 	sbx sandbox.Provider,
 	sandboxID string,
 	engine EngineConfig,
-	cliHome string,
+	runTmpDir string,
 	opts sandboxEngineRunOpts,
 	start time.Time,
 	emit func(Event),
@@ -272,23 +466,61 @@ func runAntigravityEngine(
 		return nil, errors.New("未配置 Google Antigravity 凭据，请先在「平台设置 → AI 引擎」完成配置")
 	}
 
-	emit(Event{Kind: "info", Text: "正在隔离沙箱中准备 Google Antigravity 系统引擎（agy）..."})
+	// 优先使用项目级持久化 Antigravity 实例卷（/opt/pine-agy-home）：
+	// 不同项目彼此物理隔离，同一项目同时发起的多个需求复用同一个实例卷，而每次运行的 prompt.md 等临时文件仍隔离在 runTmpDir 中。
+	agyHome := runTmpDir
+	probeRes, probeErr := sbx.Exec(ctx, sandboxID, sandbox.ExecCmd{
+		Command: fmt.Sprintf(`if [ -d %s ] && [ -w %s ]; then mkdir -p %s && chmod 700 %s && echo "PROJECT_VOL"; fi`,
+			shellQuote(sandbox.ProjectAntigravityHomeDir),
+			shellQuote(sandbox.ProjectAntigravityHomeDir),
+			shellQuote(sandbox.ProjectAntigravityHomeDir+"/.gemini/antigravity-cli"),
+			shellQuote(sandbox.ProjectAntigravityHomeDir),
+		),
+		Timeout: 10 * time.Second,
+	}, nil)
+	if probeErr == nil && probeRes != nil && probeRes.ExitCode == 0 && strings.Contains(probeRes.Stdout, "PROJECT_VOL") {
+		agyHome = sandbox.ProjectAntigravityHomeDir
+		emit(Event{Kind: "info", Text: "正在隔离沙箱中准备项目专属 Google Antigravity 实例（agy）..."})
+	} else {
+		emit(Event{Kind: "info", Text: "正在隔离沙箱中准备 Google Antigravity 系统引擎（agy）..."})
+	}
 
 	execEnv := map[string]string{
-		"HOME": cliHome,
-		"PATH": "/opt/pine-cli/bin:" + cliHome + "/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+		"HOME": agyHome,
+		"PATH": "/opt/pine-cli/bin:" + agyHome + "/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+	}
+
+	// 同项目并发启动多个需求时，使用项目卷内文件锁串行化初始化写入，避免并发解压/覆写配置文件产生竞态损坏。
+	withProjectLock := func(body string) string {
+		lockFile := shellQuote(agyHome + "/.pine-agy-init.lock")
+		return fmt.Sprintf(`if command -v flock >/dev/null 2>&1; then (flock -x 9; %s) 9>%s; else %s; fi`, body, lockFile, body)
+	}
+
+	// 当从 api_key 切换回 oauth_bundle 或 adc 时，清理项目实例卷 settings.json 中可能残留的 modelProvider="gemini"，
+	// 防止 agy 误继续按 Gemini API Key 模式发起请求。
+	clearGeminiModelProvider := func() {
+		settingsPath := shellQuote(agyHome + "/.gemini/antigravity-cli/settings.json")
+		settingsTmp := shellQuote(agyHome + "/.gemini/antigravity-cli/settings.json.tmp.$$")
+		body := fmt.Sprintf(`if [ -s %s ] && command -v jq >/dev/null 2>&1; then jq 'del(.modelProvider)' %s > %s && mv -f %s %s; fi`,
+			settingsPath, settingsPath, settingsTmp, settingsTmp, settingsPath)
+		_, _ = sbx.Exec(ctx, sandboxID, sandbox.ExecCmd{
+			Command: withProjectLock(body),
+			Timeout: 10 * time.Second,
+		}, nil)
 	}
 
 	switch authMode {
 	case "oauth_bundle":
+		clearGeminiModelProvider()
 		kind, normalized, verr := ValidateAntigravityBundle(cred)
 		if verr != nil {
 			return nil, fmt.Errorf("Antigravity 订阅凭据包校验失败: %w", verr)
 		}
 		if kind == "tar_gz_b64" {
+			body := fmt.Sprintf(`printf '%%s' "$PINE_CRED_B64" | base64 -d | tar -xzf - -C %s && chmod -R go-rwx %s/.gemini`,
+				shellQuote(agyHome), shellQuote(agyHome))
 			res, err := sbx.Exec(ctx, sandboxID, sandbox.ExecCmd{
-				Command: fmt.Sprintf(`printf '%%s' "$PINE_CRED_B64" | base64 -d | tar -xzf - -C %s && chmod -R go-rwx %s/.gemini`,
-					shellQuote(cliHome), shellQuote(cliHome)),
+				Command: withProjectLock(body),
 				Env:     map[string]string{"PINE_CRED_B64": normalized},
 				Timeout: 20 * time.Second,
 			}, nil)
@@ -297,9 +529,12 @@ func runAntigravityEngine(
 			}
 		} else {
 			credB64 := base64.StdEncoding.EncodeToString([]byte(normalized))
+			dst := shellQuote(agyHome + "/.gemini/oauth_creds.json")
+			tmp := shellQuote(agyHome + "/.gemini/oauth_creds.json.tmp.$$")
+			body := fmt.Sprintf(`mkdir -p %s && printf '%%s' "$PINE_CRED_B64" | base64 -d > %s && chmod 600 %s && mv -f %s %s`,
+				shellQuote(agyHome+"/.gemini"), tmp, tmp, tmp, dst)
 			res, err := sbx.Exec(ctx, sandboxID, sandbox.ExecCmd{
-				Command: fmt.Sprintf(`printf '%%s' "$PINE_CRED_B64" | base64 -d > %s && chmod 600 %s`,
-					shellQuote(cliHome+"/.gemini/oauth_creds.json"), shellQuote(cliHome+"/.gemini/oauth_creds.json")),
+				Command: withProjectLock(body),
 				Env:     map[string]string{"PINE_CRED_B64": credB64},
 				Timeout: 15 * time.Second,
 			}, nil)
@@ -308,9 +543,19 @@ func runAntigravityEngine(
 			}
 		}
 	case "adc":
-		adcDir := cliHome + "/.config/gcloud"
+		clearGeminiModelProvider()
+		adcMeta, normalizedADC, verr := ValidateAntigravityADC(cred, engine.GCPProject)
+		if verr != nil {
+			return nil, fmt.Errorf("Google Cloud ADC 凭据校验失败: %w", verr)
+		}
+		location := NormalizeAntigravityGCPLocation(engine.GCPLocation)
+		if location == "" {
+			location = "global"
+		}
+		// ADC 凭据仅写入本次运行独占的临时目录（任务结束即销毁），项目实例卷仅保留非敏感会话与配置。
+		adcDir := runTmpDir + "/.config/gcloud"
 		adcPath := adcDir + "/application_default_credentials.json"
-		credB64 := base64.StdEncoding.EncodeToString([]byte(cred))
+		credB64 := base64.StdEncoding.EncodeToString([]byte(normalizedADC))
 		res, err := sbx.Exec(ctx, sandboxID, sandbox.ExecCmd{
 			Command: fmt.Sprintf(`mkdir -p %s && printf '%%s' "$PINE_CRED_B64" | base64 -d > %s && chmod 600 %s`,
 				shellQuote(adcDir), shellQuote(adcPath), shellQuote(adcPath)),
@@ -322,11 +567,24 @@ func runAntigravityEngine(
 		}
 		execEnv["GOOGLE_APPLICATION_CREDENTIALS"] = adcPath
 		execEnv["AGY_ADC_AUTH"] = "true"
+		execEnv["GOOGLE_CLOUD_LOCATION"] = location
+		if adcMeta.ProjectID != "" {
+			execEnv["GOOGLE_CLOUD_QUOTA_PROJECT"] = adcMeta.ProjectID
+			execEnv["GOOGLE_CLOUD_PROJECT"] = adcMeta.ProjectID
+		}
 	case "api_key":
+		// GEMINI_API_KEY 仅经进程环境变量注入不落盘；以文件锁原子写入 settings.json 并保留项目卷内已有其他键。
+		settingsPath := shellQuote(agyHome + "/.gemini/antigravity-cli/settings.json")
+		settingsTmp := shellQuote(agyHome + "/.gemini/antigravity-cli/settings.json.tmp.$$")
 		settingsBytes, _ := json.Marshal(map[string]any{"modelProvider": "gemini"})
 		settingsB64 := base64.StdEncoding.EncodeToString(settingsBytes)
+		body := fmt.Sprintf(`mkdir -p %s; if [ -s %s ] && command -v jq >/dev/null 2>&1; then jq '.modelProvider = "gemini"' %s > %s && mv -f %s %s; else printf '%%s' "$PINE_SET_B64" | base64 -d > %s && mv -f %s %s; fi`,
+			shellQuote(agyHome+"/.gemini/antigravity-cli"),
+			settingsPath, settingsPath, settingsTmp, settingsTmp, settingsPath,
+			settingsTmp, settingsTmp, settingsPath,
+		)
 		res, err := sbx.Exec(ctx, sandboxID, sandbox.ExecCmd{
-			Command: fmt.Sprintf(`printf '%%s' "$PINE_SET_B64" | base64 -d > %s`, shellQuote(cliHome+"/.gemini/antigravity-cli/settings.json")),
+			Command: withProjectLock(body),
 			Env:     map[string]string{"PINE_SET_B64": settingsB64},
 			Timeout: 15 * time.Second,
 		}, nil)
@@ -338,20 +596,50 @@ func runAntigravityEngine(
 		return nil, fmt.Errorf("不支持的 Antigravity 认证方式: %s", authMode)
 	}
 
-	installCmd := `
+	// 多项目共享 /opt/pine-cli 工具缓存卷时，通过 flock + 临时文件原子 mv 避免并发首次安装冲突或写坏二进制；
+	// 使用 CURL_HOME 注入 http1.1 + 自动重试配置，避免代理或 TUN 环境下 HTTP/2 下载大包中途断流（curl 18）。
+	installCmd := fmt.Sprintf(`
 export PATH="/opt/pine-cli/bin:$HOME/.local/bin:$PATH"
 if ! command -v agy >/dev/null 2>&1; then
-  echo "[pine-engine] 正在安装官方 Antigravity 运行时 (agy)..."
-  mkdir -p /opt/pine-cli/bin "$HOME/.local/bin"
-  curl -fsSL https://antigravity.google/cli/install.sh | bash
-  if [ -x "$HOME/.local/bin/agy" ]; then
-    cp -f "$HOME/.local/bin/agy" /opt/pine-cli/bin/agy && chmod +x /opt/pine-cli/bin/agy
-  elif command -v agy >/dev/null 2>&1; then
-    cp -f "$(command -v agy)" /opt/pine-cli/bin/agy && chmod +x /opt/pine-cli/bin/agy
+  mkdir -p /opt/pine-cli/bin "$HOME/.local/bin" %s
+  cat > %s/.curlrc <<'EOF'
+http1.1
+retry = 4
+retry-delay = 2
+retry-all-errors
+EOF
+  export CURL_HOME=%s
+  install_agy() {
+    if command -v agy >/dev/null 2>&1; then return 0; fi
+    echo "[pine-engine] 正在安装官方 Antigravity 运行时 (agy)..."
+    curl -fsSL https://antigravity.google/cli/install.sh | bash -s -- -d %s/agy-stage
+    src=""
+    if [ -x %s/agy-stage/agy ]; then
+      src=%s/agy-stage/agy
+    elif [ -x "$HOME/.local/bin/agy" ]; then
+      src="$HOME/.local/bin/agy"
+    elif command -v agy >/dev/null 2>&1; then
+      src="$(command -v agy)"
+    fi
+    if [ -n "$src" ] && [ "$src" != "/opt/pine-cli/bin/agy" ]; then
+      cp -f "$src" "/opt/pine-cli/bin/agy.tmp.$$" && chmod +x "/opt/pine-cli/bin/agy.tmp.$$" && mv -f "/opt/pine-cli/bin/agy.tmp.$$" /opt/pine-cli/bin/agy
+    fi
+  }
+  if command -v flock >/dev/null 2>&1; then
+    (flock -x 9; install_agy) 9>/opt/pine-cli/.agy-install.lock
+  else
+    install_agy
   fi
 fi
 command -v agy >/dev/null 2>&1
-`
+`,
+		shellQuote(runTmpDir),
+		shellQuote(runTmpDir),
+		shellQuote(runTmpDir),
+		shellQuote(runTmpDir),
+		shellQuote(runTmpDir),
+		shellQuote(runTmpDir),
+	)
 	instRes, err := sbx.Exec(ctx, sandboxID, sandbox.ExecCmd{
 		Command: installCmd,
 		Env:     execEnv,
@@ -372,7 +660,7 @@ command -v agy >/dev/null 2>&1
 		modelArg = " --model " + shellQuote(m)
 	}
 	runCmd := fmt.Sprintf(`agy -p "$(cat %s)" --output-format stream-json --dangerously-skip-permissions%s`,
-		shellQuote(cliHome+"/prompt.md"), modelArg)
+		shellQuote(runTmpDir+"/prompt.md"), modelArg)
 
 	emit(Event{Kind: "info", Text: "已启动 Google Antigravity 引擎执行任务..."})
 
@@ -381,6 +669,7 @@ command -v agy >/dev/null 2>&1
 		lineBuf     strings.Builder
 		textBuf     strings.Builder
 		resultText  string
+		fatalErr    string
 		toolCalls   int
 		tokIn       int64
 		cachedIn    int64
@@ -393,7 +682,7 @@ command -v agy >/dev/null 2>&1
 		if line == "" {
 			return
 		}
-		evOut, summaryChunk, fullResult, isTool, inT, cInT, outT := parseAntigravityStreamLine(line)
+		evOut, summaryChunk, fullResult, errText, isTool, inT, cInT, outT := parseAntigravityStreamLine(line)
 		mu.Lock()
 		if isTool {
 			toolCalls++
@@ -403,6 +692,9 @@ command -v agy >/dev/null 2>&1
 		}
 		if fullResult != "" {
 			resultText = fullResult
+		}
+		if errText != "" {
+			fatalErr = errText
 		}
 		if inT > 0 {
 			tokIn = inT
@@ -479,8 +771,11 @@ command -v agy >/dev/null 2>&1
 			StopReason:   reason,
 		}, nil
 	}
-	if execErr != nil || (execRes != nil && execRes.ExitCode != 0) {
-		errDetail := strings.Join(stderrLines, " | ")
+	if execErr != nil || (execRes != nil && execRes.ExitCode != 0) || fatalErr != "" {
+		errDetail := fatalErr
+		if errDetail == "" {
+			errDetail = strings.Join(stderrLines, " | ")
+		}
 		if errDetail == "" && execRes != nil {
 			errDetail = strings.TrimSpace(execRes.Stderr)
 		}
@@ -515,7 +810,7 @@ func runCodexEngine(
 	sbx sandbox.Provider,
 	sandboxID string,
 	engine EngineConfig,
-	cliHome string,
+	runTmpDir string,
 	opts sandboxEngineRunOpts,
 	start time.Time,
 	emit func(Event),
@@ -526,19 +821,81 @@ func runCodexEngine(
 	}
 	cred := strings.TrimSpace(engine.CredentialsPayload)
 	if cred == "" {
-		return nil, errors.New("未配置 OpenAI Codex 凭据，请先在「平台设置 → AI 引擎」完成设备码授权、导入 auth.json 或填写 API Key")
+		return nil, errors.New("未配置 OpenAI Codex 凭据，请先在「平台设置 → AI 引擎」完成订阅授权或配置 API Key / Azure OpenAI")
 	}
 
-	emit(Event{Kind: "info", Text: "正在隔离沙箱中准备 OpenAI Codex 系统引擎（codex）..."})
+	// 优先使用项目级持久化 Codex 实例卷（/opt/pine-codex-home）：
+	// 不同项目彼此物理隔离，同一项目同时发起的多个需求复用同一个实例卷；每次运行的 prompt.md 仍隔离在 runTmpDir 中。
+	codexHome := runTmpDir
+	probeRes, probeErr := sbx.Exec(ctx, sandboxID, sandbox.ExecCmd{
+		Command: fmt.Sprintf(`if [ -d %s ] && [ -w %s ]; then mkdir -p %s && chmod 700 %s && echo "PROJECT_VOL"; fi`,
+			shellQuote(sandbox.ProjectCodexHomeDir),
+			shellQuote(sandbox.ProjectCodexHomeDir),
+			shellQuote(sandbox.ProjectCodexHomeDir+"/.codex"),
+			shellQuote(sandbox.ProjectCodexHomeDir),
+		),
+		Timeout: 10 * time.Second,
+	}, nil)
+	if probeErr == nil && probeRes != nil && probeRes.ExitCode == 0 && strings.Contains(probeRes.Stdout, "PROJECT_VOL") {
+		codexHome = sandbox.ProjectCodexHomeDir
+		emit(Event{Kind: "info", Text: "正在隔离沙箱中准备项目专属 OpenAI Codex 实例（codex）..."})
+	} else {
+		emit(Event{Kind: "info", Text: "正在隔离沙箱中准备 OpenAI Codex 系统引擎（codex）..."})
+	}
 
+	codexDir := codexHome + "/.codex"
 	execEnv := map[string]string{
-		"HOME":       cliHome,
-		"CODEX_HOME": cliHome + "/.codex",
+		"HOME":       codexHome,
+		"CODEX_HOME": codexDir,
 		"PATH":       "/opt/pine-cli/bin:/opt/pine-cli/npm/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+	}
+
+	// 同项目并发启动多个需求时，通过项目卷文件锁串行化 auth.json / config.toml 写入，防止竞态损坏。
+	withProjectLock := func(body string) string {
+		lockFile := shellQuote(codexHome + "/.pine-codex-init.lock")
+		return fmt.Sprintf(`if command -v flock >/dev/null 2>&1; then (flock -x 9; %s) 9>%s; else %s; fi`, body, lockFile, body)
+	}
+
+	// 清理项目卷中残留的 auth.json，避免切换至 API Key / Azure OpenAI 后被历史 ChatGPT OAuth 会话劫持。
+	clearCodexAuthFile := func() {
+		authPath := shellQuote(codexDir + "/auth.json")
+		body := fmt.Sprintf(`rm -f -- %s`, authPath)
+		_, _ = sbx.Exec(ctx, sandboxID, sandbox.ExecCmd{
+			Command: withProjectLock(body),
+			Timeout: 10 * time.Second,
+		}, nil)
+	}
+
+	// 仅清理 Pine 托管生成的 config.toml（首行含 # managed-by: pine），避免切回标准 OpenAI 或 OAuth 时残留旧网关配置。
+	clearPineManagedConfig := func() {
+		cfgPath := shellQuote(codexDir + "/config.toml")
+		body := fmt.Sprintf(`if [ -f %s ] && head -n 1 %s | grep -q "managed-by: pine"; then rm -f -- %s; fi`, cfgPath, cfgPath, cfgPath)
+		_, _ = sbx.Exec(ctx, sandboxID, sandbox.ExecCmd{
+			Command: withProjectLock(body),
+			Timeout: 10 * time.Second,
+		}, nil)
+	}
+
+	writePineManagedConfig := func(content string) error {
+		cfgB64 := base64.StdEncoding.EncodeToString([]byte(content))
+		dst := shellQuote(codexDir + "/config.toml")
+		tmp := shellQuote(codexDir + "/config.toml.tmp.$$")
+		body := fmt.Sprintf(`mkdir -p %s && printf '%%s' "$PINE_CFG_B64" | base64 -d > %s && chmod 600 %s && mv -f %s %s`,
+			shellQuote(codexDir), tmp, tmp, tmp, dst)
+		res, err := sbx.Exec(ctx, sandboxID, sandbox.ExecCmd{
+			Command: withProjectLock(body),
+			Env:     map[string]string{"PINE_CFG_B64": cfgB64},
+			Timeout: 15 * time.Second,
+		}, nil)
+		if err != nil || (res != nil && res.ExitCode != 0) {
+			return fmt.Errorf("写入 Codex config.toml 失败: %v", firstErr(err, res))
+		}
+		return nil
 	}
 
 	switch authMode {
 	case "oauth":
+		clearPineManagedConfig()
 		parsed, perr := llm.ParseCodexCredential(cred)
 		if perr != nil {
 			return nil, fmt.Errorf("解析 Codex 订阅凭据失败: %w", perr)
@@ -548,9 +905,12 @@ func runCodexEngine(
 			return nil, fmt.Errorf("生成 Codex auth.json 失败: %w", merr)
 		}
 		authB64 := base64.StdEncoding.EncodeToString(authJSON)
+		dst := shellQuote(codexDir + "/auth.json")
+		tmp := shellQuote(codexDir + "/auth.json.tmp.$$")
+		body := fmt.Sprintf(`mkdir -p %s && printf '%%s' "$PINE_CRED_B64" | base64 -d > %s && chmod 600 %s && mv -f %s %s`,
+			shellQuote(codexDir), tmp, tmp, tmp, dst)
 		res, err := sbx.Exec(ctx, sandboxID, sandbox.ExecCmd{
-			Command: fmt.Sprintf(`printf '%%s' "$PINE_CRED_B64" | base64 -d > %s && chmod 600 %s`,
-				shellQuote(cliHome+"/.codex/auth.json"), shellQuote(cliHome+"/.codex/auth.json")),
+			Command: withProjectLock(body),
 			Env:     map[string]string{"PINE_CRED_B64": authB64},
 			Timeout: 15 * time.Second,
 		}, nil)
@@ -558,7 +918,43 @@ func runCodexEngine(
 			return nil, fmt.Errorf("写入 Codex auth.json 失败: %v", firstErr(err, res))
 		}
 	case "api_key":
+		clearCodexAuthFile()
+		// API Key 仅经进程环境变量注入（同时提供 CODEX_API_KEY 与 OPENAI_API_KEY），绝不落盘至项目持久化卷。
+		execEnv["CODEX_API_KEY"] = cred
 		execEnv["OPENAI_API_KEY"] = cred
+		if orgHeader := strings.TrimSpace(engine.OpenAIOrg); orgHeader != "" {
+			execEnv["OPENAI_ORGANIZATION"] = orgHeader
+		}
+		if projHeader := strings.TrimSpace(engine.OpenAIProject); projHeader != "" {
+			execEnv["OPENAI_PROJECT"] = projHeader
+		}
+		baseURL, berr := NormalizeCodexBaseURL(engine.BaseURL, false)
+		if berr != nil {
+			return nil, fmt.Errorf("Codex API 网关地址无效: %w", berr)
+		}
+		if baseURL != "" {
+			baseURL = llm.RewriteLocalEndpointForContainer(baseURL)
+			execEnv["OPENAI_BASE_URL"] = baseURL
+			if err := writePineManagedConfig(BuildCodexConfigTOML("api_key", baseURL, "")); err != nil {
+				return nil, err
+			}
+		} else {
+			clearPineManagedConfig()
+		}
+	case "azure":
+		clearCodexAuthFile()
+		baseURL, berr := NormalizeCodexBaseURL(engine.BaseURL, true)
+		if berr != nil || baseURL == "" {
+			return nil, fmt.Errorf("Azure OpenAI 端点地址无效或未配置: %v", berr)
+		}
+		if strings.TrimSpace(engine.Model) == "" {
+			return nil, errors.New("Azure OpenAI 模式必须填写模型部署名（Deployment Name）")
+		}
+		if err := writePineManagedConfig(BuildCodexConfigTOML("azure", baseURL, engine.AzureAPIVersion)); err != nil {
+			return nil, err
+		}
+		// Azure API Key 仅通过 env_key 指定的环境变量注入，不写入磁盘。
+		execEnv["AZURE_OPENAI_API_KEY"] = cred
 	default:
 		return nil, fmt.Errorf("不支持的 Codex 认证方式: %s", authMode)
 	}
@@ -566,13 +962,21 @@ func runCodexEngine(
 	installCmd := `
 export PATH="/opt/pine-cli/bin:/opt/pine-cli/npm/bin:$PATH"
 if ! command -v codex >/dev/null 2>&1; then
-  echo "[pine-engine] 正在安装官方 OpenAI Codex 运行时 (@openai/codex)..."
   mkdir -p /opt/pine-cli/npm /opt/pine-cli/bin
-  if ! command -v npm >/dev/null 2>&1; then
-    echo "当前沙箱镜像缺少 Node.js/npm，无法自动安装 @openai/codex（请使用包含 Node.js 的运行镜像或预装 codex）" >&2
-    exit 1
+  install_codex() {
+    if command -v codex >/dev/null 2>&1; then return 0; fi
+    echo "[pine-engine] 正在安装官方 OpenAI Codex 运行时 (@openai/codex)..."
+    if ! command -v npm >/dev/null 2>&1; then
+      echo "当前沙箱镜像缺少 Node.js/npm，无法自动安装 @openai/codex（请使用包含 Node.js 的运行镜像或预装 codex）" >&2
+      exit 1
+    fi
+    npm install -g --prefix /opt/pine-cli/npm @openai/codex
+  }
+  if command -v flock >/dev/null 2>&1; then
+    (flock -x 9; install_codex) 9>/opt/pine-cli/.codex-install.lock
+  else
+    install_codex
   fi
-  npm install -g --prefix /opt/pine-cli/npm @openai/codex
 fi
 command -v codex >/dev/null 2>&1
 `
@@ -600,7 +1004,7 @@ command -v codex >/dev/null 2>&1
 		sandboxFlag = "--sandbox read-only"
 	}
 	runCmd := fmt.Sprintf(`codex exec --json %s --skip-git-repo-check%s - < %s`,
-		sandboxFlag, modelArg, shellQuote(cliHome+"/prompt.md"))
+		sandboxFlag, modelArg, shellQuote(runTmpDir+"/prompt.md"))
 
 	emit(Event{Kind: "info", Text: "已启动 OpenAI Codex 引擎执行任务..."})
 
@@ -889,14 +1293,15 @@ func buildCLITaskPrompt(req ExecuteRequest) string {
 	return sb.String()
 }
 
-// parseAntigravityStreamLine 解析 `agy -p --output-format stream-json` 输出的单行 NDJSON 事件。
-func parseAntigravityStreamLine(line string) (ev *Event, summaryChunk, fullResult string, isTool bool, tokIn, cachedIn, tokOut int64) {
+// parseAntigravityStreamLine 解析 `agy -p --output-format stream-json` 输出的单行 NDJSON 事件，
+// 兼容官方 schema（step_update.tool_name / tool_info、result.response / status / error、usage.cache_read_tokens）与历史字段。
+func parseAntigravityStreamLine(line string) (ev *Event, summaryChunk, fullResult, errText string, isTool bool, tokIn, cachedIn, tokOut int64) {
 	if !strings.HasPrefix(line, "{") {
-		return &Event{Kind: "ai", Text: truncateCLIText(line, 400)}, line + "\n", "", false, 0, 0, 0
+		return &Event{Kind: "ai", Text: truncateCLIText(line, 400)}, line + "\n", "", "", false, 0, 0, 0
 	}
 	var raw map[string]any
 	if err := json.Unmarshal([]byte(line), &raw); err != nil {
-		return nil, "", "", false, 0, 0, 0
+		return nil, "", "", "", false, 0, 0, 0
 	}
 
 	evName, _ := raw["event"].(string)
@@ -906,53 +1311,93 @@ func parseAntigravityStreamLine(line string) (ev *Event, summaryChunk, fullResul
 		tag = typeName
 	}
 
+	extractUsage := func(obj map[string]any) (int64, int64, int64) {
+		usage, ok := obj["usage"].(map[string]any)
+		if !ok {
+			return 0, 0, 0
+		}
+		inT := anyToInt64(usage["input_tokens"])
+		if inT == 0 {
+			inT = anyToInt64(usage["prompt_tokens"])
+		}
+		cInT := anyToInt64(usage["cache_read_tokens"])
+		if cInT == 0 {
+			cInT = anyToInt64(usage["cached_input_tokens"])
+		}
+		outT := anyToInt64(usage["output_tokens"])
+		if outT == 0 {
+			outT = anyToInt64(usage["completion_tokens"])
+		}
+		return inT, cInT, outT
+	}
+
 	switch tag {
 	case "step_update":
 		if su, ok := raw["step_update"].(map[string]any); ok {
+			inT, cInT, outT := extractUsage(su)
 			if delta, _ := su["text_delta"].(string); delta != "" {
-				return &Event{Kind: "ai", Text: delta}, delta, "", false, 0, 0, 0
+				return &Event{Kind: "ai", Text: delta}, delta, "", "", false, inT, cInT, outT
 			}
 			if thought, _ := su["thought_delta"].(string); thought != "" {
-				return &Event{Kind: "info", Text: truncateCLIText(thought, 300)}, "", "", false, 0, 0, 0
+				return &Event{Kind: "info", Text: truncateCLIText(thought, 300)}, "", "", "", false, inT, cInT, outT
 			}
-			if tc, ok := su["tool_call"].(map[string]any); ok {
-				name, _ := tc["name"].(string)
-				if name == "" {
-					name = "tool"
+			stepType, _ := su["step_type"].(string)
+			state, _ := su["state"].(string)
+			toolName, _ := su["tool_name"].(string)
+			if toolName == "" {
+				if ti, ok := su["tool_info"].(map[string]any); ok {
+					toolName, _ = ti["name"].(string)
 				}
-				return &Event{Kind: "cmd", ToolName: name, Text: fmt.Sprintf("Antigravity 调用工具：%s", name)}, "", "", true, 0, 0, 0
+			}
+			if toolName == "" {
+				if tc, ok := su["tool_call"].(map[string]any); ok {
+					toolName, _ = tc["name"].(string)
+				}
+			}
+			if stepType == "tool" || toolName != "" {
+				if toolName == "" {
+					toolName = "tool"
+				}
+				// 同一工具步骤在 stream-json 中可能先发 ACTIVE 后发 DONE，仅在完成（DONE）或无状态字段时计入一次工具调用。
+				countTool := state == "" || strings.EqualFold(state, "DONE")
+				return &Event{Kind: "cmd", ToolName: toolName, Text: fmt.Sprintf("Antigravity 调用工具：%s", toolName)}, "", "", "", countTool, inT, cInT, outT
+			}
+			if inT > 0 || outT > 0 {
+				return nil, "", "", "", false, inT, cInT, outT
 			}
 		}
 	case "result":
 		if resObj, ok := raw["result"].(map[string]any); ok {
-			if usage, ok := resObj["usage"].(map[string]any); ok {
-				tokIn = anyToInt64(usage["input_tokens"])
-				if tokIn == 0 {
-					tokIn = anyToInt64(usage["prompt_tokens"])
+			tokIn, cachedIn, tokOut = extractUsage(resObj)
+			status, _ := resObj["status"].(string)
+			if strings.EqualFold(status, "ERROR") {
+				msg, _ := resObj["error"].(string)
+				if msg == "" {
+					msg = "Antigravity 执行返回 ERROR 状态"
 				}
-				cachedIn = anyToInt64(usage["cached_input_tokens"])
-				tokOut = anyToInt64(usage["output_tokens"])
-				if tokOut == 0 {
-					tokOut = anyToInt64(usage["completion_tokens"])
-				}
+				return &Event{Kind: "err", Text: msg}, "", "", msg, false, tokIn, cachedIn, tokOut
 			}
-			if txt, _ := resObj["text"].(string); strings.TrimSpace(txt) != "" {
-				return &Event{Kind: "ok", Text: "Antigravity 执行完成"}, "", txt, false, tokIn, cachedIn, tokOut
+			txt, _ := resObj["response"].(string)
+			if strings.TrimSpace(txt) == "" {
+				txt, _ = resObj["text"].(string)
 			}
-			return &Event{Kind: "ok", Text: "Antigravity 执行完成"}, "", "", false, tokIn, cachedIn, tokOut
+			if strings.TrimSpace(txt) != "" {
+				return &Event{Kind: "ok", Text: "Antigravity 执行完成"}, "", txt, "", false, tokIn, cachedIn, tokOut
+			}
+			return &Event{Kind: "ok", Text: "Antigravity 执行完成"}, "", "", "", false, tokIn, cachedIn, tokOut
 		}
 	case "tool_call", "tool_use":
 		name, _ := raw["name"].(string)
 		if name == "" {
 			name = "tool"
 		}
-		return &Event{Kind: "cmd", ToolName: name, Text: fmt.Sprintf("Antigravity 调用工具：%s", name)}, "", "", true, 0, 0, 0
+		return &Event{Kind: "cmd", ToolName: name, Text: fmt.Sprintf("Antigravity 调用工具：%s", name)}, "", "", "", true, 0, 0, 0
 	case "text", "message", "assistant":
 		if txt, _ := raw["text"].(string); txt != "" {
-			return &Event{Kind: "ai", Text: txt}, txt, "", false, 0, 0, 0
+			return &Event{Kind: "ai", Text: txt}, txt, "", "", false, 0, 0, 0
 		}
 		if content, _ := raw["content"].(string); content != "" {
-			return &Event{Kind: "ai", Text: content}, content, "", false, 0, 0, 0
+			return &Event{Kind: "ai", Text: content}, content, "", "", false, 0, 0, 0
 		}
 	case "error":
 		msg, _ := raw["message"].(string)
@@ -960,10 +1405,10 @@ func parseAntigravityStreamLine(line string) (ev *Event, summaryChunk, fullResul
 			msg, _ = raw["error"].(string)
 		}
 		if msg != "" {
-			return &Event{Kind: "err", Text: msg}, "", "", false, 0, 0, 0
+			return &Event{Kind: "err", Text: msg}, "", "", msg, false, 0, 0, 0
 		}
 	}
-	return nil, "", "", false, 0, 0, 0
+	return nil, "", "", "", false, 0, 0, 0
 }
 
 type codexParsedLine struct {

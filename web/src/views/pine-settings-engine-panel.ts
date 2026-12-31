@@ -5,6 +5,9 @@ import {
   ApiClientError,
   type AIEnginesStatus,
   type AntigravityAuthMode,
+  type AntigravityGCPLocation,
+  type AntigravityOAuthStartResponse,
+  type CodexAuthMode,
   type CodexDeviceStartResponse,
   type OrgSettingsMap,
   type SystemAIEngine,
@@ -22,20 +25,21 @@ import '../components/ui';
 import type { PineOptionItem, PineSegmentedOption } from '../components/ui';
 
 const CODEX_AUTH_OPTIONS: readonly PineSegmentedOption[] = [
-  { value: 'device', label: '设备码一键授权' },
-  { value: 'import', label: '导入 auth.json' },
+  { value: 'oauth', label: 'ChatGPT 订阅' },
   { value: 'api_key', label: 'OpenAI API Key' },
+  { value: 'azure', label: 'Azure OpenAI' },
 ];
 
 const ANTIGRAVITY_AUTH_OPTIONS: readonly PineSegmentedOption[] = [
-  { value: 'oauth_bundle', label: 'Google 订阅凭据包' },
+  { value: 'oauth_bundle', label: 'Google 订阅授权' },
   { value: 'adc', label: 'Google Cloud ADC' },
   { value: 'api_key', label: 'Gemini API Key' },
 ];
 
-const OS_GUIDE_OPTIONS: readonly PineSegmentedOption[] = [
-  { value: 'unix', label: 'macOS / Linux' },
-  { value: 'windows', label: 'Windows PowerShell' },
+const ANTIGRAVITY_GCP_LOCATION_OPTIONS: readonly PineSegmentedOption[] = [
+  { value: 'global', label: 'Global（全球）' },
+  { value: 'us', label: 'US（美国）' },
+  { value: 'eu', label: 'EU（欧洲）' },
 ];
 
 const CODEX_MODELS = ['gpt-5.3-codex', 'gpt-5.2-codex', 'o3'];
@@ -64,7 +68,6 @@ export class PineSettingsEnginePanel extends LitElement {
   /** 三个平级系统 AI 引擎的实时就绪状态 */
   @property({ attribute: false }) enginesStatus: AIEnginesStatus | null = null;
 
-  @state() private codexSetupTab: 'device' | 'import' | 'api_key' = 'device';
   @state() private codexCredText = '';
   @state() private codexSaving = false;
   @state() private deviceStarting = false;
@@ -74,9 +77,13 @@ export class PineSettingsEnginePanel extends LitElement {
   private pollTimer: number | null = null;
   private pollingInFlight = false;
 
-  @state() private guideOs: 'unix' | 'windows' = 'unix';
   @state() private agCredText = '';
   @state() private agSaving = false;
+  @state() private agOAuthStarting = false;
+  @state() private agOAuthCompleting = false;
+  @state() private agOAuthSession: AntigravityOAuthStartResponse | null = null;
+  @state() private agOAuthCode = '';
+  @state() private agOAuthError = '';
   @state() private deletingEngine = '';
 
   static override styles = [
@@ -187,12 +194,36 @@ export class PineSettingsEnginePanel extends LitElement {
         gap: 8px;
         margin-bottom: 6px;
       }
+      .manual-fold {
+        border: 1px solid var(--pine-border);
+        border-radius: var(--pine-radius-sm);
+        background: var(--pine-surface);
+        padding: 10px 12px;
+      }
+      .manual-fold > summary {
+        cursor: pointer;
+        font-size: 12px;
+        font-weight: 500;
+        color: var(--pine-text-secondary);
+        user-select: none;
+      }
+      .manual-fold-body {
+        margin-top: 10px;
+        display: flex;
+        flex-direction: column;
+        gap: 10px;
+      }
     `,
   ];
 
   override disconnectedCallback(): void {
     super.disconnectedCallback();
     this.stopPolling();
+    if (this.agOAuthSession) {
+      const sid = this.agOAuthSession.session_id;
+      this.agOAuthSession = null;
+      void api.cancelAntigravityOAuth(sid).catch(() => {});
+    }
   }
 
   private stopPolling(): void {
@@ -209,8 +240,30 @@ export class PineSettingsEnginePanel extends LitElement {
     return 'builtin';
   }
 
+  private get codexAuthMode(): CodexAuthMode {
+    const raw = String(this.draftSettings['codex_auth_mode'] ?? this.enginesStatus?.codex.auth_mode ?? 'oauth');
+    if (raw === 'api_key' || raw === 'azure') return raw;
+    return 'oauth';
+  }
+
   private get codexModel(): string {
     return String(this.draftSettings['codex_model'] ?? this.enginesStatus?.codex.model ?? '');
+  }
+
+  private get codexBaseUrl(): string {
+    return String(this.draftSettings['codex_base_url'] ?? this.enginesStatus?.codex.base_url ?? '');
+  }
+
+  private get codexOpenAIOrg(): string {
+    return String(this.draftSettings['codex_openai_org'] ?? this.enginesStatus?.codex.openai_org ?? '');
+  }
+
+  private get codexOpenAIProject(): string {
+    return String(this.draftSettings['codex_openai_project'] ?? this.enginesStatus?.codex.openai_project ?? '');
+  }
+
+  private get codexAzureApiVersion(): string {
+    return String(this.draftSettings['codex_azure_api_version'] ?? this.enginesStatus?.codex.azure_api_version ?? '');
   }
 
   private get agAuthMode(): AntigravityAuthMode {
@@ -221,6 +274,18 @@ export class PineSettingsEnginePanel extends LitElement {
 
   private get agModel(): string {
     return String(this.draftSettings['antigravity_model'] ?? this.enginesStatus?.antigravity.model ?? '');
+  }
+
+  private get agGcpProject(): string {
+    return String(this.draftSettings['antigravity_gcp_project'] ?? this.enginesStatus?.antigravity.gcp_project ?? '');
+  }
+
+  private get agGcpLocation(): AntigravityGCPLocation {
+    const raw = String(
+      this.draftSettings['antigravity_gcp_location'] ?? this.enginesStatus?.antigravity.gcp_location ?? 'global'
+    );
+    if (raw === 'us' || raw === 'eu') return raw;
+    return 'global';
   }
 
   private emitPatch(patch: OrgSettingsMap): void {
@@ -259,8 +324,18 @@ export class PineSettingsEnginePanel extends LitElement {
         value: 'codex',
         label: 'OpenAI Codex',
         meta: st?.codex.ready
-          ? st.codex.account_email || (st.codex.auth_mode === 'api_key' ? 'OpenAI API Key' : 'ChatGPT 订阅')
-          : 'ChatGPT 订阅 / API Key',
+          ? st.codex.auth_mode === 'azure'
+            ? st.codex.model
+              ? `Azure OpenAI · ${st.codex.model}`
+              : 'Azure OpenAI'
+            : st.codex.auth_mode === 'api_key'
+              ? st.codex.openai_project
+                ? `API Key · ${st.codex.openai_project}`
+                : st.codex.base_url
+                  ? 'OpenAI 兼容网关'
+                  : 'OpenAI API Key'
+              : st.codex.account_email || 'ChatGPT 订阅'
+          : 'ChatGPT 订阅 / API Key / Azure',
         tag: st?.codex.ready ? '已就绪' : '待配置',
         tagTone: st?.codex.ready ? 'ok' : 'neutral',
         icon: 'brand-openai',
@@ -271,7 +346,9 @@ export class PineSettingsEnginePanel extends LitElement {
         label: 'Google Antigravity',
         meta: st?.antigravity.ready
           ? st.antigravity.auth_mode === 'adc'
-            ? 'Google Cloud ADC'
+            ? st.antigravity.gcp_project
+              ? `GCP ADC · ${st.antigravity.gcp_project} · ${st.antigravity.gcp_location || 'global'}`
+              : 'Google Cloud ADC'
             : st.antigravity.auth_mode === 'api_key'
               ? 'Gemini API Key'
               : 'Google 订阅凭据包'
@@ -355,11 +432,24 @@ export class PineSettingsEnginePanel extends LitElement {
     }
     this.codexSaving = true;
     try {
-      const authMode = this.codexSetupTab === 'api_key' ? 'api_key' : 'oauth';
+      const authMode = this.codexAuthMode;
       const next = await api.saveCodexEngineCredentials({
         auth_mode: authMode,
         credentials: this.codexCredText.trim(),
         model: this.codexModel.trim(),
+        ...(authMode === 'api_key'
+          ? {
+              base_url: this.codexBaseUrl.trim(),
+              openai_org: this.codexOpenAIOrg.trim(),
+              openai_project: this.codexOpenAIProject.trim(),
+            }
+          : {}),
+        ...(authMode === 'azure'
+          ? {
+              base_url: this.codexBaseUrl.trim(),
+              azure_api_version: this.codexAzureApiVersion.trim(),
+            }
+          : {}),
         activate: false,
       });
       this.codexCredText = '';
@@ -369,6 +459,60 @@ export class PineSettingsEnginePanel extends LitElement {
       appState.showToast(err instanceof ApiClientError ? err.message : '保存失败', 'danger');
     } finally {
       this.codexSaving = false;
+    }
+  }
+
+  private async startAntigravityOAuthFlow(): Promise<void> {
+    if (!this.canManage) {
+      appState.showToast('当前角色无权配置系统 AI 引擎', 'warning');
+      return;
+    }
+    this.agOAuthStarting = true;
+    this.agOAuthError = '';
+    this.agOAuthCode = '';
+    try {
+      this.agOAuthSession = await api.startAntigravityOAuth();
+    } catch (err) {
+      this.agOAuthError = err instanceof ApiClientError ? err.message : '启动 Google 订阅授权失败';
+    } finally {
+      this.agOAuthStarting = false;
+    }
+  }
+
+  private async completeAntigravityOAuthFlow(): Promise<void> {
+    if (!this.canManage || !this.agOAuthSession) return;
+    const code = this.agOAuthCode.trim();
+    if (!code) {
+      appState.showToast('请先粘贴浏览器返回的授权码或回调 URL', 'warning');
+      return;
+    }
+    this.agOAuthCompleting = true;
+    this.agOAuthError = '';
+    try {
+      const next = await api.completeAntigravityOAuth({
+        session_id: this.agOAuthSession.session_id,
+        code,
+        model: this.agModel.trim(),
+        activate: false,
+      });
+      this.agOAuthSession = null;
+      this.agOAuthCode = '';
+      this.emitStatus(next);
+      appState.showToast('Google Antigravity 订阅授权成功并已加密托管', 'success');
+    } catch (err) {
+      this.agOAuthError = err instanceof ApiClientError ? err.message : '完成订阅授权失败';
+    } finally {
+      this.agOAuthCompleting = false;
+    }
+  }
+
+  private async cancelAntigravityOAuthFlow(): Promise<void> {
+    const sid = this.agOAuthSession?.session_id ?? '';
+    this.agOAuthSession = null;
+    this.agOAuthCode = '';
+    this.agOAuthError = '';
+    if (sid) {
+      await api.cancelAntigravityOAuth(sid).catch(() => {});
     }
   }
 
@@ -384,6 +528,12 @@ export class PineSettingsEnginePanel extends LitElement {
         auth_mode: this.agAuthMode,
         credentials: this.agCredText.trim(),
         model: this.agModel.trim(),
+        ...(this.agAuthMode === 'adc'
+          ? {
+              gcp_project: this.agGcpProject.trim(),
+              gcp_location: this.agGcpLocation,
+            }
+          : {}),
         activate: false,
       });
       this.agCredText = '';
@@ -485,6 +635,8 @@ export class PineSettingsEnginePanel extends LitElement {
 
   private renderCodexPanel() {
     const st = this.enginesStatus?.codex;
+    const authMode = this.codexAuthMode;
+
     return html`
       <div class="guide-box">
         <div class="row-between">
@@ -493,7 +645,7 @@ export class PineSettingsEnginePanel extends LitElement {
             <span class="badge ${st?.ready ? 'st-ok' : 'st-warn'}">
               ${st?.ready ? '凭据已就绪' : '待配置凭据'}
             </span>
-            ${st?.ready && st.account_email
+            ${st?.ready && st.auth_mode === 'oauth' && st.account_email
               ? html`<span class="badge st-neutral mono">${st.account_email}</span>`
               : null}
           </div>
@@ -516,19 +668,22 @@ export class PineSettingsEnginePanel extends LitElement {
             <pine-segmented
               ariaLabel="Codex 凭据方式"
               .options=${CODEX_AUTH_OPTIONS}
-              .value=${this.codexSetupTab}
+              .value=${authMode}
               ?disabled=${!this.canManage}
               @change=${(e: CustomEvent<{ value: string }>) => {
-                this.codexSetupTab = e.detail.value as 'device' | 'import' | 'api_key';
-                this.emitPatch({ codex_auth_mode: this.codexSetupTab === 'api_key' ? 'api_key' : 'oauth' });
+                this.codexCredText = '';
+                this.emitPatch({ codex_auth_mode: e.detail.value });
               }}
             ></pine-segmented>
           </pine-form-field>
 
-          <pine-form-field label="指定模型（可选）" flush>
+          <pine-form-field
+            label=${authMode === 'azure' ? '模型部署名（Deployment Name，必填）' : '指定模型（可选）'}
+            flush
+          >
             <input
               class="input mono"
-              placeholder="留空使用 Codex 默认模型"
+              placeholder=${authMode === 'azure' ? '例如：gpt-5.3-codex 或自定义部署名' : '留空使用 Codex 默认模型'}
               ?disabled=${!this.canManage}
               .value=${this.codexModel}
               @input=${(e: Event) => this.emitPatch({ codex_model: (e.target as HTMLInputElement).value })}
@@ -550,10 +705,10 @@ export class PineSettingsEnginePanel extends LitElement {
           </pine-form-field>
         </div>
 
-        ${this.codexSetupTab === 'device'
+        ${authMode === 'oauth'
           ? html`
               <pine-alert tone="info" compact>
-                若申请设备码提示未启用，先在 ChatGPT → Settings → Security 开启 <strong>Device Code Authorization</strong>，或切换至「导入 auth.json」。
+                若申请设备码提示未启用，先在 ChatGPT → Settings → Security 开启 <strong>Device Code Authorization</strong>，或在下方折叠栏手动导入 <code class="mono">auth.json</code>。
               </pine-alert>
               ${this.deviceError ? html`<pine-alert tone="danger" compact>${this.deviceError}</pine-alert>` : null}
               ${this.deviceSession
@@ -592,7 +747,7 @@ export class PineSettingsEnginePanel extends LitElement {
                 : html`
                     <div class="row-between">
                       <span class="muted" style="font-size:12px;">
-                        授权令牌加密存库并自动刷新；覆盖需求分析、编码、独立验收与部署全阶段。
+                        令牌加密存库并自动刷新；各项目使用独立持久化实例卷（/opt/pine-codex-home）。
                       </span>
                       <button
                         type="button"
@@ -604,15 +759,10 @@ export class PineSettingsEnginePanel extends LitElement {
                       </button>
                     </div>
                   `}
-            `
-          : null}
 
-        ${this.codexSetupTab === 'import'
-          ? html`
-              <div class="guide-step">
-                <span class="step-num">1</span>
-                <div class="step-body">
-                  <div>在本机安装并登录 Codex CLI（将生成 <code class="mono">~/.codex/auth.json</code>）：</div>
+              <details class="manual-fold">
+                <summary>手动导入本地 Codex auth.json（~/.codex/auth.json）</summary>
+                <div class="manual-fold-body">
                   <div class="cmd-line">
                     <code>npm i -g @openai/codex && codex login</code>
                     <button
@@ -623,14 +773,9 @@ export class PineSettingsEnginePanel extends LitElement {
                       ${pineIcon('copy', 12)} 复制
                     </button>
                   </div>
-                </div>
-              </div>
-              <div class="guide-step">
-                <span class="step-num">2</span>
-                <div class="step-body">
                   <div class="file-row">
-                    <span>
-                      上传或粘贴 <code class="mono">~/.codex/auth.json</code>（Windows：<code class="mono">%USERPROFILE%\\.codex\\auth.json</code>）：
+                    <span class="muted" style="font-size:12px;">
+                      上传或粘贴 <code class="mono">~/.codex/auth.json</code>：
                     </span>
                     <label class="btn btn-outline btn-sm" style="cursor:pointer;">
                       选择 auth.json
@@ -653,24 +798,34 @@ export class PineSettingsEnginePanel extends LitElement {
                       this.codexCredText = (e.target as HTMLTextAreaElement).value;
                     }}
                   ></textarea>
+                  <div style="display:flex;justify-content:flex-end;">
+                    <button
+                      type="button"
+                      class="btn btn-outline btn-sm"
+                      ?disabled=${!this.canManage || this.codexSaving || !this.codexCredText.trim()}
+                      @click=${this.saveCodexCreds}
+                    >
+                      ${pineIcon('lock', 13)} ${this.codexSaving ? '加密保存中...' : '校验并加密保存'}
+                    </button>
+                  </div>
                 </div>
-              </div>
-              <div class="row-between">
-                <span class="muted" style="font-size:12px;">令牌将经 AES-256-GCM 加密存储并自动轮换刷新。</span>
-                <button
-                  type="button"
-                  class="btn btn-primary btn-sm"
-                  ?disabled=${!this.canManage || this.codexSaving || !this.codexCredText.trim()}
-                  @click=${this.saveCodexCreds}
-                >
-                  ${pineIcon('lock', 13)} ${this.codexSaving ? '加密保存中...' : '校验并加密保存'}
-                </button>
-              </div>
+              </details>
             `
           : null}
 
-        ${this.codexSetupTab === 'api_key'
+        ${authMode === 'api_key'
           ? html`
+              ${st?.ready && st.auth_mode === 'api_key'
+                ? html`
+                    <pine-alert tone="success" compact>
+                      已绑定 <strong>OpenAI API Key</strong>
+                      · 端点 <code class="mono">${st.base_url || 'https://api.openai.com/v1'}</code>
+                      ${st.openai_org ? html` · Org <code class="mono">${st.openai_org}</code>` : null}
+                      ${st.openai_project ? html` · Project <code class="mono">${st.openai_project}</code>` : null}
+                    </pine-alert>
+                  `
+                : null}
+
               <pine-form-field label="OpenAI API Key" flush>
                 <input
                   class="input mono"
@@ -683,8 +838,44 @@ export class PineSettingsEnginePanel extends LitElement {
                   }}
                 />
               </pine-form-field>
+
+              <pine-form-field label="自定义 API 网关 Base URL（可选，留空直连 OpenAI 官方）" flush>
+                <input
+                  class="input mono"
+                  placeholder="https://api.openai.com/v1 或企业兼容网关地址"
+                  ?disabled=${!this.canManage}
+                  .value=${this.codexBaseUrl}
+                  @input=${(e: Event) => this.emitPatch({ codex_base_url: (e.target as HTMLInputElement).value })}
+                />
+              </pine-form-field>
+
+              <div class="grid-2" style="gap:12px;">
+                <pine-form-field label="OpenAI Organization ID（可选）" flush>
+                  <input
+                    class="input mono"
+                    placeholder="org-..."
+                    ?disabled=${!this.canManage}
+                    .value=${this.codexOpenAIOrg}
+                    @input=${(e: Event) => this.emitPatch({ codex_openai_org: (e.target as HTMLInputElement).value })}
+                  />
+                </pine-form-field>
+
+                <pine-form-field label="OpenAI Project ID（可选）" flush>
+                  <input
+                    class="input mono"
+                    placeholder="proj_..."
+                    ?disabled=${!this.canManage}
+                    .value=${this.codexOpenAIProject}
+                    @input=${(e: Event) =>
+                      this.emitPatch({ codex_openai_project: (e.target as HTMLInputElement).value })}
+                  />
+                </pine-form-field>
+              </div>
+
               <div class="row-between">
-                <span class="muted" style="font-size:12px;">使用 API Key 模式运行 Codex 引擎（按 OpenAI API 计费）。</span>
+                <span class="muted" style="font-size:12px;">
+                  API Key 仅经运行时环境变量注入不落盘，由组织下所有项目共用，按 OpenAI API 计费。
+                </span>
                 <button
                   type="button"
                   class="btn btn-primary btn-sm"
@@ -696,6 +887,75 @@ export class PineSettingsEnginePanel extends LitElement {
               </div>
             `
           : null}
+
+        ${authMode === 'azure'
+          ? html`
+              ${st?.ready && st.auth_mode === 'azure'
+                ? html`
+                    <pine-alert tone="success" compact>
+                      已绑定 <strong>Azure OpenAI</strong>
+                      ${st.base_url ? html` · <code class="mono">${st.base_url}</code>` : null}
+                      ${st.model ? html` · 部署 <code class="mono">${st.model}</code>` : null}
+                      ${st.azure_api_version ? html` · api-version <code class="mono">${st.azure_api_version}</code>` : null}
+                    </pine-alert>
+                  `
+                : null}
+
+              <pine-form-field label="Azure OpenAI 端点 URL（必填）" flush>
+                <input
+                  class="input mono"
+                  placeholder="https://your-resource.openai.azure.com/openai/v1"
+                  ?disabled=${!this.canManage}
+                  .value=${this.codexBaseUrl}
+                  @input=${(e: Event) => this.emitPatch({ codex_base_url: (e.target as HTMLInputElement).value })}
+                />
+              </pine-form-field>
+
+              <div class="grid-2" style="gap:12px;">
+                <pine-form-field label="Azure OpenAI API Key（必填）" flush>
+                  <input
+                    class="input mono"
+                    type="password"
+                    placeholder="Azure 资源密钥"
+                    ?disabled=${!this.canManage}
+                    .value=${this.codexCredText}
+                    @input=${(e: Event) => {
+                      this.codexCredText = (e.target as HTMLInputElement).value;
+                    }}
+                  />
+                </pine-form-field>
+
+                <pine-form-field label="API Version（可选，/openai/v1 留空）" flush>
+                  <input
+                    class="input mono"
+                    placeholder="例如：2025-04-01-preview"
+                    ?disabled=${!this.canManage}
+                    .value=${this.codexAzureApiVersion}
+                    @input=${(e: Event) =>
+                      this.emitPatch({ codex_azure_api_version: (e.target as HTMLInputElement).value })}
+                  />
+                </pine-form-field>
+              </div>
+
+              <div class="row-between">
+                <span class="muted" style="font-size:12px;">
+                  密钥经 AES-256-GCM 加密存库并通过 AZURE_OPENAI_API_KEY 运行时注入，走 Azure Responses API。
+                </span>
+                <button
+                  type="button"
+                  class="btn btn-primary btn-sm"
+                  ?disabled=${!this.canManage ||
+                  this.codexSaving ||
+                  !this.codexCredText.trim() ||
+                  !this.codexBaseUrl.trim() ||
+                  !this.codexModel.trim()}
+                  @click=${this.saveCodexCreds}
+                >
+                  ${pineIcon('lock', 13)} ${this.codexSaving ? '加密保存中...' : '加密保存 Azure 凭据'}
+                </button>
+              </div>
+            `
+          : null}
       </div>
     `;
   }
@@ -703,14 +963,6 @@ export class PineSettingsEnginePanel extends LitElement {
   private renderAntigravityPanel() {
     const st = this.enginesStatus?.antigravity;
     const authMode = this.agAuthMode;
-    const installCmd =
-      this.guideOs === 'unix'
-        ? 'curl -fsSL https://antigravity.google/cli/install.sh | bash && agy'
-        : 'irm https://antigravity.google/cli/install.ps1 | iex; agy';
-    const exportCmd =
-      this.guideOs === 'unix'
-        ? 'tar -czf - -C "$HOME" .gemini | base64 | tr -d "\\n"'
-        : 'tar -czf "$env:TEMP\\ag-creds.tar.gz" -C "$env:USERPROFILE" .gemini; [Convert]::ToBase64String([IO.File]::ReadAllBytes("$env:TEMP\\ag-creds.tar.gz")) | Set-Clipboard; Remove-Item "$env:TEMP\\ag-creds.tar.gz"';
 
     return html`
       <div class="guide-box">
@@ -774,61 +1026,88 @@ export class PineSettingsEnginePanel extends LitElement {
 
         ${authMode === 'oauth_bundle'
           ? html`
-              <div class="row-between">
-                <span class="muted" style="font-size:12px;font-weight:500;">
-                  凭据加密存库，执行需求分析、编码与验收时临时挂载到沙箱 /tmp 并在结束后立即销毁
-                </span>
-                <pine-segmented
-                  ariaLabel="操作系统命令切换"
-                  .options=${OS_GUIDE_OPTIONS}
-                  .value=${this.guideOs}
-                  @change=${(e: CustomEvent<{ value: string }>) => {
-                    this.guideOs = e.detail.value as 'unix' | 'windows';
-                  }}
-                ></pine-segmented>
-              </div>
+              ${this.agOAuthError
+                ? html`<pine-alert tone="danger" compact>${this.agOAuthError}</pine-alert>`
+                : null}
 
-              <div class="guide-step">
-                <span class="step-num">1</span>
-                <div class="step-body">
-                  <div>在本机安装并启动 <code class="mono">agy</code>，完成 Google 订阅登录（Pro / Ultra / Workspace Team）：</div>
-                  <div class="cmd-line">
-                    <code>${installCmd}</code>
-                    <button
-                      type="button"
-                      class="btn btn-outline btn-sm"
-                      @click=${() => copyToClipboard(installCmd, '安装命令')}
-                    >
-                      ${pineIcon('copy', 12)} 复制
-                    </button>
-                  </div>
-                </div>
-              </div>
+              ${this.agOAuthSession
+                ? html`
+                    <div class="device-code-card">
+                      <div class="row-between">
+                        <span style="font-weight:600;font-size:13px;">步骤 1：打开官方 Google 授权页完成登录</span>
+                        <div class="row-gap">
+                          <a
+                            class="btn btn-primary btn-sm"
+                            href=${this.agOAuthSession.auth_url}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                          >
+                            打开 Google 授权页
+                          </a>
+                          <button
+                            type="button"
+                            class="btn btn-outline btn-sm"
+                            @click=${() => copyToClipboard(this.agOAuthSession?.auth_url ?? '', '授权链接')}
+                          >
+                            ${pineIcon('copy', 12)} 复制链接
+                          </button>
+                        </div>
+                      </div>
 
-              <div class="guide-step">
-                <span class="step-num">2</span>
-                <div class="step-body">
-                  <div>
-                    打包导出 <code class="mono">~/.gemini</code> 凭据为 Base64${this.guideOs === 'windows' ? '（自动写入剪贴板）' : ''}：
-                  </div>
-                  <div class="cmd-line">
-                    <code>${exportCmd}</code>
-                    <button
-                      type="button"
-                      class="btn btn-outline btn-sm"
-                      @click=${() => copyToClipboard(exportCmd, '导出命令')}
-                    >
-                      ${pineIcon('copy', 12)} 复制
-                    </button>
-                  </div>
-                </div>
-              </div>
+                      <pine-form-field label="步骤 2：粘贴授权码或完整回调 URL" flush>
+                        <input
+                          class="input mono"
+                          placeholder="粘贴授权码或 https://antigravity.google/oauth-callback?code=..."
+                          ?disabled=${this.agOAuthCompleting}
+                          .value=${this.agOAuthCode}
+                          @input=${(e: Event) => {
+                            this.agOAuthCode = (e.target as HTMLInputElement).value;
+                          }}
+                        />
+                      </pine-form-field>
 
-              <div class="guide-step">
-                <span class="step-num">3</span>
-                <div class="step-body">
+                      <div class="row-between">
+                        <button
+                          type="button"
+                          class="btn btn-outline btn-sm"
+                          ?disabled=${this.agOAuthCompleting}
+                          @click=${this.cancelAntigravityOAuthFlow}
+                        >
+                          取消
+                        </button>
+                        <button
+                          type="button"
+                          class="btn btn-primary btn-sm"
+                          ?disabled=${this.agOAuthCompleting || !this.agOAuthCode.trim()}
+                          @click=${this.completeAntigravityOAuthFlow}
+                        >
+                          ${pineIcon('lock', 13)} ${this.agOAuthCompleting ? '校验并加密保存中...' : '完成绑定'}
+                        </button>
+                      </div>
+                    </div>
+                  `
+                : html`
+                    <div class="row-between">
+                      <span class="muted" style="font-size:12px;">
+                        加密存库后由组织下所有项目共用，各项目拥有独立持久化实例卷
+                      </span>
+                      <button
+                        type="button"
+                        class="btn btn-primary btn-sm"
+                        ?disabled=${!this.canManage || this.agOAuthStarting}
+                        @click=${this.startAntigravityOAuthFlow}
+                      >
+                        ${pineIcon('sparkles', 13)}
+                        ${this.agOAuthStarting ? '正在准备无头授权环境...' : st?.ready ? '重新授权 Google 订阅' : '开始 Google 订阅授权'}
+                      </button>
+                    </div>
+                  `}
+
+              <details class="manual-fold">
+                <summary>手动导入已导出的订阅凭据包（Base64 / .tar.gz / JSON）</summary>
+                <div class="manual-fold-body">
                   <div class="file-row">
-                    <span>粘贴导出的 Base64 字符串或选择 <code class="mono">.tar.gz</code> / JSON 文件：</span>
+                    <span class="muted" style="font-size:12px;">粘贴 Base64 凭据包或选择本地文件：</span>
                     <label class="btn btn-outline btn-sm" style="cursor:pointer;">
                       选择文件
                       <input
@@ -850,57 +1129,106 @@ export class PineSettingsEnginePanel extends LitElement {
                       this.agCredText = (e.target as HTMLTextAreaElement).value;
                     }}
                   ></textarea>
+                  <div style="display:flex;justify-content:flex-end;">
+                    <button
+                      type="button"
+                      class="btn btn-outline btn-sm"
+                      ?disabled=${!this.canManage || this.agSaving || !this.agCredText.trim()}
+                      @click=${this.saveAntigravityCreds}
+                    >
+                      ${pineIcon('lock', 13)} ${this.agSaving ? '加密保存中...' : '保存导入的凭据包'}
+                    </button>
+                  </div>
                 </div>
-              </div>
+              </details>
             `
           : null}
 
         ${authMode === 'adc'
           ? html`
-              <div class="guide-step">
-                <span class="step-num">1</span>
-                <div class="step-body">
-                  <div>在本机使用 Google Cloud CLI 获取应用默认凭据（适用于 Vertex AI / Gemini Enterprise）：</div>
+              ${st?.ready && st.auth_mode === 'adc'
+                ? html`
+                    <pine-alert tone="success" compact>
+                      已绑定
+                      <strong>${st.adc_type === 'service_account' ? 'Service Account' : st.adc_type || 'ADC'}</strong>
+                      ${st.adc_account ? html`（<code class="mono">${st.adc_account}</code>）` : null}
+                      ${st.gcp_project ? html` · 项目 <code class="mono">${st.gcp_project}</code>` : null}
+                      · 区域 <code class="mono">${st.gcp_location || 'global'}</code>
+                    </pine-alert>
+                  `
+                : null}
+
+              <div class="grid-2" style="gap:12px;">
+                <pine-form-field label="Google Cloud Project ID" flush>
+                  <input
+                    class="input mono"
+                    placeholder="留空自动读取 JSON 中的 project_id"
+                    ?disabled=${!this.canManage}
+                    .value=${this.agGcpProject}
+                    @input=${(e: Event) =>
+                      this.emitPatch({ antigravity_gcp_project: (e.target as HTMLInputElement).value })}
+                  />
+                </pine-form-field>
+
+                <pine-form-field label="Vertex AI 端点区域" flush>
+                  <pine-segmented
+                    ariaLabel="Vertex AI 端点区域"
+                    .options=${ANTIGRAVITY_GCP_LOCATION_OPTIONS}
+                    .value=${this.agGcpLocation}
+                    ?disabled=${!this.canManage}
+                    @change=${(e: CustomEvent<{ value: string }>) =>
+                      this.emitPatch({ antigravity_gcp_location: e.detail.value })}
+                  ></pine-segmented>
+                </pine-form-field>
+              </div>
+
+              <div>
+                <div class="file-row">
+                  <span style="font-size:12.5px;">
+                    Service Account 密钥 JSON（需启用 <code class="mono">aiplatform.googleapis.com</code> 并授予 <code class="mono">roles/aiplatform.user</code>）或 ADC JSON
+                  </span>
+                  <label class="btn btn-outline btn-sm" style="cursor:pointer;">
+                    选择 JSON
+                    <input
+                      type="file"
+                      accept=".json"
+                      style="display:none;"
+                      ?disabled=${!this.canManage}
+                      @change=${(e: Event) => this.handleTextFilePick(e, 'ag', false)}
+                    />
+                  </label>
+                </div>
+                <textarea
+                  class="textarea mono"
+                  rows="4"
+                  placeholder='{"type": "service_account", "project_id": "...", "client_email": "...", "private_key": "..."}'
+                  ?disabled=${!this.canManage}
+                  .value=${this.agCredText}
+                  @input=${(e: Event) => {
+                    this.agCredText = (e.target as HTMLTextAreaElement).value;
+                  }}
+                ></textarea>
+              </div>
+
+              <details class="manual-fold">
+                <summary>使用 gcloud CLI 生成本地 ADC JSON</summary>
+                <div class="manual-fold-body">
                   <div class="cmd-line">
-                    <code>gcloud auth application-default login</code>
+                    <code>gcloud auth application-default login --project=YOUR_PROJECT_ID</code>
                     <button
                       type="button"
                       class="btn btn-outline btn-sm"
-                      @click=${() => copyToClipboard('gcloud auth application-default login', '登录命令')}
+                      @click=${() =>
+                        copyToClipboard(
+                          'gcloud auth application-default login --project=YOUR_PROJECT_ID',
+                          'ADC 登录命令'
+                        )}
                     >
                       ${pineIcon('copy', 12)} 复制
                     </button>
                   </div>
                 </div>
-              </div>
-              <div class="guide-step">
-                <span class="step-num">2</span>
-                <div class="step-body">
-                  <div class="file-row">
-                    <span>上传或粘贴 <code class="mono">application_default_credentials.json</code>：</span>
-                    <label class="btn btn-outline btn-sm" style="cursor:pointer;">
-                      选择 JSON
-                      <input
-                        type="file"
-                        accept=".json"
-                        style="display:none;"
-                        ?disabled=${!this.canManage}
-                        @change=${(e: Event) => this.handleTextFilePick(e, 'ag', false)}
-                      />
-                    </label>
-                  </div>
-                  <textarea
-                    class="textarea mono"
-                    rows="3"
-                    placeholder='{"type": "authorized_user", "client_id": "...", ...}'
-                    ?disabled=${!this.canManage}
-                    .value=${this.agCredText}
-                    @input=${(e: Event) => {
-                      this.agCredText = (e.target as HTMLTextAreaElement).value;
-                    }}
-                  ></textarea>
-                </div>
-              </div>
+              </details>
             `
           : null}
 
@@ -928,23 +1256,25 @@ export class PineSettingsEnginePanel extends LitElement {
             `
           : null}
 
-        <div class="row-between">
-          <span class="muted" style="font-size:12px;">
-            ${authMode === 'oauth_bundle'
-              ? '注：Google Antigravity 订阅按个人/席位计额度，仅限本人或合规席位使用，请勿跨多人共享同一账号。'
-              : authMode === 'adc'
-                ? '注：ADC 凭据将经 AES-256-GCM 加密存储，任务执行时仅临时挂载并自动启用 AGY_ADC_AUTH。'
-                : '注：API Key 将经 AES-256-GCM 加密存储，按 Gemini Developer API 计费。'}
-          </span>
-          <button
-            type="button"
-            class="btn btn-primary btn-sm"
-            ?disabled=${!this.canManage || this.agSaving || !this.agCredText.trim()}
-            @click=${this.saveAntigravityCreds}
-          >
-            ${pineIcon('lock', 13)} ${this.agSaving ? '加密保存中...' : '加密保存凭据'}
-          </button>
-        </div>
+        ${authMode !== 'oauth_bundle'
+          ? html`
+              <div class="row-between">
+                <span class="muted" style="font-size:12px;">
+                  ${authMode === 'adc'
+                    ? 'ADC 凭据经 AES-256-GCM 加密存储，任务执行时临时挂载并启用 AGY_ADC_AUTH。'
+                    : 'API Key 经 AES-256-GCM 加密存储，按 Gemini Developer API 计费。'}
+                </span>
+                <button
+                  type="button"
+                  class="btn btn-primary btn-sm"
+                  ?disabled=${!this.canManage || this.agSaving || !this.agCredText.trim()}
+                  @click=${this.saveAntigravityCreds}
+                >
+                  ${pineIcon('lock', 13)} ${this.agSaving ? '加密保存中...' : '加密保存凭据'}
+                </button>
+              </div>
+            `
+          : null}
       </div>
     `;
   }

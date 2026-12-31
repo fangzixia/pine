@@ -27,10 +27,13 @@ const (
 	cmdOutputTailLines    = 90
 )
 
-// codingToolState 记录编码会话中跨工具共享的变更与截图追踪状态（线程安全）。
+// codingToolState 记录编码会话中跨工具共享的变更、文件读取缓存、后台任务与截图追踪状态（线程安全）。
 type codingToolState struct {
 	mu                   sync.Mutex
 	fileChanges          map[string]domain.FileChange
+	fileCache            *fileStateCache
+	bgTasks              map[string]bgTaskRecord
+	bgTaskSeq            int
 	screenshotCount      int
 	cleanScreenshotCount int
 }
@@ -38,7 +41,46 @@ type codingToolState struct {
 func newCodingToolState() *codingToolState {
 	return &codingToolState{
 		fileChanges: make(map[string]domain.FileChange),
+		fileCache:   newFileStateCache(),
+		bgTasks:     make(map[string]bgTaskRecord),
 	}
+}
+
+func (s *codingToolState) nextBGTask(command, workDir string) bgTaskRecord {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.bgTaskSeq++
+	id := fmt.Sprintf("bg-%d", s.bgTaskSeq)
+	rec := bgTaskRecord{
+		ID:        id,
+		Command:   command,
+		WorkDir:   workDir,
+		LogPath:   fmt.Sprintf("%s/%s.log", bgTaskDir, id),
+		PIDPath:   fmt.Sprintf("%s/%s.pid", bgTaskDir, id),
+		StartedAt: time.Now(),
+	}
+	s.bgTasks[id] = rec
+	return rec
+}
+
+func (s *codingToolState) getBGTask(id string) (bgTaskRecord, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	rec, ok := s.bgTasks[id]
+	return rec, ok
+}
+
+func (s *codingToolState) listBGTasks() []bgTaskRecord {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]bgTaskRecord, 0, len(s.bgTasks))
+	for _, rec := range s.bgTasks {
+		out = append(out, rec)
+	}
+	slices.SortFunc(out, func(a, b bgTaskRecord) int {
+		return strings.Compare(a.ID, b.ID)
+	})
+	return out
 }
 
 func (s *codingToolState) recordScreenshot(clean bool) (int, int) {
@@ -105,7 +147,22 @@ func buildCodingToolRegistry(sbx sandbox.Provider, sandboxID string, state *codi
 			if relPath == "" {
 				return harness.ToolResult{Output: "error: path 不能为空", IsError: true}
 			}
-			data, err := sbx.ReadFile(ctx, sandboxID, relPath)
+			var data []byte
+			var err error
+			if isPersistedToolResultPath(relPath) && !isFileOnlyWorkspace(sbx) {
+				rctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+				res, execErr := sbx.Exec(rctx, sandboxID, sandbox.ExecCmd{Command: "cat -- " + shellSingleQuote(relPath), Timeout: 10 * time.Second}, nil)
+				cancel()
+				if execErr != nil {
+					err = execErr
+				} else if res == nil || res.ExitCode != 0 {
+					err = fmt.Errorf("无法读取持久化工具输出文件 %s", relPath)
+				} else {
+					data = []byte(res.Stdout)
+				}
+			} else {
+				data, err = sbx.ReadFile(ctx, sandboxID, relPath)
+			}
 			if err != nil {
 				return harness.ToolResult{Output: "error: 读取文件失败: " + err.Error(), IsError: true}
 			}
@@ -123,6 +180,20 @@ func buildCodingToolRegistry(sbx sandbox.Provider, sandboxID string, state *codi
 			}
 			if endLine > total {
 				endLine = total
+			}
+
+			// 未变更重读去重：若同一路径和行区间自上次读取后未变化，直接返回轻量存根，避免重复填充上下文。
+			if state != nil && state.fileCache != nil && state.fileCache.checkUnchangedRead(relPath, data, startLine, endLine) {
+				emit(harness.Event{
+					Kind: "read",
+					Text: fmt.Sprintf("读取文件 %s（内容未变更，已命中去重存根）", relPath),
+				})
+				return harness.ToolResult{
+					Output: fmt.Sprintf("[文件 %s（L%d-L%d / 共 %d 行）自上次读取后未发生变更，内容仍在当前对话上下文中；无需重复读取。]", relPath, startLine, endLine, total),
+				}
+			}
+			if state != nil && state.fileCache != nil {
+				state.fileCache.recordRead(relPath, data, startLine, endLine, total)
 			}
 
 			emit(harness.Event{
@@ -183,6 +254,11 @@ func buildCodingToolRegistry(sbx sandbox.Provider, sandboxID string, state *codi
 			if err != nil {
 				return harness.ToolResult{Output: "error: 无法读取待编辑文件: " + err.Error(), IsError: true}
 			}
+			if state != nil && state.fileCache != nil {
+				if ok, reason := state.fileCache.validateBeforeModify(relPath, raw); !ok {
+					return harness.ToolResult{Output: "error: " + reason, IsError: true}
+				}
+			}
 			before := string(raw)
 			updated, err := applyExactEdits(before, edits)
 			if err != nil {
@@ -191,6 +267,9 @@ func buildCodingToolRegistry(sbx sandbox.Provider, sandboxID string, state *codi
 			if err := sbx.WriteFile(ctx, sandboxID, relPath, []byte(updated)); err != nil {
 				emit(harness.Event{Kind: "err", Text: fmt.Sprintf("局部编辑写入 %s 失败: %v", relPath, err)})
 				return harness.ToolResult{Output: "error: 写入文件失败: " + err.Error(), IsError: true}
+			}
+			if state != nil && state.fileCache != nil {
+				state.fileCache.recordWrite(relPath, []byte(updated))
 			}
 
 			patch, adds, dels := buildUnifiedDiff(relPath, before, updated)
@@ -243,10 +322,18 @@ func buildCodingToolRegistry(sbx sandbox.Provider, sandboxID string, state *codi
 			if prevErr != nil {
 				changeType = "added"
 				before = ""
+			} else if len(prev) > 0 && state != nil && state.fileCache != nil {
+				// 覆写非空已有文件前校验读后改与外部变更，新建文件或空文件直接放行。
+				if ok, reason := state.fileCache.validateBeforeModify(relPath, prev); !ok {
+					return harness.ToolResult{Output: "error: " + reason, IsError: true}
+				}
 			}
 			if err := sbx.WriteFile(ctx, sandboxID, relPath, []byte(content)); err != nil {
 				emit(harness.Event{Kind: "err", Text: fmt.Sprintf("写入 %s 失败: %v", relPath, err)})
 				return harness.ToolResult{Output: "error: 写入文件失败: " + err.Error(), IsError: true}
+			}
+			if state != nil && state.fileCache != nil {
+				state.fileCache.recordWrite(relPath, []byte(content))
 			}
 			patch, adds, dels := buildUnifiedDiff(relPath, before, content)
 			state.recordChange(domain.FileChange{
@@ -386,12 +473,13 @@ func buildCodingToolRegistry(sbx sandbox.Provider, sandboxID string, state *codi
 		},
 	})
 
-	// 6. run_command：通用终端原语，流式日志 + 智能头尾截断。
+	// 6. run_command：通用终端原语，支持只读命令并发、流式日志、智能头尾截断与受控后台任务启动。
 	reg.Register(harness.Tool{
-		ReadOnly: false,
+		ReadOnly:    false,
+		CanParallel: isReadOnlyShellCommand,
 		Def: llm.ToolDef{
 			Name:        "run_command",
-			Description: "在沙箱工作区内执行任意 Shell 命令（构建、测试、安装依赖、Git、删除/移动文件等）。返回退出码与智能截断后的输出。",
+			Description: "在沙箱工作区内执行任意 Shell 命令（构建、测试、安装依赖、Git、删除/移动文件等）。纯只读查询命令支持同轮并发；启动常驻服务或长耗时后台进程时可设 background=true，随后通过 task_output / task_stop 查看日志或安全终止。",
 			Parameters: map[string]any{
 				"type":     "object",
 				"required": []string{"command"},
@@ -399,6 +487,7 @@ func buildCodingToolRegistry(sbx sandbox.Provider, sandboxID string, state *codi
 					"command":     map[string]any{"type": "string", "description": "要执行的 Shell 命令"},
 					"work_dir":    map[string]any{"type": "string", "description": "可选相对工作目录"},
 					"timeout_sec": map[string]any{"type": "integer", "description": "可选超时秒数（默认 300，上限 600）"},
+					"background":  map[string]any{"type": "boolean", "description": "是否以后台托管进程方式启动（立即返回 task_id，用于开发服务器等常驻进程）"},
 				},
 			},
 		},
@@ -408,6 +497,12 @@ func buildCodingToolRegistry(sbx sandbox.Provider, sandboxID string, state *codi
 				return harness.ToolResult{Output: "error: command 不能为空", IsError: true}
 			}
 			workDir := strings.TrimSpace(strArg(args, "work_dir"))
+			if bg, _ := args["background"].(bool); bg {
+				if isFileOnlyWorkspace(sbx) {
+					return harness.ToolResult{Output: "error: 当前工作区不支持后台进程", IsError: true}
+				}
+				return startSandboxBackgroundTask(ctx, sbx, sandboxID, state, command, workDir, emit)
+			}
 			timeoutSec := intArg(args, "timeout_sec", defaultCmdTimeoutSec)
 			if timeoutSec <= 0 {
 				timeoutSec = defaultCmdTimeoutSec
@@ -532,6 +627,11 @@ func buildCodingToolRegistry(sbx sandbox.Provider, sandboxID string, state *codi
 
 	// 7. apply_patch：跨多文件原子精确补丁工具。
 	registerApplyPatchTool(reg, sbx, sandboxID, state)
+
+	// 8. task_output / task_stop：沙箱受控后台进程观测与终止原语（仅支持 Exec 的沙箱挂载）。
+	if !isFileOnlyWorkspace(sbx) {
+		registerBackgroundTaskTools(reg, sbx, sandboxID, state)
+	}
 
 	return reg
 }

@@ -7,13 +7,17 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"net/http"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
+	"github.com/anthropics/anthropic-sdk-go"
 	openai "github.com/sashabaranov/go-openai"
+	"google.golang.org/genai"
 	"pine/internal/netguard"
 )
 
@@ -58,6 +62,8 @@ type ChatRequest struct {
 	ExtraHeaders   map[string]string // 可选透传的协议扩展请求头
 	EngineCode     string            // 平台内置引擎编码；组织自有渠道或 Mock 时为空
 	PromptCacheKey string            // 可选稳定缓存路由键（如会话 ID），用于提升 OpenAI Responses API Prompt Cache 命中率
+	FallbackModel  string            // 可选备用模型：主模型连续遭遇 529 过载时自动切换重试
+	Background     bool              // 后台非阻塞调用（摘要/整理等）：遇 529 过载快速放弃，避免雪崩放大
 	Messages       []Message
 	Tools          []ToolDef
 	MaxTokens      int
@@ -153,11 +159,12 @@ func (g *Gateway) WithRetryPolicy(maxRetries int, baseDelay time.Duration) *Gate
 	return g
 }
 
-// StreamDelta 表示流式模型输出的一段增量事件（思考摘要、正文文本、工具调用启动或重试提示）。
+// StreamDelta 表示流式模型输出的一段增量事件（思考摘要、正文文本、工具调用启动/就绪、重试提示或流重置）。
 type StreamDelta struct {
-	Kind     string // reasoning | text | tool_call | retry
+	Kind     string    // reasoning | text | tool_call | tool_call_ready | retry | stream_reset
 	Text     string
 	ToolName string
+	ToolCall *ToolCall // Kind == "tool_call_ready" 时携带已完整解析的单条工具调用，供流式预执行使用
 }
 
 // IsContextLengthError 判断错误是否为模型物理上下文窗口超限，供上层 Harness 触发兜底压缩。
@@ -169,7 +176,11 @@ func IsContextLengthError(err error) bool {
 	return strings.Contains(msg, "context_length_exceeded") ||
 		strings.Contains(msg, "maximum context length") ||
 		strings.Contains(msg, "too many tokens") ||
-		strings.Contains(msg, "context window")
+		strings.Contains(msg, "context window") ||
+		strings.Contains(msg, "prompt is too long") ||
+		strings.Contains(msg, "input is too long") ||
+		strings.Contains(msg, "exceed context limit") ||
+		strings.Contains(msg, "exceeds the maximum number of tokens")
 }
 
 // IsVisionUnsupportedError 判断错误是否明确属于模型或协议拒绝多模态图像输入，
@@ -181,7 +192,7 @@ func IsVisionUnsupportedError(err error) bool {
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return false
 	}
-	if IsContextLengthError(err) || isRetryableOpenAIError(err) {
+	if IsContextLengthError(err) || isRetryableError(err) {
 		return false
 	}
 	msg := strings.ToLower(err.Error())
@@ -207,8 +218,26 @@ func IsVisionUnsupportedError(err error) bool {
 	return false
 }
 
-// isRetryableOpenAIError 判断 OpenAI Responses API 错误是否属于可退避重试的瞬时故障（429/408/5xx 或临时断连）。
-func isRetryableOpenAIError(err error) bool {
+// isOverloaded529Error 判断错误是否为服务端 529 过载（Anthropic 等高频瞬时过载）。
+func isOverloaded529Error(err error) bool {
+	if err == nil {
+		return false
+	}
+	if aErr, ok := errors.AsType[*anthropic.Error](err); ok && aErr.StatusCode == 529 {
+		return true
+	}
+	if apiErr, ok := errors.AsType[*openai.APIError](err); ok && apiErr.HTTPStatusCode == 529 {
+		return true
+	}
+	if reqErr, ok := errors.AsType[*openai.RequestError](err); ok && reqErr.HTTPStatusCode == 529 {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "529") && (strings.Contains(msg, "overloaded") || strings.Contains(msg, "status code: 529"))
+}
+
+// isRetryableError 判断多厂商 LLM 错误是否属于可退避重试的瞬时故障（429/408/5xx/529 或临时断连）。
+func isRetryableError(err error) bool {
 	if err == nil {
 		return false
 	}
@@ -224,12 +253,26 @@ func isRetryableOpenAIError(err error) bool {
 	if reqErr, ok := errors.AsType[*openai.RequestError](err); ok {
 		return isRetryableHTTPStatus(reqErr.HTTPStatusCode)
 	}
+	if aErr, ok := errors.AsType[*anthropic.Error](err); ok {
+		return isRetryableHTTPStatus(aErr.StatusCode)
+	}
+	if gErr, ok := errors.AsType[*genai.APIError](err); ok {
+		if isRetryableHTTPStatus(gErr.Code) {
+			return true
+		}
+		st := strings.ToUpper(strings.TrimSpace(gErr.Status))
+		return st == "UNAVAILABLE" || st == "RESOURCE_EXHAUSTED" || st == "INTERNAL" || st == "DEADLINE_EXCEEDED"
+	}
 	msg := strings.ToLower(err.Error())
 	return strings.Contains(msg, "status code: 429") ||
 		strings.Contains(msg, "status code: 500") ||
 		strings.Contains(msg, "status code: 502") ||
 		strings.Contains(msg, "status code: 503") ||
 		strings.Contains(msg, "status code: 504") ||
+		strings.Contains(msg, "status code: 529") ||
+		strings.Contains(msg, "overloaded_error") ||
+		strings.Contains(msg, "rate_limit_error") ||
+		strings.Contains(msg, "resource_exhausted") ||
 		strings.Contains(msg, "connection reset") ||
 		strings.Contains(msg, "unexpected eof") ||
 		strings.Contains(msg, "timeout")
@@ -241,15 +284,47 @@ func isRetryableHTTPStatus(code int) bool {
 		code == http.StatusInternalServerError ||
 		code == http.StatusBadGateway ||
 		code == http.StatusServiceUnavailable ||
-		code == http.StatusGatewayTimeout
+		code == http.StatusGatewayTimeout ||
+		code == 529
 }
 
-func (g *Gateway) sleepRetry(ctx context.Context, attempt int) error {
-	base := g.retryBaseDur
-	if base <= 0 {
-		base = 800 * time.Millisecond
+// extractRetryAfter 从底层 HTTP 响应头（如 Anthropic 429/529）提取服务端建议的等待时长。
+func extractRetryAfter(err error) time.Duration {
+	if err == nil {
+		return 0
 	}
-	delay := min(base<<min(attempt, 4), 15*time.Second)
+	var hdr string
+	if aErr, ok := errors.AsType[*anthropic.Error](err); ok && aErr.Response != nil {
+		hdr = strings.TrimSpace(aErr.Response.Header.Get("Retry-After"))
+	}
+	if hdr == "" {
+		return 0
+	}
+	if secs, perr := strconv.Atoi(hdr); perr == nil && secs > 0 {
+		return min(time.Duration(secs)*time.Second, 30*time.Second)
+	}
+	if ts, perr := http.ParseTime(hdr); perr == nil {
+		if d := time.Until(ts); d > 0 {
+			return min(d, 30*time.Second)
+		}
+	}
+	return 0
+}
+
+func (g *Gateway) sleepRetry(ctx context.Context, attempt int, retryAfter time.Duration) error {
+	var delay time.Duration
+	if retryAfter > 0 {
+		delay = retryAfter
+	} else {
+		base := g.retryBaseDur
+		if base <= 0 {
+			base = 800 * time.Millisecond
+		}
+		raw := min(base<<min(attempt, 4), 15*time.Second)
+		// 引入 ±25% 随机抖动（Jitter），避免多并发任务同时撞上 429/529 形成重试惊群。
+		jitter := 0.75 + rand.Float64()*0.5
+		delay = time.Duration(float64(raw) * jitter)
+	}
 	timer := time.NewTimer(delay)
 	defer timer.Stop()
 	select {
@@ -529,11 +604,15 @@ func (g *Gateway) chatOpenAICompatStream(ctx context.Context, req ChatRequest, o
 	maxAttempts := max(1, g.maxRetries+1)
 	var lastErr error
 	for attempt := range maxAttempts {
+		if attempt > 0 {
+			onDelta(StreamDelta{Kind: "stream_reset"})
+		}
 		resp, fallbackNonStream, err := g.chatOpenAICompatStreamOnce(ctx, req, onDelta)
 		if err == nil {
 			return resp, nil
 		}
 		if fallbackNonStream {
+			onDelta(StreamDelta{Kind: "stream_reset"})
 			// 部分兼容代理不支持流式 Responses SSE（或直接返回 application/json）时自动回退非流式。
 			fallbackResp, fallbackErr := g.chatOpenAICompat(ctx, req)
 			if fallbackErr != nil {
@@ -548,14 +627,17 @@ func (g *Gateway) chatOpenAICompatStream(ctx context.Context, req ChatRequest, o
 			return fallbackResp, nil
 		}
 		lastErr = err
-		if attempt+1 >= maxAttempts || !isRetryableOpenAIError(err) {
+		if req.Background && isOverloaded529Error(err) {
+			break
+		}
+		if attempt+1 >= maxAttempts || !isRetryableError(err) {
 			break
 		}
 		onDelta(StreamDelta{
 			Kind: "retry",
 			Text: fmt.Sprintf("模型接口遇到瞬时异常（%v），正在进行第 %d/%d 次退避重试...", err, attempt+1, g.maxRetries),
 		})
-		if sleepErr := g.sleepRetry(ctx, attempt); sleepErr != nil {
+		if sleepErr := g.sleepRetry(ctx, attempt, extractRetryAfter(err)); sleepErr != nil {
 			return nil, sleepErr
 		}
 	}
@@ -566,7 +648,7 @@ func (g *Gateway) chatOpenAICompatStreamOnce(ctx context.Context, req ChatReques
 	client, respReq := g.buildOpenAIResponseReq(req)
 	stream, err := client.CreateResponseStream(ctx, respReq)
 	if err != nil {
-		if isRetryableOpenAIError(err) {
+		if isRetryableError(err) {
 			return nil, false, fmt.Errorf("调用 OpenAI Responses Stream 失败: %w", err)
 		}
 		return nil, true, fmt.Errorf("调用 OpenAI Responses Stream 失败: %w", err)
@@ -651,6 +733,21 @@ func (g *Gateway) chatOpenAICompatStreamOnce(ctx context.Context, req ChatReques
 				if ev.Item.Arguments != "" {
 					pc.args.Reset()
 					pc.args.WriteString(ev.Item.Arguments)
+				}
+				if pc.name != "" {
+					args := make(map[string]any)
+					if raw := strings.TrimSpace(pc.args.String()); raw != "" {
+						if uerr := json.Unmarshal([]byte(raw), &args); uerr != nil {
+							args["_raw_arguments"] = raw
+							args["_parse_error"] = uerr.Error()
+						}
+					}
+					readyCall := ToolCall{
+						ID:        pc.callID,
+						Name:      pc.name,
+						Arguments: args,
+					}
+					onDelta(StreamDelta{Kind: "tool_call_ready", ToolName: readyCall.Name, ToolCall: &readyCall})
 				}
 			}
 		case "response.completed", "response.incomplete":
@@ -741,10 +838,13 @@ func (g *Gateway) chatOpenAICompat(ctx context.Context, req ChatRequest) (*ChatR
 		if err == nil {
 			break
 		}
-		if attempt+1 >= maxAttempts || !isRetryableOpenAIError(err) {
+		if req.Background && isOverloaded529Error(err) {
 			return nil, fmt.Errorf("调用 OpenAI Responses API 失败: %w", err)
 		}
-		if sleepErr := g.sleepRetry(ctx, attempt); sleepErr != nil {
+		if attempt+1 >= maxAttempts || !isRetryableError(err) {
+			return nil, fmt.Errorf("调用 OpenAI Responses API 失败: %w", err)
+		}
+		if sleepErr := g.sleepRetry(ctx, attempt, extractRetryAfter(err)); sleepErr != nil {
 			return nil, sleepErr
 		}
 	}

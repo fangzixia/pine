@@ -1,6 +1,7 @@
 // Package harness 实现任务无关的统一 Thin Agent Harness 内核：
-// 负责无固定轮次限制的自治推理循环、并发只读/无冲突写入调度、物理与财务底线守卫、
-// 两级上下文压缩、截断续跑、软信号注入与结构化运行遥测输出。
+// 负责无固定轮次限制的自治推理循环、流式工具预执行与同批级联取消、物理与财务底线守卫、
+// 冷热分离微压缩、同前缀缓存复用语义压缩、Prompt Cache 击穿监控、大工具输出落盘预算、
+// max_tokens 阶梯升级与软信号注入。
 // Coding、Analyze、Verify、Deploy 及未来任意 AI 任务均通过可插拔工具集与领域上下文运行在同一内核上。
 package harness
 
@@ -12,7 +13,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
-	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -21,7 +22,6 @@ import (
 
 const (
 	defaultRunTimeout        = 30 * time.Minute
-	maxToolOutputBytes       = 16 * 1024
 	maxBatchImages           = 4   // 单轮最多附带 4 张工具截图，超限时显式告知模型避免静默丢图
 	streamFlushLineLength    = 600 // 合并流式思考/正文输出，降低 job_logs 数据库写放大 60%-80%
 	streamFlushMinNewlineLen = 180
@@ -36,6 +36,73 @@ var (
 	errSigNumRe  = regexp.MustCompile(`\b\d{2,}\b`)
 )
 
+// sharedTokenBudget 在主循环与全部嵌套子 Agent 之间实时共享累计 Token 消耗，
+// 消除子 Agent 消耗脱离父会话 MaxTotalTokens 预算熔断监控的盲区。
+type sharedTokenBudget struct {
+	input  atomic.Int64
+	output atomic.Int64
+}
+
+func (b *sharedTokenBudget) Add(in, out int64) {
+	if b == nil {
+		return
+	}
+	if in > 0 {
+		b.input.Add(in)
+	}
+	if out > 0 {
+		b.output.Add(out)
+	}
+}
+
+func (b *sharedTokenBudget) Input() int64 {
+	if b == nil {
+		return 0
+	}
+	return b.input.Load()
+}
+
+func (b *sharedTokenBudget) Output() int64 {
+	if b == nil {
+		return 0
+	}
+	return b.output.Load()
+}
+
+func (b *sharedTokenBudget) Total() int64 {
+	if b == nil {
+		return 0
+	}
+	return b.input.Load() + b.output.Load()
+}
+
+type runRuntimeCtxKey struct{}
+
+// runRuntimeContext 随 context.Context 透传给工具原语（如 spawn_subagent），
+// 保证任意深度调用都能读取实时递归深度、父身份、共享预算与缓存共享 Fork 快照。
+type runRuntimeContext struct {
+	agentID             string
+	depth               int
+	isForkChild         bool
+	forkReadOnly        bool
+	sharedBudget        *sharedTokenBudget
+	toolResultPersister ToolResultPersister
+	contextWindowTokens int64
+	forkSnapshot        func() (sysPrompt string, msgs []llm.Message, reg *Registry)
+}
+
+func withRuntimeContext(ctx context.Context, rt *runRuntimeContext) context.Context {
+	return context.WithValue(ctx, runRuntimeCtxKey{}, rt)
+}
+
+func runtimeContextFrom(ctx context.Context) *runRuntimeContext {
+	if ctx == nil {
+		return nil
+	}
+	rt, _ := ctx.Value(runRuntimeCtxKey{}).(*runRuntimeContext)
+	return rt
+}
+
 // Event 表示 Agent Harness 执行过程中产生的一条结构化流式事件。
 type Event struct {
 	Kind          string         `json:"kind"`                      // ai | read | search | edit | create | cmd | ok | err | info | todo | plan | question | compact | steer | subagent_start | subagent_end | metrics
@@ -49,82 +116,14 @@ type Event struct {
 // ToolResult 表示单个工具原语的执行结果与循环控制信号。
 type ToolResult struct {
 	Output      string          // 返回给模型的观察结果文本
-	Images      []llm.ImagePart // 可选多模态图片载荷（如无头浏览器页面截图）
-	IsError     bool            // 是否为错误结果（用于软信号追踪）
+	Images      []llm.ImagePart // 可选多模态图片载荷（如无头浏览器页面截图或 MCP 图片）
+	IsError     bool            // 是否为错误结果（用于软信号追踪与协议 is_error 标记）
 	StopLoop    bool            // 工具主动结束循环（如 finish_deploy / submit_*）
 	StopReason  string          // 结束原因标识
 	Summary     string          // 若 StopLoop 为 true，可携带最终摘要
 	Suspend     bool            // 工具请求挂起会话等待人工交互（如 ask_user / request_plan_review）
 	SuspendKind string          // 挂起类型：approval | question
 	SuspendData map[string]any  // 挂起载荷（方案 Markdown 或提问内容）
-}
-
-// Tool 定义注册到 Harness 的一个可执行工具原语。
-type Tool struct {
-	Def         llm.ToolDef
-	ReadOnly    bool                           // 只读工具支持同轮并发执行（sync.WaitGroup.Go）
-	CanParallel func(args map[string]any) bool // 可选动态并发判定（设置后优先于 ReadOnly 决定同轮并发性）
-	Execute     func(ctx context.Context, args map[string]any, emit func(Event)) ToolResult
-}
-
-// Registry 维护单次运行可用的工具原语集合，保持注册顺序以生成稳定的 Prompt 工具定义。
-type Registry struct {
-	order []string
-	tools map[string]Tool
-}
-
-// NewRegistry 创建空工具注册表。
-func NewRegistry() *Registry {
-	return &Registry{tools: make(map[string]Tool)}
-}
-
-// Register 注册或覆盖一个工具原语。
-func (r *Registry) Register(t Tool) {
-	if t.Def.Name == "" {
-		return
-	}
-	if _, exists := r.tools[t.Def.Name]; !exists {
-		r.order = append(r.order, t.Def.Name)
-	}
-	r.tools[t.Def.Name] = t
-}
-
-// Get 按名称查找工具。
-func (r *Registry) Get(name string) (Tool, bool) {
-	t, ok := r.tools[name]
-	return t, ok
-}
-
-// Defs 按注册顺序返回全部工具的 LLM Schema 定义。
-func (r *Registry) Defs() []llm.ToolDef {
-	defs := make([]llm.ToolDef, 0, len(r.order))
-	for _, name := range r.order {
-		defs = append(defs, r.tools[name].Def)
-	}
-	return defs
-}
-
-// FilterReadOnly 返回仅包含只读工具的新注册表（供只读 Subagent 使用）。
-func (r *Registry) FilterReadOnly() *Registry {
-	out := NewRegistry()
-	for _, name := range r.order {
-		if t := r.tools[name]; t.ReadOnly {
-			out.Register(t)
-		}
-	}
-	return out
-}
-
-// CloneExcluding 复制注册表并排除指定工具名（供 Subagent 继承领域工具但屏蔽人工挂起原语）。
-func (r *Registry) CloneExcluding(exclude ...string) *Registry {
-	out := NewRegistry()
-	for _, name := range r.order {
-		if slices.Contains(exclude, name) {
-			continue
-		}
-		out.Register(r.tools[name])
-	}
-	return out
 }
 
 // SteerProvider 返回用户运行中注入的待处理纠偏指令列表（读取后清空）。
@@ -137,37 +136,50 @@ type ToolCallMetric struct {
 	DurationMS int64 `json:"duration_ms"`
 }
 
-// RunMetrics 汇总单次 Harness 运行的可观测遥测画像（缓存命中率、压缩、截断续跑与工具画像）。
+// RunMetrics 汇总单次 Harness 运行的可观测遥测画像。
 type RunMetrics struct {
-	CachedInputTokens   int64                     `json:"cached_input_tokens"`
-	CacheHitRate        float64                   `json:"cache_hit_rate"`
-	CompactionCount     int                       `json:"compaction_count"`
-	MaskedOutputs       int                       `json:"masked_outputs"`
-	TruncationContinues int                       `json:"truncation_continues"`
-	ToolStopNudges      int                       `json:"tool_stop_nudges"`
-	VisionFallback      bool                      `json:"vision_fallback,omitempty"`
-	ToolStats           map[string]ToolCallMetric `json:"tool_stats,omitempty"`
+	CachedInputTokens    int64                     `json:"cached_input_tokens"`
+	CacheHitRate         float64                   `json:"cache_hit_rate"`
+	CacheBreaks          int                       `json:"cache_breaks,omitempty"`
+	CompactionCount      int                       `json:"compaction_count"`
+	CacheForkCompactions int                       `json:"cache_fork_compactions,omitempty"`
+	ColdClearedOutputs   int                       `json:"cold_cleared_outputs,omitempty"`
+	PersistedOutputs     int                       `json:"persisted_outputs,omitempty"`
+	MaxTokensEscalations int                       `json:"max_tokens_escalations,omitempty"`
+	TruncationContinues  int                       `json:"truncation_continues"`
+	ToolStopNudges       int                       `json:"tool_stop_nudges"`
+	StreamPreExecHits    int                       `json:"stream_pre_exec_hits,omitempty"`
+	VisionFallback       bool                      `json:"vision_fallback,omitempty"`
+	ToolStats            map[string]ToolCallMetric `json:"tool_stats,omitempty"`
 }
 
 // RunRequest 描述一次交由 Thin Harness 执行的自治任务请求。
 type RunRequest struct {
-	AgentID              string
-	ParentAgentID        string
-	Depth                int              // 当前递归深度（主循环为 0，用于防无限递归）
-	ContextWindowTokens  int64            // 可选模型物理上下文窗口大小，<=0 时默认 160000
-	MaxTotalTokens       int64            // 可选财务/Token 预算熔断上限（input+output），<=0 表示不启用硬熔断
-	RequireToolStop      bool             // 若为 true，模型必须通过 StopLoop=true 的提交工具收口，纯文本退出时自动挽回
-	LLMRequest           llm.ChatRequest  // 主推理模型配置
-	CompactionLLMRequest *llm.ChatRequest // 可选：上下文压缩使用的轻量模型配置，为空时回退 LLMRequest
-	SystemPrompt         string
-	Messages             []llm.Message // 初始用户消息或历史检查点恢复消息
-	Tools                *Registry
-	Timeout              time.Duration // 单次运行绝对物理超时，<=0 时默认 30 分钟
-	SoftDeadlineLead     time.Duration // 可选软截止提前量：距超时仅剩该时长时注入一次收口提示，<=0 且 Timeout>=2m 时自动按 min(45s, Timeout/4) 计算
-	SteerProvider        SteerProvider
-	StateAnchorProvider  func() string // 可选：上下文压缩时注入的确定性运行状态锚点（Todos/变更文件/关键状态）
-	OnEvent              func(Event)
-	OnTurnComplete       func(turn int, toolCalls int, msgs []llm.Message, totalIn, totalOut, lastIn int64)
+	AgentID                    string
+	ParentAgentID              string
+	Depth                      int              // 当前递归深度（主循环为 0，用于防无限递归）
+	ContextWindowTokens        int64            // 可选模型物理上下文窗口大小，<=0 时按模型名称自动解析
+	MaxTotalTokens             int64            // 可选财务/Token 预算熔断上限（含子 Agent 实时累计），<=0 表示不启用硬熔断
+	RequireToolStop            bool             // 若为 true，模型必须通过 StopLoop=true 的提交工具收口，纯文本退出时自动挽回
+	LLMRequest                 llm.ChatRequest  // 主推理模型配置
+	CompactionLLMRequest       *llm.ChatRequest // 可选：同前缀压缩失败时的降级轻量模型配置
+	SystemPrompt               string
+	Messages                   []llm.Message // 初始用户消息或历史检查点恢复消息
+	LastActivityAt             time.Time     // 可选：会话检查点上次活跃时间，超过缓存 TTL（5m）恢复时触发冷缓存微压缩
+	Tools                      *Registry
+	Timeout                    time.Duration // 单次运行绝对物理超时，<=0 时默认 30 分钟
+	SoftDeadlineLead           time.Duration // 可选软截止提前量：距超时仅剩该时长时注入一次收口提示
+	SteerProvider              SteerProvider
+	StateAnchorProvider        func() string       // 可选：上下文压缩时注入的确定性运行状态锚点（Todos/关键状态）
+	PostCompactRestoreProvider func() string       // 可选：上下文压缩后从沙箱自动恢复最近 Top-N 活跃文件内容
+	ToolResultPersister        ToolResultPersister // 可选：超大工具输出落盘持久化回调
+	OnEvent                    func(Event)
+	OnTurnComplete             func(turn int, toolCalls int, msgs []llm.Message, totalIn, totalOut, lastIn int64)
+
+	// 以下为包内子 Agent 透传字段（外部调用方无需关心）。
+	isForkChild  bool
+	forkReadOnly bool
+	sharedBudget *sharedTokenBudget
 }
 
 // RunResult 汇总一次自治运行的输出、消息历史、Token 用量、遥测指标与终止状态。
@@ -221,28 +233,61 @@ func (r *Runner) Run(ctx context.Context, req RunRequest) (*RunResult, error) {
 		req.OnEvent(ev)
 	}
 
+	// 构建系统提示：若挂载了延迟扩展工具，在系统提示末尾一次性附加紧凑目录，整个循环期间保持前缀不可变以保护 Prompt Cache。
+	sysPrompt := strings.TrimSpace(req.SystemPrompt)
+	if !req.isForkChild && req.Tools != nil && req.Tools.HasDeferred() {
+		if catalog := req.Tools.DeferredCatalog(); len(catalog) > 0 {
+			var sb strings.Builder
+			if sysPrompt != "" {
+				sb.WriteString(sysPrompt)
+				sb.WriteString("\n\n")
+			}
+			sb.WriteString("【按需加载扩展工具目录（Deferred Tools）】\n")
+			sb.WriteString("以下外部/MCP 工具默认未展开完整参数定义以节省上下文，需要时请先调用 tool_search(query) 检索并激活：\n")
+			sb.WriteString(strings.Join(catalog, "\n"))
+			sysPrompt = sb.String()
+		}
+	}
+
 	messages := make([]llm.Message, 0, len(req.Messages)+1)
-	if trimmedSys := strings.TrimSpace(req.SystemPrompt); trimmedSys != "" {
+	if sysPrompt != "" {
 		if len(req.Messages) == 0 || req.Messages[0].Role != "system" {
 			messages = append(messages, llm.Message{
 				Role:    "system",
-				Content: trimmedSys,
+				Content: sysPrompt,
 			})
 			messages = append(messages, req.Messages...)
 		} else {
 			// 会话恢复入口同步刷新首条 system 提示，避免更新后的验收标准、记忆索引与项目规范被历史检查点冻结；
 			// 进入单次 Run 循环后前缀保持严格 Append-Only 不可变以保护 Prompt Cache。
 			messages = append(messages, req.Messages...)
-			messages[0].Content = trimmedSys
+			messages[0].Content = sysPrompt
 		}
 	} else {
 		messages = append(messages, req.Messages...)
 	}
 
-	var toolDefs []llm.ToolDef
+	isRootRun := req.sharedBudget == nil
+	budget := req.sharedBudget
+	if budget == nil {
+		budget = &sharedTokenBudget{}
+	}
+
+	cacheMon := newPromptCacheMonitor()
+	contentReplaceState := newContentReplacementState()
+
+	// 冷缓存恢复微压缩：若会话暂停恢复时间超过 5 分钟 TTL，服务端缓存必然已过期，
+	// 此时在首轮发送前零成本清理早期大工具输出可显著减少冷启动缓存重写成本。
+	coldCleared := 0
+	if !req.isForkChild && len(messages) > keepRecentMessagesMin+2 && !req.LastActivityAt.IsZero() {
+		messages, coldCleared = maybeTimeBasedMicrocompact(messages, req.LastActivityAt, emit)
+		if coldCleared > 0 {
+			cacheMon.notifyExpectedDrop()
+		}
+	}
+
 	hasWriteTools := false
-	if req.Tools != nil {
-		toolDefs = req.Tools.Defs()
+	if req.Tools != nil && !req.forkReadOnly {
 		_, hasEdit := req.Tools.Get("edit_file")
 		_, hasWrite := req.Tools.Get("write_file")
 		_, hasPatch := req.Tools.Get("apply_patch")
@@ -252,31 +297,53 @@ func (r *Runner) Run(ctx context.Context, req RunRequest) (*RunResult, error) {
 	result := &RunResult{
 		StopReason: "completed",
 		Metrics: RunMetrics{
-			ToolStats: make(map[string]ToolCallMetric),
+			ColdClearedOutputs: coldCleared,
+			ToolStats:          make(map[string]ToolCallMetric),
 		},
 	}
+
+	// ownTokenIn / ownTokenOut 追踪当前 Run 自身（不含子 Agent）的直接消耗；
+	// 根 Run 对外汇总返回 budget（自身 + 全部子 Agent），子 Agent 返回自身消耗，彻底避免重复累计。
+	var ownTokenIn, ownTokenOut int64
+	syncResultTokens := func() {
+		if isRootRun {
+			result.TokenInput = budget.Input()
+			result.TokenOutput = budget.Output()
+		} else {
+			result.TokenInput = ownTokenIn
+			result.TokenOutput = ownTokenOut
+		}
+	}
+
 	emitMetrics := func() {
-		if result.TokenInput > 0 {
-			result.Metrics.CacheHitRate = float64(result.Metrics.CachedInputTokens) / float64(result.TokenInput)
+		syncResultTokens()
+		result.Metrics.CacheBreaks = cacheMon.breakCount
+		if ownTokenIn > 0 {
+			result.Metrics.CacheHitRate = float64(result.Metrics.CachedInputTokens) / float64(ownTokenIn)
 		}
 		emit(Event{
 			Kind: "metrics",
-			Text: fmt.Sprintf("Harness 运行画像：%d 轮 · %d 次工具 · 缓存命中 %.0f%% · 压缩 %d 次",
-				result.Turns, result.ToolCalls, result.Metrics.CacheHitRate*100, result.Metrics.CompactionCount),
+			Text: fmt.Sprintf("Harness 运行画像：%d 轮 · %d 次工具 · 缓存命中 %.0f%% · 压缩 %d 次 · 落盘 %d 次",
+				result.Turns, result.ToolCalls, result.Metrics.CacheHitRate*100, result.Metrics.CompactionCount, result.Metrics.PersistedOutputs),
 			Meta: map[string]any{
-				"turns":                result.Turns,
-				"tool_calls":           result.ToolCalls,
-				"token_input":          result.TokenInput,
-				"cached_input_tokens":  result.Metrics.CachedInputTokens,
-				"cache_hit_rate":       result.Metrics.CacheHitRate,
-				"token_output":         result.TokenOutput,
-				"compaction_count":     result.Metrics.CompactionCount,
-				"masked_outputs":       result.Metrics.MaskedOutputs,
-				"truncation_continues": result.Metrics.TruncationContinues,
-				"tool_stop_nudges":     result.Metrics.ToolStopNudges,
-				"vision_fallback":      result.Metrics.VisionFallback,
-				"stop_reason":          result.StopReason,
-				"tool_stats":           result.Metrics.ToolStats,
+				"turns":                  result.Turns,
+				"tool_calls":             result.ToolCalls,
+				"token_input":            result.TokenInput,
+				"cached_input_tokens":    result.Metrics.CachedInputTokens,
+				"cache_hit_rate":         result.Metrics.CacheHitRate,
+				"cache_breaks":           result.Metrics.CacheBreaks,
+				"token_output":           result.TokenOutput,
+				"compaction_count":       result.Metrics.CompactionCount,
+				"cache_fork_compactions": result.Metrics.CacheForkCompactions,
+				"cold_cleared_outputs":   result.Metrics.ColdClearedOutputs,
+				"persisted_outputs":      result.Metrics.PersistedOutputs,
+				"max_tokens_escalations": result.Metrics.MaxTokensEscalations,
+				"truncation_continues":   result.Metrics.TruncationContinues,
+				"tool_stop_nudges":       result.Metrics.ToolStopNudges,
+				"stream_pre_exec_hits":   result.Metrics.StreamPreExecHits,
+				"vision_fallback":        result.Metrics.VisionFallback,
+				"stop_reason":            result.StopReason,
+				"tool_stats":             result.Metrics.ToolStats,
 			},
 		})
 	}
@@ -306,12 +373,19 @@ func (r *Runner) Run(ctx context.Context, req RunRequest) (*RunResult, error) {
 	readThrashWarned := false
 	truncationStreak := 0
 	toolStopNudgeCount := 0
+	consecutiveCompactionFailures := 0
+	maxTokensOverride := req.LLMRequest.MaxTokens
 
 	buildStateAnchor := func() string {
 		var parts []string
 		if req.StateAnchorProvider != nil {
 			if ext := strings.TrimSpace(req.StateAnchorProvider()); ext != "" {
 				parts = append(parts, ext)
+			}
+		}
+		if req.Tools != nil {
+			if activated := req.Tools.ActivatedDeferredNames(); len(activated) > 0 {
+				parts = append(parts, "已激活的扩展工具："+strings.Join(activated, "、"))
 			}
 		}
 		if len(fileEditCount) > 0 {
@@ -339,32 +413,63 @@ func (r *Runner) Run(ctx context.Context, req RunRequest) (*RunResult, error) {
 		return strings.Join(parts, "\n")
 	}
 
-	applyCompaction := func(forceSemantic bool) {
+	applyCompaction := func(toolDefs []llm.ToolDef, force bool) bool {
+		if !force && consecutiveCompactionFailures >= maxConsecutiveCompactionFailures {
+			return false
+		}
 		cr := r.compactMessages(
 			runCtx,
 			req.LLMRequest,
 			req.CompactionLLMRequest,
 			toolDefs,
-			req.ContextWindowTokens,
-			forceSemantic,
 			buildStateAnchor(),
+			req.PostCompactRestoreProvider,
 			messages,
 			emit,
 		)
-		messages = cr.messages
-		result.TokenInput += cr.tokenInput
-		result.TokenOutput += cr.tokenOutput
-		result.LastInputTokens = estimateRequestTokens(messages, toolDefs)
-		if cr.maskedOutputs > 0 {
-			result.Metrics.MaskedOutputs += cr.maskedOutputs
+		ownTokenIn += cr.tokenInput
+		ownTokenOut += cr.tokenOutput
+		budget.Add(cr.tokenInput, cr.tokenOutput)
+		result.Metrics.CachedInputTokens += cr.cachedInputTokens
+		if cr.failed {
+			consecutiveCompactionFailures++
+			if consecutiveCompactionFailures >= maxConsecutiveCompactionFailures {
+				emit(Event{
+					Kind: "info",
+					Text: fmt.Sprintf("上下文压缩连续失败 %d 次，已触发压缩熔断跳过后续自动压缩尝试", consecutiveCompactionFailures),
+				})
+			}
+			return false
 		}
-		if cr.didSemantic || cr.maskedOutputs > 0 {
+		consecutiveCompactionFailures = 0
+		messages = cr.messages
+		result.LastInputTokens = estimateRequestTokens(messages, toolDefs)
+		if cr.didSemantic {
 			result.Metrics.CompactionCount++
+			if cr.usedCacheFork {
+				result.Metrics.CacheForkCompactions++
+			}
+			cacheMon.notifyExpectedDrop()
 		}
 		if cr.summary != "" {
 			result.CompactedSummary = cr.summary
 		}
+		return cr.didSemantic
 	}
+
+	// 将运行期上下文绑定到 toolCtx，供子 Agent 派生与 Fork 权限守卫动态读取。
+	toolCtx := withRuntimeContext(runCtx, &runRuntimeContext{
+		agentID:             req.AgentID,
+		depth:               req.Depth,
+		isForkChild:         req.isForkChild,
+		forkReadOnly:        req.forkReadOnly,
+		sharedBudget:        budget,
+		toolResultPersister: req.ToolResultPersister,
+		contextWindowTokens: req.ContextWindowTokens,
+		forkSnapshot: func() (string, []llm.Message, *Registry) {
+			return sysPrompt, slicesCloneMessages(messages), req.Tools
+		},
+	})
 
 	for turn := 1; ; turn++ {
 		if err := runCtx.Err(); err != nil {
@@ -379,14 +484,18 @@ func (r *Runner) Run(ctx context.Context, req RunRequest) (*RunResult, error) {
 			return result, err
 		}
 
-		// 财务/Token 预算熔断检查。
-		if req.MaxTotalTokens > 0 && result.TokenInput+result.TokenOutput >= req.MaxTotalTokens {
+		// 财务/Token 预算熔断检查：根 Run 读取含所有子 Agent 的实时共享总消耗，子 Agent 校验自身配额。
+		currentBudgetUsed := ownTokenIn + ownTokenOut
+		if isRootRun {
+			currentBudgetUsed = budget.Total()
+		}
+		if req.MaxTotalTokens > 0 && currentBudgetUsed >= req.MaxTotalTokens {
 			result.Messages = messages
 			result.StopReason = "budget_exceeded"
 			emit(Event{
 				Kind: "err",
 				Text: fmt.Sprintf("任务累计 Token 消耗已达到单次预算上限（%d / %d），已自动熔断停止",
-					result.TokenInput+result.TokenOutput, req.MaxTotalTokens),
+					currentBudgetUsed, req.MaxTotalTokens),
 			})
 			return result, fmt.Errorf("任务累计 Token 消耗达到预算上限（%d）", req.MaxTotalTokens)
 		}
@@ -409,9 +518,15 @@ func (r *Runner) Run(ctx context.Context, req RunRequest) (*RunResult, error) {
 
 		result.Turns = turn
 
-		// 保持历史前缀字节级不可变以最大化命中 Prompt Caching；仅在逼近工作水位（~112K tokens）或图像上限时执行两级压缩。
-		if shouldCompact(messages, toolDefs, result.LastInputTokens, req.ContextWindowTokens) {
-			applyCompaction(false)
+		// 动态获取当前工具 Schema（未调用 tool_search 激活新工具时严格稳定不变）。
+		var toolDefs []llm.ToolDef
+		if req.Tools != nil {
+			toolDefs = req.Tools.Defs()
+		}
+
+		// 热缓存循环中绝不原地破坏历史前缀；仅在逼近模型有效工作水位或历史截图上限时执行高质量同前缀语义压缩。
+		if shouldCompact(messages, toolDefs, result.LastInputTokens, req.ContextWindowTokens, req.LLMRequest.Model) {
+			applyCompaction(toolDefs, false)
 		}
 
 		emit(Event{Kind: "ai", Text: fmt.Sprintf("✦ 第 %d 轮推理中（%s）...", turn, req.LLMRequest.Model)})
@@ -419,24 +534,35 @@ func (r *Runner) Run(ctx context.Context, req RunRequest) (*RunResult, error) {
 		chatReq := req.LLMRequest
 		chatReq.Messages = messages
 		chatReq.Tools = toolDefs
+		if maxTokensOverride > 0 {
+			chatReq.MaxTokens = maxTokensOverride
+		}
 
-		resp, err := r.streamTurn(runCtx, chatReq, emit)
+		cacheMon.recordBeforeCall(chatReq.Model, chatReq.Messages, chatReq.Tools)
+		streamExec := newStreamingToolExecutor(toolCtx, req.Tools, emit)
+
+		resp, err := r.streamTurn(runCtx, chatReq, streamExec, emit)
 		if err != nil && !visionDisabled && llm.IsVisionUnsupportedError(err) && runCtx.Err() == nil && hasMessageImages(messages) {
-			// 仅当底层明确返回不支持多模态图片类错误时，才剥离历史图片并降级纯文本重试，避免 429/5xx 误关视觉能力。
+			// 可恢复错误：明确不支持多模态图片时静默降级纯文本重试，不对外误发 err 事件。
 			visionDisabled = true
 			result.Metrics.VisionFallback = true
 			stripMessageImages(messages)
+			cacheMon.notifyExpectedDrop()
+			streamExec.Reset()
 			emit(Event{Kind: "info", Text: "当前模型不支持图片输入，已自动降级为纯文本 DOM 与控制台诊断信息继续执行..."})
 			chatReq.Messages = messages
-			resp, err = r.streamTurn(runCtx, chatReq, emit)
+			resp, err = r.streamTurn(runCtx, chatReq, streamExec, emit)
 		}
 		if err != nil && llm.IsContextLengthError(err) && len(messages) > keepRecentMessagesMin+2 {
-			// API 明确报告物理上下文超限时立即执行语义压缩并重试本轮。
-			applyCompaction(true)
-			chatReq.Messages = messages
-			resp, err = r.streamTurn(runCtx, chatReq, emit)
+			// 可恢复错误：API 明确报告物理上下文超限时立即执行语义压缩并重试本轮。
+			if applyCompaction(toolDefs, true) {
+				streamExec.Reset()
+				chatReq.Messages = messages
+				resp, err = r.streamTurn(runCtx, chatReq, streamExec, emit)
+			}
 		}
 		if err != nil {
+			streamExec.Discard()
 			result.Messages = messages
 			if errors.Is(err, context.Canceled) {
 				result.StopReason = "canceled"
@@ -447,34 +573,66 @@ func (r *Runner) Run(ctx context.Context, req RunRequest) (*RunResult, error) {
 			return result, err
 		}
 
-		result.TokenInput += resp.TokenInput
-		result.TokenOutput += resp.TokenOutput
+		ownTokenIn += resp.TokenInput
+		ownTokenOut += resp.TokenOutput
+		budget.Add(resp.TokenInput, resp.TokenOutput)
 		result.Metrics.CachedInputTokens += resp.CachedInputTokens
 		if resp.TokenInput > 0 {
 			result.LastInputTokens = resp.TokenInput
 		}
 
+		if broke, diag := cacheMon.recordAfterCall(resp.CachedInputTokens); broke {
+			emit(Event{Kind: "info", Text: "⚠ " + diag})
+		}
+
 		if len(resp.ToolCalls) == 0 {
+			streamExec.Discard()
+
+			// 1）若响应因 max_tokens / incomplete 被截断：
+			// 先尝试一次无额外轮次的 max_tokens 原地阶梯升级重试（例如 16K/32K → 64K）；
+			// 若仍截断再进入最多 3 次多轮续接，绝不误判为 completed。
+			if isTruncatedFinishReason(resp.FinishReason) {
+				escalatedCap := llm.EscalatedMaxOutputTokens(chatReq.Model)
+				curCap := maxTokensOverride
+				if curCap <= 0 {
+					curCap = llm.DefaultMaxOutputTokens(chatReq.Model)
+				}
+				if escalatedCap > curCap && truncationStreak == 0 {
+					maxTokensOverride = escalatedCap
+					result.Metrics.MaxTokensEscalations++
+					emit(Event{
+						Kind: "info",
+						Text: fmt.Sprintf("检测到本轮输出触及长度上限（finish_reason=%s），已自动阶梯提升单次输出上限至 %d tokens 原地重试...", resp.FinishReason, escalatedCap),
+					})
+					continue
+				}
+				if truncationStreak < maxTruncationContinues {
+					if strings.TrimSpace(resp.Content) != "" {
+						messages = append(messages, llm.Message{
+							Role:    "assistant",
+							Content: resp.Content,
+						})
+					}
+					truncationStreak++
+					result.Metrics.TruncationContinues++
+					emit(Event{Kind: "info", Text: fmt.Sprintf("检测到本轮输出被长度上限截断（finish_reason=%s），正在自动续接（第 %d/%d 次）...", resp.FinishReason, truncationStreak, maxTruncationContinues)})
+					messages = append(messages, llm.Message{
+						Role:    "user",
+						Content: "<system_notice>你的上一轮输出因单次回复长度上限被截断，尚未完成工具调用或交付总结。请紧接上一轮进度直接继续推进，无需道歉或复述（如需写入大文件请分块写入或改用 edit_file 局部修改）。</system_notice>",
+					})
+					syncResultTokens()
+					if req.OnTurnComplete != nil {
+						req.OnTurnComplete(turn, result.ToolCalls, messages, result.TokenInput, result.TokenOutput, result.LastInputTokens)
+					}
+					continue
+				}
+			}
+
 			if strings.TrimSpace(resp.Content) != "" {
 				messages = append(messages, llm.Message{
 					Role:    "assistant",
 					Content: resp.Content,
 				})
-			}
-
-			// 1）若响应因 max_tokens / incomplete 被截断，绝不误判为 completed，自动续跑最多 3 次。
-			if isTruncatedFinishReason(resp.FinishReason) && truncationStreak < maxTruncationContinues {
-				truncationStreak++
-				result.Metrics.TruncationContinues++
-				emit(Event{Kind: "info", Text: fmt.Sprintf("检测到本轮输出被长度上限截断（finish_reason=%s），正在自动续接（第 %d/%d 次）...", resp.FinishReason, truncationStreak, maxTruncationContinues)})
-				messages = append(messages, llm.Message{
-					Role:    "user",
-					Content: "<system_notice>你的上一轮输出因单次回复长度上限被截断，尚未完成工具调用或交付总结。请紧接上一轮进度继续推进（如需写入大文件请分块写入或改用 edit_file 局部修改）。</system_notice>",
-				})
-				if req.OnTurnComplete != nil {
-					req.OnTurnComplete(turn, result.ToolCalls, messages, result.TokenInput, result.TokenOutput, result.LastInputTokens)
-				}
-				continue
 			}
 
 			// 2）若调用方要求必须通过提交工具收口（如 analyze / verify），模型仅输出纯文本时自动挽回最多 2 次。
@@ -486,6 +644,7 @@ func (r *Runner) Run(ctx context.Context, req RunRequest) (*RunResult, error) {
 					Role:    "user",
 					Content: "<system_notice>你尚未调用结构化提交工具结束本阶段。请基于已掌握的客观事实立即调用对应提交工具提交最终结论。</system_notice>",
 				})
+				syncResultTokens()
 				if req.OnTurnComplete != nil {
 					req.OnTurnComplete(turn, result.ToolCalls, messages, result.TokenInput, result.TokenOutput, result.LastInputTokens)
 				}
@@ -494,6 +653,7 @@ func (r *Runner) Run(ctx context.Context, req RunRequest) (*RunResult, error) {
 
 			result.Summary = strings.TrimSpace(resp.Content)
 			result.Messages = messages
+			syncResultTokens()
 			if req.OnTurnComplete != nil {
 				req.OnTurnComplete(turn, result.ToolCalls, messages, result.TokenInput, result.TokenOutput, result.LastInputTokens)
 			}
@@ -507,8 +667,19 @@ func (r *Runner) Run(ctx context.Context, req RunRequest) (*RunResult, error) {
 			ToolCalls: resp.ToolCalls,
 		})
 
-		toolResults, toolDurations := r.executeToolBatch(runCtx, req.Tools, resp.ToolCalls, emit)
+		toolResults, toolDurations := streamExec.ResolveBatch(resp.ToolCalls)
+		result.Metrics.StreamPreExecHits += streamExec.PreExecHits()
 		result.ToolCalls += len(resp.ToolCalls)
+
+		// 统一实施空结果防护、大输出沙箱落盘引用（<persisted-output>）与单轮聚合预算（80KB）。
+		formattedOutputs, persistedCnt := applyTurnToolResultBudget(
+			runCtx,
+			resp.ToolCalls,
+			toolResults,
+			req.ToolResultPersister,
+			contentReplaceState,
+		)
+		result.Metrics.PersistedOutputs += persistedCnt
 
 		var stopHit *ToolResult
 		var suspendHit *ToolResult
@@ -527,7 +698,7 @@ func (r *Runner) Run(ctx context.Context, req RunRequest) (*RunResult, error) {
 			tm.DurationMS += toolDurations[i].Milliseconds()
 			result.Metrics.ToolStats[tc.Name] = tm
 
-			outText := TruncateHeadTail(tr.Output, maxToolOutputBytes)
+			outText := formattedOutputs[i]
 			messages = append(messages, llm.Message{
 				Role:       "tool",
 				ToolCallID: tc.ID,
@@ -623,6 +794,7 @@ func (r *Runner) Run(ctx context.Context, req RunRequest) (*RunResult, error) {
 			})
 		}
 
+		syncResultTokens()
 		if req.OnTurnComplete != nil {
 			req.OnTurnComplete(turn, result.ToolCalls, messages, result.TokenInput, result.TokenOutput, result.LastInputTokens)
 		}
@@ -651,7 +823,10 @@ func (r *Runner) Run(ctx context.Context, req RunRequest) (*RunResult, error) {
 		// 0) 软截止/预算收口提示（最高优先级）；1) 重复/连续报错复盘；2) 单文件高频返工提醒；3) 连续无编辑空转提醒；4) 全局进度脉冲；5) 重复读文件提醒。
 		elapsed := time.Since(startedAt).Round(time.Second)
 		remaining := time.Until(deadline).Round(time.Second)
-		totalTok := result.TokenInput + result.TokenOutput
+		totalTok := ownTokenIn + ownTokenOut
+		if isRootRun {
+			totalTok = budget.Total()
+		}
 		churnPath, churnCount := detectFileEditChurn(turnEditedPaths, fileEditCount)
 		if !softDeadlineWarned && softLead > 0 && remaining > 0 && remaining <= softLead {
 			softDeadlineWarned = true
@@ -808,7 +983,7 @@ func stripMessageImages(msgs []llm.Message) {
 	}
 }
 
-func (r *Runner) streamTurn(ctx context.Context, chatReq llm.ChatRequest, emit func(Event)) (*llm.ChatResponse, error) {
+func (r *Runner) streamTurn(ctx context.Context, chatReq llm.ChatRequest, streamExec *streamingToolExecutor, emit func(Event)) (*llm.ChatResponse, error) {
 	var reasonLine, textLine strings.Builder
 	flushBuf := func(buf *strings.Builder, prefix string) {
 		if s := strings.TrimSpace(buf.String()); s != "" {
@@ -853,6 +1028,16 @@ func (r *Runner) streamTurn(ctx context.Context, chatReq llm.ChatRequest, emit f
 			flushBuf(&reasonLine, "💭 ")
 			flushBuf(&textLine, "✦ ")
 			emit(Event{Kind: "ai", Text: "⚙ 正在调用工具：" + delta.ToolName, ToolName: delta.ToolName})
+		case "tool_call_ready":
+			if streamExec != nil && delta.ToolCall != nil {
+				streamExec.OnToolCallReady(*delta.ToolCall)
+			}
+		case "stream_reset":
+			reasonLine.Reset()
+			textLine.Reset()
+			if streamExec != nil {
+				streamExec.Reset()
+			}
 		case "retry":
 			flushBuf(&reasonLine, "💭 ")
 			flushBuf(&textLine, "✦ ")
@@ -869,92 +1054,6 @@ func canExecuteInParallel(t Tool, args map[string]any) bool {
 		return t.CanParallel(args)
 	}
 	return t.ReadOnly
-}
-
-// executeToolBatch 执行单轮工具调用：
-// 1）连续支持并发的只读工具（及 read_only=true 子 Agent）并发执行；
-// 2）连续指向互不冲突文件路径的 edit_file / write_file 同样并发落盘；
-// 3）同路径写操作、写权限子 Agent 或 run_command 等有副作用工具严格按序执行以保证确定性。
-func (r *Runner) executeToolBatch(ctx context.Context, reg *Registry, calls []llm.ToolCall, emit func(Event)) ([]ToolResult, []time.Duration) {
-	results := make([]ToolResult, len(calls))
-	durations := make([]time.Duration, len(calls))
-	if reg == nil {
-		for i, tc := range calls {
-			results[i] = ToolResult{Output: "error: unknown tool " + tc.Name, IsError: true}
-		}
-		return results, durations
-	}
-
-	runOne := func(idx int, tc llm.ToolCall) {
-		start := time.Now()
-		results[idx] = execSingleTool(ctx, reg, tc, emit)
-		durations[idx] = time.Since(start)
-	}
-
-	i := 0
-	for i < len(calls) {
-		t, ok := reg.Get(calls[i].Name)
-		if !ok {
-			runOne(i, calls[i])
-			i++
-			continue
-		}
-		if canExecuteInParallel(t, calls[i].Arguments) {
-			j := i
-			for j < len(calls) {
-				nextT, nextOK := reg.Get(calls[j].Name)
-				if !nextOK || !canExecuteInParallel(nextT, calls[j].Arguments) {
-					break
-				}
-				j++
-			}
-			if j-i == 1 {
-				runOne(i, calls[i])
-			} else {
-				var wg sync.WaitGroup
-				for idx := i; idx < j; idx++ {
-					callIdx := idx
-					tc := calls[idx]
-					wg.Go(func() {
-						runOne(callIdx, tc)
-					})
-				}
-				wg.Wait()
-			}
-			i = j
-			continue
-		}
-		if pathKey, canParallel := parallelWriteTargetPath(calls[i]); canParallel {
-			seenPaths := map[string]bool{pathKey: true}
-			j := i + 1
-			for j < len(calls) {
-				nextPath, okNext := parallelWriteTargetPath(calls[j])
-				if !okNext || seenPaths[nextPath] {
-					break
-				}
-				seenPaths[nextPath] = true
-				j++
-			}
-			if j-i == 1 {
-				runOne(i, calls[i])
-			} else {
-				var wg sync.WaitGroup
-				for idx := i; idx < j; idx++ {
-					callIdx := idx
-					tc := calls[idx]
-					wg.Go(func() {
-						runOne(callIdx, tc)
-					})
-				}
-				wg.Wait()
-			}
-			i = j
-			continue
-		}
-		runOne(i, calls[i])
-		i++
-	}
-	return results, durations
 }
 
 func parallelWriteTargetPath(tc llm.ToolCall) (string, bool) {
@@ -976,6 +1075,22 @@ func execSingleTool(ctx context.Context, reg *Registry, tc llm.ToolCall, emit fu
 	tool, ok := reg.Get(tc.Name)
 	if !ok || tool.Execute == nil {
 		return ToolResult{Output: "error: unknown tool " + tc.Name, IsError: true}
+	}
+	// Fork 子 Agent 为保护 Prompt Cache 保留了父级完整工具 Schema，但运行时强制拦截递归、人工挂起与只读越权写工具。
+	if rt := runtimeContextFrom(ctx); rt != nil && rt.isForkChild {
+		switch tc.Name {
+		case "spawn_subagent", "ask_user", "request_plan_review", "update_plan":
+			return ToolResult{
+				Output:  fmt.Sprintf("error: Fork 子 Agent 禁止调用 %s，请专注直接完成分配的子任务。", tc.Name),
+				IsError: true,
+			}
+		}
+		if rt.forkReadOnly && !canExecuteInParallel(tool, tc.Arguments) {
+			return ToolResult{
+				Output:  fmt.Sprintf("error: 当前只读 Fork 子 Agent 禁止调用带副作用的工具 %s。", tc.Name),
+				IsError: true,
+			}
+		}
 	}
 	args := tc.Arguments
 	if args == nil {

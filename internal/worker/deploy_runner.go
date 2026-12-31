@@ -435,6 +435,7 @@ func (w *Worker) runDeploy(ctx context.Context, job domain.Job) {
 			Instruction:    instruction,
 			PromptCacheKey: "pine:deploy:" + depSess.ID,
 			ResumeMessages: resumeMsgs,
+			LastActivityAt: depSess.UpdatedAt,
 			OrganizationID: job.OrganizationID,
 			ProjectID:      job.ProjectID,
 			MemoryIndex:    deployMemIndex,

@@ -16,6 +16,7 @@ const (
 	subagentReadOnlyMaxDur = 3 * time.Minute
 	subagentWritableMaxDur = 8 * time.Minute
 	subagentDefaultTokens  = 600_000
+	forkPlaceholderResult  = "Fork started — processing in subagent"
 )
 
 // CollabOptions 配置 4 个内核级协作原语（update_plan / ask_user / request_plan_review / spawn_subagent）的回调与上下文。
@@ -212,7 +213,7 @@ func RegisterCollabTools(reg *Registry, opts CollabOptions) {
 		},
 	})
 
-	// 4. spawn_subagent：通用子 Agent 委派（仅 read_only=true 允许单轮并发，写权限子 Agent 严格串行避免同沙箱踩踏）。
+	// 4. spawn_subagent：通用子 Agent 委派（支持实时递归深度守卫、父预算实时闭环与缓存共享 Fork 模式）。
 	if opts.Runner != nil && opts.CurrentDepth < maxSubagentDepth {
 		var seq atomic.Int32
 		reg.Register(Tool{
@@ -223,14 +224,15 @@ func RegisterCollabTools(reg *Registry, opts CollabOptions) {
 			},
 			Def: llm.ToolDef{
 				Name:        "spawn_subagent",
-				Description: "派生一个拥有独立上下文的子 Agent 协同处理调研、代码分析或独立子模块实现，并在完成后返回精炼结果。只读调研子 Agent 支持单轮并发执行；写权限子 Agent 按序执行以保护工作区一致性。",
+				Description: "派生子 Agent 协同处理调研、代码分析或独立子模块实现，并在完成后返回精炼结果。只读调研子 Agent 支持单轮并发执行；写权限子 Agent 按序执行以保护工作区一致性。若子任务需要复用当前已读上下文并共享服务端 Prompt Cache，可设 inherit_context=true。",
 				Parameters: map[string]any{
 					"type":     "object",
 					"required": []string{"role", "task"},
 					"properties": map[string]any{
-						"role":      map[string]any{"type": "string", "description": "自定义子 Agent 角色名，如 '认证模块调研'、'前端组件测试编写'"},
-						"task":      map[string]any{"type": "string", "description": "清晰的任务目标、上下文范围与期望返回内容"},
-						"read_only": map[string]any{"type": "boolean", "description": "是否仅授予只读工具（调研/代码分析建议 true，独立编码任务可设 false）"},
+						"role":            map[string]any{"type": "string", "description": "自定义子 Agent 角色名，如 '认证模块调研'、'前端组件测试编写'"},
+						"task":            map[string]any{"type": "string", "description": "清晰的任务目标、上下文范围与期望返回内容"},
+						"read_only":       map[string]any{"type": "boolean", "description": "是否仅授予只读工具（调研/代码分析建议 true，独立编码任务可设 false）"},
+						"inherit_context": map[string]any{"type": "boolean", "description": "是否以缓存共享 Fork 模式继承父会话完整对话上下文（适合基于已读代码并行拆解调研，避免子 Agent 重复读文件）"},
 					},
 				},
 			},
@@ -238,55 +240,96 @@ func RegisterCollabTools(reg *Registry, opts CollabOptions) {
 				role, _ := args["role"].(string)
 				task, _ := args["task"].(string)
 				readOnly, _ := args["read_only"].(bool)
+				inheritCtx, _ := args["inherit_context"].(bool)
 				role = strings.TrimSpace(role)
 				task = strings.TrimSpace(task)
 				if role == "" || task == "" {
 					return ToolResult{Output: "error: role 和 task 均不能为空", IsError: true}
 				}
 
-				subID := fmt.Sprintf("sub-%d", seq.Add(1))
+				// 从运行期 Context 动态读取真实递归深度与父级身份，杜绝闭包捕获 depth=0 导致无限递归。
+				rt := runtimeContextFrom(ctx)
+				curDepth := opts.CurrentDepth
 				parentID := opts.ParentAgentID
+				if rt != nil {
+					curDepth = rt.depth
+					if rt.agentID != "" {
+						parentID = rt.agentID
+					}
+					if rt.isForkChild {
+						return ToolResult{Output: "error: Fork 子 Agent 禁止继续派生子 Agent，请直接执行当前子任务", IsError: true}
+					}
+				}
 				if parentID == "" {
 					parentID = "main"
 				}
-				nextDepth := opts.CurrentDepth + 1
+				if curDepth >= maxSubagentDepth {
+					return ToolResult{
+						Output:  fmt.Sprintf("error: 已达到子 Agent 最大递归深度上限（%d），请直接完成当前子任务", maxSubagentDepth),
+						IsError: true,
+					}
+				}
 
+				subID := fmt.Sprintf("sub-%d", seq.Add(1))
+				nextDepth := curDepth + 1
+
+				modeTag := "isolated"
+				if inheritCtx {
+					modeTag = "fork"
+				}
 				emit(Event{
 					Kind:          "subagent_start",
-					Text:          fmt.Sprintf("派生子 Agent [%s]（read_only=%v）：%s", role, readOnly, TruncateHeadTail(task, 160)),
+					Text:          fmt.Sprintf("派生子 Agent [%s]（read_only=%v, mode=%s, depth=%d）：%s", role, readOnly, modeTag, nextDepth, TruncateHeadTail(task, 160)),
 					AgentID:       subID,
 					ParentAgentID: parentID,
 					Meta: map[string]any{
-						"role":      role,
-						"read_only": readOnly,
+						"role":            role,
+						"read_only":       readOnly,
+						"inherit_context": inheritCtx,
+						"depth":           nextDepth,
 					},
 				})
 
-				var childTools *Registry
-				if readOnly {
-					childTools = reg.FilterReadOnly()
+				var (
+					childTools  *Registry
+					childSys    string
+					childMsgs   []llm.Message
+					childLLM    = opts.BaseLLMRequest
+					isForkChild bool
+				)
+
+				if inheritCtx && rt != nil && rt.forkSnapshot != nil {
+					// 缓存共享 Fork 模式（对标 Claude Code forkSubagent.ts）：
+					// 保留父级完全一致的系统提示、工具定义前缀、模型与 PromptCacheKey，并用统一占位 tool_result
+					// 补齐当前轮次后追加子任务指令；运行时通过 isForkChild 拦截递归与挂起/写操作。
+					parentSys, parentMsgs, parentReg := rt.forkSnapshot()
+					isForkChild = true
+					childSys = parentSys
+					childTools = parentReg.Clone()
+					childMsgs = buildForkedChildMessages(parentMsgs, role, task, readOnly)
 				} else {
-					childTools = reg.CloneExcluding("ask_user", "request_plan_review", "update_plan")
-				}
-				// 仅在已达最大递归深度时移除 spawn_subagent，保持 maxSubagentDepth 语义一致。
-				if nextDepth >= maxSubagentDepth {
-					childTools = childTools.CloneExcluding("spawn_subagent")
+					if readOnly {
+						childTools = reg.FilterReadOnly()
+					} else {
+						childTools = reg.CloneExcluding("ask_user", "request_plan_review", "update_plan")
+					}
+					if nextDepth >= maxSubagentDepth {
+						childTools = childTools.CloneExcluding("spawn_subagent")
+					}
+					childSys = fmt.Sprintf("你是受主 Agent 委派的子 Agent，角色为「%s」。请专注完成交付给你的子任务，运行时的思考、推理过程与过程说明统一使用中文（代码标识符、路径与命令除外），并在最后输出精炼、准确的中文结论（包含关键文件路径、行号、变更或验证结果）。", role)
+					if opts.BaseSystemHint != "" {
+						childSys += "\n\n" + opts.BaseSystemHint
+					}
+					childMsgs = []llm.Message{{Role: "user", Content: task}}
+					if readOnly && opts.ReadOnlyLLMRequest != nil && opts.ReadOnlyLLMRequest.Model != "" {
+						childLLM = *opts.ReadOnlyLLMRequest
+					}
+					if childLLM.PromptCacheKey != "" {
+						childLLM.PromptCacheKey = childLLM.PromptCacheKey + ":" + subID
+					}
 				}
 
-				childSys := fmt.Sprintf("你是受主 Agent 委派的子 Agent，角色为「%s」。请专注完成交付给你的子任务，运行时的思考、推理过程与过程说明统一使用中文（代码标识符、路径与命令除外），并在最后输出精炼、准确的中文结论（包含关键文件路径、行号、变更或验证结果）。", role)
-				if opts.BaseSystemHint != "" {
-					childSys += "\n\n" + opts.BaseSystemHint
-				}
-
-				childLLM := opts.BaseLLMRequest
-				if readOnly && opts.ReadOnlyLLMRequest != nil && opts.ReadOnlyLLMRequest.Model != "" {
-					childLLM = *opts.ReadOnlyLLMRequest
-				}
-				if childLLM.PromptCacheKey != "" {
-					childLLM.PromptCacheKey = childLLM.PromptCacheKey + ":" + subID
-				}
-
-				// 为子 Agent 分配独立的合理超时与 Token 配额，避免单个子任务耗尽整个父会话预算。
+				// 为子 Agent 分配独立超时与单次配额，同时接入父级共享原子 Token 计数器实现预算闭环。
 				subTimeout := subagentWritableMaxDur
 				if readOnly {
 					subTimeout = subagentReadOnlyMaxDur
@@ -306,18 +349,32 @@ func RegisterCollabTools(reg *Registry, opts CollabOptions) {
 					subMaxTokens = max(int64(200_000), opts.ParentMaxTokens/3)
 				}
 
+				var sharedBudget *sharedTokenBudget
+				var persister ToolResultPersister
+				var ctxWindow int64
+				if rt != nil {
+					sharedBudget = rt.sharedBudget
+					persister = rt.toolResultPersister
+					ctxWindow = rt.contextWindowTokens
+				}
+
 				subRes, err := opts.Runner.Run(ctx, RunRequest{
 					AgentID:              subID,
 					ParentAgentID:        parentID,
 					Depth:                nextDepth,
+					ContextWindowTokens:  ctxWindow,
 					LLMRequest:           childLLM,
 					CompactionLLMRequest: opts.CompactionLLMRequest,
 					SystemPrompt:         childSys,
-					Messages:             []llm.Message{{Role: "user", Content: task}},
+					Messages:             childMsgs,
 					Tools:                childTools,
 					Timeout:              subTimeout,
 					MaxTotalTokens:       subMaxTokens,
+					ToolResultPersister:  persister,
 					OnEvent:              emit,
+					isForkChild:          isForkChild,
+					forkReadOnly:         isForkChild && readOnly,
+					sharedBudget:         sharedBudget,
 				})
 				if subRes != nil && opts.OnSubagentUsage != nil && (subRes.TokenInput > 0 || subRes.TokenOutput > 0) {
 					opts.OnSubagentUsage(subRes.TokenInput, subRes.TokenOutput)
@@ -347,4 +404,47 @@ func RegisterCollabTools(reg *Registry, opts CollabOptions) {
 			},
 		})
 	}
+}
+
+// buildForkedChildMessages 构造缓存共享 Fork 子 Agent 消息序列：
+// 保留父级完整前缀（包含末尾 assistant 的全部 tool_calls），对所有未闭合 tool_calls 填入完全一致的占位 tool_result，
+// 再在末尾追加当前子任务指令，确保同轮并发派生的多个 Fork 子 Agent 共享同一份服务端 Prompt Cache 前缀。
+func buildForkedChildMessages(parentMsgs []llm.Message, role, task string, readOnly bool) []llm.Message {
+	out := make([]llm.Message, 0, len(parentMsgs)+4)
+	out = append(out, parentMsgs...)
+
+	if len(out) > 0 {
+		last := out[len(out)-1]
+		if last.Role == "assistant" && len(last.ToolCalls) > 0 {
+			for _, tc := range last.ToolCalls {
+				out = append(out, llm.Message{
+					Role:       "tool",
+					ToolCallID: tc.ID,
+					ToolName:   tc.Name,
+					Content:    forkPlaceholderResult,
+				})
+			}
+		}
+	}
+
+	permNote := "你可以直接读写文件或执行必要验证命令。"
+	if readOnly {
+		permNote = "你处于只读调研模式，仅允许调用只读工具，严禁修改任何文件。"
+	}
+	directive := fmt.Sprintf(`<fork_worker>
+你是由父 Agent 派生的 Fork 子任务执行器，角色为「%s」。你已继承上方完整会话上下文，请严格遵守以下规则：
+1. 禁止再次派生子 Agent，禁止调用 ask_user / request_plan_review / update_plan。
+2. %s
+3. 直接基于已继承上下文与必要工具调用完成子任务，不要重复读取上方已经完整阅读过的未变更文件。
+4. 完成后输出精炼、客观的中文结论（包含：结论摘要、关键文件路径与行号、若改动代码则说明改动与验证结果）。
+</fork_worker>
+
+子任务目标：
+%s`, role, permNote, task)
+
+	out = append(out, llm.Message{
+		Role:    "user",
+		Content: directive,
+	})
+	return out
 }

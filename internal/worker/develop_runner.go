@@ -239,6 +239,7 @@ func (w *Worker) runDevelop(ctx context.Context, job domain.Job) {
 		Timeout:            w.orgTaskTimeout(ctx, job.OrganizationID),
 		PromptCacheKey:     "pine:dev:" + sess.ID,
 		ResumeMessages:     resumeMsgs,
+		LastActivityAt:     sess.UpdatedAt,
 		OrganizationID:     job.OrganizationID,
 		ProjectID:          job.ProjectID,
 		RequirementID:      job.RequirementID,

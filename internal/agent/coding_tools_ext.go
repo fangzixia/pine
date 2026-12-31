@@ -505,6 +505,11 @@ func registerApplyPatchTool(reg *harness.Registry, sbx sandbox.Provider, sandbox
 				if err != nil {
 					return harness.ToolResult{Output: fmt.Sprintf("error: 读取 %s 失败: %v", relPath, err), IsError: true}
 				}
+				if state != nil && state.fileCache != nil {
+					if ok, reason := state.fileCache.validateBeforeModify(relPath, rawBytes); !ok {
+						return harness.ToolResult{Output: fmt.Sprintf("error: %s（已中止整批补丁）", reason), IsError: true}
+					}
+				}
 				before := string(rawBytes)
 				updated := before
 				for eidx, eItem := range rawEdits {
@@ -539,13 +544,21 @@ func registerApplyPatchTool(reg *harness.Registry, sbx sandbox.Provider, sandbox
 				staged = append(staged, stagedFile{path: relPath, before: before, after: updated, editCnt: len(rawEdits)})
 			}
 
-			// 阶段二：统一落盘 + 记录变更 + 同步执行即时静态语法诊断。
+			// 阶段二：统一落盘（任一写入失败时自动尽力回滚前序已写文件）+ 记录变更 + 即时静态语法诊断。
 			var summary strings.Builder
 			var diagNotes []string
+			written := make([]stagedFile, 0, len(staged))
 			for _, sf := range staged {
 				if err := sbx.WriteFile(ctx, sandboxID, sf.path, []byte(sf.after)); err != nil {
-					emit(harness.Event{Kind: "err", ToolName: "apply_patch", Text: fmt.Sprintf("写入 %s 失败: %v", sf.path, err)})
-					return harness.ToolResult{Output: fmt.Sprintf("error: 写入 %s 失败: %v", sf.path, err), IsError: true}
+					for i := len(written) - 1; i >= 0; i-- {
+						_ = sbx.WriteFile(ctx, sandboxID, written[i].path, []byte(written[i].before))
+					}
+					emit(harness.Event{Kind: "err", ToolName: "apply_patch", Text: fmt.Sprintf("写入 %s 失败（已回滚 %d 个前序文件）: %v", sf.path, len(written), err)})
+					return harness.ToolResult{Output: fmt.Sprintf("error: 写入 %s 失败（已尽力回滚前序已写文件）: %v", sf.path, err), IsError: true}
+				}
+				written = append(written, sf)
+				if state != nil && state.fileCache != nil {
+					state.fileCache.recordWrite(sf.path, []byte(sf.after))
 				}
 				patch, adds, dels := buildUnifiedDiff(sf.path, sf.before, sf.after)
 				state.recordChange(domain.FileChange{
@@ -567,6 +580,134 @@ func registerApplyPatchTool(reg *harness.Registry, sbx sandbox.Provider, sandbox
 				out += "\n" + strings.Join(diagNotes, "\n")
 			}
 			return harness.ToolResult{Output: out}
+		},
+	})
+}
+
+// startSandboxBackgroundTask 在隔离沙箱内托管启动后台进程，记录 PID 与独立日志路径，避免孤儿进程与阻塞等待。
+func startSandboxBackgroundTask(ctx context.Context, sbx sandbox.Provider, sandboxID string, state *codingToolState, command, workDir string, emit func(harness.Event)) harness.ToolResult {
+	if state == nil {
+		return harness.ToolResult{Output: "error: 后台任务状态未初始化", IsError: true}
+	}
+	rec := state.nextBGTask(command, workDir)
+	emit(harness.Event{Kind: "cmd", ToolName: "run_command", Text: fmt.Sprintf("$ [bg:%s] %s", rec.ID, command)})
+
+	// 使用 nohup + 独立日志与 PID 文件启动，短暂等待 400ms 采样初始输出以便尽早暴露立即启动失败。
+	launchCmd := fmt.Sprintf(
+		"mkdir -p %s && nohup sh -c %s > %s 2>&1 < /dev/null & pid=$!; echo \"$pid\" > %s; sleep 0.4; if kill -0 \"$pid\" 2>/dev/null; then echo \"RUNNING:$pid\"; else echo \"EXITED:$pid\"; fi; tail -n 30 %s 2>/dev/null || true",
+		shellSingleQuote(bgTaskDir),
+		shellSingleQuote(command),
+		shellSingleQuote(rec.LogPath),
+		shellSingleQuote(rec.PIDPath),
+		shellSingleQuote(rec.LogPath),
+	)
+	lctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	res, err := sbx.Exec(lctx, sandboxID, sandbox.ExecCmd{Command: launchCmd, WorkDir: workDir, Timeout: 15 * time.Second}, nil)
+	if err != nil {
+		return harness.ToolResult{Output: "error: 启动后台任务失败: " + err.Error(), IsError: true}
+	}
+	rawOut := strings.TrimSpace(res.Stdout)
+	statusLine, preview, _ := strings.Cut(rawOut, "\n")
+	statusLine = strings.TrimSpace(statusLine)
+	preview = strings.TrimSpace(preview)
+
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "已启动后台任务 task_id=%s（状态：%s，日志：%s）\n", rec.ID, statusLine, rec.LogPath)
+	if preview != "" {
+		sb.WriteString("初始输出：\n")
+		sb.WriteString(harness.TruncateHeadTail(preview, 2000))
+		sb.WriteByte('\n')
+	}
+	sb.WriteString("可使用 task_output(task_id) 查看最新输出与存活状态，使用 task_stop(task_id) 安全终止。")
+	return harness.ToolResult{Output: sb.String()}
+}
+
+func registerBackgroundTaskTools(reg *harness.Registry, sbx sandbox.Provider, sandboxID string, state *codingToolState) {
+	reg.Register(harness.Tool{
+		ReadOnly: true,
+		Def: llm.ToolDef{
+			Name:        "task_output",
+			Description: "查看由 run_command(background=true) 启动的后台任务运行状态与最新日志输出；不传 task_id 时列出当前会话全部后台任务。",
+			Parameters: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"task_id":    map[string]any{"type": "string", "description": "后台任务 ID（如 bg-1），留空列出全部后台任务"},
+					"tail_lines": map[string]any{"type": "integer", "description": "返回最新日志行数（默认 80，上限 300）"},
+				},
+			},
+		},
+		Execute: func(ctx context.Context, args map[string]any, emit func(harness.Event)) harness.ToolResult {
+			if state == nil {
+				return harness.ToolResult{Output: "当前无后台任务。"}
+			}
+			taskID := strings.TrimSpace(strArg(args, "task_id"))
+			if taskID == "" {
+				tasks := state.listBGTasks()
+				if len(tasks) == 0 {
+					return harness.ToolResult{Output: "当前会话尚未启动任何后台任务。"}
+				}
+				var sb strings.Builder
+				sb.WriteString("当前会话后台任务列表：\n")
+				for _, t := range tasks {
+					fmt.Fprintf(&sb, "- %s（启动于 %s）：%s\n", t.ID, t.StartedAt.Format("15:04:05"), t.Command)
+				}
+				return harness.ToolResult{Output: sb.String()}
+			}
+			rec, ok := state.getBGTask(taskID)
+			if !ok {
+				return harness.ToolResult{Output: fmt.Sprintf("error: 未找到后台任务 %s", taskID), IsError: true}
+			}
+			tailLines := max(10, min(300, intArg(args, "tail_lines", 80)))
+			cmd := fmt.Sprintf(
+				"pid=$(cat %s 2>/dev/null || true); if [ -n \"$pid\" ] && kill -0 \"$pid\" 2>/dev/null; then echo \"STATUS:running PID:$pid\"; else echo \"STATUS:exited PID:$pid\"; fi; tail -n %d %s 2>/dev/null || true",
+				shellSingleQuote(rec.PIDPath), tailLines, shellSingleQuote(rec.LogPath),
+			)
+			octx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			defer cancel()
+			res, err := sbx.Exec(octx, sandboxID, sandbox.ExecCmd{Command: cmd, Timeout: 10 * time.Second}, nil)
+			if err != nil {
+				return harness.ToolResult{Output: "error: 读取后台任务日志失败: " + err.Error(), IsError: true}
+			}
+			emit(harness.Event{Kind: "read", ToolName: "task_output", Text: fmt.Sprintf("查看后台任务 %s 日志（最新 %d 行）", rec.ID, tailLines)})
+			return harness.ToolResult{Output: strings.TrimSpace(res.Stdout)}
+		},
+	})
+
+	reg.Register(harness.Tool{
+		ReadOnly: false,
+		Def: llm.ToolDef{
+			Name:        "task_stop",
+			Description: "安全停止由 run_command(background=true) 启动的后台任务进程及其子进程。",
+			Parameters: map[string]any{
+				"type":     "object",
+				"required": []string{"task_id"},
+				"properties": map[string]any{
+					"task_id": map[string]any{"type": "string", "description": "待停止的后台任务 ID（如 bg-1）"},
+				},
+			},
+		},
+		Execute: func(ctx context.Context, args map[string]any, emit func(harness.Event)) harness.ToolResult {
+			if state == nil {
+				return harness.ToolResult{Output: "error: 后台任务状态未初始化", IsError: true}
+			}
+			taskID := strings.TrimSpace(strArg(args, "task_id"))
+			rec, ok := state.getBGTask(taskID)
+			if !ok {
+				return harness.ToolResult{Output: fmt.Sprintf("error: 未找到后台任务 %s", taskID), IsError: true}
+			}
+			cmd := fmt.Sprintf(
+				"pid=$(cat %s 2>/dev/null || true); if [ -n \"$pid\" ]; then pkill -TERM -P \"$pid\" 2>/dev/null || true; kill -TERM \"$pid\" 2>/dev/null || true; sleep 0.3; if kill -0 \"$pid\" 2>/dev/null; then pkill -KILL -P \"$pid\" 2>/dev/null || true; kill -KILL \"$pid\" 2>/dev/null || true; fi; echo \"stopped:$pid\"; else echo \"no_pid\"; fi",
+				shellSingleQuote(rec.PIDPath),
+			)
+			sctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			defer cancel()
+			res, err := sbx.Exec(sctx, sandboxID, sandbox.ExecCmd{Command: cmd, Timeout: 10 * time.Second}, nil)
+			if err != nil {
+				return harness.ToolResult{Output: "error: 停止后台任务失败: " + err.Error(), IsError: true}
+			}
+			emit(harness.Event{Kind: "ok", ToolName: "task_stop", Text: fmt.Sprintf("已停止后台任务 %s（%s）", rec.ID, strings.TrimSpace(res.Stdout))})
+			return harness.ToolResult{Output: fmt.Sprintf("ok: 已停止后台任务 %s（%s）", rec.ID, strings.TrimSpace(res.Stdout))}
 		},
 	})
 }

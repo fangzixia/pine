@@ -161,10 +161,14 @@ func (l *LearnAgent) Execute(ctx context.Context, req LearnRequest) (*LearnResul
 		timeout = 90 * time.Second
 	}
 
+	learnLLM := req.LLMRequest
+	learnLLM.Background = true
+
 	runRes, err := l.runner.Run(ctx, harness.RunRequest{
-		AgentID:      "learner",
-		LLMRequest:   req.LLMRequest,
-		SystemPrompt: sysPrompt,
+		AgentID:             "learner",
+		ContextWindowTokens: llm.ResolveContextWindowTokens(learnLLM.Model),
+		LLMRequest:          learnLLM,
+		SystemPrompt:        sysPrompt,
 		Messages: []llm.Message{
 			{Role: "user", Content: userPrompt},
 		},
