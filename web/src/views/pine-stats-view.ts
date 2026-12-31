@@ -43,19 +43,9 @@ function shiftDateString(dateStr: string, offsetDays: number): string {
   return `${yy}-${mm}-${dd}`;
 }
 
-/** 计算两个 YYYY-MM-DD 自然日（闭区间）包含的天数 */
-function diffDaysInclusive(startStr: string, endStr: string): number {
-  const [sy, sm, sd] = startStr.split('-').map(Number);
-  const [ey, em, ed] = endStr.split('-').map(Number);
-  if (!sy || !sm || !sd || !ey || !em || !ed) return 0;
-  const startMs = Date.UTC(sy, sm - 1, sd);
-  const endMs = Date.UTC(ey, em - 1, ed);
-  return Math.floor((endMs - startMs) / (24 * 3600 * 1000)) + 1;
-}
-
 /**
  * 用量统计视图：按平台基准时区（UTC+8）自然日呈现当前组织的 Token 消耗概览、趋势、平均任务耗时、阶段分布与调用明细，
- * 支持快捷时间范围切换与自定义起止日期查询。
+ * 点击标题旁日期胶囊可自定义日期范围，选定后自动刷新查询。
  */
 @customElement('pine-stats-view')
 export class PineStatsView extends LitElement {
@@ -85,33 +75,6 @@ export class PineStatsView extends LitElement {
         gap: 8px;
         flex-wrap: wrap;
         justify-content: flex-end;
-      }
-      .date-range-group {
-        display: inline-flex;
-        align-items: center;
-        gap: 6px;
-        padding: 3px 6px;
-        border-radius: var(--pine-radius-md);
-        background: var(--pine-surface);
-        border: 1px solid var(--pine-border);
-      }
-      .date-input {
-        height: 26px;
-        padding: 0 6px;
-        border: none;
-        background: transparent;
-        color: var(--pine-text);
-        font-family: var(--pine-font-mono);
-        font-size: 12px;
-        outline: none;
-      }
-      .date-input:focus {
-        color: var(--pine-primary);
-      }
-      .date-sep {
-        font-size: 12px;
-        color: var(--pine-text-faint);
-        user-select: none;
       }
       .kpi-grid {
         display: grid;
@@ -230,13 +193,11 @@ export class PineStatsView extends LitElement {
     void this.load();
   }
 
-  private onDateInput(kind: 'start' | 'end', value: string): void {
-    if (kind === 'start') {
-      this.startDate = value;
-    } else {
-      this.endDate = value;
-    }
-    this.preset = this.detectPreset(this.startDate, this.endDate);
+  private applyPickedRange(start: string, end: string): void {
+    this.startDate = start;
+    this.endDate = end;
+    this.preset = this.detectPreset(start, end);
+    void this.load();
   }
 
   private detectPreset(start: string, end: string): StatsRangePreset {
@@ -247,24 +208,6 @@ export class PineStatsView extends LitElement {
       if (start === shiftDateString(today, -29)) return '30d';
     }
     return 'custom';
-  }
-
-  private handleCustomQuery(): void {
-    if (!this.startDate || !this.endDate) {
-      appState.showToast('请选择完整的开始日期与结束日期', 'warning');
-      return;
-    }
-    if (this.startDate > this.endDate) {
-      appState.showToast('开始日期不能晚于结束日期', 'warning');
-      return;
-    }
-    const span = diffDaysInclusive(this.startDate, this.endDate);
-    if (span > MAX_RANGE_DAYS) {
-      appState.showToast(`单次查询跨度不能超过 ${MAX_RANGE_DAYS} 天`, 'warning');
-      return;
-    }
-    this.preset = this.detectPreset(this.startDate, this.endDate);
-    void this.load();
   }
 
   private async load(): Promise<void> {
@@ -327,12 +270,6 @@ export class PineStatsView extends LitElement {
     const periodEnd = summary?.period_end || this.endDate;
     const rangeDays = Math.max(trend.length, 1);
     const rangeLabel = this.rangeLabel(rangeDays);
-    const periodBadge =
-      periodStart && periodEnd
-        ? periodStart === periodEnd
-          ? periodStart
-          : `${periodStart} 至 ${periodEnd}`
-        : '';
 
     const rangeTokens = summary?.total_tokens ?? 0;
     const rangeCalls = summary?.call_count ?? 0;
@@ -385,17 +322,23 @@ export class PineStatsView extends LitElement {
         : [0, avgSec];
 
     const phaseTotalTokens = (summary?.by_phase ?? []).reduce((s, p) => s + p.token_total, 0) || 1;
-    const isDirty = Boolean(
-      summary && (this.startDate !== summary.period_start || this.endDate !== summary.period_end)
-    );
     const todayMax = this.todayDate();
     const eventsCount = (summary?.events ?? []).length;
 
     return html`
       <pine-dashboard-layout heading="用量统计">
-        ${periodBadge
-          ? html`<span slot="header-meta" class="badge st-info tnum">${periodBadge}</span>`
-          : null}
+        <pine-date-range-picker
+          slot="header-meta"
+          .start=${periodStart}
+          .end=${periodEnd}
+          .maxDate=${todayMax}
+          .maxDays=${MAX_RANGE_DAYS}
+          ?disabled=${this.loading || !canTokenStats}
+          @change=${(e: CustomEvent<{ start: string; end: string }>) =>
+            this.applyPickedRange(e.detail.start, e.detail.end)}
+          @range-error=${(e: CustomEvent<{ message: string }>) =>
+            appState.showToast(e.detail.message, 'warning')}
+        ></pine-date-range-picker>
 
         <div slot="header-actions" class="range-toolbar">
           <pine-segmented
@@ -403,47 +346,10 @@ export class PineStatsView extends LitElement {
             ariaLabel="统计时间范围快捷切换"
             .options=${RANGE_PRESET_OPTIONS}
             .value=${this.preset === 'custom' ? '' : this.preset}
-            ?disabled=${this.loading}
+            ?disabled=${this.loading || !canTokenStats}
             @change=${(e: CustomEvent<{ value: string }>) =>
               this.applyPreset(e.detail.value as StatsRangePreset)}
           ></pine-segmented>
-
-          <div class="date-range-group">
-            <input
-              type="date"
-              class="date-input"
-              aria-label="开始日期"
-              .value=${this.startDate}
-              max=${this.endDate || todayMax}
-              ?disabled=${this.loading}
-              @input=${(e: Event) => this.onDateInput('start', (e.target as HTMLInputElement).value)}
-              @keydown=${(e: KeyboardEvent) => {
-                if (e.key === 'Enter') this.handleCustomQuery();
-              }}
-            />
-            <span class="date-sep">至</span>
-            <input
-              type="date"
-              class="date-input"
-              aria-label="结束日期"
-              .value=${this.endDate}
-              min=${this.startDate || ''}
-              max=${todayMax}
-              ?disabled=${this.loading}
-              @input=${(e: Event) => this.onDateInput('end', (e.target as HTMLInputElement).value)}
-              @keydown=${(e: KeyboardEvent) => {
-                if (e.key === 'Enter') this.handleCustomQuery();
-              }}
-            />
-            <button
-              type="button"
-              class=${isDirty ? 'btn btn-primary btn-xs' : 'btn btn-outline btn-xs'}
-              ?disabled=${this.loading}
-              @click=${() => this.handleCustomQuery()}
-            >
-              查询
-            </button>
-          </div>
 
           <button
             type="button"

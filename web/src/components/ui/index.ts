@@ -14,6 +14,7 @@ import './pine-data-table';
 import './pine-pagination';
 import './pine-kv-list';
 import './pine-markdown';
+import './pine-date-range-picker';
 
 export type { PineTabItem } from './pine-tabs';
 export type { PineSegmentedOption } from './pine-segmented';
