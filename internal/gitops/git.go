@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
@@ -80,10 +81,17 @@ func isManagedRepoDir(raw string) bool {
 	if trimmed == "" || strings.HasPrefix(trimmed, "-") || strings.Contains(trimmed, "://") || strings.HasPrefix(trimmed, "git@") {
 		return false
 	}
-	root := filepath.Clean(storage.RepositoriesDir())
+	root, err := filepath.Abs(filepath.Clean(storage.RepositoriesDir()))
+	if err != nil {
+		return false
+	}
 	abs, err := filepath.Abs(filepath.Clean(trimmed))
 	if err != nil {
 		return false
+	}
+	if runtime.GOOS == "windows" {
+		root = strings.ToLower(root)
+		abs = strings.ToLower(abs)
 	}
 	rel, err := filepath.Rel(root, abs)
 	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
@@ -93,6 +101,9 @@ func isManagedRepoDir(raw string) bool {
 }
 
 func validateRepoTarget(ctx context.Context, repoURL string) error {
+	if storage.IsManagedRepoRef(repoURL) {
+		return fmt.Errorf("平台托管仓库逻辑地址（%s）尚未解析为本地目录，无法直接执行 Git 操作", strings.TrimSpace(repoURL))
+	}
 	if isManagedRepoDir(repoURL) {
 		return nil
 	}
@@ -105,18 +116,27 @@ type Client struct{}
 // NewClient 创建 Git 客户端。
 func NewClient() *Client { return &Client{} }
 
-// Clone 将远程仓库克隆到指定工作目录，支持注入 PAT 凭据与开发期容器内 localhost 自动回退。
+// Clone 将远程仓库或平台本地托管仓库克隆到指定工作目录，支持注入 PAT 凭据与开发期容器内 localhost 自动回退。
 func (c *Client) Clone(ctx context.Context, repoURL, branch, destDir, token string) error {
 	if err := validateRepoTarget(ctx, repoURL); err != nil {
 		return err
 	}
-	args := []string{"clone", "--depth=1"}
+	managedLocal := isManagedRepoDir(repoURL)
+	if managedLocal {
+		if st, err := os.Stat(filepath.Join(strings.TrimSpace(repoURL), ".git")); err != nil || !st.IsDir() {
+			return fmt.Errorf("平台托管仓库目录不存在或未初始化（%s）", strings.TrimSpace(repoURL))
+		}
+	}
+	args := []string{"clone"}
+	if !managedLocal {
+		args = append(args, "--depth=1")
+	}
 	if branch != "" {
 		args = append(args, "--branch", branch)
 	}
 	args = append(args, "--", repoURL, destDir)
 	_, err := c.runGit(ctx, "", token, args...)
-	if err != nil && netguard.AllowPrivate() && isLocalhostURL(repoURL) {
+	if err != nil && !managedLocal && netguard.AllowPrivate() && isLocalhostURL(repoURL) {
 		altURL := rewriteLocalhostForContainer(repoURL)
 		altArgs := []string{"clone", "--depth=1"}
 		if branch != "" {
@@ -335,8 +355,9 @@ func (c *Client) ensureLocalReceiveUpdateInstead(ctx context.Context, repoURL st
 
 func (c *Client) runGit(ctx context.Context, dir, token string, args ...string) (string, error) {
 	execOnce := func(extraHeader string) (string, error) {
-		fullArgs := make([]string, 0, len(args)+4)
-		fullArgs = append(fullArgs, "-c", "credential.helper=")
+		fullArgs := make([]string, 0, len(args)+6)
+		// 跨宿主机与容器迁移托管仓库卷时可能存在目录属主差异，显式放行 safe.directory 避免 Git 拒绝对托管仓库的操作。
+		fullArgs = append(fullArgs, "-c", "credential.helper=", "-c", "safe.directory=*")
 		if extraHeader != "" {
 			fullArgs = append(fullArgs, "-c", "http.extraHeader="+extraHeader)
 		}

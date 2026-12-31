@@ -102,7 +102,8 @@ func InitManagedRepository(ctx context.Context, orgID, baseDir, slug, name, desc
 
 	// 初始化 Git 仓库并完成首次提交，以便后续复用统一 Git 分支与验收流。
 	runGit := func(args ...string) error {
-		cmd := exec.CommandContext(ctx, "git", args...)
+		fullArgs := append([]string{"-c", "safe.directory=*"}, args...)
+		cmd := exec.CommandContext(ctx, "git", fullArgs...)
 		cmd.Dir = repoDir
 		out, err := cmd.CombinedOutput()
 		if err != nil {

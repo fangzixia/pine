@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"pine/internal/auth"
+	"pine/internal/domain"
 	"pine/internal/gitops"
 	"pine/internal/preview"
 	"pine/internal/storage"
@@ -106,12 +107,24 @@ func (s *Server) hydrateStaticPreview(ctx context.Context, r *http.Request, reqI
 	cloneCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	gitClient := gitops.NewClient()
-	primaryRepo, hasRepo := projDet.Project.PrimaryRepository()
-	if !hasRepo || primaryRepo.RepoURL == "" {
-		return false
+	var repoTarget string
+	cloneToken := token
+	if projDet.Project.IsManaged() {
+		repoDir, rerr := storage.ResolveManagedRepoDir(projDet.Project.OrganizationID, projDet.Project.Slug)
+		if rerr != nil {
+			return false
+		}
+		repoTarget = repoDir
+		cloneToken = ""
+	} else {
+		primaryRepo, hasRepo := projDet.Project.PrimaryRepository()
+		if !hasRepo || primaryRepo.RepoURL == "" {
+			return false
+		}
+		repoTarget = primaryRepo.RepoURL
 	}
-	if err := gitClient.Clone(cloneCtx, primaryRepo.RepoURL, branch, previewDir, token); err != nil {
-		if err2 := gitClient.Clone(cloneCtx, primaryRepo.RepoURL, projDet.Project.DefaultBranch, previewDir, token); err2 != nil {
+	if err := gitClient.Clone(cloneCtx, repoTarget, branch, previewDir, cloneToken); err != nil {
+		if err2 := gitClient.Clone(cloneCtx, repoTarget, projDet.Project.DefaultBranch, previewDir, cloneToken); err2 != nil {
 			return false
 		}
 	}
@@ -127,7 +140,8 @@ func (s *Server) hydrateStaticPreview(ctx context.Context, r *http.Request, reqI
 func (s *Server) handleHostedAppRoute(w http.ResponseWriter, r *http.Request) {
 	slug := r.PathValue("slug")
 	rest := r.PathValue("rest")
-	if rest == "" && !strings.HasSuffix(r.URL.Path, "/") {
+	// 仅对幂等读请求补齐根路径尾斜杠，避免 POST/PUT 等后端接口调用因 302 重定向丢失请求体。
+	if rest == "" && !strings.HasSuffix(r.URL.Path, "/") && (r.Method == http.MethodGet || r.Method == http.MethodHead) {
 		http.Redirect(w, r, r.URL.Path+"/", http.StatusFound)
 		return
 	}
@@ -136,37 +150,82 @@ func (s *Server) handleHostedAppRoute(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	// 公开托管入口按全平台唯一 slug 反查项目所属租户，再按 live/<orgID>/<slug> 提供文件，杜绝跨租户串站。
+	// 公开托管入口按全平台唯一 slug 反查项目所属租户，再按组织与项目路由键转发，杜绝跨租户串站。
 	proj, perr := s.repo.GetProjectBySlug(r.Context(), slug)
 	if perr != nil {
-		s.handlePreviewNotReady(w, "app/"+slug)
+		s.handleHostedAppNotReady(w, nil, slug)
 		return
 	}
 	liveDir, ok := preview.HostedLiveDir(proj.OrganizationID, slug)
 	if !ok {
-		s.handlePreviewNotReady(w, "app/"+slug)
+		s.handleHostedAppNotReady(w, &proj, slug)
 		return
 	}
 	key := preview.HostedAppKey(proj.OrganizationID, slug)
 	if s.preview != nil && s.preview.ServeByKey(w, r, key, "/"+rest) {
 		return
 	}
-	// 容器重启或路由表缓存缺失时，自动从持久化托管目录恢复已发布的静态应用。
-	if info, err := os.Stat(filepath.Join(liveDir, "index.html")); err == nil && !info.IsDir() {
-		if s.preview != nil {
-			if rerr := s.preview.RegisterLiveDir(r.Context(), proj.OrganizationID, key, liveDir); rerr != nil {
-				if s.logger != nil {
-					s.logger.WarnContext(r.Context(), "恢复托管应用预览路由失败", "slug", slug, "error", rerr)
+	// 控制面重启、网络尚未接入或历史路由记录为宿主机回环地址时，按受管部署标签自动重新解析可达容器端点并刷新路由。
+	if s.preview != nil && s.worker != nil {
+		hintURL, _ := s.preview.ResolveTarget(r.Context(), key)
+		if endpoint, resolved := s.worker.ResolveHostedAppEndpoint(r.Context(), proj.OrganizationID, slug, hintURL); resolved {
+			if rerr := s.preview.Register(r.Context(), proj.OrganizationID, key, endpoint); rerr == nil {
+				if s.preview.ServeByKey(w, r, key, "/"+rest) {
+					return
 				}
-				s.handlePreviewNotReady(w, "app/"+slug)
-				return
-			}
-			if s.preview.ServeByKey(w, r, key, "/"+rest) {
-				return
+			} else if s.logger != nil {
+				s.logger.WarnContext(r.Context(), "刷新托管容器反代路由失败", "slug", slug, "endpoint", endpoint, "error", rerr)
 			}
 		}
 	}
-	s.handlePreviewNotReady(w, "app/"+slug)
+	// 仅 Web 项目在路由表缓存缺失时尝试从持久化静态托管目录恢复 index.html。
+	if domain.NormalizeProjectType(proj.ProjectType) == "web" {
+		if info, err := os.Stat(filepath.Join(liveDir, "index.html")); err == nil && !info.IsDir() {
+			if s.preview != nil {
+				if rerr := s.preview.RegisterLiveDir(r.Context(), proj.OrganizationID, key, liveDir); rerr != nil {
+					if s.logger != nil {
+						s.logger.WarnContext(r.Context(), "恢复托管应用预览路由失败", "slug", slug, "error", rerr)
+					}
+					s.handleHostedAppNotReady(w, &proj, slug)
+					return
+				}
+				if s.preview.ServeByKey(w, r, key, "/"+rest) {
+					return
+				}
+			}
+		}
+	}
+	s.handleHostedAppNotReady(w, &proj, slug)
+}
+
+// handleHostedAppNotReady 为 /apps/{slug} 已发布托管入口输出按项目形态分流的不可达提示页，
+// 避免非 Web 后端服务误显示需求开发阶段的静态页面（index.html）预览文案。
+func (s *Server) handleHostedAppNotReady(w http.ResponseWriter, proj *domain.Project, slug string) {
+	setHTMLSecurityHeaders(w)
+	w.WriteHeader(http.StatusServiceUnavailable)
+	title := "服务暂不可用"
+	body := fmt.Sprintf("托管应用 <code>%s</code> 当前无运行中的服务实例，请确认部署状态后重试。", html.EscapeString(slug))
+	if proj != nil {
+		name := html.EscapeString(proj.Name)
+		switch domain.NormalizeProjectType(proj.ProjectType) {
+		case "backend":
+			title = "后端服务暂不可用"
+			body = fmt.Sprintf("后端服务 <strong>%s</strong>（<code>%s</code>）当前未运行或暂不可达，服务基地址为 <code>/apps/%s/</code>。请在上线发布页面确认服务容器处于运行状态后重试。", name, html.EscapeString(slug), html.EscapeString(slug))
+		case "web":
+			title = "应用尚未就绪"
+			body = fmt.Sprintf("Web 应用 <strong>%s</strong>（<code>%s</code>）当前无运行中的服务实例或已发布的静态页面，请在上线发布页面触发部署后刷新。", name, html.EscapeString(slug))
+		default:
+			title = "该项目不提供在线访问入口"
+			body = fmt.Sprintf("项目 <strong>%s</strong>（<code>%s</code>）为非服务器托管形态，请在需求验收台下载构建产物。", name, html.EscapeString(slug))
+		}
+	}
+	_, _ = fmt.Fprintf(w, `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="theme-color" content="#0d2237"><title>%s</title>
+<link rel="icon" href="/favicon.ico"><link rel="icon" type="image/png" sizes="32x32" href="/favicon-32x32.png">
+<style>body{font-family:Inter,system-ui,sans-serif;margin:0;background:#f7f7fa;color:#18181b;display:grid;place-items:center;min-height:100vh}
+.card{background:#fff;border:1px solid #ececf0;border-radius:14px;padding:28px 32px;max-width:460px;text-align:center;box-shadow:0 4px 16px rgba(16,24,40,.06)}
+.brand{width:44px;height:44px;border-radius:12px;display:block;margin:0 auto 14px}
+h1{font-size:16px;margin:0 0 8px}p{font-size:13px;color:#71717a;margin:0;line-height:1.6}code{font-family:monospace;font-size:11px;color:#4f46e5}</style></head>
+<body><div class="card"><img class="brand" src="/pine-icon.png" alt=""><h1>%s</h1><p>%s</p></div></body></html>`, title, title, body)
 }
 
 // setHTMLSecurityHeaders 为平台自渲染的 HTML 页面附加基础安全响应头（CSP 禁止外部脚本与内嵌对象）。

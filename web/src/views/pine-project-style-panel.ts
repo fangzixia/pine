@@ -15,7 +15,7 @@ import {
   pineFormStyles,
 } from '../styles/primitives';
 import { pineIcon } from '../components/pine-icons';
-import '../components/pine-markdown';
+import '../components/ui/pine-markdown';
 
 /**
  * 通用「项目约束与参考」配置面板（适用于 Web、后端服务、桌面端、CLI 与任意软件项目）：

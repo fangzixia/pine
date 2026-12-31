@@ -8,7 +8,7 @@ import {
   pineCardStyles,
 } from '../styles/primitives';
 import { pineIcon } from './pine-icons';
-import './pine-markdown';
+import './ui/pine-markdown';
 import './pine-ai-composer';
 import type { AIComposerSubmitDetail } from './pine-ai-composer';
 

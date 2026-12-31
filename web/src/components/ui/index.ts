@@ -13,6 +13,7 @@ import './pine-filter-bar';
 import './pine-data-table';
 import './pine-pagination';
 import './pine-kv-list';
+import './pine-markdown';
 
 export type { PineTabItem } from './pine-tabs';
 export type { PineSegmentedOption } from './pine-segmented';

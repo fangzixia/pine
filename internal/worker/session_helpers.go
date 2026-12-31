@@ -18,6 +18,7 @@ import (
 	"pine/internal/domain"
 	"pine/internal/llm"
 	"pine/internal/sandbox"
+	"pine/internal/storage"
 )
 
 // ensureRequirementSandbox 优先探活并复用同一需求的已有沙箱（保留依赖缓存与 Git 状态）；不存在时才新建。
@@ -51,17 +52,25 @@ func (w *Worker) ensureRequirementSandbox(
 
 	// 若项目尚未记录有效技术栈/镜像（或仍为历史默认占位），在拉起容器前先轻量探测主仓库特征文件，避免用错运行镜像。
 	if needsRuntimeProbe(projDet) && w.deps.Git != nil {
-		if primary, ok := projDet.PrimaryRepository(); ok && strings.TrimSpace(primary.RepoURL) != "" {
+		var probeURL, gitToken string
+		if projDet.IsManaged() {
+			if repoDir, rerr := storage.ResolveManagedRepoDir(projDet.OrganizationID, projDet.Slug); rerr == nil {
+				probeURL = repoDir
+			}
+		} else if primary, ok := projDet.PrimaryRepository(); ok && strings.TrimSpace(primary.RepoURL) != "" {
+			probeURL = primary.RepoURL
+			gitToken = w.resolveProjectGitToken(ctx, job.OrganizationID, job.ProjectID)
+		}
+		if probeURL != "" {
 			if logFn != nil {
 				logFn("info", "正在轻量探测主仓库技术栈以匹配沙箱运行镜像...")
 			}
-			gitToken := w.resolveProjectGitToken(ctx, job.OrganizationID, job.ProjectID)
 			branch := strings.TrimSpace(projDet.DefaultBranch)
 			if branch == "" {
 				branch = "main"
 			}
 			probeCtx, cancelProbe := context.WithTimeout(ctx, 20*time.Second)
-			img, stack := probeRuntimeFromRepo(probeCtx, w.deps.Git, primary.RepoURL, branch, gitToken)
+			img, stack := probeRuntimeFromRepo(probeCtx, w.deps.Git, probeURL, branch, gitToken)
 			cancelProbe()
 			if img != "" {
 				projDet.RuntimeImage = img
@@ -320,16 +329,6 @@ func shellQuote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
-// isLocalManagedRepoPath 判断仓库地址是否为控制面本机托管仓库路径（非 http/https/ssh/git@ 远程地址）。
-func isLocalManagedRepoPath(repoURL string) bool {
-	u := strings.TrimSpace(repoURL)
-	if u == "" || strings.Contains(u, "://") || strings.HasPrefix(u, "git@") {
-		return false
-	}
-	info, err := os.Stat(u)
-	return err == nil && info.IsDir()
-}
-
 // syncLocalManagedRepoToDocker 将控制面本地托管仓库通过单文件 git bundle 安全传入 Docker 沙箱，
 // 避免向沙箱容器挂载控制面数据卷导致跨租户暴露，同时兼容 Docker Named Volume 与远程 Docker Daemon。
 func syncLocalManagedRepoToDocker(
@@ -338,6 +337,12 @@ func syncLocalManagedRepoToDocker(
 	sandboxID, mp, repoPath, defaultBranch, branchName string,
 	logFn func(kind, text string),
 ) bool {
+	if strings.TrimSpace(defaultBranch) == "" {
+		defaultBranch = "main"
+	}
+	if strings.TrimSpace(branchName) == "" {
+		branchName = defaultBranch
+	}
 	// 若沙箱内该目录已有完整 .git，直接复用不再重复传输。
 	chk, cerr := sbx.Exec(ctx, sandboxID, sandbox.ExecCmd{
 		Command: fmt.Sprintf("if [ -d %s/.git ]; then echo SYNC_READY; fi", shellQuote(mp)),
@@ -348,7 +353,7 @@ func syncLocalManagedRepoToDocker(
 	}
 
 	// 检查托管仓库是否已有提交（空仓库直接初始化分支）。
-	cntOut, cntErr := exec.CommandContext(ctx, "git", "-C", repoPath, "rev-list", "--all", "--count").CombinedOutput()
+	cntOut, cntErr := exec.CommandContext(ctx, "git", "-c", "safe.directory=*", "-C", repoPath, "rev-list", "--all", "--count").CombinedOutput()
 	hasCommits := cntErr == nil && strings.TrimSpace(string(cntOut)) != "" && strings.TrimSpace(string(cntOut)) != "0"
 	if !hasCommits {
 		initCmd := fmt.Sprintf(`set -e
@@ -376,7 +381,7 @@ git config user.email "ai-agent@pine.local"`,
 	}
 	defer func() { _ = os.RemoveAll(tmpDir) }()
 	bundleHostPath := filepath.Join(tmpDir, "repo.bundle")
-	if out, berr := exec.CommandContext(ctx, "git", "-C", repoPath, "bundle", "create", bundleHostPath, "--all").CombinedOutput(); berr != nil {
+	if out, berr := exec.CommandContext(ctx, "git", "-c", "safe.directory=*", "-C", repoPath, "bundle", "create", bundleHostPath, "--all").CombinedOutput(); berr != nil {
 		logFn("err", fmt.Sprintf("打包托管仓库 [%s/] 失败: %s", mp, strings.TrimSpace(string(out))))
 		return false
 	}
@@ -497,12 +502,12 @@ echo "SHA=$sha"`,
 		return sha
 	}
 	bundleHead := fields[0]
-	currentOut, cerr := exec.CommandContext(ctx, "git", "-C", repoPath, "rev-parse", "--verify", "refs/heads/"+branchName).Output()
+	currentOut, cerr := exec.CommandContext(ctx, "git", "-c", "safe.directory=*", "-C", repoPath, "rev-parse", "--verify", "refs/heads/"+branchName).Output()
 	if cerr == nil && strings.TrimSpace(string(currentOut)) == bundleHead {
 		return sha
 	}
 	refSpec := fmt.Sprintf("+HEAD:refs/heads/%s", branchName)
-	if out, ferr := exec.CommandContext(ctx, "git", "-C", repoPath, "fetch", bundleHostPath, refSpec).CombinedOutput(); ferr != nil {
+	if out, ferr := exec.CommandContext(ctx, "git", "-c", "safe.directory=*", "-C", repoPath, "fetch", bundleHostPath, refSpec).CombinedOutput(); ferr != nil {
 		logFn("err", fmt.Sprintf("托管仓库 [%s/] 已提交 %s，但同步到平台托管分支 %s 失败: %s", mp, sha, branchName, strings.TrimSpace(string(out))))
 		return sha
 	}
@@ -531,9 +536,6 @@ func syncDockerSandboxGit(
 	mp := domain.NormalizeMountPath(mountPath)
 	if mp == "" {
 		mp = domain.DeriveRepoMountPath(repoURL, "repo")
-	}
-	if isLocalManagedRepoPath(repoURL) {
-		return syncLocalManagedRepoToDocker(ctx, sbx, sandboxID, mp, strings.TrimSpace(repoURL), defaultBranch, branchName, logFn)
 	}
 	authURL := injectGitTokenIntoURL(repoURL, gitToken)
 	cmd := fmt.Sprintf(`set -u
@@ -620,9 +622,6 @@ func commitAndPushDockerSandboxGit(
 	if mp == "" {
 		mp = domain.DeriveRepoMountPath(repoURL, "repo")
 	}
-	if isLocalManagedRepoPath(repoURL) {
-		return commitAndPushLocalManagedRepoFromDocker(ctx, sbx, sandboxID, mp, strings.TrimSpace(repoURL), branchName, commitMsg, logFn)
-	}
 	authURL := injectGitTokenIntoURL(repoURL, gitToken)
 	cmd := fmt.Sprintf(
 		`set -e
@@ -681,6 +680,19 @@ func (w *Worker) syncWorkspaceRepositories(
 	branchName, gitToken string,
 	logFn func(kind, text string),
 ) bool {
+	if proj.IsManaged() {
+		repoDir, rerr := storage.ResolveManagedRepoDir(proj.OrganizationID, proj.Slug)
+		if rerr != nil {
+			logFn("err", rerr.Error())
+			return false
+		}
+		mp := managedRepoMountPath(proj)
+		if inst.Driver == "docker" || inst.Driver == "cloud" {
+			return syncLocalManagedRepoToDocker(ctx, sbx, inst.ID, mp, repoDir, proj.DefaultBranch, branchName, logFn)
+		}
+		logFn("err", fmt.Sprintf("当前沙箱驱动 [%s] 不支持自动同步仓库 [%s/]", inst.Driver, mp))
+		return false
+	}
 	if len(proj.Repositories) == 0 {
 		return false
 	}
@@ -700,6 +712,18 @@ func (w *Worker) syncWorkspaceRepositories(
 		}
 	}
 	return allReady
+}
+
+func managedRepoMountPath(proj domain.Project) string {
+	if primary, ok := proj.PrimaryRepository(); ok {
+		if norm := domain.NormalizeMountPath(primary.MountPath); norm != "" {
+			return norm
+		}
+	}
+	if norm := domain.NormalizeMountPath(proj.Slug); norm != "" {
+		return norm
+	}
+	return "repo"
 }
 
 // maskGitToken 将日志中的明文令牌（含 URL 编码形式）替换为掩码，避免凭据泄露到任务日志。
@@ -894,25 +918,27 @@ func (w *Worker) commitAndPushWorkspaceRepositories(
 	logFn func(kind, text string),
 ) string {
 	latestSHA := ""
+	if proj.IsManaged() {
+		repoDir, rerr := storage.ResolveManagedRepoDir(proj.OrganizationID, proj.Slug)
+		if rerr != nil {
+			logFn("err", rerr.Error())
+			return ""
+		}
+		mp := managedRepoMountPath(proj)
+		if !repoHasDirtyChanges(ctx, sbx, inst, mp, changes) {
+			return ""
+		}
+		if inst.Driver == "docker" || inst.Driver == "cloud" {
+			return commitAndPushLocalManagedRepoFromDocker(ctx, sbx, inst.ID, mp, repoDir, branchName, commitMsg, logFn)
+		}
+		return ""
+	}
 	for _, repo := range proj.Repositories {
 		mp := domain.NormalizeMountPath(repo.MountPath)
 		if mp == "" {
 			mp = domain.DeriveRepoMountPath(repo.RepoURL, repo.Name)
 		}
-		hasDirty := repoHasChanges(mp, changes)
-		if !hasDirty && sbx != nil && inst != nil && inst.ID != "" {
-			sctx, scancel := context.WithTimeout(ctx, 10*time.Second)
-			sres, serr := sbx.Exec(sctx, inst.ID, sandbox.ExecCmd{
-				Command: "git status --porcelain",
-				WorkDir: mp,
-				Timeout: 10 * time.Second,
-			}, nil)
-			scancel()
-			if serr == nil && sres != nil && sres.ExitCode == 0 && strings.TrimSpace(sres.Stdout) != "" {
-				hasDirty = true
-			}
-		}
-		if !hasDirty {
+		if !repoHasDirtyChanges(ctx, sbx, inst, mp, changes) {
 			continue
 		}
 		if inst.Driver == "docker" || inst.Driver == "cloud" {
@@ -922,6 +948,25 @@ func (w *Worker) commitAndPushWorkspaceRepositories(
 		}
 	}
 	return latestSHA
+}
+
+func repoHasDirtyChanges(ctx context.Context, sbx sandbox.Provider, inst *sandbox.Instance, mountPath string, changes []domain.FileChange) bool {
+	if repoHasChanges(mountPath, changes) {
+		return true
+	}
+	if sbx != nil && inst != nil && inst.ID != "" {
+		sctx, scancel := context.WithTimeout(ctx, 10*time.Second)
+		sres, serr := sbx.Exec(sctx, inst.ID, sandbox.ExecCmd{
+			Command: "git status --porcelain",
+			WorkDir: mountPath,
+			Timeout: 10 * time.Second,
+		}, nil)
+		scancel()
+		if serr == nil && sres != nil && sres.ExitCode == 0 && strings.TrimSpace(sres.Stdout) != "" {
+			return true
+		}
+	}
+	return false
 }
 
 func repoHasChanges(mountPath string, changes []domain.FileChange) bool {

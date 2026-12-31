@@ -5,6 +5,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net"
+	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -19,6 +21,7 @@ import (
 	"pine/internal/preview"
 	"pine/internal/sandbox/docker"
 	"pine/internal/storage"
+	"pine/internal/store"
 )
 
 func (w *Worker) runDeploy(ctx context.Context, job domain.Job) {
@@ -200,10 +203,12 @@ func (w *Worker) runDeploy(ctx context.Context, job domain.Job) {
 		return
 	}
 	_ = os.RemoveAll(deployDir)
+	// 部署任务结束后无论成功、失败或取消，一律清理本次拉取的临时源码目录，不在磁盘残留垃圾。
+	defer func() { _ = os.RemoveAll(deployDir) }()
 
 	// 1. 纯发布拉码：按已验收的不可变版本标签（Tag）或项目主分支拉取代码（代码合并与打标已在验收通过阶段完成）。
 	gitToken := w.resolveProjectGitToken(ctx, job.OrganizationID, job.ProjectID)
-	if w.deps.Git != nil && len(projDet.Project.Repositories) > 0 {
+	if w.deps.Git != nil && (projDet.Project.IsManaged() || len(projDet.Project.Repositories) > 0) {
 		defBranch := projDet.Project.DefaultBranch
 		if defBranch == "" {
 			defBranch = "main"
@@ -212,19 +217,44 @@ func (w *Worker) runDeploy(ctx context.Context, job domain.Job) {
 		if releaseRef == "" {
 			releaseRef = defBranch
 		}
-		for _, repo := range projDet.Project.Repositories {
-			mp := domain.NormalizeMountPath(repo.MountPath)
-			if mp == "" {
-				mp = domain.DeriveRepoMountPath(repo.RepoURL, repo.Name)
+		type deployRepoSource struct {
+			mountPath string
+			targetURL string
+			token     string
+		}
+		var sources []deployRepoSource
+		if projDet.Project.IsManaged() {
+			repoDir, rerr := storage.ResolveManagedRepoDir(projDet.Project.OrganizationID, projDet.Project.Slug)
+			if rerr != nil {
+				failDeploy(rerr.Error())
+				return
 			}
-			repoDest := filepath.Join(deployDir, filepath.FromSlash(mp))
+			sources = append(sources, deployRepoSource{
+				mountPath: managedRepoMountPath(projDet.Project),
+				targetURL: repoDir,
+			})
+		} else {
+			for _, repo := range projDet.Project.Repositories {
+				mp := domain.NormalizeMountPath(repo.MountPath)
+				if mp == "" {
+					mp = domain.DeriveRepoMountPath(repo.RepoURL, repo.Name)
+				}
+				sources = append(sources, deployRepoSource{
+					mountPath: mp,
+					targetURL: repo.RepoURL,
+					token:     gitToken,
+				})
+			}
+		}
+		for _, src := range sources {
+			repoDest := filepath.Join(deployDir, filepath.FromSlash(src.mountPath))
 			_ = os.MkdirAll(repoDest, 0o755)
 			usedRef := releaseRef
 			// 每次尝试独立计时，避免回退分支复用首次 clone 已耗尽的超时上下文。
 			cloneAttempt := func(ref string) error {
 				attemptCtx, attemptCancel := context.WithTimeout(ctx, 20*time.Second)
 				defer attemptCancel()
-				return w.deps.Git.Clone(attemptCtx, repo.RepoURL, ref, repoDest, gitToken)
+				return w.deps.Git.Clone(attemptCtx, src.targetURL, ref, repoDest, src.token)
 			}
 			cerr := cloneAttempt(releaseRef)
 			if cerr != nil && releaseRef != defBranch {
@@ -237,9 +267,9 @@ func (w *Worker) runDeploy(ctx context.Context, job domain.Job) {
 				cerr = cloneAttempt(branchName)
 			}
 			if cerr != nil {
-				logFn("cmd", fmt.Sprintf("拉取发布源码 [%s/] 提示: %v", mp, cerr))
+				logFn("cmd", fmt.Sprintf("拉取发布源码 [%s/] 提示: %v", src.mountPath, cerr))
 			} else {
-				logFn("ok", fmt.Sprintf("✓ 已按发布基准拉取源码 [%s/] (%s)", mp, usedRef))
+				logFn("ok", fmt.Sprintf("✓ 已按发布基准拉取源码 [%s/] (%s)", src.mountPath, usedRef))
 			}
 		}
 	}
@@ -330,7 +360,16 @@ func (w *Worker) runDeploy(ctx context.Context, job domain.Job) {
 		return
 	}
 
-	// 3. 容器 / 远程 SSH 真实部署：优先交由 AI 部署代理自主探测、协商端口、排错重试并完成健康验证。
+	// 3. 容器 / 远程 SSH 真实部署：优先复用项目已验证的部署脚本（0 Token 确定性快路径）；
+	// 首次无脚本、脚本失败或带人工追改指令时，自动交由部署代理探索/排错并固化更新脚本。
+	if strings.TrimSpace(providerName) == "" {
+		providerName = "docker_local"
+	}
+	if strings.TrimSpace(envKind) == "" {
+		envKind = "production"
+	}
+	deployTargetID := resolveActiveDeployTargetID(projDet, depID)
+
 	var sshKey, sshPort, sshHost, sshUser, deployNotes string
 	if providerName == "docker_ssh" {
 		if plainVal, secID, kerr := w.deps.Repo.GetProjectEnvVarRaw(ctx, job.OrganizationID, job.ProjectID, "DEPLOY_SSH_KEY"); kerr == nil {
@@ -359,11 +398,11 @@ func (w *Worker) runDeploy(ctx context.Context, job domain.Job) {
 	}
 	if notes, _, nerr := w.deps.Repo.GetProjectEnvVarRaw(ctx, job.OrganizationID, job.ProjectID, "DEPLOY_NOTES"); nerr == nil && strings.TrimSpace(notes) != "" {
 		deployNotes = strings.TrimSpace(notes)
-		logFn("info", "已加载项目部署说明（供 AI 自主部署参考）")
+		logFn("info", "已加载项目部署说明")
 	}
 
 	// 若部署到本平台容器（docker_local）且项目配置了平台托管存储（PG/Redis/MinIO），
-	// 先确保项目级持久化托管服务与专属网络就绪，并将网络名与连接变量透传给容器部署与 AI 部署代理。
+	// 先确保项目级持久化托管服务与专属网络就绪，并将网络名与连接变量注入运行时环境。
 	var managedDeploySvc docker.ManagedServicesResult
 	if isPlatformTarget && len(projDet.Resources) > 0 && w.deps.Sandbox != nil {
 		if drv, derr := w.deps.Sandbox.Driver("docker"); derr == nil {
@@ -377,11 +416,16 @@ func (w *Worker) runDeploy(ctx context.Context, job domain.Job) {
 			}
 		}
 	}
+
+	runtimeEnvVars, redactSecrets := w.collectDeployRuntimeEnv(ctx, job.OrganizationID, projDet.EnvVars, managedDeploySvc.EnvVars)
+	if strings.TrimSpace(sshKey) != "" {
+		redactSecrets = append(redactSecrets, sshKey)
+	}
 	if managedDeploySvc.NetworkName != "" {
 		var hintLines []string
-		hintLines = append(hintLines, fmt.Sprintf("平台持久化托管存储网络：%s（本地 docker run 请加入 --network %s）", managedDeploySvc.NetworkName, managedDeploySvc.NetworkName))
-		for k, v := range managedDeploySvc.EnvVars {
-			hintLines = append(hintLines, fmt.Sprintf("托管存储环境变量：%s=%s", k, v))
+		hintLines = append(hintLines, fmt.Sprintf("平台持久化托管存储网络：%s（已通过 PINE_NETWORK 注入）", managedDeploySvc.NetworkName))
+		for k := range managedDeploySvc.EnvVars {
+			hintLines = append(hintLines, fmt.Sprintf("已注入托管存储环境变量：%s", k))
 		}
 		managedHint := strings.Join(hintLines, "\n")
 		if deployNotes != "" {
@@ -390,21 +434,138 @@ func (w *Worker) runDeploy(ctx context.Context, job domain.Job) {
 			deployNotes = managedHint
 		}
 	}
-	labelHint := fmt.Sprintf("平台受管容器归属标签（使用 docker run 启动服务容器时请附带）：--label pine.managed=true --label pine.deploy=true --label pine.organization_id=%s --label pine.project_slug=%s",
-		strings.TrimSpace(job.OrganizationID), strings.TrimSpace(projDet.Project.Slug))
-	if deployNotes != "" {
-		deployNotes += "\n\n" + labelHint
-	} else {
-		deployNotes = labelHint
+
+	cleanupAfterDeploy := func(sshRunner *deploy.SSHRunner) {
+		cleanOut := deploy.CleanupStaleDeployResources(ctx, deploy.ScriptRunRequest{
+			OrganizationID: job.OrganizationID,
+			ProjectSlug:    projDet.Project.Slug,
+			Environment:    envKind,
+			Provider:       providerName,
+			VersionTag:     versionTag,
+			SSHRunner:      sshRunner,
+		}, deploy.DefaultKeepImages)
+		if cleanOut != "" {
+			logFn("info", "已自动清理旧版本容器与陈旧镜像："+strings.ReplaceAll(cleanOut, "\n", " | "))
+		}
 	}
 
+	instruction, _ := job.Payload["instruction"].(string)
+	scopeID := depID
+	if scopeID == "" {
+		scopeID = job.ID
+	}
+	var existingSession *domain.AgentSession
+	if sess, serr := w.deps.Repo.GetAgentSessionByScope(ctx, job.OrganizationID, "deployment", scopeID); serr == nil && sess.ID != "" {
+		existingSession = &sess
+	}
+	isResume := existingSession != nil && len(existingSession.MessagesJSON) > 2
+
+	// 3.1 确定性快路径：存在已验证的项目部署脚本且非挂起续跑/追改时，直接执行脚本（0 Token），失败自动回落给 AI 自愈。
+	var previousScriptErr string
+	if deployTargetID != "" && !isResume && strings.TrimSpace(instruction) == "" {
+		if savedScript, gerr := w.deps.Repo.GetProjectDeployScript(ctx, job.OrganizationID, job.ProjectID, deployTargetID, providerName); gerr == nil && savedScript != nil && strings.TrimSpace(savedScript.Script) != "" {
+			logFn("cmd", fmt.Sprintf("命中项目已沉淀部署脚本（最近验证：%s），正在执行确定性发布...", firstNonEmptyStr(savedScript.LastVersionTag, "已保存")))
+			var fastSSH *deploy.SSHRunner
+			var sshInitErr error
+			if providerName == "docker_ssh" {
+				fastSSH, sshInitErr = deploy.NewSSHRunner(sshHost, sshPort, sshUser, sshKey)
+				if fastSSH != nil {
+					defer fastSSH.Close()
+				}
+			}
+			if sshInitErr != nil {
+				previousScriptErr = "初始化 SSH 连接失败: " + sshInitErr.Error()
+				logFn("info", previousScriptErr+"，将转交部署代理处理")
+			} else {
+				scriptRes, serr := deploy.RunDeployScript(ctx, deploy.ScriptRunRequest{
+					OrganizationID: job.OrganizationID,
+					ProjectName:    projDet.Project.Name,
+					ProjectSlug:    projDet.Project.Slug,
+					Environment:    envKind,
+					Provider:       providerName,
+					VersionTag:     versionTag,
+					WorkDir:        deployDir,
+					Network:        managedDeploySvc.NetworkName,
+					EnvVars:        runtimeEnvVars,
+					RedactSecrets:  redactSecrets,
+					SSHRunner:      fastSSH,
+					Script:         savedScript.Script,
+					Timeout:        5 * time.Minute,
+				})
+				if scriptRes != nil && strings.TrimSpace(scriptRes.Output) != "" {
+					logFn("info", scriptRes.Output)
+				}
+				if serr != nil {
+					previousScriptErr = serr.Error()
+					if scriptRes != nil && scriptRes.Output != "" {
+						previousScriptErr += "\n" + scriptRes.Output
+					}
+					logFn("info", "已沉淀部署脚本执行失败，自动转交 AI 部署代理排错并更新脚本...")
+				} else {
+					rawAccessURL := scriptRes.AccessURL
+					if rawAccessURL == "" && providerName == "docker_ssh" && sshHost != "" && scriptRes.HostPort > 0 {
+						rawAccessURL = fmt.Sprintf("http://%s:%d", fastSSH.HostOnly(), scriptRes.HostPort)
+					}
+					healthy := true
+					var healthErr error
+					if isPlatformTarget {
+						if resolved, ok := w.ResolveHostedAppEndpoint(ctx, job.OrganizationID, projDet.Project.Slug, rawAccessURL); ok {
+							if herr := waitDeployEndpointReady(ctx, resolved, 15*time.Second); herr != nil {
+								healthy = false
+								healthErr = herr
+							} else if rawAccessURL == "" {
+								rawAccessURL = resolved
+							}
+						} else {
+							healthy = false
+							healthErr = fmt.Errorf("未检测到运行中的受管部署容器（请确认脚本使用 $PINE_CONTAINER_NAME 与 $PINE_DOCKER_LABELS 启动服务）")
+						}
+					} else if rawAccessURL != "" {
+						if herr := waitDeployEndpointReady(ctx, rawAccessURL, 15*time.Second); herr != nil {
+							healthy = false
+							healthErr = herr
+						}
+					}
+
+					if !healthy {
+						previousScriptErr = "部署脚本已退出 0，但服务可达性探测失败：" + healthErr.Error()
+						logFn("info", previousScriptErr+"，自动转交 AI 部署代理排错并更新脚本...")
+					} else {
+						now := time.Now()
+						savedScript.LastVerifiedAt = &now
+						savedScript.LastVersionTag = versionTag
+						_, _ = w.deps.Repo.UpsertProjectDeployScript(ctx, *savedScript)
+						cleanupAfterDeploy(fastSSH)
+
+						accessURL := w.persistDeployAccessURL(ctx, job.OrganizationID, job.ProjectID, projDet.Project.Slug, envKind, providerName, rawAccessURL)
+						if accessURL != "" {
+							logFn("ok", "✓ 项目访问地址："+accessURL)
+						}
+						durMS := time.Since(start).Milliseconds()
+						logFn("ok", fmt.Sprintf("✓ 已通过项目部署脚本完成确定性发布（%s，耗时 %dms）", versionTag, durMS))
+						if depID != "" {
+							_ = w.deps.Repo.UpdateDeploymentStatus(ctx, depID, "active", "", []domain.DeploymentStep{
+								{Name: "拉取发布源码", Status: "succeeded", DurationMS: 300},
+								{Name: "复用项目部署脚本发布", Status: "succeeded", DurationMS: max(100, scriptRes.DurationMS)},
+								{Name: "健康探测与资源清理", Status: "succeeded", DurationMS: 200},
+							}, durMS)
+						}
+						if reqID != "" {
+							_ = w.deps.Repo.UpdateRequirementRuntime(ctx, job.OrganizationID, reqID, domain.StatusDeployed, commitSHA, "")
+						}
+						_ = w.deps.Repo.UpdateJobState(ctx, job.ID, "succeeded", 100, "")
+						w.notifyDeploySucceeded(ctx, job.OrganizationID, depID, projDet.Project.Name, versionTag, firstNonEmptyStr(accessURL, rawAccessURL, "应用已通过项目部署脚本完成快速发布"))
+						return
+					}
+				}
+			}
+		}
+	}
+
+	// 3.2 AI 探索 / 自愈路径：首次部署无脚本、快路径失败或人工续跑时，交由部署代理编写/修复脚本并实测固化。
 	engineCfg := w.resolveSystemEngine(ctx, job.OrganizationID, projDet.Project)
 	llmReq := w.resolveLLMRequestForEngine(ctx, job.OrganizationID, projDet.Project, engineCfg, "standard")
 	if w.deps.Gateway != nil && llmReq.ProviderType != "mock" {
-		scopeID := depID
-		if scopeID == "" {
-			scopeID = job.ID
-		}
 		depSess, resumeMsgs := w.loadOrCreateAgentSession(ctx, job.OrganizationID, job.ProjectID, "deployment", scopeID, "deploy", "", job.ID)
 		runCtx, unregisterCtrl := w.controls.Register(ctx, depSess.ID)
 		defer unregisterCtrl()
@@ -416,8 +577,6 @@ func (w *Worker) runDeploy(ctx context.Context, job domain.Job) {
 			Phase:          "deploy",
 		})
 
-		instruction, _ := job.Payload["instruction"].(string)
-
 		baseDepIn := depSess.TotalInputTokens
 		baseDepOut := depSess.TotalOutputTokens
 		var depSessMu sync.Mutex
@@ -425,28 +584,32 @@ func (w *Worker) runDeploy(ctx context.Context, job domain.Job) {
 		if stdLLM := w.resolveLLMRequestForEngine(ctx, job.OrganizationID, projDet.Project, engineCfg, "standard"); stdLLM.ProviderType != "" && stdLLM.ProviderType != "mock" {
 			deployCompactLLM = &stdLLM
 		}
-		deployMemIndex := agent.BuildMemoryIndex(ctx, w.deps.Repo, job.OrganizationID, job.ProjectID, "deploy")
 		deployAgent := agent.NewDeployAgent(w.deps.Gateway)
 		aiRes, aiErr := deployAgent.Execute(runCtx, agent.DeployAgentRequest{
-			ProjectName:    projDet.Project.Name,
-			ProjectSlug:    projDet.Project.Slug,
-			VersionTag:     versionTag,
-			Provider:       providerName,
-			WorkDir:        deployDir,
-			Repositories:   projDet.Project.Repositories,
-			DeployNotes:    deployNotes,
-			SSHHost:        sshHost,
-			SSHPort:        sshPort,
-			SSHUser:        sshUser,
-			SSHKey:         sshKey,
-			Instruction:    instruction,
-			PromptCacheKey: "pine:deploy:" + depSess.ID,
-			ResumeMessages: resumeMsgs,
-			LastActivityAt: depSess.UpdatedAt,
-			OrganizationID: job.OrganizationID,
-			ProjectID:      job.ProjectID,
-			MemoryIndex:    deployMemIndex,
-			MemoryStore:    w.deps.Repo,
+			OrganizationID:      job.OrganizationID,
+			ProjectID:           job.ProjectID,
+			ProjectName:         projDet.Project.Name,
+			ProjectSlug:         projDet.Project.Slug,
+			Environment:         envKind,
+			DeployTargetID:      deployTargetID,
+			VersionTag:          versionTag,
+			Provider:            providerName,
+			WorkDir:             deployDir,
+			Repositories:        projDet.Project.Repositories,
+			Network:             managedDeploySvc.NetworkName,
+			EnvVars:             runtimeEnvVars,
+			RedactSecrets:       redactSecrets,
+			DeployNotes:         deployNotes,
+			PreviousScriptError: previousScriptErr,
+			SSHHost:             sshHost,
+			SSHPort:             sshPort,
+			SSHUser:             sshUser,
+			SSHKey:              sshKey,
+			Instruction:         instruction,
+			PromptCacheKey:      "pine:deploy:" + depSess.ID,
+			ResumeMessages:      resumeMsgs,
+			LastActivityAt:      depSess.UpdatedAt,
+			DeployScriptStore:   w.deps.Repo,
 			SteerProvider: func() []string {
 				return w.controls.DrainSteers(depSess.ID)
 			},
@@ -538,6 +701,16 @@ func (w *Worker) runDeploy(ctx context.Context, job domain.Job) {
 		depSess.Status = "completed"
 		depSess.PendingInteraction = nil
 		_, _ = w.deps.Repo.UpsertAgentSession(ctx, depSess)
+
+		var cleanSSH *deploy.SSHRunner
+		if providerName == "docker_ssh" {
+			if r, err := deploy.NewSSHRunner(sshHost, sshPort, sshUser, sshKey); err == nil {
+				cleanSSH = r
+				defer cleanSSH.Close()
+			}
+		}
+		cleanupAfterDeploy(cleanSSH)
+
 		accessURL := w.persistDeployAccessURL(ctx, job.OrganizationID, job.ProjectID, projDet.Project.Slug, envKind, providerName, aiRes.AccessURL)
 		if accessURL != "" {
 			logFn("ok", "✓ 项目访问地址："+accessURL)
@@ -546,16 +719,16 @@ func (w *Worker) runDeploy(ctx context.Context, job domain.Job) {
 		}
 		if depID != "" {
 			_ = w.deps.Repo.UpdateDeploymentStatus(ctx, depID, "active", "", []domain.DeploymentStep{
-				{Name: "拉取合并分支", Status: "succeeded", DurationMS: 300},
-				{Name: fmt.Sprintf("AI 自主部署与排错（%d 轮 · %d 次操作）", aiRes.Rounds, aiRes.ToolCalls), Status: "succeeded", DurationMS: max(100, aiRes.DurationMS-300)},
-				{Name: "健康探测验证通过", Status: "succeeded", DurationMS: 200},
+				{Name: "拉取发布源码", Status: "succeeded", DurationMS: 300},
+				{Name: fmt.Sprintf("AI 编写与验证部署脚本（%d 轮 · %d 次操作）", aiRes.Rounds, aiRes.ToolCalls), Status: "succeeded", DurationMS: max(100, aiRes.DurationMS-300)},
+				{Name: "健康探测与资源清理", Status: "succeeded", DurationMS: 200},
 			}, aiRes.DurationMS)
 		}
 		if reqID != "" {
 			_ = w.deps.Repo.UpdateRequirementRuntime(ctx, job.OrganizationID, reqID, domain.StatusDeployed, commitSHA, "")
 		}
 		_ = w.deps.Repo.UpdateJobState(ctx, job.ID, "succeeded", 100, "")
-		w.notifyDeploySucceeded(ctx, job.OrganizationID, depID, projDet.Project.Name, versionTag, firstNonEmptyStr(accessURL, aiRes.AccessURL, "应用已通过 AI 自主部署并完成健康验证"))
+		w.notifyDeploySucceeded(ctx, job.OrganizationID, depID, projDet.Project.Name, versionTag, firstNonEmptyStr(accessURL, aiRes.AccessURL, "应用已通过 AI 脚本化部署并完成健康验证"))
 		return
 	}
 
@@ -563,7 +736,11 @@ func (w *Worker) runDeploy(ctx context.Context, job domain.Job) {
 	logFn("cmd", fmt.Sprintf("调度 %s 部署适配器执行版本 %s 发布", providerName, versionTag))
 	prov := w.deps.Deployers.Resolve(providerName)
 	primaryRepoURL := ""
-	if pr, ok := projDet.Project.PrimaryRepository(); ok {
+	if projDet.Project.IsManaged() {
+		if repoDir, rerr := storage.RepositoryDir(projDet.Project.OrganizationID, projDet.Project.Slug); rerr == nil {
+			primaryRepoURL = repoDir
+		}
+	} else if pr, ok := projDet.Project.PrimaryRepository(); ok {
 		primaryRepoURL = pr.RepoURL
 	}
 	deployContextDir := deployDir
@@ -584,7 +761,7 @@ func (w *Worker) runDeploy(ctx context.Context, job domain.Job) {
 		HealthPath:     "/api/health",
 		BuildCmd:       projDet.Project.BuildCmd,
 		Network:        managedDeploySvc.NetworkName,
-		EnvVars:        managedDeploySvc.EnvVars,
+		EnvVars:        runtimeEnvVars,
 		SSHPort:        sshPort,
 		SSHKey:         sshKey,
 	})
@@ -592,6 +769,7 @@ func (w *Worker) runDeploy(ctx context.Context, job domain.Job) {
 		failDeploy(err.Error())
 		return
 	}
+	cleanupAfterDeploy(nil)
 	accessURL := w.persistDeployAccessURL(ctx, job.OrganizationID, job.ProjectID, projDet.Project.Slug, envKind, providerName, res.Endpoint)
 	if accessURL != "" {
 		logFn("ok", "✓ 项目访问地址："+accessURL)
@@ -599,9 +777,9 @@ func (w *Worker) runDeploy(ctx context.Context, job domain.Job) {
 	logFn("ok", res.Message)
 	if depID != "" {
 		_ = w.deps.Repo.UpdateDeploymentStatus(ctx, depID, res.Status, res.Slot, []domain.DeploymentStep{
-			{Name: "拉取合并分支", Status: "succeeded", DurationMS: 300},
+			{Name: "拉取发布源码", Status: "succeeded", DurationMS: 300},
 			{Name: "构建发布产物", Status: "succeeded", DurationMS: max(100, res.DurationMS/2)},
-			{Name: "健康检查与切流", Status: "succeeded", DurationMS: max(50, res.DurationMS/2)},
+			{Name: "健康检查与资源清理", Status: "succeeded", DurationMS: max(50, res.DurationMS/2)},
 		}, res.DurationMS)
 	}
 	if reqID != "" {
@@ -611,21 +789,156 @@ func (w *Worker) runDeploy(ctx context.Context, job domain.Job) {
 	w.notifyDeploySucceeded(ctx, job.OrganizationID, depID, projDet.Project.Name, versionTag, res.Message)
 }
 
+func resolveActiveDeployTargetID(projDet *store.ProjectDetail, depID string) string {
+	if projDet == nil {
+		return ""
+	}
+	if depID != "" {
+		for _, d := range projDet.Deployments {
+			if d.ID == depID && strings.TrimSpace(d.DeployTargetID) != "" {
+				return strings.TrimSpace(d.DeployTargetID)
+			}
+		}
+	}
+	for _, t := range projDet.DeployTargets {
+		if t.IsActive && strings.TrimSpace(t.ID) != "" {
+			return strings.TrimSpace(t.ID)
+		}
+	}
+	if len(projDet.DeployTargets) > 0 {
+		return strings.TrimSpace(projDet.DeployTargets[0].ID)
+	}
+	return ""
+}
+
+// collectDeployRuntimeEnv 汇聚部署脚本运行所需的应用环境变量（排除控制面 SSH/说明保留键），
+// 密文字段在内存中解密后仅注入执行进程并收集为日志脱敏集合，不写入脚本文本。
+func (w *Worker) collectDeployRuntimeEnv(ctx context.Context, orgID string, projectVars []domain.ProjectEnvVar, managedVars map[string]string) (map[string]string, []string) {
+	out := make(map[string]string, len(projectVars)+len(managedVars))
+	var secrets []string
+	for _, ev := range projectVars {
+		key := strings.TrimSpace(ev.Key)
+		if key == "" || strings.HasPrefix(key, "DEPLOY_SSH_") || key == "DEPLOY_NOTES" || strings.HasPrefix(key, "PINE_") {
+			continue
+		}
+		val := ev.Value
+		if ev.IsSecret && ev.SecretID != "" && w.deps.Cipher != nil {
+			if ct, nonce, err := w.deps.Repo.GetEncryptedSecret(ctx, orgID, ev.SecretID); err == nil {
+				if raw, derr := w.deps.Cipher.DecryptSecret(ct, nonce); derr == nil {
+					val = raw
+				}
+			}
+		}
+		out[key] = val
+		if ev.IsSecret && len(strings.TrimSpace(val)) >= 6 {
+			secrets = append(secrets, val)
+		}
+	}
+	for k, v := range managedVars {
+		key := strings.TrimSpace(k)
+		if key == "" || strings.HasPrefix(key, "PINE_") {
+			continue
+		}
+		out[key] = v
+		if len(strings.TrimSpace(v)) >= 6 && (strings.Contains(strings.ToUpper(key), "PASS") || strings.Contains(strings.ToUpper(key), "SECRET") || strings.Contains(v, "://")) {
+			secrets = append(secrets, v)
+		}
+	}
+	return out, secrets
+}
+
+// waitDeployEndpointReady 在超时窗口内轮询目标服务 HTTP/TCP 可达性（不假设特定健康检查路径），
+// 用于确定性快路径发布后确认新实例已真实监听对外响应。
+func waitDeployEndpointReady(ctx context.Context, rawURL string, timeout time.Duration) error {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || u.Host == "" {
+		return fmt.Errorf("无效的服务地址: %s", rawURL)
+	}
+	host := u.Host
+	if _, _, splitErr := net.SplitHostPort(host); splitErr != nil {
+		port := "80"
+		if strings.EqualFold(u.Scheme, "https") {
+			port = "443"
+		}
+		host = net.JoinHostPort(strings.Trim(host, "[]"), port)
+	}
+	deadline := time.Now().Add(timeout)
+	httpClient := &http.Client{Timeout: 2 * time.Second}
+	var lastErr error
+	for time.Now().Before(deadline) {
+		var dialer net.Dialer
+		dctx, dcancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+		conn, derr := dialer.DialContext(dctx, "tcp", host)
+		dcancel()
+		if derr == nil {
+			_ = conn.Close()
+			req, _ := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
+			resp, herr := httpClient.Do(req)
+			if herr == nil {
+				_ = resp.Body.Close()
+				return nil
+			}
+			// TCP 端口已建立连接但非 HTTP 或刚启动，也短暂重试一次；若仅 TCP 监听则直接视作可达。
+			lastErr = herr
+		} else {
+			lastErr = derr
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(400 * time.Millisecond):
+		}
+	}
+	if lastErr != nil {
+		return fmt.Errorf("探测 %s 超时: %w", rawURL, lastErr)
+	}
+	return fmt.Errorf("探测 %s 超时", rawURL)
+}
+
+// ResolveHostedAppEndpoint 定位本地平台受管部署容器并返回控制面真实可达的上游地址，
+// 用于容器化控制面场景下将 127.0.0.1 宿主映射地址解析为可直连的容器内网端点并打通网络。
+func (w *Worker) ResolveHostedAppEndpoint(ctx context.Context, orgID, slug, hintURL string) (string, bool) {
+	if w == nil || w.deps.Sandbox == nil {
+		return "", false
+	}
+	drv, err := w.deps.Sandbox.Driver("docker")
+	if err != nil {
+		return "", false
+	}
+	dockerDrv, ok := drv.(*docker.Driver)
+	if !ok {
+		return "", false
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	endpoint, err := dockerDrv.ResolveDeployEndpoint(probeCtx, orgID, slug, hintURL)
+	if err != nil || strings.TrimSpace(endpoint) == "" {
+		return "", false
+	}
+	return strings.TrimSpace(endpoint), true
+}
+
 // persistDeployAccessURL 将部署产出的真实访问地址注册到平台托管反代并持久化至项目环境表，
-// 本机容器/回环地址自动挂载为 /apps/<slug>/ 供浏览器统一访问，外部服务器地址则直接保留。
+// 本机容器/回环地址自动挂载为 /apps/<slug>/ 供统一访问，外部服务器地址则直接保留。
 func (w *Worker) persistDeployAccessURL(ctx context.Context, orgID, projectID, slug, envKind, providerName, rawURL string) string {
 	rawURL = strings.TrimSpace(rawURL)
 	isPlatform := providerName == "" || providerName == "docker_local"
+	upstreamURL := rawURL
+	if isPlatform && isSafeStaticSlug(slug) && (upstreamURL == "" || isLoopbackURL(upstreamURL)) {
+		if resolved, ok := w.ResolveHostedAppEndpoint(ctx, orgID, slug, upstreamURL); ok {
+			upstreamURL = resolved
+		}
+	}
 	proxyRegistered := false
-	if rawURL != "" && w.deps.Preview != nil && isSafeStaticSlug(slug) && isPlatform &&
-		(strings.HasPrefix(strings.ToLower(rawURL), "http://") || strings.HasPrefix(strings.ToLower(rawURL), "https://")) {
-		if rerr := w.deps.Preview.Register(ctx, orgID, preview.HostedAppKey(orgID, slug), rawURL); rerr == nil {
+	if upstreamURL != "" && w.deps.Preview != nil && isSafeStaticSlug(slug) && isPlatform &&
+		(strings.HasPrefix(strings.ToLower(upstreamURL), "http://") || strings.HasPrefix(strings.ToLower(upstreamURL), "https://")) {
+		if rerr := w.deps.Preview.Register(ctx, orgID, preview.HostedAppKey(orgID, slug), upstreamURL); rerr == nil {
 			proxyRegistered = true
 		}
 	}
 
 	persisted := rawURL
-	if proxyRegistered && isLoopbackURL(rawURL) {
+	if proxyRegistered && (rawURL == "" || isLoopbackURL(rawURL) || isPlatform) {
 		persisted = "/apps/" + slug + "/"
 	} else if persisted == "" && isPlatform && isSafeStaticSlug(slug) {
 		persisted = "/apps/" + slug + "/"

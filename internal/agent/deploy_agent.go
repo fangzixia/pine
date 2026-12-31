@@ -1,12 +1,13 @@
 // Package agent 提供基于统一 Thin Harness 的 AI 自主部署 Profile：
-// 复用内核级无固定轮次循环、物理兜底压缩、协作原语（update_plan/ask_user/request_plan_review/spawn_subagent）、
-// 实时纠偏与完整 Token 统计，同时在工具层守住防误删与密钥脱敏底线。
+// 部署代理通过编写并实测参数化 POSIX sh 部署脚本完成首次探索与故障自愈，
+// 验证通过后沉淀为项目级可复用部署脚本，同时在工具层收回业务源码写权限并守住防误删与密钥脱敏底线。
 package agent
 
 import (
 	"bytes"
 	"context"
 	"fmt"
+	"os"
 	"os/exec"
 	"runtime"
 	"strings"
@@ -20,15 +21,29 @@ import (
 	"pine/internal/llm"
 )
 
+// DeployScriptStore 定义部署代理读写项目级部署脚本（部署经验）所需的最小存储契约。
+type DeployScriptStore interface {
+	GetProjectDeployScript(ctx context.Context, orgID, projectID, deployTargetID, provider string) (*domain.ProjectDeployScript, error)
+	UpsertProjectDeployScript(ctx context.Context, ds domain.ProjectDeployScript) (domain.ProjectDeployScript, error)
+}
+
 // DeployAgentRequest 描述一次交由统一 Thin Harness 自主控制执行的部署请求。
 type DeployAgentRequest struct {
+	OrganizationID       string
+	ProjectID            string
 	ProjectName          string
 	ProjectSlug          string
+	Environment          string
+	DeployTargetID       string
 	VersionTag           string
-	Provider             string // docker_ssh | docker_local
+	Provider             string // docker_local | docker_ssh
 	WorkDir              string
 	Repositories         []domain.ProjectRepository
+	Network              string
+	EnvVars              map[string]string
+	RedactSecrets        []string
 	DeployNotes          string
+	PreviousScriptError  string // 快路径脚本执行失败转交 AI 自愈时的错误摘要
 	SSHHost              string
 	SSHPort              string
 	SSHUser              string
@@ -42,10 +57,7 @@ type DeployAgentRequest struct {
 	SteerProvider        harness.SteerProvider
 	OnTodosUpdate        func([]domain.AgentTodo)
 	OnTurnComplete       func(turn int, toolCalls int, msgs []llm.Message, totalIn, totalOut, lastIn int64)
-	OrganizationID       string
-	ProjectID            string
-	MemoryIndex          string
-	MemoryStore          MemoryStore
+	DeployScriptStore    DeployScriptStore
 	LLMRequest           llm.ChatRequest
 	CompactionLLMRequest *llm.ChatRequest
 	OnEvent              func(Event)
@@ -56,6 +68,7 @@ type DeployAgentResult struct {
 	Success          bool
 	AccessURL        string
 	HostPort         int
+	ScriptSaved      bool
 	Summary          string
 	CompactedSummary string
 	FailureReason    string
@@ -71,6 +84,16 @@ type DeployAgentResult struct {
 	DurationMS       int64
 }
 
+// deployScriptRuntimeState 在单次部署会话内追踪最近一次实测通过的脚本与保存状态，
+// 确保只能固化已经过真实执行验证的部署脚本。
+type deployScriptRuntimeState struct {
+	mu               sync.Mutex
+	lastPassedScript string
+	lastAccessURL    string
+	lastHostPort     int
+	scriptSaved      bool
+}
+
 // DeployAgent 封装运行在统一 Thin Harness 上的 Deploy Profile。
 type DeployAgent struct {
 	runner *harness.Runner
@@ -83,7 +106,7 @@ func NewDeployAgent(gw *llm.Gateway) *DeployAgent {
 	}
 }
 
-// Execute 通过统一 Thin Harness 执行自主部署、排错重试与健康验证，支持挂起确认与会话续跑。
+// Execute 通过统一 Thin Harness 执行脚本化自主部署、排错重试与健康验证，支持挂起确认与会话续跑。
 func (d *DeployAgent) Execute(ctx context.Context, req DeployAgentRequest) (*DeployAgentResult, error) {
 	start := time.Now()
 	emit := func(ev Event) {
@@ -102,8 +125,6 @@ func (d *DeployAgent) Execute(ctx context.Context, req DeployAgentRequest) (*Dep
 		defer sshRunner.Close()
 	}
 
-	remoteDir := fmt.Sprintf("/tmp/pine-deploy-%s", sanitizeDeployName(req.ProjectSlug))
-
 	targetDesc := "本机环境 (docker_local)"
 	hostDisplay := "127.0.0.1"
 	if req.Provider == "docker_ssh" && sshRunner != nil {
@@ -111,24 +132,18 @@ func (d *DeployAgent) Execute(ctx context.Context, req DeployAgentRequest) (*Dep
 		targetDesc = fmt.Sprintf("远程 SSH 服务器 %s（对外宿主机地址 %s）", sshRunner.Target(), hostDisplay)
 	}
 
-	// 将待发布工作区包装为仅支持文件读写的适配器，复用 Coding Profile 的文件原语（read_file/edit_file/write_file/find_files/grep_search）。
+	// 将待发布工作区包装为严格只读适配器，仅复用只读查看原语（read_file/find_files/grep_search），
+	// 明确收回业务代码编辑与写入权限（排除 edit_file/write_file/apply_patch/run_command）。
 	wsSbx := newDeployWorkspaceFS(req.WorkDir)
 	wsState := newCodingToolState()
 	baseTools := buildCodingToolRegistry(wsSbx, deployWorkspaceFSName, wsState)
-	// 部署工作区不需要本地 run_command（统一由 run_target_cmd 明确区分目标宿主机执行）。
-	tools := baseTools.CloneExcluding("run_command")
+	tools := baseTools.CloneExcluding("run_command", "edit_file", "write_file", "apply_patch")
 
-	// 注册 Deploy Profile 专属原语：upload_workspace / run_target_cmd / finish_deploy。
+	// 注册 Deploy Profile 专属原语：read_deploy_script / run_deploy_script / save_deploy_script / run_target_cmd / finish_deploy。
+	// 部署阶段不再挂载通用开发记忆工具，确保项目部署脚本是部署经验的唯一权威载体。
 	var finalOutcome atomic.Pointer[DeployAgentResult]
-	registerDeployTools(tools, req, sshRunner, remoteDir, &finalOutcome)
-	if req.MemoryStore != nil {
-		RegisterMemoryTools(tools, req.MemoryStore, MemoryToolOptions{
-			OrganizationID: req.OrganizationID,
-			ProjectID:      req.ProjectID,
-			ReadOnly:       false,
-			AllowOrgWrite:  false,
-		})
-	}
+	scriptState := &deployScriptRuntimeState{}
+	registerDeployTools(tools, req, sshRunner, scriptState, &finalOutcome)
 
 	sysPrompt := buildDeploySystemPrompt(req, targetDesc, hostDisplay)
 	deployLLM := req.LLMRequest
@@ -148,7 +163,7 @@ func (d *DeployAgent) Execute(ctx context.Context, req DeployAgentRequest) (*Dep
 		BaseLLMRequest:       deployLLM,
 		CompactionLLMRequest: req.CompactionLLMRequest,
 		ParentMaxTokens:      maxTokens,
-		BaseSystemHint:       fmt.Sprintf("部署目标：%s，本地工作区：%s", targetDesc, req.WorkDir),
+		BaseSystemHint:       fmt.Sprintf("部署目标：%s，只读发布源码目录：%s", targetDesc, req.WorkDir),
 		OnTodosUpdate: func(todos []domain.AgentTodo) {
 			todosMu.Lock()
 			latestTodos = append([]domain.AgentTodo(nil), todos...)
@@ -181,14 +196,17 @@ func (d *DeployAgent) Execute(ctx context.Context, req DeployAgentRequest) (*Dep
 			initialMsgs = append(initialMsgs, llm.Message{Role: "user", Content: ins})
 		}
 	} else {
-		userMsg := fmt.Sprintf("请将项目 %s（版本 %s）部署到 %s，并完成真实健康验证。", req.ProjectName, req.VersionTag, targetDesc)
+		userMsg := fmt.Sprintf("请通过可复用的部署脚本将项目 %s（版本 %s）部署到 %s，完成真实健康验证并沉淀该项目的部署脚本。", req.ProjectName, req.VersionTag, targetDesc)
+		if prevErr := strings.TrimSpace(req.PreviousScriptError); prevErr != "" {
+			userMsg += "\n\n上次已沉淀部署脚本直接执行失败，报错信息如下，请读取现有脚本排错修复后重新验证并更新：\n" + prevErr
+		}
 		if ins := strings.TrimSpace(req.Instruction); ins != "" {
 			userMsg += "\n附加指令：" + ins
 		}
 		initialMsgs = []llm.Message{{Role: "user", Content: userMsg}}
 	}
 
-	emit(Event{Kind: "ai", Text: fmt.Sprintf("统一 Thin Harness 部署代理已启动（模型：%s），正在接管发布流程...", deployLLM.Model)})
+	emit(Event{Kind: "ai", Text: fmt.Sprintf("统一 Thin Harness 部署代理已启动（模型：%s），正在通过脚本化流程接管发布...", deployLLM.Model)})
 
 	runRes, err := d.runner.Run(ctx, harness.RunRequest{
 		AgentID:              "main",
@@ -320,49 +338,192 @@ func registerDeployTools(
 	reg *harness.Registry,
 	req DeployAgentRequest,
 	sshRunner *deploy.SSHRunner,
-	defaultRemoteDir string,
+	scriptState *deployScriptRuntimeState,
 	finalOutcome *atomic.Pointer[DeployAgentResult],
 ) {
+	allSecrets := append([]string(nil), req.RedactSecrets...)
+	if strings.TrimSpace(req.SSHKey) != "" {
+		allSecrets = append(allSecrets, req.SSHKey)
+	}
+
+	reg.Register(harness.Tool{
+		ReadOnly: true,
+		Def: llm.ToolDef{
+			Name:        "read_deploy_script",
+			Description: "读取当前项目与部署目标已沉淀的可复用部署脚本（项目部署经验）及注意事项；首次部署或尚未保存时返回空。",
+			Parameters: map[string]any{
+				"type":       "object",
+				"properties": map[string]any{},
+			},
+		},
+		Execute: func(ctx context.Context, _ map[string]any, emit func(harness.Event)) harness.ToolResult {
+			if req.DeployScriptStore == nil || strings.TrimSpace(req.DeployTargetID) == "" {
+				return harness.ToolResult{Output: "当前部署目标未启用脚本持久化存储，尚无已保存的部署脚本。"}
+			}
+			ds, err := req.DeployScriptStore.GetProjectDeployScript(ctx, req.OrganizationID, req.ProjectID, req.DeployTargetID, req.Provider)
+			if err != nil {
+				return harness.ToolResult{Output: "error: 读取项目部署脚本失败: " + err.Error(), IsError: true}
+			}
+			if ds == nil || strings.TrimSpace(ds.Script) == "" {
+				emit(harness.Event{Kind: "read", Text: "项目尚无已沉淀的部署脚本，需要首次编写并验证"})
+				return harness.ToolResult{Output: "当前项目在该部署目标下尚无已保存的部署脚本（首次部署）。"}
+			}
+			emit(harness.Event{Kind: "read", Text: fmt.Sprintf("读取项目部署脚本（最近验证版本：%s，来源：%s）", ds.LastVersionTag, ds.UpdatedBy)})
+			var sb strings.Builder
+			fmt.Fprintf(&sb, "目标类型：%s\n修改来源：%s\n", ds.Provider, ds.UpdatedBy)
+			if ds.LastVersionTag != "" {
+				fmt.Fprintf(&sb, "最近验证版本：%s\n", ds.LastVersionTag)
+			}
+			if ds.LastVerifiedAt != nil {
+				fmt.Fprintf(&sb, "最近验证时间：%s\n", ds.LastVerifiedAt.Format(time.RFC3339))
+			}
+			if strings.TrimSpace(ds.Notes) != "" {
+				fmt.Fprintf(&sb, "部署说明：\n%s\n", strings.TrimSpace(ds.Notes))
+			}
+			sb.WriteString("\n```sh\n")
+			sb.WriteString(ds.Script)
+			sb.WriteString("\n```")
+			return harness.ToolResult{Output: sb.String()}
+		},
+	})
+
 	reg.Register(harness.Tool{
 		ReadOnly: false,
 		Def: llm.ToolDef{
-			Name:        "upload_workspace",
-			Description: "将本地待发布工作区（排除 .git）打包上传并解压到远程 SSH 服务器目录。",
+			Name:        "run_deploy_script",
+			Description: "使用平台统一执行引擎在目标环境真实执行参数化 POSIX sh 部署脚本（自动注入 PINE_* 环境变量与运行时项目环境变量，并在结束后自动清理临时构建目录）。部署必须通过本工具执行脚本完成。",
 			Parameters: map[string]any{
-				"type": "object",
+				"type":     "object",
+				"required": []string{"script"},
 				"properties": map[string]any{
-					"remote_dir": map[string]any{
-						"type":        "string",
-						"description": "远端目标目录，留空则默认使用 " + defaultRemoteDir,
-					},
+					"script":      map[string]any{"type": "string", "description": "完整的 POSIX sh 部署脚本正文（引用 PINE_WORK_DIR / PINE_BUILD_DIR / PINE_IMAGE_REF / PINE_CONTAINER_NAME / PINE_DOCKER_LABELS 等变量）"},
+					"timeout_sec": map[string]any{"type": "integer", "description": "可选超时秒数（默认 300，上限 600）"},
 				},
 			},
 		},
 		Execute: func(ctx context.Context, args map[string]any, emit func(harness.Event)) harness.ToolResult {
-			if sshRunner == nil {
-				return harness.ToolResult{Output: "当前为本地部署模式，无需通过 SSH 上传，可直接在工作区 " + req.WorkDir + " 构建。"}
+			script := deploy.NormalizeScript(strArg(args, "script"))
+			if script == "" {
+				return harness.ToolResult{Output: "error: script 不能为空", IsError: true}
 			}
-			rdir := strings.TrimSpace(strArg(args, "remote_dir"))
-			if rdir == "" {
-				rdir = defaultRemoteDir
+			timeoutSec := intArg(args, "timeout_sec", 300)
+			if timeoutSec <= 0 {
+				timeoutSec = 300
 			}
-			if rdir == "/" || rdir == "." || strings.Contains(rdir, "..") {
-				return harness.ToolResult{Output: "error: 拒绝向不安全的远端目录上传: " + rdir, IsError: true}
-			}
-			emit(harness.Event{Kind: "cmd", Text: fmt.Sprintf("$ upload %s -> %s:%s", req.WorkDir, sshRunner.Target(), rdir)})
-			upCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
-			defer cancel()
-			out, err := sshRunner.UploadDir(upCtx, req.WorkDir, rdir)
+			timeoutSec = min(timeoutSec, maxCmdTimeoutSec)
+
+			emit(harness.Event{Kind: "cmd", Text: fmt.Sprintf("$ run_deploy_script (%d 字节，%s)", len(script), req.Provider)})
+			res, err := deploy.RunDeployScript(ctx, deploy.ScriptRunRequest{
+				OrganizationID: req.OrganizationID,
+				ProjectName:    req.ProjectName,
+				ProjectSlug:    req.ProjectSlug,
+				Environment:    req.Environment,
+				Provider:       req.Provider,
+				VersionTag:     req.VersionTag,
+				WorkDir:        req.WorkDir,
+				Network:        req.Network,
+				EnvVars:        req.EnvVars,
+				RedactSecrets:  allSecrets,
+				SSHRunner:      sshRunner,
+				Script:         script,
+				Timeout:        time.Duration(timeoutSec) * time.Second,
+			})
 			if err != nil {
-				msg := sanitizeDeployOutput(strings.TrimSpace(out), req.SSHKey)
-				if msg == "" {
-					msg = sanitizeDeployOutput(err.Error(), req.SSHKey)
+				out := ""
+				if res != nil {
+					out = harness.TruncateLinesHeadTail(res.Output, cmdOutputHeadLines, cmdOutputTailLines)
 				}
-				emit(harness.Event{Kind: "err", Text: "上传失败: " + harness.TruncateHeadTail(msg, 400)})
-				return harness.ToolResult{Output: "error: 上传失败: " + harness.TruncateHeadTail(msg, 2000), IsError: true}
+				emit(harness.Event{Kind: "err", Text: "部署脚本执行失败：" + harness.TruncateHeadTail(err.Error()+"\n"+out, 500)})
+				return harness.ToolResult{
+					Output:  fmt.Sprintf("error: %v\noutput:\n%s", err, out),
+					IsError: true,
+				}
 			}
-			emit(harness.Event{Kind: "ok", Text: "✓ 已上传发布目录至 " + rdir})
-			return harness.ToolResult{Output: "ok: 上传成功，远端目录为 " + rdir}
+
+			scriptState.mu.Lock()
+			scriptState.lastPassedScript = script
+			if res.AccessURL != "" {
+				scriptState.lastAccessURL = res.AccessURL
+			}
+			if res.HostPort > 0 {
+				scriptState.lastHostPort = res.HostPort
+			}
+			scriptState.mu.Unlock()
+
+			clipped := harness.TruncateLinesHeadTail(res.Output, cmdOutputHeadLines, cmdOutputTailLines)
+			emit(harness.Event{Kind: "ok", Text: fmt.Sprintf("✓ 部署脚本执行成功（耗时 %dms，容器 %s）", res.DurationMS, res.ContainerName)})
+			var sb strings.Builder
+			fmt.Fprintf(&sb, "exit_code=0\ncontainer_name=%s\nimage_ref=%s\nduration_ms=%d\n", res.ContainerName, res.ImageRef, res.DurationMS)
+			if res.AccessURL != "" {
+				fmt.Fprintf(&sb, "access_url=%s\n", res.AccessURL)
+			}
+			if res.HostPort > 0 {
+				fmt.Fprintf(&sb, "host_port=%d\n", res.HostPort)
+			}
+			sb.WriteString("output:\n")
+			sb.WriteString(clipped)
+			return harness.ToolResult{Output: sb.String()}
+		},
+	})
+
+	reg.Register(harness.Tool{
+		ReadOnly: false,
+		Def: llm.ToolDef{
+			Name:        "save_deploy_script",
+			Description: "将已通过 run_deploy_script 真实执行并完成健康验证的参数化部署脚本保存为本项目的部署经验，供后续常规发布直接 0 Token 确定性复用。",
+			Parameters: map[string]any{
+				"type":     "object",
+				"required": []string{"script"},
+				"properties": map[string]any{
+					"script": map[string]any{"type": "string", "description": "与最近一次 run_deploy_script 验证通过完全一致的部署脚本正文"},
+					"notes":  map[string]any{"type": "string", "description": "简明中文部署说明与环境注意事项（可选）"},
+				},
+			},
+		},
+		Execute: func(ctx context.Context, args map[string]any, emit func(harness.Event)) harness.ToolResult {
+			script := deploy.NormalizeScript(strArg(args, "script"))
+			notes := strings.TrimSpace(strArg(args, "notes"))
+			if err := deploy.ValidateDeployScript(script, allSecrets); err != nil {
+				return harness.ToolResult{Output: "error: " + err.Error(), IsError: true}
+			}
+
+			scriptState.mu.Lock()
+			passed := scriptState.lastPassedScript
+			scriptState.mu.Unlock()
+			if passed == "" || passed != script {
+				return harness.ToolResult{
+					Output:  "error: 只能保存已经通过 run_deploy_script 真实执行成功的完全一致脚本；请先调用 run_deploy_script 验证当前脚本后再保存。",
+					IsError: true,
+				}
+			}
+
+			if req.DeployScriptStore == nil || strings.TrimSpace(req.DeployTargetID) == "" {
+				scriptState.mu.Lock()
+				scriptState.scriptSaved = true
+				scriptState.mu.Unlock()
+				return harness.ToolResult{Output: "ok: 脚本已通过验证（当前目标未挂载持久化存储，跳过落库）"}
+			}
+
+			now := time.Now()
+			saved, err := req.DeployScriptStore.UpsertProjectDeployScript(ctx, domain.ProjectDeployScript{
+				OrganizationID: req.OrganizationID,
+				ProjectID:      req.ProjectID,
+				DeployTargetID: req.DeployTargetID,
+				Provider:       req.Provider,
+				Script:         script,
+				Notes:          notes,
+				LastVerifiedAt: &now,
+				LastVersionTag: req.VersionTag,
+				UpdatedBy:      "ai",
+			})
+			if err != nil {
+				return harness.ToolResult{Output: "error: 保存项目部署脚本失败: " + err.Error(), IsError: true}
+			}
+			scriptState.mu.Lock()
+			scriptState.scriptSaved = true
+			scriptState.mu.Unlock()
+			emit(harness.Event{Kind: "ok", Text: fmt.Sprintf("✓ 已沉淀项目部署脚本（目标类型：%s，版本：%s）", saved.Provider, req.VersionTag)})
+			return harness.ToolResult{Output: fmt.Sprintf("ok: 已保存项目部署脚本（id=%s），后续常规发布将优先直接执行该脚本。", saved.ID)}
 		},
 	})
 
@@ -370,13 +531,13 @@ func registerDeployTools(
 		ReadOnly: false,
 		Def: llm.ToolDef{
 			Name:        "run_target_cmd",
-			Description: "在部署目标主机（远程 SSH 或本机）执行 Shell 命令，用于检查端口、构建镜像、启动容器、查看日志与健康验证。",
+			Description: "在部署目标主机（远程 SSH 或本机）执行轻量探查或验证命令（查看环境、容器状态、日志与健康探测）；正式构建与启动应编写脚本并通过 run_deploy_script 执行。",
 			Parameters: map[string]any{
 				"type":     "object",
 				"required": []string{"command"},
 				"properties": map[string]any{
 					"command":     map[string]any{"type": "string", "description": "要执行的 Shell 命令"},
-					"timeout_sec": map[string]any{"type": "integer", "description": "可选超时秒数（默认 180，上限 600）"},
+					"timeout_sec": map[string]any{"type": "integer", "description": "可选超时秒数（默认 120，上限 600）"},
 				},
 			},
 		},
@@ -388,13 +549,13 @@ func registerDeployTools(
 			if isDestructiveRootCmd(command) {
 				return harness.ToolResult{Output: "error: 命中物理防误删保护，已拦截高危根路径破坏命令", IsError: true}
 			}
-			timeoutSec := intArg(args, "timeout_sec", 180)
+			timeoutSec := intArg(args, "timeout_sec", 120)
 			if timeoutSec <= 0 {
-				timeoutSec = 180
+				timeoutSec = 120
 			}
 			timeoutSec = min(timeoutSec, maxCmdTimeoutSec)
 
-			emit(harness.Event{Kind: "cmd", Text: "$ " + sanitizeDeployOutput(command, req.SSHKey)})
+			emit(harness.Event{Kind: "cmd", Text: "$ " + redactSecrets(command, allSecrets)})
 			cmdCtx, cancel := context.WithTimeout(ctx, time.Duration(timeoutSec)*time.Second)
 			defer cancel()
 
@@ -417,7 +578,7 @@ func registerDeployTools(
 				out = strings.TrimSpace(buf.String())
 			}
 
-			cleanOut := sanitizeDeployOutput(out, req.SSHKey)
+			cleanOut := redactSecrets(out, allSecrets)
 			clipped := harness.TruncateLinesHeadTail(cleanOut, cmdOutputHeadLines, cmdOutputTailLines)
 			if err != nil {
 				emit(harness.Event{Kind: "info", Text: fmt.Sprintf("命令退出异常 (%v)：%s", err, harness.TruncateHeadTail(cleanOut, 500))})
@@ -437,7 +598,7 @@ func registerDeployTools(
 		ReadOnly: false,
 		Def: llm.ToolDef{
 			Name:        "finish_deploy",
-			Description: "在部署成功并完成真实健康验证，或确认存在无法绕过的环境障碍时调用此工具结束部署。",
+			Description: "在通过 run_deploy_script 部署成功、完成真实健康验证并调用 save_deploy_script 沉淀脚本后，或确认存在无法绕过的环境障碍时调用此工具结束部署。",
 			Parameters: map[string]any{
 				"type":     "object",
 				"required": []string{"success"},
@@ -457,16 +618,36 @@ func registerDeployTools(
 			failReason := strings.TrimSpace(strArg(args, "failure_reason"))
 			hostPort := intArg(args, "host_port", 0)
 
+			scriptState.mu.Lock()
+			saved := scriptState.scriptSaved
+			lastURL := scriptState.lastAccessURL
+			lastPort := scriptState.lastHostPort
+			scriptState.mu.Unlock()
+
+			if success && req.DeployScriptStore != nil && strings.TrimSpace(req.DeployTargetID) != "" && !saved {
+				return harness.ToolResult{
+					Output:  "error: 尚未将已验证通过的部署脚本沉淀为项目部署经验。请确保通过 run_deploy_script 跑通部署并调用 save_deploy_script 保存后，再调用 finish_deploy。",
+					IsError: true,
+				}
+			}
+			if accessURL == "" {
+				accessURL = lastURL
+			}
+			if hostPort <= 0 {
+				hostPort = lastPort
+			}
+
 			res := &DeployAgentResult{
 				Success:       success,
 				AccessURL:     accessURL,
 				HostPort:      hostPort,
+				ScriptSaved:   saved,
 				Summary:       summary,
 				FailureReason: failReason,
 			}
 			if success {
 				if res.Summary == "" {
-					res.Summary = fmt.Sprintf("AI 已完成部署并验证健康（%s）", res.AccessURL)
+					res.Summary = fmt.Sprintf("AI 已通过项目部署脚本完成发布并验证健康（%s）", res.AccessURL)
 				}
 				emit(harness.Event{Kind: "ok", Text: "✓ " + res.Summary})
 			} else {
@@ -495,25 +676,65 @@ func buildDeploySystemPrompt(req DeployAgentRequest, targetDesc, hostDisplay str
 			fmt.Fprintf(&reposBlock, "  - %s/ -> %s\n", r.MountPath, r.RepoURL)
 		}
 	}
-	base := fmt.Sprintf(`你是研发平台内的自治部署工程师，运行在统一 Thin Harness 上。你的目标是把已通过验收的项目可靠地部署到目标环境，并完成真实可访问性验证。
+	envKind := strings.TrimSpace(req.Environment)
+	if envKind == "" {
+		envKind = "production"
+	}
+	containerName := deploy.LocalContainerName(req.OrganizationID, req.ProjectSlug, envKind)
+	imageRef := deploy.ImageRef(req.OrganizationID, req.ProjectSlug, req.VersionTag)
+	runtimeEnvFact := ""
+	if (req.Provider == "" || req.Provider == "docker_local") && isRunningInLinuxContainer() {
+		runtimeEnvFact = "\n- 执行环境事实：当前命令与脚本运行在 Linux 容器内（挂载宿主机 Docker Socket），容器内无法直连宿主机 127.0.0.1 映射端口；健康探活可直接采用容器内探测或容器 IP 访问。"
+	}
+
+	return fmt.Sprintf(`你是研发平台内的自治部署工程师，运行在统一 Thin Harness 上。你的唯一职责是将平台已拉取到只读工作区的待发布版本，通过编写并实测可复用的参数化 POSIX sh 部署脚本可靠部署到目标环境，完成基础健康验证并沉淀该脚本供后续常规发布直接确定性复用。
 
 【客观信息】
-- 项目：%s（标识：%s，版本：%s）
-- 部署目标：%s%s
+- 项目：%s（标识：%s，环境：%s，版本：%s）
+- 部署目标：%s%s%s
+- 工作区源码为只读不可变发布快照（已通过验收并完成合并与打标）。
+- 规范容器名：%s；规范镜像名：%s
+- run_deploy_script 执行脚本时由平台统一注入的标准环境变量（脚本必须引用这些变量，严禁硬编码版本号、临时路径或明文密钥）：
+  - PINE_ORG_ID：当前组织 ID
+  - PINE_PROJECT_SLUG：当前项目标识
+  - PINE_WORK_DIR：本次只读发布源码目录（当前工作目录）
+  - PINE_BUILD_DIR：本次专属临时构建目录（用于生成 Dockerfile 等临时构建文件，结束后由平台自动清理）
+  - PINE_VERSION_TAG：发布版本号
+  - PINE_IMAGE_REF：规范镜像名（用于 docker build -t "$PINE_IMAGE_REF" 与一键回滚）
+  - PINE_CONTAINER_NAME：规范单活容器名（用于替换同项目旧实例）
+  - PINE_DOCKER_LABELS：平台受管归属标签（--label pine.managed=true --label pine.deploy=true --label pine.organization_id=... --label pine.project_slug=...）
+  - PINE_NETWORK：若项目配置了托管存储，则为专属 Docker 网络名（非空时加入 --network "$PINE_NETWORK"）
+  - PINE_HOST_DISPLAY：目标宿主机对外地址（%s）
+  - PINE_OUTPUT_FILE：可选输出文件路径（也可在标准输出打印 PINE_ACCESS_URL=... 与 PINE_HOST_PORT=...）
+  - 项目自身配置的环境变量与托管存储连接变量已直接注入执行进程环境
 - 用户部署说明：
 %s
 
 【期望目标】
-- 自主决定发布方式并完成部署，确保服务真实健康可访问；遇高风险操作或缺失必要外部凭据时，通过 ask_user 或 request_plan_review 请求用户确认。
+- 专注脚本化部署：先用 read_deploy_script 查看该项目是否已有部署脚本；直接基于工作区现有发布代码编写或修复可复用的 POSIX sh 脚本（set -eu 兼容），不核查业务需求范围、不比对历史需求或分支差异、不修改任何业务源码。
+- 同项目单活替换：脚本中通过 "$PINE_CONTAINER_NAME" 与 "$PINE_DOCKER_LABELS" 构建并替换当前项目的运行实例；清理本项目旧部署容器时必须同时匹配 label pine.deploy=true、pine.organization_id="$PINE_ORG_ID" 与 pine.project_slug="$PINE_PROJECT_SLUG"，确保同一项目只保留最新部署实例且绝不误删托管存储/沙箱容器、其他项目或平台自身容器。
+- 健康验证聚焦存活：部署脚本只验证服务进程存活与基础健康可达性（如容器 healthy 状态、健康检查端点或监听端口响应），不将易变的业务接口返回细节或具体业务断言写死在长期复用的部署脚本中。
+- 先实测再固化：通过 run_deploy_script 真实执行部署脚本并完成基础健康验证后，直接调用 save_deploy_script 沉淀为本项目部署脚本并调用 finish_deploy 结束（避免多余等待与重复复核）；遇高风险操作或缺失外部凭据时通过 ask_user 或 request_plan_review 请求用户确认。
 - 运行时的思考、推理过程与过程说明统一使用中文（代码标识符、路径与命令除外），便于用户实时理解部署进展。
-- 验证服务健康可访问后调用 finish_deploy(success=true, access_url="http://%s:<端口或路径>", host_port=<端口>, summary="简明中文总结")；若存在无法绕过的环境障碍，则调用 finish_deploy(success=false, failure_reason="明确原因")。`,
-		req.ProjectName, req.ProjectSlug, req.VersionTag,
-		targetDesc, reposBlock.String(), notesBlock, hostDisplay,
+- 完成后调用 finish_deploy(success=true, access_url="http://%s:<端口或路径>", host_port=<端口>, summary="简明中文总结")；若存在无法绕过的环境障碍，则调用 finish_deploy(success=false, failure_reason="明确原因")。`,
+		req.ProjectName, req.ProjectSlug, envKind, req.VersionTag,
+		targetDesc, reposBlock.String(), runtimeEnvFact,
+		containerName, imageRef, hostDisplay,
+		notesBlock, hostDisplay,
 	)
-	if req.MemoryStore != nil || strings.TrimSpace(req.MemoryIndex) != "" {
-		base += "\n" + FormatMemoryPromptSection(req.MemoryIndex, false)
+}
+
+func isRunningInLinuxContainer() bool {
+	if runtime.GOOS != "linux" {
+		return false
 	}
-	return base
+	if _, err := os.Stat("/.dockerenv"); err == nil {
+		return true
+	}
+	if _, err := os.Stat("/run/.containerenv"); err == nil {
+		return true
+	}
+	return false
 }
 
 func isDestructiveRootCmd(command string) bool {
@@ -525,25 +746,13 @@ func isDestructiveRootCmd(command string) bool {
 		strings.Contains(low, "dd if=/dev/zero of=/dev/")
 }
 
-func sanitizeDeployOutput(text, secret string) string {
-	if secret != "" && len(secret) >= 6 {
-		text = strings.ReplaceAll(text, secret, "***REDACTED***")
-	}
-	return text
-}
-
-func sanitizeDeployName(s string) string {
-	s = strings.ToLower(strings.TrimSpace(s))
-	if s == "" {
-		return "app"
-	}
-	var b strings.Builder
-	for _, r := range s {
-		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '-' {
-			b.WriteRune(r)
-		} else {
-			b.WriteByte('-')
+func redactSecrets(text string, secrets []string) string {
+	out := text
+	for _, sec := range secrets {
+		s := strings.TrimSpace(sec)
+		if len(s) >= 6 {
+			out = strings.ReplaceAll(out, s, "***REDACTED***")
 		}
 	}
-	return strings.Trim(b.String(), "-")
+	return out
 }

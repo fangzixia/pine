@@ -153,12 +153,12 @@ func (e *Exporter) Export(ctx context.Context, req Request) (*Result, error) {
 			Description:   projDet.Project.Description,
 			ProjectType:   projDet.Project.ProjectType,
 			TechStack:     projDet.Project.TechStack,
-			ManagedMode:   projDet.Project.ManagedMode,
+			ManagedMode:   projDet.Project.IsManaged(),
 			DefaultBranch: projDet.Project.DefaultBranch,
 		},
 		Data: make([]domain.ExportDataResourceResult, 0, len(projDet.Resources)),
 	}
-	if !projDet.Project.ManagedMode {
+	if !projDet.Project.IsManaged() {
 		for _, r := range projDet.Project.Repositories {
 			manifest.Project.ExternalRepositories = append(manifest.Project.ExternalRepositories, domain.ExportExternalRepoInfo{
 				Name:      r.Name,
@@ -246,7 +246,7 @@ func (e *Exporter) exportSource(
 		report(35, "dim", "已跳过源码导出（未勾选）")
 		return nil
 	}
-	if !proj.ManagedMode {
+	if !proj.IsManaged() {
 		status.Status = "skipped"
 		status.Reason = "项目绑定外部 Git 仓库，按归属原则跳过源码导出"
 		report(35, "info", "项目使用外部 Git 仓库，已按归属原则跳过源码打包（仓库地址已记入清单）")

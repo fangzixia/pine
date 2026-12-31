@@ -15,6 +15,8 @@ import type {
   MCPToolMeta,
   NotificationItem,
   Project,
+  ProjectDeployScript,
+  ProjectDeployScriptResponse,
   ProjectDetail,
   ProjectDomain,
   ProjectEnvVar,
@@ -246,6 +248,21 @@ export const projectsApi = {
   /** 删除 MCP 外部工具服务 */
   deleteMCPServer: (serverId: string) =>
     request<void>(`/api/v1/mcp-servers/${encodeURIComponent(serverId)}`, { method: 'DELETE' }),
+
+  /** 获取项目当前活跃部署目标已沉淀的可复用部署脚本 */
+  getProjectDeployScript: (projectId: string) =>
+    request<ProjectDeployScriptResponse>(`/api/v1/projects/${encodeURIComponent(projectId)}/deploy-script`),
+  /** 人工保存或微调项目当前活跃部署目标的部署脚本 */
+  saveProjectDeployScript: (projectId: string, payload: { script: string; notes?: string }) =>
+    request<ProjectDeployScript>(`/api/v1/projects/${encodeURIComponent(projectId)}/deploy-script`, {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
+  /** 重置并清空项目当前活跃部署目标的部署脚本 */
+  deleteProjectDeployScript: (projectId: string) =>
+    request<{ deleted: boolean }>(`/api/v1/projects/${encodeURIComponent(projectId)}/deploy-script`, {
+      method: 'DELETE',
+    }),
 
   /** 获取平台预置的企业级可视化产品风格样板 */
   listStylePresets: () => request<StylePreset[]>('/api/v1/style-presets'),

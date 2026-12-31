@@ -584,6 +584,9 @@ func (s *Server) handleCreateRequirementPR(w http.ResponseWriter, r *http.Reques
 	if err != nil {
 		return err
 	}
+	if projDet.Project.IsManaged() {
+		return apperr.BadRequest("MANAGED_REPO_NO_PR", "平台托管项目在验收通过时自动合并主分支并打版本标签，无需创建外部 Pull Request")
+	}
 	primary, ok := projDet.Project.PrimaryRepository()
 	if !ok || strings.TrimSpace(primary.RepoURL) == "" {
 		return apperr.BadRequest("NO_REMOTE_REPO", "该项目未绑定外部 Git 仓库")
@@ -639,6 +642,9 @@ func (s *Server) handleMergeRequirementPR(w http.ResponseWriter, r *http.Request
 	projDet, err := s.repo.GetProjectDetail(r.Context(), org.OrganizationID, det.Requirement.ProjectID)
 	if err != nil {
 		return err
+	}
+	if projDet.Project.IsManaged() {
+		return apperr.BadRequest("MANAGED_REPO_NO_PR", "平台托管项目无需合并外部 Pull Request")
 	}
 	primary, ok := projDet.Project.PrimaryRepository()
 	if !ok {

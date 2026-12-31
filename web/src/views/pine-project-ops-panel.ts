@@ -5,9 +5,10 @@ import {
   ApiClientError,
   type DomainDNSInstructions,
   type PreviewShareLink,
+  type ProjectDeployScript,
   type ProjectDomain,
 } from '../api/client';
-import { appState } from '../state/app-state';
+import { appState, formatRelativeTime } from '../state/app-state';
 import {
   pineBadgeStyles,
   pineBaseStyles,
@@ -17,6 +18,7 @@ import {
 } from '../styles/primitives';
 import { pineIcon } from '../components/pine-icons';
 import '../components/pine-empty-state';
+import '../components/ui/pine-markdown';
 import './pine-project-style-panel';
 
 /**
@@ -31,9 +33,14 @@ export class PineProjectOpsPanel extends LitElement {
   /** 展示场景：overview（项目概览资产）| deploy（部署运维托管） */
   @property({ type: String }) mode: 'overview' | 'deploy' = 'overview';
 
-  @state() private tab: 'style' | 'share' | 'domain' | 'diagnose' = 'style';
+  @state() private tab: 'style' | 'share' | 'script' | 'domain' | 'diagnose' = 'style';
   @state() private domains: ProjectDomain[] = [];
   @state() private shareLinks: PreviewShareLink[] = [];
+  @state() private deployScript: ProjectDeployScript | null = null;
+  @state() private deployScriptProvider: 'docker_local' | 'docker_ssh' = 'docker_local';
+  @state() private scriptDraft = '';
+  @state() private scriptNotesDraft = '';
+  @state() private editingScript = false;
 
   @state() private domainHost = '';
   @state() private caddySnippet = '';
@@ -106,14 +113,28 @@ export class PineProjectOpsPanel extends LitElement {
         margin-top: 8px;
       }
       .diag-box {
-        padding: 14px;
-        border-radius: 10px;
-        background: var(--pine-primary-soft);
+        padding: 16px 18px;
+        border-radius: var(--pine-radius-md, 10px);
+        background: var(--pine-surface);
         border: 1px solid var(--pine-border);
-        font-size: 13px;
-        line-height: 1.65;
-        white-space: pre-wrap;
         margin-top: 12px;
+        color: var(--pine-text);
+      }
+      .diag-head {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        margin-bottom: 12px;
+        padding-bottom: 10px;
+        border-bottom: 1px solid var(--pine-border-subtle);
+      }
+      .diag-title {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        font-size: 13px;
+        font-weight: 600;
         color: var(--pine-text);
       }
     `,
@@ -121,7 +142,7 @@ export class PineProjectOpsPanel extends LitElement {
 
   protected override updated(changed: Map<string, unknown>): void {
     if (changed.has('mode')) {
-      this.tab = this.mode === 'deploy' ? 'domain' : 'style';
+      this.tab = this.mode === 'deploy' ? 'script' : 'style';
     }
     if (changed.has('projectId') && this.projectId) {
       void this.loadAll();
@@ -135,15 +156,80 @@ export class PineProjectOpsPanel extends LitElement {
     if (!targetProjectId) return;
     const seq = ++this.loadSeq;
     try {
-      const [doms, links] = await Promise.all([
+      const [doms, links, dsRes] = await Promise.all([
         api.listProjectDomains(targetProjectId),
         api.listPreviewShareLinks(targetProjectId),
+        api.getProjectDeployScript(targetProjectId).catch(() => null),
       ]);
       if (!this.isConnected || seq !== this.loadSeq || this.projectId !== targetProjectId) return;
       this.domains = doms;
       this.shareLinks = links;
+      if (dsRes) {
+        this.deployScriptProvider = dsRes.provider;
+        this.deployScript = dsRes.script;
+        if (!this.editingScript) {
+          this.scriptDraft = dsRes.script?.script ?? '';
+          this.scriptNotesDraft = dsRes.script?.notes ?? '';
+        }
+      }
     } catch {
       // 忽略静默刷新失败
+    }
+  }
+
+  /** 保存人工编辑的项目部署脚本。 */
+  private async handleSaveDeployScript(): Promise<void> {
+    if (!appState.can('project:manage')) {
+      appState.showToast('当前角色无权修改项目部署脚本', 'warning');
+      return;
+    }
+    if (!this.scriptDraft.trim()) {
+      appState.showToast('部署脚本不能为空', 'warning');
+      return;
+    }
+    this.busy = true;
+    try {
+      const saved = await api.saveProjectDeployScript(this.projectId, {
+        script: this.scriptDraft,
+        notes: this.scriptNotesDraft.trim(),
+      });
+      this.deployScript = saved;
+      this.scriptDraft = saved.script;
+      this.scriptNotesDraft = saved.notes;
+      this.editingScript = false;
+      appState.showToast('已保存项目部署脚本', 'success');
+    } catch (e) {
+      appState.showToast(e instanceof ApiClientError ? e.message : '保存部署脚本失败', 'danger');
+    } finally {
+      this.busy = false;
+    }
+  }
+
+  /** 清空已保存的项目部署脚本，下次部署重新由 AI 探索生成。 */
+  private async handleResetDeployScript(): Promise<void> {
+    if (!appState.can('project:manage')) {
+      appState.showToast('当前角色无权重置项目部署脚本', 'warning');
+      return;
+    }
+    const ok = await appState.confirm({
+      title: '重置项目部署脚本？',
+      message: '清空后，下次上线发布将由 AI 重新探索环境并生成新的部署脚本。',
+      confirmText: '确认重置',
+      tone: 'danger',
+    });
+    if (!ok) return;
+    this.busy = true;
+    try {
+      await api.deleteProjectDeployScript(this.projectId);
+      this.deployScript = null;
+      this.scriptDraft = '';
+      this.scriptNotesDraft = '';
+      this.editingScript = false;
+      appState.showToast('已清空项目部署脚本', 'success');
+    } catch (e) {
+      appState.showToast(e instanceof ApiClientError ? e.message : '重置部署脚本失败', 'danger');
+    } finally {
+      this.busy = false;
     }
   }
 
@@ -322,6 +408,13 @@ export class PineProjectOpsPanel extends LitElement {
               : html`
                   <button
                     type="button"
+                    class="${this.tab === 'script' ? 'active' : ''}"
+                    @click=${() => (this.tab = 'script')}
+                  >
+                    ${pineIcon('terminal', 13)} 部署脚本 ${this.deployScript ? '· 已沉淀' : ''}
+                  </button>
+                  <button
+                    type="button"
                     class="${this.tab === 'domain' ? 'active' : ''}"
                     @click=${() => (this.tab = 'domain')}
                   >
@@ -344,6 +437,130 @@ export class PineProjectOpsPanel extends LitElement {
                 <span class="dot pulse" style="background:var(--pine-ai);"></span>
                 <span>AI 正在诊断线上运行报错日志...</span>
               </div>
+            `
+          : null}
+
+        ${this.tab === 'script'
+          ? html`
+              ${!this.deployScript && !this.editingScript
+                ? html`
+                    <pine-empty-state
+                      compact
+                      icon="terminal"
+                      title="暂无已沉淀的部署脚本"
+                      actionLabel=${appState.can('project:manage') ? '手动编写脚本' : ''}
+                      @action=${() => {
+                        this.editingScript = true;
+                      }}
+                    ></pine-empty-state>
+                  `
+                : html`
+                    <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:10px;">
+                      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                        <span class="badge st-neutral mono">${this.deployScriptProvider}</span>
+                        ${this.deployScript
+                          ? html`
+                              <span class="badge ${this.deployScript.updated_by === 'user' ? 'st-info' : 'st-ok'}">
+                                ${this.deployScript.updated_by === 'user' ? '人工维护' : 'AI 沉淀'}
+                              </span>
+                              ${this.deployScript.last_version_tag
+                                ? html`<span class="muted mono" style="font-size:12px;">最近验证：${this.deployScript.last_version_tag}</span>`
+                                : null}
+                              ${this.deployScript.last_verified_at
+                                ? html`<span class="muted" style="font-size:12px;">${formatRelativeTime(this.deployScript.last_verified_at)}</span>`
+                                : null}
+                            `
+                          : null}
+                      </div>
+                      <div style="display:flex;gap:6px;flex-wrap:wrap;">
+                        ${this.deployScript && !this.editingScript
+                          ? html`
+                              <button
+                                type="button"
+                                class="btn btn-outline btn-sm"
+                                @click=${() => void this.copyText(this.deployScript?.script ?? '', '部署脚本')}
+                              >
+                                复制脚本
+                              </button>
+                              ${appState.can('project:manage')
+                                ? html`
+                                    <button
+                                      type="button"
+                                      class="btn btn-outline btn-sm"
+                                      @click=${() => {
+                                        this.scriptDraft = this.deployScript?.script ?? '';
+                                        this.scriptNotesDraft = this.deployScript?.notes ?? '';
+                                        this.editingScript = true;
+                                      }}
+                                    >
+                                      编辑
+                                    </button>
+                                    <button
+                                      type="button"
+                                      class="btn btn-ghost btn-sm"
+                                      ?disabled=${this.busy}
+                                      @click=${() => void this.handleResetDeployScript()}
+                                    >
+                                      重置
+                                    </button>
+                                  `
+                                : null}
+                            `
+                          : html`
+                              <button
+                                type="button"
+                                class="btn btn-outline btn-sm"
+                                ?disabled=${this.busy}
+                                @click=${() => {
+                                  this.editingScript = false;
+                                  this.scriptDraft = this.deployScript?.script ?? '';
+                                  this.scriptNotesDraft = this.deployScript?.notes ?? '';
+                                }}
+                              >
+                                取消
+                              </button>
+                              <button
+                                type="button"
+                                class="btn btn-primary btn-sm"
+                                ?disabled=${this.busy}
+                                @click=${() => void this.handleSaveDeployScript()}
+                              >
+                                ${this.busy ? '保存中...' : '保存脚本'}
+                              </button>
+                            `}
+                      </div>
+                    </div>
+
+                    ${this.editingScript
+                      ? html`
+                          <div style="display:flex;flex-direction:column;gap:10px;">
+                            <textarea
+                              class="textarea mono"
+                              rows="12"
+                              placeholder="#!/bin/sh&#10;set -eu"
+                              .value=${this.scriptDraft}
+                              @input=${(e: Event) => {
+                                this.scriptDraft = (e.target as HTMLTextAreaElement).value;
+                              }}
+                            ></textarea>
+                            <textarea
+                              class="textarea"
+                              rows="2"
+                              placeholder="部署注意事项（可选）"
+                              .value=${this.scriptNotesDraft}
+                              @input=${(e: Event) => {
+                                this.scriptNotesDraft = (e.target as HTMLTextAreaElement).value;
+                              }}
+                            ></textarea>
+                          </div>
+                        `
+                      : html`
+                          ${this.deployScript?.notes
+                            ? html`<div class="muted" style="font-size:12.5px;margin-bottom:8px;white-space:pre-wrap;">${this.deployScript.notes}</div>`
+                            : null}
+                          <div class="mono-box" style="max-height:360px;">${this.deployScript?.script ?? ''}</div>
+                        `}
+                  `}
             `
           : null}
 
@@ -527,7 +744,23 @@ export class PineProjectOpsPanel extends LitElement {
                   this.runtimeLogs = (e.target as HTMLTextAreaElement).value;
                 }}
               ></textarea>
-              ${this.diagnosisText ? html`<div class="diag-box">${this.diagnosisText}</div>` : null}
+              ${this.diagnosisText
+                ? html`
+                    <div class="diag-box">
+                      <div class="diag-head">
+                        <span class="diag-title">${pineIcon('sparkles', 14)} AI 诊断结论</span>
+                        <button
+                          type="button"
+                          class="btn btn-outline btn-sm"
+                          @click=${() => void this.copyText(this.diagnosisText, 'AI 诊断结论')}
+                        >
+                          复制内容
+                        </button>
+                      </div>
+                      <pine-markdown .content=${this.diagnosisText}></pine-markdown>
+                    </div>
+                  `
+                : null}
             `
           : null}
       </section>

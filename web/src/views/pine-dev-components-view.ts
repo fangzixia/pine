@@ -469,6 +469,13 @@ export class PineDevComponentsView extends LitElement {
           </div>
           <pine-log-viewer .logs=${SAMPLE_LOGS} running></pine-log-viewer>
         </div>
+
+        <section class="card card-pad stack-sm">
+          <h2 class="section-title">安全 Markdown 渲染（&lt;pine-markdown&gt;）</h2>
+          <pine-markdown
+            .content=${'### 根因分析\n\n服务绑定在 `127.0.0.1:8080`，外部流量无法访问。\n\n| 检查项 | 状态 | 建议 |\n| --- | --- | --- |\n| 监听地址 | 异常 | 改为 `0.0.0.0:8080` |\n| 恢复中间件 | 未启用 | 补充 `middleware.Recover()` |\n\n- [x] 已定位监听地址问题\n- [ ] 待补充启动日志与健康检查\n\n```go\naddr := os.Getenv("LISTEN_ADDR")\nif addr == "" {\n\taddr = ":8080"\n}\n```'}
+          ></pine-markdown>
+        </section>
       </div>
     `;
   }

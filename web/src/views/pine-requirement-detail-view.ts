@@ -27,7 +27,6 @@ import '../components/pine-status-stepper';
 import '../components/pine-device-preview';
 import '../components/pine-charts';
 import '../components/pine-agent-panel';
-import '../components/pine-markdown';
 import '../components/pine-self-test-card';
 import '../components/pine-nonweb-acceptance';
 import '../components/pine-empty-state';
@@ -1682,14 +1681,14 @@ export class PineRequirementDetailView extends LitElement {
                               <details class="tech-drawer" style="margin-top:14px;">
                                 <summary>查看原始需求输入</summary>
                                 <div class="tech-drawer-body">
-                                  <div style="font-size:13px;line-height:1.7;white-space:pre-wrap;">${r.description}</div>
+                                  <pine-markdown compact .content=${r.description}></pine-markdown>
                                 </div>
                               </details>
                             `
                           : null}
                       `
                     : r.description
-                      ? html`<p style="margin:0;font-size:13.5px;line-height:1.7;white-space:pre-wrap;color:var(--pine-text);">${r.description}</p>`
+                      ? html`<pine-markdown .content=${r.description}></pine-markdown>`
                       : html`<pine-empty-state compact icon="file-text" title="暂无需求说明"></pine-empty-state>`}
                   ${r.plan_markdown && r.plan_markdown.trim() !== (r.clarified_prd || '').trim()
                     ? html`

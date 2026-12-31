@@ -16,6 +16,7 @@ import (
 	"net/url"
 	"os"
 	"path"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -718,6 +719,152 @@ func (d *Driver) ResolveEndpoint(ctx context.Context, id string, port int) (stri
 	}
 	endpointHost, endpointPort := resolveContainerEndpoint(inspect, netName, port, selfID == "")
 	return fmt.Sprintf("http://%s:%d", endpointHost, endpointPort), nil
+}
+
+// ResolveDeployEndpoint 定位指定项目当前运行中的平台受管部署容器，并返回控制面真实可达的 HTTP 基地址。
+// 当控制面运行在独立 Docker 容器中时，自动确保控制面接入目标容器所在网络并返回容器内网 IP 与端口；
+// 当控制面运行在宿主机时，优先返回 127.0.0.1 宿主机映射端口。
+func (d *Driver) ResolveDeployEndpoint(ctx context.Context, orgID, projectSlug, hintURL string) (string, error) {
+	orgID = strings.TrimSpace(orgID)
+	projectSlug = strings.TrimSpace(projectSlug)
+	if orgID == "" || projectSlug == "" {
+		return "", fmt.Errorf("组织 ID 与项目标识不能为空")
+	}
+	cli, err := d.getClient()
+	if err != nil {
+		return "", err
+	}
+	args := filters.NewArgs(
+		filters.Arg("label", "pine.deploy=true"),
+		filters.Arg("label", "pine.organization_id="+orgID),
+		filters.Arg("label", "pine.project_slug="+projectSlug),
+		filters.Arg("status", "running"),
+	)
+	ctrs, err := cli.ContainerList(ctx, container.ListOptions{Filters: args})
+	if err != nil {
+		return "", fmt.Errorf("查询项目部署容器失败: %w", err)
+	}
+	if len(ctrs) == 0 {
+		return "", fmt.Errorf("未找到项目 %s 运行中的受管部署容器", projectSlug)
+	}
+
+	hintPort := parseURLPort(hintURL)
+	slices.SortFunc(ctrs, func(a, b container.Summary) int {
+		if a.Created > b.Created {
+			return -1
+		}
+		if a.Created < b.Created {
+			return 1
+		}
+		return strings.Compare(a.ID, b.ID)
+	})
+
+	selected := ctrs[0]
+	if hintPort > 0 {
+		for _, c := range ctrs {
+			for _, p := range c.Ports {
+				if int(p.PublicPort) == hintPort {
+					selected = c
+					break
+				}
+			}
+			if selected.ID == c.ID {
+				break
+			}
+		}
+	}
+
+	inspect, err := cli.ContainerInspect(ctx, selected.ID)
+	if err != nil {
+		return "", fmt.Errorf("检查部署容器网络失败: %w", err)
+	}
+	containerPort := detectDeployContainerPort(inspect, hintPort)
+	selfID := d.selfContainerID(ctx, cli)
+	if selfID == "" {
+		endpointHost, endpointPort := resolveContainerEndpoint(inspect, "", containerPort, true)
+		return fmt.Sprintf("http://%s:%d", endpointHost, endpointPort), nil
+	}
+
+	// 控制面运行在容器内：优先复用已共享的 Docker 网络，否则将控制面单向接入目标部署容器所在网络。
+	selfNets := make(map[string]struct{})
+	if selfInspect, serr := cli.ContainerInspect(ctx, selfID); serr == nil && selfInspect.NetworkSettings != nil {
+		for netName := range selfInspect.NetworkSettings.Networks {
+			selfNets[netName] = struct{}{}
+		}
+	}
+	if inspect.NetworkSettings != nil {
+		for netName, netw := range inspect.NetworkSettings.Networks {
+			if netw == nil || strings.TrimSpace(netw.IPAddress) == "" {
+				continue
+			}
+			if _, shared := selfNets[netName]; shared {
+				return fmt.Sprintf("http://%s:%d", strings.TrimSpace(netw.IPAddress), containerPort), nil
+			}
+		}
+		for netName, netw := range inspect.NetworkSettings.Networks {
+			if netName == "" || netName == "none" || netName == "host" || netw == nil || strings.TrimSpace(netw.IPAddress) == "" {
+				continue
+			}
+			_ = cli.NetworkConnect(ctx, netName, selfID, nil)
+			return fmt.Sprintf("http://%s:%d", strings.TrimSpace(netw.IPAddress), containerPort), nil
+		}
+	}
+	endpointHost, endpointPort := resolveContainerEndpoint(inspect, "", containerPort, false)
+	return fmt.Sprintf("http://%s:%d", endpointHost, endpointPort), nil
+}
+
+func parseURLPort(raw string) int {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return 0
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return 0
+	}
+	p, err := strconv.Atoi(strings.TrimSpace(u.Port()))
+	if err != nil || p <= 0 {
+		return 0
+	}
+	return p
+}
+
+func detectDeployContainerPort(inspect container.InspectResponse, hintHostPort int) int {
+	if inspect.NetworkSettings != nil {
+		if hintHostPort > 0 {
+			for portSpec, bindings := range inspect.NetworkSettings.Ports {
+				if portSpec.Proto() != "tcp" {
+					continue
+				}
+				for _, b := range bindings {
+					if hp, err := strconv.Atoi(strings.TrimSpace(b.HostPort)); err == nil && hp == hintHostPort {
+						if cp := portSpec.Int(); cp > 0 {
+							return cp
+						}
+					}
+				}
+			}
+		}
+		for portSpec, bindings := range inspect.NetworkSettings.Ports {
+			if portSpec.Proto() != "tcp" || len(bindings) == 0 {
+				continue
+			}
+			if cp := portSpec.Int(); cp > 0 {
+				return cp
+			}
+		}
+	}
+	if inspect.Config != nil {
+		for portSpec := range inspect.Config.ExposedPorts {
+			if portSpec.Proto() != "tcp" {
+				continue
+			}
+			if cp := portSpec.Int(); cp > 0 {
+				return cp
+			}
+		}
+	}
+	return 8080
 }
 
 // resolveContainerEndpoint 解析沙箱容器对控制面可达的主机与端口：

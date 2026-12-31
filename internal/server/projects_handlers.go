@@ -23,6 +23,7 @@ import (
 	"pine/internal/gitops"
 	"pine/internal/netguard"
 	"pine/internal/onboarding"
+	"pine/internal/storage"
 	"pine/internal/store"
 )
 
@@ -365,13 +366,13 @@ func (s *Server) handleCreateProject(w http.ResponseWriter, r *http.Request, org
 		}
 		slugChecked = true
 		body.Slug = slug
-		localRepo, initErr := onboarding.InitManagedRepository(r.Context(), org.OrganizationID, "", slug, name, body.Description, projectType)
-		if initErr != nil {
+		if _, initErr := onboarding.InitManagedRepository(r.Context(), org.OrganizationID, "", slug, name, body.Description, projectType); initErr != nil {
 			return fmt.Errorf("初始化平台托管仓库失败: %w", initErr)
 		}
+		managedRef := storage.ManagedRepoRef(org.OrganizationID, slug)
 		repos = append(repos, domain.ProjectRepository{
 			Name:      slug,
-			RepoURL:   localRepo,
+			RepoURL:   managedRef,
 			MountPath: slug,
 			IsPrimary: true,
 		})
@@ -683,21 +684,21 @@ func (s *Server) handleUpdateProject(w http.ResponseWriter, r *http.Request, org
 			if pt, ok := patch["project_type"].(string); ok && pt != "" {
 				targetType = pt
 			}
-			localRepo, initErr := onboarding.InitManagedRepository(r.Context(), org.OrganizationID, "", curProj.Slug, targetName, targetDesc, targetType)
-			if initErr != nil {
+			if _, initErr := onboarding.InitManagedRepository(r.Context(), org.OrganizationID, "", curProj.Slug, targetName, targetDesc, targetType); initErr != nil {
 				return fmt.Errorf("初始化平台托管仓库失败: %w", initErr)
 			}
+			managedRef := storage.ManagedRepoRef(org.OrganizationID, curProj.Slug)
 			patch["managed_mode"] = true
 			patch["repo_provider"] = "managed"
 			patch["repo_auth_type"] = "none"
-			patch["repo_url"] = localRepo
+			patch["repo_url"] = managedRef
 			if branch, ok := patch["default_branch"].(string); !ok || branch == "" {
 				patch["default_branch"] = "main"
 			}
 			newRepoCred = ""
 			reposToReplace = []domain.ProjectRepository{{
 				Name:      curProj.Slug,
-				RepoURL:   localRepo,
+				RepoURL:   managedRef,
 				MountPath: curProj.Slug,
 				IsPrimary: true,
 			}}
@@ -778,8 +779,12 @@ func (s *Server) handleUpdateProject(w http.ResponseWriter, r *http.Request, org
 
 func (s *Server) handleAddProjectRepository(w http.ResponseWriter, r *http.Request, org *auth.OrgContext, reqID string) error {
 	projectID := r.PathValue("id")
-	if _, err := s.repo.GetProjectDetail(r.Context(), org.OrganizationID, projectID); err != nil {
+	det, err := s.repo.GetProjectDetail(r.Context(), org.OrganizationID, projectID)
+	if err != nil {
 		return err
+	}
+	if det.Project.IsManaged() {
+		return apperr.Validation("当前项目为平台托管源码模式，请先切换为外部 Git 仓库再添加外部仓库地址", map[string]string{"repo_url": "托管项目不可直接添加外部仓库"})
 	}
 	var body struct {
 		Name      string `json:"name"`
@@ -814,8 +819,12 @@ func (s *Server) handleAddProjectRepository(w http.ResponseWriter, r *http.Reque
 
 func (s *Server) handleReplaceProjectRepositories(w http.ResponseWriter, r *http.Request, org *auth.OrgContext, reqID string) error {
 	projectID := r.PathValue("id")
-	if _, err := s.repo.GetProjectDetail(r.Context(), org.OrganizationID, projectID); err != nil {
+	det, err := s.repo.GetProjectDetail(r.Context(), org.OrganizationID, projectID)
+	if err != nil {
 		return err
+	}
+	if det.Project.IsManaged() {
+		return apperr.Validation("当前项目为平台托管源码模式，请先切换为外部 Git 仓库再修改仓库列表", map[string]string{"repositories": "托管项目不可直接修改外部仓库列表"})
 	}
 	var body struct {
 		Repositories []domain.ProjectRepository `json:"repositories"`
@@ -842,7 +851,15 @@ func (s *Server) handleReplaceProjectRepositories(w http.ResponseWriter, r *http
 }
 
 func (s *Server) handleDeleteProjectRepository(w http.ResponseWriter, r *http.Request, org *auth.OrgContext, reqID string) error {
-	if err := s.repo.DeleteProjectRepository(r.Context(), org.OrganizationID, r.PathValue("id"), r.PathValue("repoId")); err != nil {
+	projectID := r.PathValue("id")
+	det, err := s.repo.GetProjectDetail(r.Context(), org.OrganizationID, projectID)
+	if err != nil {
+		return err
+	}
+	if det.Project.IsManaged() {
+		return apperr.Validation("当前项目为平台托管源码模式，不能删除内置托管仓库记录", map[string]string{"repositories": "托管项目不可删除内置仓库"})
+	}
+	if err := s.repo.DeleteProjectRepository(r.Context(), org.OrganizationID, projectID, r.PathValue("repoId")); err != nil {
 		return err
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{"deleted": true}, reqID)
@@ -932,6 +949,121 @@ func (s *Server) handleUpdateDeployTarget(w http.ResponseWriter, r *http.Request
 	}
 	s.recordAudit(r.Context(), org, "deploy_target.update", "project", r.PathValue("id"), "更新部署目标为 "+body.Provider, map[string]any{"provider": body.Provider})
 	writeJSON(w, http.StatusOK, map[string]string{"provider": body.Provider}, reqID)
+	return nil
+}
+
+// resolveProjectActiveDeployTarget 解析项目当前生效的部署目标（优先 is_active=true）。
+func (s *Server) resolveProjectActiveDeployTarget(ctx context.Context, orgID, projectID string) (*domain.ProjectDeployTarget, error) {
+	det, err := s.repo.GetProjectDetail(ctx, orgID, projectID)
+	if err != nil {
+		return nil, err
+	}
+	for i := range det.DeployTargets {
+		if det.DeployTargets[i].IsActive {
+			return &det.DeployTargets[i], nil
+		}
+	}
+	if len(det.DeployTargets) > 0 {
+		return &det.DeployTargets[0], nil
+	}
+	return nil, nil
+}
+
+// handleGetDeployScript 读取当前项目活跃部署目标的可复用部署脚本（项目部署经验）。
+func (s *Server) handleGetDeployScript(w http.ResponseWriter, r *http.Request, org *auth.OrgContext, reqID string) error {
+	projectID := r.PathValue("id")
+	target, err := s.resolveProjectActiveDeployTarget(r.Context(), org.OrganizationID, projectID)
+	if err != nil {
+		return err
+	}
+	if target == nil {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"deploy_target_id": "",
+			"provider":         "docker_local",
+			"script":           nil,
+		}, reqID)
+		return nil
+	}
+	provider := strings.TrimSpace(target.Provider)
+	if provider == "" {
+		provider = "docker_local"
+	}
+	ds, err := s.repo.GetProjectDeployScript(r.Context(), org.OrganizationID, projectID, target.ID, provider)
+	if err != nil {
+		return err
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"deploy_target_id": target.ID,
+		"provider":         provider,
+		"script":           ds,
+	}, reqID)
+	return nil
+}
+
+// handleUpsertDeployScript 人工保存或微调当前项目活跃部署目标的部署脚本。
+func (s *Server) handleUpsertDeployScript(w http.ResponseWriter, r *http.Request, org *auth.OrgContext, reqID string) error {
+	projectID := r.PathValue("id")
+	var body struct {
+		Script string `json:"script"`
+		Notes  string `json:"notes"`
+	}
+	if err := decodeJSON(r, &body); err != nil {
+		return err
+	}
+	script := deploy.NormalizeScript(body.Script)
+	if err := deploy.ValidateDeployScript(script, nil); err != nil {
+		return apperr.Validation(err.Error(), map[string]string{"script": err.Error()})
+	}
+	target, err := s.resolveProjectActiveDeployTarget(r.Context(), org.OrganizationID, projectID)
+	if err != nil {
+		return err
+	}
+	if target == nil {
+		return apperr.BadRequest("NO_DEPLOY_TARGET", "项目尚未配置部署目标")
+	}
+	provider := strings.TrimSpace(target.Provider)
+	if provider == "" {
+		provider = "docker_local"
+	}
+	saved, err := s.repo.UpsertProjectDeployScript(r.Context(), domain.ProjectDeployScript{
+		OrganizationID: org.OrganizationID,
+		ProjectID:      projectID,
+		DeployTargetID: target.ID,
+		Provider:       provider,
+		Script:         script,
+		Notes:          strings.TrimSpace(body.Notes),
+		UpdatedBy:      "user",
+	})
+	if err != nil {
+		return err
+	}
+	s.recordAudit(r.Context(), org, "deploy_script.update", "project", projectID,
+		fmt.Sprintf("更新项目部署脚本（%s）", provider),
+		map[string]any{"deploy_target_id": target.ID, "provider": provider, "script_bytes": len(script)})
+	writeJSON(w, http.StatusOK, saved, reqID)
+	return nil
+}
+
+// handleDeleteDeployScript 重置并清空当前项目活跃部署目标的部署脚本，下次部署将重新由 AI 探索生成。
+func (s *Server) handleDeleteDeployScript(w http.ResponseWriter, r *http.Request, org *auth.OrgContext, reqID string) error {
+	projectID := r.PathValue("id")
+	target, err := s.resolveProjectActiveDeployTarget(r.Context(), org.OrganizationID, projectID)
+	if err != nil {
+		return err
+	}
+	if target != nil {
+		provider := strings.TrimSpace(target.Provider)
+		if provider == "" {
+			provider = "docker_local"
+		}
+		if err := s.repo.DeleteProjectDeployScript(r.Context(), org.OrganizationID, projectID, target.ID, provider); err != nil {
+			return err
+		}
+		s.recordAudit(r.Context(), org, "deploy_script.delete", "project", projectID,
+			fmt.Sprintf("重置项目部署脚本（%s）", provider),
+			map[string]any{"deploy_target_id": target.ID, "provider": provider})
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"deleted": true}, reqID)
 	return nil
 }
 

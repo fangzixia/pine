@@ -131,7 +131,8 @@ type ProjectRepository struct {
 
 // DeriveRepoMountPath 从 Git 仓库地址自动推导安全的相对挂载子目录名（如 https://github.com/org/web-app.git -> web-app）。
 func DeriveRepoMountPath(repoURL, fallback string) string {
-	trimmed := strings.TrimSpace(strings.TrimSuffix(repoURL, "/"))
+	trimmed := strings.ReplaceAll(strings.TrimSpace(repoURL), "\\", "/")
+	trimmed = strings.TrimSuffix(trimmed, "/")
 	trimmed = strings.TrimSuffix(trimmed, ".git")
 	if idx := strings.LastIndexAny(trimmed, "/:"); idx >= 0 && idx+1 < len(trimmed) {
 		trimmed = trimmed[idx+1:]
@@ -199,6 +200,11 @@ type Project struct {
 	UpdatedAt        time.Time           `json:"updated_at"`
 }
 
+// IsManaged 返回项目是否采用平台内置托管源码仓库模式。
+func (p Project) IsManaged() bool {
+	return p.ManagedMode || strings.TrimSpace(p.RepoProvider) == "managed"
+}
+
 // PrimaryRepository 返回项目的主仓库（若未显式标记则取第一个仓库）。
 func (p Project) PrimaryRepository() (ProjectRepository, bool) {
 	if len(p.Repositories) == 0 {
@@ -261,6 +267,22 @@ type ProjectDeployTarget struct {
 	SecretID       string         `json:"secret_id,omitempty"`
 	IsActive       bool           `json:"is_active"`
 	CreatedAt      time.Time      `json:"created_at"`
+}
+
+// ProjectDeployScript 表示归属于项目与部署目标的可复用 POSIX sh 部署脚本（项目部署经验载体）。
+type ProjectDeployScript struct {
+	ID             string     `json:"id"`
+	OrganizationID string     `json:"organization_id"`
+	ProjectID      string     `json:"project_id"`
+	DeployTargetID string     `json:"deploy_target_id"`
+	Provider       string     `json:"provider"` // docker_local | docker_ssh
+	Script         string     `json:"script"`
+	Notes          string     `json:"notes"`
+	LastVerifiedAt *time.Time `json:"last_verified_at,omitempty"`
+	LastVersionTag string     `json:"last_version_tag,omitempty"`
+	UpdatedBy      string     `json:"updated_by"` // ai | user
+	CreatedAt      time.Time  `json:"created_at"`
+	UpdatedAt      time.Time  `json:"updated_at"`
 }
 
 // ProjectEnvVar 表示项目环境变量配置。

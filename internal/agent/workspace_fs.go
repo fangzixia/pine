@@ -13,9 +13,9 @@ import (
 
 const deployWorkspaceFSName = "workspace_fs"
 
-// deployWorkspaceFS 将控制面发布暂存目录适配为仅支持文件读写的 sandbox.Provider，
-// 供 DeployAgent 复用 read_file / edit_file / write_file / find_files / grep_search 原语，
-// 禁止直接执行宿主命令（命令执行统一经由 DeployAgent 的 run_target_cmd）。
+// deployWorkspaceFS 将控制面发布暂存目录适配为严格只读的 sandbox.Provider，
+// 供 DeployAgent 复用 read_file / find_files / grep_search 只读查看项目清单与构建配置，
+// 禁止修改待发布业务代码，也禁止直接执行宿主命令（命令执行统一经由 DeployAgent 的 run_target_cmd）。
 type deployWorkspaceFS struct {
 	rootDir string
 }
@@ -47,16 +47,8 @@ func (f *deployWorkspaceFS) ReadFile(_ context.Context, _, relPath string) ([]by
 	return os.ReadFile(filepath.Join(f.rootDir, filepath.FromSlash(safe)))
 }
 
-func (f *deployWorkspaceFS) WriteFile(_ context.Context, _, relPath string, data []byte) error {
-	safe, err := sandbox.SafeRelPath(strings.TrimPrefix(filepath.ToSlash(relPath), "/"))
-	if err != nil {
-		return err
-	}
-	target := filepath.Join(f.rootDir, filepath.FromSlash(safe))
-	if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
-		return err
-	}
-	return os.WriteFile(target, data, 0o644)
+func (f *deployWorkspaceFS) WriteFile(_ context.Context, _, _ string, _ []byte) error {
+	return fmt.Errorf("部署工作区仅支持只读访问，禁止修改业务代码")
 }
 
 func (f *deployWorkspaceFS) ListFiles(_ context.Context, _, relDir string) ([]sandbox.FileEntry, error) {

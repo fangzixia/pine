@@ -252,6 +252,11 @@ func (s *Server) raw(pattern string, h http.HandlerFunc) {
 	s.engine.Handle(method, toGinPath(path), s.adaptRaw(h))
 }
 
+// rawAny 注册接受任意 HTTP 方法的标准处理器，供平台托管反代路由转发 REST API 请求。
+func (s *Server) rawAny(path string, h http.HandlerFunc) {
+	s.engine.Any(toGinPath(path), s.adaptRaw(h))
+}
+
 func (s *Server) adaptAuthed(h authedHandler) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		setPathValues(c)

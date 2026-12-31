@@ -158,6 +158,9 @@ func (s *Server) registerRoutes() {
 	s.api("PUT /api/v1/projects/{id}/repositories", authz.PermProjectManage, s.handleReplaceProjectRepositories)
 	s.api("DELETE /api/v1/projects/{id}/repositories/{repoId}", authz.PermProjectManage, s.handleDeleteProjectRepository)
 	s.api("POST /api/v1/projects/{id}/resources", authz.PermProjectManage, s.handleCreateResource)
+	s.api("GET /api/v1/projects/{id}/deploy-script", authz.PermProjectRead, s.handleGetDeployScript)
+	s.api("PUT /api/v1/projects/{id}/deploy-script", authz.PermProjectManage, s.handleUpsertDeployScript)
+	s.api("DELETE /api/v1/projects/{id}/deploy-script", authz.PermProjectManage, s.handleDeleteDeployScript)
 	s.api("POST /api/v1/projects/{id}/env-vars", authz.PermProjectManage, s.handleCreateEnvVar)
 	s.api("PUT /api/v1/projects/{id}/deploy-target", authz.PermProjectManage, s.handleUpdateDeployTarget)
 
@@ -217,8 +220,8 @@ func (s *Server) registerRoutes() {
 	// 预览与公开访问
 	s.api("GET /preview/{id}", authz.PermProjectRead, s.handlePreviewRouteAuth)
 	s.api("GET /preview/{id}/{rest...}", authz.PermProjectRead, s.handlePreviewRouteAuth)
-	s.raw("GET /apps/{slug}", s.handleHostedAppRoute)
-	s.raw("GET /apps/{slug}/{rest...}", s.handleHostedAppRoute)
+	s.rawAny("/apps/{slug}", s.handleHostedAppRoute)
+	s.rawAny("/apps/{slug}/{rest...}", s.handleHostedAppRoute)
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {

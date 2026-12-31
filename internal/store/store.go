@@ -122,6 +122,9 @@ type Repository interface {
 	BindDeploymentJob(ctx context.Context, depID, jobID string) error
 	UpdateDeploymentStatus(ctx context.Context, depID, status, slot string, steps []domain.DeploymentStep, durationMS int64) error
 	UpdateProjectEnvironmentURL(ctx context.Context, orgID, projectID, envKind, accessURL string) error
+	GetProjectDeployScript(ctx context.Context, orgID, projectID, deployTargetID, provider string) (*domain.ProjectDeployScript, error)
+	UpsertProjectDeployScript(ctx context.Context, ds domain.ProjectDeployScript) (domain.ProjectDeployScript, error)
+	DeleteProjectDeployScript(ctx context.Context, orgID, projectID, deployTargetID, provider string) error
 
 	ListLLMProviders(ctx context.Context, orgID string) ([]domain.OrgLLMProvider, error)
 	CreateLLMProvider(ctx context.Context, p domain.OrgLLMProvider) (domain.OrgLLMProvider, error)

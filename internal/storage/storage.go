@@ -17,6 +17,8 @@ import (
 const (
 	// EnvDataDir 是显式指定持久化数据根目录的环境变量名。
 	EnvDataDir = "PINE_DATA_DIR"
+	// ManagedRepoScheme 是平台托管仓库在数据库中持久化的跨平台逻辑地址前缀。
+	ManagedRepoScheme = "managed://"
 	// defaultUnixRoot 是 Unix 系统上未显式配置时的稳定持久化根目录。
 	defaultUnixRoot = "/var/lib/pine"
 
@@ -191,9 +193,34 @@ func OrgDir(base, orgID string) (string, error) {
 	return safeJoin(base, orgID)
 }
 
+// ManagedRepoRef 返回平台托管仓库的跨平台逻辑标识（managed://<orgID>/<slug>），
+// 避免在数据库中持久化宿主机操作系统相关的绝对路径。
+func ManagedRepoRef(orgID, slug string) string {
+	return ManagedRepoScheme + strings.TrimSpace(orgID) + "/" + strings.TrimSpace(slug)
+}
+
+// IsManagedRepoRef 判断地址是否为平台托管仓库的逻辑标识（managed://...）。
+func IsManagedRepoRef(raw string) bool {
+	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(raw)), ManagedRepoScheme)
+}
+
 // RepositoryDir 返回按租户隔离的托管仓库目录：<root>/repositories/<orgID>/<slug>。
 func RepositoryDir(orgID, slug string) (string, error) {
 	return RepositoryDirIn(RepositoriesDir(), orgID, slug)
+}
+
+// ResolveManagedRepoDir 解析平台托管项目的本地 Git 仓库绝对路径，并校验该仓库已初始化（存在 .git 目录）。
+// 托管仓库路径始终由当前 PINE_DATA_DIR 与 (orgID, slug) 动态推导，不依赖数据库中可能过时的宿主机路径。
+func ResolveManagedRepoDir(orgID, slug string) (string, error) {
+	dir, err := RepositoryDir(orgID, slug)
+	if err != nil {
+		return "", fmt.Errorf("解析托管仓库路径失败: %w", err)
+	}
+	st, serr := os.Stat(filepath.Join(dir, ".git"))
+	if serr != nil || !st.IsDir() {
+		return "", fmt.Errorf("平台托管仓库目录不存在或未初始化（%s）：如已切换运行环境或变更 PINE_DATA_DIR，请将原托管仓库数据迁移至当前存储根目录", dir)
+	}
+	return dir, nil
 }
 
 // RepositoryDirIn 返回指定仓库根目录 baseDir 下按租户隔离的托管仓库目录：<baseDir>/<orgID>/<slug>。

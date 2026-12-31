@@ -14,6 +14,7 @@ import (
 	"pine/internal/authz"
 	"pine/internal/domain"
 	"pine/internal/gitops"
+	"pine/internal/storage"
 )
 
 func (s *Server) handleListRequirements(w http.ResponseWriter, r *http.Request, org *auth.OrgContext, reqID string) error {
@@ -224,6 +225,27 @@ func (s *Server) handleTransitionRequirement(w http.ResponseWriter, r *http.Requ
 		var mergeFailures []string
 		if projDet, perr := s.repo.GetProjectDetail(r.Context(), org.OrganizationID, updated.ProjectID); perr != nil {
 			mergeFailures = append(mergeFailures, "读取项目仓库配置失败: "+perr.Error())
+		} else if projDet.Project.IsManaged() {
+			// 平台托管项目始终按当前 PINE_DATA_DIR 动态解析本地仓库目录，不依赖数据库历史绝对路径，
+			// 避免迁移数据目录或跨宿主机/容器运行时误触发外部 Git URL 校验。
+			repoDir, rerr := storage.ResolveManagedRepoDir(projDet.Project.OrganizationID, projDet.Project.Slug)
+			if rerr != nil {
+				mergeFailures = append(mergeFailures, fmt.Sprintf("%s: %v", projDet.Project.Slug, rerr))
+			} else {
+				defBranch := strings.TrimSpace(projDet.Project.DefaultBranch)
+				if defBranch == "" {
+					defBranch = "main"
+				}
+				gc := gitops.NewClient()
+				mergeCtx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+				sha, merr := gc.MergeAndTag(mergeCtx, repoDir, defBranch, updated.BranchName, releaseTag, "")
+				cancel()
+				if merr != nil {
+					mergeFailures = append(mergeFailures, fmt.Sprintf("%s: %v", projDet.Project.Slug, merr))
+				} else if sha != "" {
+					mergedSHA = sha
+				}
+			}
 		} else if len(projDet.Project.Repositories) > 0 {
 			gitToken := s.resolveProjectGitToken(r.Context(), org.OrganizationID, updated.ProjectID)
 			defBranch := strings.TrimSpace(projDet.Project.DefaultBranch)

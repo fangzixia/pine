@@ -348,6 +348,8 @@ export class PineDeploymentsView extends LitElement {
         return { cls: 'st-ai', label: '部署中' };
       case 'rolled_back':
         return { cls: 'st-warn', label: '已回滚' };
+      case 'superseded':
+        return { cls: 'st-muted', label: '已替换' };
       default:
         return { cls: 'st-muted', label: status };
     }
@@ -674,7 +676,7 @@ export class PineDeploymentsView extends LitElement {
 
       <details style="border:1px solid var(--pine-border);border-radius:var(--pine-radius-lg);background:var(--pine-surface);overflow:hidden;">
         <summary style="padding:14px 18px;cursor:pointer;font-size:13.5px;font-weight:600;color:var(--pine-text-secondary);user-select:none;">
-          域名与运维
+          部署脚本与运维
         </summary>
         <div style="padding:0 18px 18px;border-top:1px solid var(--pine-border-subtle);">
           <pine-project-ops-panel mode="deploy" .projectId=${this.projectId}></pine-project-ops-panel>

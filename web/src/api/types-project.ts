@@ -228,6 +228,29 @@ export interface DeploymentStep {
   duration_ms: number;
 }
 
+/** 归属于项目与部署目标的可复用 POSIX sh 部署脚本（项目部署经验）。 */
+export interface ProjectDeployScript {
+  id: string;
+  organization_id: string;
+  project_id: string;
+  deploy_target_id: string;
+  provider: 'docker_local' | 'docker_ssh';
+  script: string;
+  notes: string;
+  last_verified_at?: string;
+  last_version_tag?: string;
+  updated_by: 'ai' | 'user';
+  created_at: string;
+  updated_at: string;
+}
+
+/** 查询项目当前活跃部署目标的部署脚本返回结构。 */
+export interface ProjectDeployScriptResponse {
+  deploy_target_id: string;
+  provider: 'docker_local' | 'docker_ssh';
+  script: ProjectDeployScript | null;
+}
+
 export interface Deployment {
   id: string;
   organization_id: string;

@@ -1306,8 +1306,29 @@ func (p *PGStore) BindDeploymentJob(ctx context.Context, depID, jobID string) er
 }
 
 // UpdateDeploymentStatus 更新部署状态、活跃槽位、执行步骤明细与总耗时。
+// 当新部署变为 active 时，自动将同一项目与环境下的历史 active 部署标记为 superseded，确保线上版本唯一。
 func (p *PGStore) UpdateDeploymentStatus(ctx context.Context, depID, status, slot string, steps []domain.DeploymentStep, durationMS int64) error {
 	stepsBytes, _ := json.Marshal(steps)
+	if status == "active" {
+		_, err := p.pool.Exec(ctx, `
+			WITH cur AS (
+				UPDATE deployments
+				SET status = $2, slot = COALESCE(NULLIF($3, ''), slot), steps = $4, duration_ms = $5,
+				    finished_at = NOW(), updated_at = NOW()
+				WHERE id = $1::uuid
+				RETURNING id, organization_id, project_id, environment_id
+			)
+			UPDATE deployments d
+			SET status = 'superseded', updated_at = NOW()
+			FROM cur
+			WHERE d.organization_id = cur.organization_id
+			  AND d.project_id = cur.project_id
+			  AND d.environment_id = cur.environment_id
+			  AND d.id <> cur.id
+			  AND d.status = 'active'
+		`, depID, status, slot, stepsBytes, durationMS)
+		return err
+	}
 	_, err := p.pool.Exec(ctx, `
 		UPDATE deployments SET status = $2, slot = COALESCE(NULLIF($3, ''), slot), steps = $4, duration_ms = $5,
 		       finished_at = CASE WHEN $2 IN ('active','failed','rolled_back') THEN NOW() ELSE finished_at END, updated_at = NOW()
@@ -1343,6 +1364,96 @@ func (p *PGStore) UpdateProjectEnvironmentURL(ctx context.Context, orgID, projec
 			)
 		`, orgID, projectID, accessURL)
 		return err
+	}
+	return nil
+}
+
+// GetProjectDeployScript 按项目、部署目标与目标驱动类型读取已沉淀的可复用部署脚本；不存在时返回 (nil, nil)。
+func (p *PGStore) GetProjectDeployScript(ctx context.Context, orgID, projectID, deployTargetID, provider string) (*domain.ProjectDeployScript, error) {
+	provider = strings.TrimSpace(provider)
+	if provider == "" {
+		provider = "docker_local"
+	}
+	var ds domain.ProjectDeployScript
+	err := p.pool.QueryRow(ctx, `
+		SELECT id::text, organization_id::text, project_id::text, deploy_target_id::text,
+		       provider, script, notes, last_verified_at, last_version_tag, updated_by, created_at, updated_at
+		FROM project_deploy_scripts
+		WHERE organization_id = $1::uuid
+		  AND project_id = $2::uuid
+		  AND deploy_target_id = $3::uuid
+		  AND provider = $4
+	`, orgID, projectID, deployTargetID, provider).Scan(
+		&ds.ID, &ds.OrganizationID, &ds.ProjectID, &ds.DeployTargetID,
+		&ds.Provider, &ds.Script, &ds.Notes, &ds.LastVerifiedAt, &ds.LastVersionTag, &ds.UpdatedBy, &ds.CreatedAt, &ds.UpdatedAt,
+	)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("查询项目部署脚本失败: %w", err)
+	}
+	return &ds, nil
+}
+
+// UpsertProjectDeployScript 保存或更新指定项目与部署目标的可复用部署脚本。
+func (p *PGStore) UpsertProjectDeployScript(ctx context.Context, ds domain.ProjectDeployScript) (domain.ProjectDeployScript, error) {
+	ds.Provider = strings.TrimSpace(ds.Provider)
+	if ds.Provider == "" {
+		ds.Provider = "docker_local"
+	}
+	if ds.UpdatedBy != "user" {
+		ds.UpdatedBy = "ai"
+	}
+	if strings.TrimSpace(ds.ID) == "" {
+		ds.ID = db.NewUUIDv7()
+	}
+	var out domain.ProjectDeployScript
+	err := p.pool.QueryRow(ctx, `
+		INSERT INTO project_deploy_scripts (
+			id, organization_id, project_id, deploy_target_id, provider,
+			script, notes, last_verified_at, last_version_tag, updated_by, created_at, updated_at
+		) VALUES (
+			$1::uuid, $2::uuid, $3::uuid, $4::uuid, $5,
+			$6, $7, $8, $9, $10, NOW(), NOW()
+		)
+		ON CONFLICT (organization_id, project_id, deploy_target_id, provider)
+		DO UPDATE SET
+			script = EXCLUDED.script,
+			notes = EXCLUDED.notes,
+			last_verified_at = COALESCE(EXCLUDED.last_verified_at, project_deploy_scripts.last_verified_at),
+			last_version_tag = CASE WHEN EXCLUDED.last_version_tag <> '' THEN EXCLUDED.last_version_tag ELSE project_deploy_scripts.last_version_tag END,
+			updated_by = EXCLUDED.updated_by,
+			updated_at = NOW()
+		RETURNING id::text, organization_id::text, project_id::text, deploy_target_id::text,
+		          provider, script, notes, last_verified_at, last_version_tag, updated_by, created_at, updated_at
+	`, ds.ID, ds.OrganizationID, ds.ProjectID, ds.DeployTargetID, ds.Provider,
+		ds.Script, ds.Notes, ds.LastVerifiedAt, ds.LastVersionTag, ds.UpdatedBy,
+	).Scan(
+		&out.ID, &out.OrganizationID, &out.ProjectID, &out.DeployTargetID,
+		&out.Provider, &out.Script, &out.Notes, &out.LastVerifiedAt, &out.LastVersionTag, &out.UpdatedBy, &out.CreatedAt, &out.UpdatedAt,
+	)
+	if err != nil {
+		return domain.ProjectDeployScript{}, fmt.Errorf("保存项目部署脚本失败: %w", err)
+	}
+	return out, nil
+}
+
+// DeleteProjectDeployScript 清空指定项目与部署目标已保存的部署脚本，下次部署将重新由 AI 探索生成。
+func (p *PGStore) DeleteProjectDeployScript(ctx context.Context, orgID, projectID, deployTargetID, provider string) error {
+	provider = strings.TrimSpace(provider)
+	if provider == "" {
+		provider = "docker_local"
+	}
+	_, err := p.pool.Exec(ctx, `
+		DELETE FROM project_deploy_scripts
+		WHERE organization_id = $1::uuid
+		  AND project_id = $2::uuid
+		  AND deploy_target_id = $3::uuid
+		  AND provider = $4
+	`, orgID, projectID, deployTargetID, provider)
+	if err != nil {
+		return fmt.Errorf("删除项目部署脚本失败: %w", err)
 	}
 	return nil
 }

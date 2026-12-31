@@ -51,14 +51,15 @@ func (s *Server) handleListProjectExports(w http.ResponseWriter, r *http.Request
 		return err
 	}
 
+	isManaged := det.Project.IsManaged()
 	caps := projectExportCapabilities{
-		SourceManaged:     det.Project.ManagedMode,
+		SourceManaged:     isManaged,
 		ExternalRepoCount: len(det.Project.Repositories),
 		RequirementCount:  len(det.Requirements),
 		ManagedResources:  make([]exportResourceSummary, 0),
 		ExternalResources: make([]exportResourceSummary, 0),
 	}
-	if det.Project.ManagedMode {
+	if isManaged {
 		caps.ExternalRepoCount = 0
 	}
 	for _, res := range det.Resources {
@@ -99,7 +100,7 @@ func (s *Server) handleCreateProjectExport(w http.ResponseWriter, r *http.Reques
 	}
 
 	opts := domain.ProjectExportOptions{
-		IncludeSource:       det.Project.ManagedMode,
+		IncludeSource:       det.Project.IsManaged(),
 		IncludeRequirements: true,
 		IncludeData:         hasPlatformManagedResources(det.Resources),
 	}

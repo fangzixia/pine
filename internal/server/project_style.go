@@ -16,6 +16,7 @@ import (
 	"pine/internal/domain"
 	"pine/internal/gitops"
 	"pine/internal/llm"
+	"pine/internal/storage"
 	"pine/internal/style"
 )
 
@@ -205,12 +206,21 @@ func (s *Server) handleExtractProjectStyle(w http.ResponseWriter, r *http.Reques
 	if err != nil {
 		return err
 	}
-	primary, ok := det.Project.PrimaryRepository()
-	if !ok || strings.TrimSpace(primary.RepoURL) == "" {
-		return apperr.BadRequest("REPO_NOT_BOUND", "当前项目未绑定代码仓库，请直接选择企业级风格样板")
+	var repoTarget, token string
+	if det.Project.IsManaged() {
+		repoDir, rerr := storage.ResolveManagedRepoDir(det.Project.OrganizationID, det.Project.Slug)
+		if rerr != nil {
+			return apperr.BadRequest("MANAGED_REPO_MISSING", rerr.Error())
+		}
+		repoTarget = repoDir
+	} else {
+		primary, ok := det.Project.PrimaryRepository()
+		if !ok || strings.TrimSpace(primary.RepoURL) == "" {
+			return apperr.BadRequest("REPO_NOT_BOUND", "当前项目未绑定代码仓库，请直接选择企业级风格样板")
+		}
+		repoTarget = primary.RepoURL
+		token = s.resolveProjectGitToken(r.Context(), org.OrganizationID, projID)
 	}
-
-	token := s.resolveProjectGitToken(r.Context(), org.OrganizationID, projID)
 
 	tmpDir, err := os.MkdirTemp("", "pine-style-scan-*")
 	if err != nil {
@@ -225,7 +235,7 @@ func (s *Server) handleExtractProjectStyle(w http.ResponseWriter, r *http.Reques
 	if branch == "" {
 		branch = "main"
 	}
-	if err := gitClient.Clone(scanCtx, primary.RepoURL, branch, tmpDir, token); err != nil {
+	if err := gitClient.Clone(scanCtx, repoTarget, branch, tmpDir, token); err != nil {
 		return apperr.BadRequest("REPO_CLONE_FAILED", "拉取代码仓库失败，无法自动识别风格: "+err.Error())
 	}
 
