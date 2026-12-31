@@ -249,7 +249,7 @@ export class PineSettingsEnginePanel extends LitElement {
       {
         value: 'builtin',
         label: 'Pine 内置 Harness',
-        meta: st?.builtin.ready ? `${st.builtin.provider_name} · ${st.builtin.model}` : '使用自有模型渠道 / API Key',
+        meta: st?.builtin.ready ? `${st.builtin.provider_name} · ${st.builtin.model}` : '自有模型渠道 / API Key',
         tag: st?.builtin.ready ? '已就绪' : '待配置',
         tagTone: st?.builtin.ready ? 'ok' : 'neutral',
         icon: 'sparkles',
@@ -260,7 +260,7 @@ export class PineSettingsEnginePanel extends LitElement {
         label: 'OpenAI Codex',
         meta: st?.codex.ready
           ? st.codex.account_email || (st.codex.auth_mode === 'api_key' ? 'OpenAI API Key' : 'ChatGPT 订阅')
-          : 'ChatGPT 订阅 / auth.json / API Key',
+          : 'ChatGPT 订阅 / API Key',
         tag: st?.codex.ready ? '已就绪' : '待配置',
         tagTone: st?.codex.ready ? 'ok' : 'neutral',
         icon: 'brand-openai',
@@ -275,7 +275,7 @@ export class PineSettingsEnginePanel extends LitElement {
             : st.antigravity.auth_mode === 'api_key'
               ? 'Gemini API Key'
               : 'Google 订阅凭据包'
-          : 'Google 订阅 / Workspace / ADC',
+          : 'Google 订阅 / ADC / Key',
         tag: st?.antigravity.ready ? '已就绪' : '待配置',
         tagTone: st?.antigravity.ready ? 'ok' : 'neutral',
         icon: 'brand-gemini',
@@ -511,7 +511,7 @@ export class PineSettingsEnginePanel extends LitElement {
             : null}
         </div>
 
-        <div class="grid-2" style="gap:12px;">
+        <div style="display:flex;flex-direction:column;gap:12px;">
           <pine-form-field label="凭据接入方式" flush>
             <pine-segmented
               ariaLabel="Codex 凭据方式"
@@ -735,7 +735,7 @@ export class PineSettingsEnginePanel extends LitElement {
             : null}
         </div>
 
-        <div class="grid-2" style="gap:12px;">
+        <div style="display:flex;flex-direction:column;gap:12px;">
           <pine-form-field label="凭据接入方式" flush>
             <pine-segmented
               ariaLabel="Antigravity 认证方式"
@@ -930,7 +930,11 @@ export class PineSettingsEnginePanel extends LitElement {
 
         <div class="row-between">
           <span class="muted" style="font-size:12px;">
-            注：Google Antigravity 订阅按个人/席位计额度，仅限本人或合规席位使用，请勿跨多人共享同一账号。
+            ${authMode === 'oauth_bundle'
+              ? '注：Google Antigravity 订阅按个人/席位计额度，仅限本人或合规席位使用，请勿跨多人共享同一账号。'
+              : authMode === 'adc'
+                ? '注：ADC 凭据将经 AES-256-GCM 加密存储，任务执行时仅临时挂载并自动启用 AGY_ADC_AUTH。'
+                : '注：API Key 将经 AES-256-GCM 加密存储，按 Gemini Developer API 计费。'}
           </span>
           <button
             type="button"
