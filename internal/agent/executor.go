@@ -66,22 +66,23 @@ type ExecuteRequest struct {
 	OnEvent              func(Event)
 }
 
-// ExecuteResult 记录本轮执行统计、变更文件明细、挂起状态与摘要。
+// ExecuteResult 记录本轮执行统计、变更文件明细、挂起状态、摘要与热缓存记忆提取快照。
 type ExecuteResult struct {
-	Summary          string
-	CompactedSummary string
-	Messages         []llm.Message
-	Turns            int
-	ToolCalls        int
-	Additions        int
-	Deletions        int
-	TokenInput       int64
-	TokenOutput      int64
-	LastInputTokens  int64
-	StopReason       string // completed | suspended | canceled | timeout
-	SuspendKind      string // approval | question
-	SuspendData      map[string]any
-	FileChanges      []domain.FileChange
+	Summary            string
+	CompactedSummary   string
+	Messages           []llm.Message
+	MemoryForkSnapshot *harness.ForkSnapshot // 仅内置 Harness 在干净结束时产出，供独立后台记忆提取代理复用热 Prompt Cache
+	Turns              int
+	ToolCalls          int
+	Additions          int
+	Deletions          int
+	TokenInput         int64
+	TokenOutput        int64
+	LastInputTokens    int64
+	StopReason         string // completed | suspended | canceled | timeout
+	SuspendKind        string // approval | question
+	SuspendData        map[string]any
+	FileChanges        []domain.FileChange
 }
 
 // DualExecutor 依据项目或需求配置调度 Built-in Thin Harness 或外部官方 Coding CLI（Antigravity / Codex）。
@@ -196,6 +197,7 @@ func (d *DualExecutor) Execute(ctx context.Context, sbx sandbox.Provider, req Ex
 		Messages:             initialMsgs,
 		LastActivityAt:       req.LastActivityAt,
 		Tools:                tools,
+		CanUseTool:           MainFlowMemoryReadOnlyGate(),
 		Timeout:              req.Timeout,
 		MaxTotalTokens:       maxTokens,
 		SteerProvider:        req.SteerProvider,
@@ -272,21 +274,31 @@ func (d *DualExecutor) Execute(ctx context.Context, sbx sandbox.Provider, req Ex
 		summary = fmt.Sprintf("已完成 %d 轮推理、%d 次工具调用，变更 %d 个文件", runRes.Turns, runRes.ToolCalls, len(changes))
 	}
 
+	var memForkSnap *harness.ForkSnapshot
+	if req.MemoryStore != nil &&
+		runRes.CacheSnapshot != nil &&
+		runRes.StopReason != "suspended" &&
+		runRes.StopReason != "canceled" &&
+		(runRes.Turns >= 2 || runRes.ToolCalls > 0) {
+		memForkSnap = runRes.CacheSnapshot
+	}
+
 	return &ExecuteResult{
-		Summary:          summary,
-		CompactedSummary: runRes.CompactedSummary,
-		Messages:         runRes.Messages,
-		Turns:            runRes.Turns,
-		ToolCalls:        runRes.ToolCalls,
-		Additions:        adds,
-		Deletions:        dels,
-		TokenInput:       runRes.TokenInput,
-		TokenOutput:      runRes.TokenOutput,
-		LastInputTokens:  runRes.LastInputTokens,
-		StopReason:       runRes.StopReason,
-		SuspendKind:      runRes.SuspendKind,
-		SuspendData:      runRes.SuspendData,
-		FileChanges:      changes,
+		Summary:            summary,
+		CompactedSummary:   runRes.CompactedSummary,
+		Messages:           runRes.Messages,
+		MemoryForkSnapshot: memForkSnap,
+		Turns:              runRes.Turns,
+		ToolCalls:          runRes.ToolCalls,
+		Additions:          adds,
+		Deletions:          dels,
+		TokenInput:         runRes.TokenInput,
+		TokenOutput:        runRes.TokenOutput,
+		LastInputTokens:    runRes.LastInputTokens,
+		StopReason:         runRes.StopReason,
+		SuspendKind:        runRes.SuspendKind,
+		SuspendData:        runRes.SuspendData,
+		FileChanges:        changes,
 	}, nil
 }
 
@@ -354,7 +366,7 @@ func buildCodingSystemPrompt(req ExecuteRequest) string {
 		sb.WriteString("\n")
 	}
 	if req.MemoryStore != nil || strings.TrimSpace(req.MemoryIndex) != "" {
-		sb.WriteString(FormatMemoryPromptSection(req.MemoryIndex, false))
+		sb.WriteString(FormatMemoryPromptSection(req.MemoryIndex))
 	}
 	return sb.String()
 }

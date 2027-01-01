@@ -160,7 +160,6 @@ export const projectsApi = {
     payload: {
       environment_id: string;
       version_tag: string;
-      requirement_ids?: string[];
       rollback_of?: string;
     }
   ) =>

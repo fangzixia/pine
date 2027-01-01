@@ -124,14 +124,19 @@ func buildCodexResponsesPayload(req ChatRequest) map[string]any {
 	if key := strings.TrimSpace(req.PromptCacheKey); key != "" {
 		payload["prompt_cache_key"] = key
 	}
-	if len(req.Tools) > 0 {
-		tools := make([]map[string]any, 0, len(req.Tools))
+	if len(req.Tools) > 0 || req.EnableWebSearch {
+		tools := make([]map[string]any, 0, len(req.Tools)+1)
 		for _, t := range req.Tools {
 			tools = append(tools, map[string]any{
 				"type":        "function",
 				"name":        t.Name,
 				"description": t.Description,
 				"parameters":  t.Parameters,
+			})
+		}
+		if req.EnableWebSearch {
+			tools = append(tools, map[string]any{
+				"type": "web_search",
 			})
 		}
 		payload["tools"] = tools
@@ -329,23 +334,30 @@ func parseCodexResponsesSSE(r io.Reader, origMsgs []Message, onDelta func(Stream
 				onDelta(StreamDelta{Kind: "reasoning", Text: ev.Delta})
 			}
 		case "response.output_item.added":
-			if ev.Item != nil && ev.Item.Type == "function_call" {
-				key := ev.Item.ID
-				if key == "" {
-					key = ev.Item.CallID
-				}
-				callID := ev.Item.CallID
-				if callID == "" {
-					callID = key
-				}
-				if _, exists := pending[key]; !exists {
-					pending[key] = &pendingCall{callID: callID, name: ev.Item.Name}
-					callOrder = append(callOrder, key)
-				}
-				if ev.Item.Name != "" {
-					onDelta(StreamDelta{Kind: "tool_call", ToolName: ev.Item.Name})
+			if ev.Item != nil {
+				switch {
+				case ev.Item.Type == "function_call":
+					key := ev.Item.ID
+					if key == "" {
+						key = ev.Item.CallID
+					}
+					callID := ev.Item.CallID
+					if callID == "" {
+						callID = key
+					}
+					if _, exists := pending[key]; !exists {
+						pending[key] = &pendingCall{callID: callID, name: ev.Item.Name}
+						callOrder = append(callOrder, key)
+					}
+					if ev.Item.Name != "" {
+						onDelta(StreamDelta{Kind: "tool_call", ToolName: ev.Item.Name})
+					}
+				case isResponsesWebSearchItem(ev.Item.Type, ev.Item.Name):
+					onDelta(StreamDelta{Kind: "web_search", ToolName: "web_search", Text: "🌐 模型正在联网搜索..."})
 				}
 			}
+		case "response.web_search_call.searching":
+			onDelta(StreamDelta{Kind: "web_search", ToolName: "web_search", Text: "🌐 模型正在联网搜索..."})
 		case "response.function_call_arguments.delta":
 			if pc, ok := pending[ev.ItemID]; ok && ev.Delta != "" {
 				pc.args.WriteString(ev.Delta)

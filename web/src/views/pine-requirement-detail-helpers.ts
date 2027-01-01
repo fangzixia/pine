@@ -191,6 +191,8 @@ export function jobKindLabel(kind?: string): string {
     case 'test':
     case 'preview':
       return '自动门禁';
+    case 'merge':
+      return '冲突合并';
     case 'deploy':
       return '发布上线';
     case 'export':

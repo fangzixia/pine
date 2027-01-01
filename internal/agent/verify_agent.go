@@ -72,10 +72,11 @@ type VerifyReportSummary struct {
 	Issues             []string `json:"issues,omitempty"`
 }
 
-// VerifyResult 记录独立验收测试智能体的核验总评与自检自修决策信号。
+// VerifyResult 记录独立验收测试智能体的核验总评、自检自修决策信号与热缓存记忆提取快照。
 type VerifyResult struct {
 	Report             *VerifyReportSummary
 	UIReview           *domain.UIReviewReport
+	MemoryForkSnapshot *harness.ForkSnapshot // 仅内置 Harness Tier 2 深度核验产出，供独立后台记忆提取代理复用热缓存
 	HasFailedChecks    bool
 	HasHighVisualIssue bool
 	FixInstruction     string
@@ -237,6 +238,7 @@ func (v *VerifyAgent) Execute(ctx context.Context, req VerifyRequest) (*VerifyRe
 			SystemPrompt:               sysPrompt,
 			Messages:                   []llm.Message{{Role: "user", Content: userPrompt, Images: imgs}},
 			Tools:                      tools,
+			CanUseTool:                 MainFlowMemoryReadOnlyGate(),
 			Timeout:                    remaining,
 			SoftDeadlineLead:           softLead,
 			MaxTotalTokens:             800_000,
@@ -286,6 +288,14 @@ func (v *VerifyAgent) Execute(ctx context.Context, req VerifyRequest) (*VerifyRe
 		}
 		emit(Event{Kind: "info", Text: "独立验收智能体未提交结构化核验报告，已保留客观门禁结果"})
 		return res, nil
+	}
+
+	if req.MemoryStore != nil &&
+		runRes != nil &&
+		runRes.CacheSnapshot != nil &&
+		runRes.StopReason != "canceled" &&
+		(runRes.Turns >= 2 || runRes.ToolCalls > 0) {
+		res.MemoryForkSnapshot = runRes.CacheSnapshot
 	}
 
 	populateVerifyResult(res, req, payload, "deep_verify")
@@ -483,7 +493,7 @@ func buildQuickVerifySystemPrompt(req VerifyRequest) string {
 	}
 	if strings.TrimSpace(req.MemoryIndex) != "" {
 		sb.WriteString("\n")
-		sb.WriteString(FormatMemoryPromptSection(req.MemoryIndex, true))
+		sb.WriteString(FormatMemoryPromptSection(req.MemoryIndex))
 	}
 	return sb.String()
 }
@@ -507,7 +517,7 @@ func buildVerifySystemPrompt(req VerifyRequest) string {
 	}
 	if req.MemoryStore != nil || strings.TrimSpace(req.MemoryIndex) != "" {
 		sb.WriteString("\n")
-		sb.WriteString(FormatMemoryPromptSection(req.MemoryIndex, false))
+		sb.WriteString(FormatMemoryPromptSection(req.MemoryIndex))
 	}
 	return sb.String()
 }

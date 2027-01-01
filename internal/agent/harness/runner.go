@@ -79,12 +79,13 @@ func (b *sharedTokenBudget) Total() int64 {
 type runRuntimeCtxKey struct{}
 
 // runRuntimeContext 随 context.Context 透传给工具原语（如 spawn_subagent），
-// 保证任意深度调用都能读取实时递归深度、父身份、共享预算与缓存共享 Fork 快照。
+// 保证任意深度调用都能读取实时递归深度、父身份、共享预算、运行时权限拦截器与缓存共享 Fork 快照。
 type runRuntimeContext struct {
 	agentID             string
 	depth               int
 	isForkChild         bool
 	forkReadOnly        bool
+	canUseTool          func(name string, args map[string]any) (allowed bool, reason string)
 	sharedBudget        *sharedTokenBudget
 	toolResultPersister ToolResultPersister
 	contextWindowTokens int64
@@ -150,6 +151,7 @@ type RunMetrics struct {
 	ToolStopNudges       int                       `json:"tool_stop_nudges"`
 	StreamPreExecHits    int                       `json:"stream_pre_exec_hits,omitempty"`
 	VisionFallback       bool                      `json:"vision_fallback,omitempty"`
+	WebSearchFallback    bool                      `json:"web_search_fallback,omitempty"`
 	ToolStats            map[string]ToolCallMetric `json:"tool_stats,omitempty"`
 }
 
@@ -158,6 +160,7 @@ type RunRequest struct {
 	AgentID                    string
 	ParentAgentID              string
 	Depth                      int              // 当前递归深度（主循环为 0，用于防无限递归）
+	MaxTurns                   int              // 可选最大推理轮次上限（<=0 表示无固定轮次上限，主要用于后台 Fork 子代理收敛）
 	ContextWindowTokens        int64            // 可选模型物理上下文窗口大小，<=0 时按模型名称自动解析
 	MaxTotalTokens             int64            // 可选财务/Token 预算熔断上限（含子 Agent 实时累计），<=0 表示不启用硬熔断
 	RequireToolStop            bool             // 若为 true，模型必须通过 StopLoop=true 的提交工具收口，纯文本退出时自动挽回
@@ -167,8 +170,9 @@ type RunRequest struct {
 	Messages                   []llm.Message // 初始用户消息或历史检查点恢复消息
 	LastActivityAt             time.Time     // 可选：会话检查点上次活跃时间，超过缓存 TTL（5m）恢复时触发冷缓存微压缩
 	Tools                      *Registry
-	Timeout                    time.Duration // 单次运行绝对物理超时，<=0 时默认 30 分钟
-	SoftDeadlineLead           time.Duration // 可选软截止提前量：距超时仅剩该时长时注入一次收口提示
+	CanUseTool                 func(name string, args map[string]any) (allowed bool, reason string) // 可选运行时工具权限拦截器（保持工具 Schema 不变以保护 Prompt Cache）
+	Timeout                    time.Duration                                                        // 单次运行绝对物理超时，<=0 时默认 30 分钟
+	SoftDeadlineLead           time.Duration                                                        // 可选软截止提前量：距超时仅剩该时长时注入一次收口提示
 	SteerProvider              SteerProvider
 	StateAnchorProvider        func() string       // 可选：上下文压缩时注入的确定性运行状态锚点（Todos/关键状态）
 	PostCompactRestoreProvider func() string       // 可选：上下文压缩后从沙箱自动恢复最近 Top-N 活跃文件内容
@@ -182,17 +186,41 @@ type RunRequest struct {
 	sharedBudget *sharedTokenBudget
 }
 
+// ForkSnapshot 冻结父会话结束瞬间的字节级缓存安全前缀（SystemPrompt / Tools / Messages / Model / PromptCacheKey），
+// 供后台独立代理（如热缓存记忆提取）通过 RunForked 复用服务端 Prompt Cache，同时完全隔离主会话历史。
+type ForkSnapshot struct {
+	SystemPrompt        string
+	Messages            []llm.Message
+	Tools               *Registry
+	LLMRequest          llm.ChatRequest
+	ContextWindowTokens int64
+}
+
+// ForkRunRequest 描述一次基于父会话 ForkSnapshot 的缓存共享独立子代理运行请求（对标 Claude Code runForkedAgent）。
+type ForkRunRequest struct {
+	AgentID        string
+	ParentAgentID  string
+	Snapshot       *ForkSnapshot
+	Directive      string                                                               // 追加在父会话末尾的用户指令，不修改任何前置消息以保护 Prompt Cache
+	CanUseTool     func(name string, args map[string]any) (allowed bool, reason string) // 运行时权限拦截器，在不改 Tool Schema 前提下收敛子代理能力边界
+	MaxTurns       int                                                                  // 最大轮次上限，<=0 时默认 5
+	Timeout        time.Duration                                                        // 超时上限，<=0 时默认 45 秒
+	MaxTotalTokens int64                                                                // Token 预算上限，<=0 时默认 200,000
+	OnEvent        func(Event)
+}
+
 // RunResult 汇总一次自治运行的输出、消息历史、Token 用量、遥测指标与终止状态。
 type RunResult struct {
 	Summary          string
 	CompactedSummary string
 	Messages         []llm.Message
+	CacheSnapshot    *ForkSnapshot // 非 Fork 根运行结束时冻结的缓存共享快照，供紧随其后的后台提取代理复用热缓存
 	Turns            int
 	ToolCalls        int
 	TokenInput       int64
 	TokenOutput      int64
 	LastInputTokens  int64
-	StopReason       string // completed | tool_stop | suspended | canceled | timeout | budget_exceeded
+	StopReason       string // completed | tool_stop | suspended | canceled | timeout | budget_exceeded | max_turns
 	SuspendKind      string
 	SuspendData      map[string]any
 	Metrics          RunMetrics
@@ -342,6 +370,7 @@ func (r *Runner) Run(ctx context.Context, req RunRequest) (*RunResult, error) {
 				"tool_stop_nudges":       result.Metrics.ToolStopNudges,
 				"stream_pre_exec_hits":   result.Metrics.StreamPreExecHits,
 				"vision_fallback":        result.Metrics.VisionFallback,
+				"web_search_fallback":    result.Metrics.WebSearchFallback,
 				"stop_reason":            result.StopReason,
 				"tool_stats":             result.Metrics.ToolStats,
 			},
@@ -369,6 +398,7 @@ func (r *Runner) Run(ctx context.Context, req RunRequest) (*RunResult, error) {
 	totalCmds := 0
 	totalScreenshots := 0
 	visionDisabled := false
+	webSearchDisabled := false
 	readRepeatCount := make(map[string]int)
 	readThrashWarned := false
 	truncationStreak := 0
@@ -417,9 +447,13 @@ func (r *Runner) Run(ctx context.Context, req RunRequest) (*RunResult, error) {
 		if !force && consecutiveCompactionFailures >= maxConsecutiveCompactionFailures {
 			return false
 		}
+		baseCompactReq := req.LLMRequest
+		if webSearchDisabled {
+			baseCompactReq.EnableWebSearch = false
+		}
 		cr := r.compactMessages(
 			runCtx,
-			req.LLMRequest,
+			baseCompactReq,
 			req.CompactionLLMRequest,
 			toolDefs,
 			buildStateAnchor(),
@@ -457,12 +491,13 @@ func (r *Runner) Run(ctx context.Context, req RunRequest) (*RunResult, error) {
 		return cr.didSemantic
 	}
 
-	// 将运行期上下文绑定到 toolCtx，供子 Agent 派生与 Fork 权限守卫动态读取。
+	// 将运行期上下文绑定到 toolCtx，供子 Agent 派生与运行时权限拦截动态读取。
 	toolCtx := withRuntimeContext(runCtx, &runRuntimeContext{
 		agentID:             req.AgentID,
 		depth:               req.Depth,
 		isForkChild:         req.isForkChild,
 		forkReadOnly:        req.forkReadOnly,
+		canUseTool:          req.CanUseTool,
 		sharedBudget:        budget,
 		toolResultPersister: req.ToolResultPersister,
 		contextWindowTokens: req.ContextWindowTokens,
@@ -471,7 +506,43 @@ func (r *Runner) Run(ctx context.Context, req RunRequest) (*RunResult, error) {
 		},
 	})
 
+	captureCacheSnapshot := func() {
+		if req.isForkChild || len(messages) == 0 {
+			return
+		}
+		// 仅在消息序列闭合（不以未返回结果的 assistant.ToolCalls 结尾）时冻结快照，确保后续 Fork 可直接追加用户指令。
+		last := messages[len(messages)-1]
+		if last.Role == "assistant" && len(last.ToolCalls) > 0 {
+			return
+		}
+		snapLLM := req.LLMRequest
+		snapLLM.Messages = nil
+		snapLLM.Tools = nil
+		if webSearchDisabled {
+			snapLLM.EnableWebSearch = false
+		}
+		if maxTokensOverride > 0 {
+			snapLLM.MaxTokens = maxTokensOverride
+		}
+		var toolsClone *Registry
+		if req.Tools != nil {
+			toolsClone = req.Tools.Clone()
+		}
+		result.CacheSnapshot = &ForkSnapshot{
+			SystemPrompt:        sysPrompt,
+			Messages:            slicesCloneMessages(messages),
+			Tools:               toolsClone,
+			LLMRequest:          snapLLM,
+			ContextWindowTokens: req.ContextWindowTokens,
+		}
+	}
+
 	for turn := 1; ; turn++ {
+		if req.MaxTurns > 0 && turn > req.MaxTurns {
+			result.Messages = messages
+			result.StopReason = "max_turns"
+			break
+		}
 		if err := runCtx.Err(); err != nil {
 			result.Messages = messages
 			if errors.Is(err, context.DeadlineExceeded) {
@@ -532,6 +603,9 @@ func (r *Runner) Run(ctx context.Context, req RunRequest) (*RunResult, error) {
 		emit(Event{Kind: "ai", Text: fmt.Sprintf("✦ 第 %d 轮推理中（%s）...", turn, req.LLMRequest.Model)})
 
 		chatReq := req.LLMRequest
+		if webSearchDisabled {
+			chatReq.EnableWebSearch = false
+		}
 		chatReq.Messages = messages
 		chatReq.Tools = toolDefs
 		if maxTokensOverride > 0 {
@@ -542,6 +616,16 @@ func (r *Runner) Run(ctx context.Context, req RunRequest) (*RunResult, error) {
 		streamExec := newStreamingToolExecutor(toolCtx, req.Tools, emit)
 
 		resp, err := r.streamTurn(runCtx, chatReq, streamExec, emit)
+		if err != nil && chatReq.EnableWebSearch && !webSearchDisabled && llm.IsWebSearchUnsupportedError(err) && runCtx.Err() == nil {
+			// 可恢复错误：上游模型或网关明确拒绝内置联网搜索参数时，自动关闭联网搜索并重试本轮。
+			webSearchDisabled = true
+			result.Metrics.WebSearchFallback = true
+			chatReq.EnableWebSearch = false
+			cacheMon.notifyExpectedDrop()
+			streamExec.Reset()
+			emit(Event{Kind: "info", Text: "当前模型渠道不支持内置联网搜索工具，已自动降级关闭联网搜索继续执行..."})
+			resp, err = r.streamTurn(runCtx, chatReq, streamExec, emit)
+		}
 		if err != nil && !visionDisabled && llm.IsVisionUnsupportedError(err) && runCtx.Err() == nil && hasMessageImages(messages) {
 			// 可恢复错误：明确不支持多模态图片时静默降级纯文本重试，不对外误发 err 事件。
 			visionDisabled = true
@@ -808,6 +892,7 @@ func (r *Runner) Run(ctx context.Context, req RunRequest) (*RunResult, error) {
 			if stopHit.Summary != "" {
 				result.Summary = stopHit.Summary
 			}
+			captureCacheSnapshot()
 			return result, nil
 		}
 
@@ -887,7 +972,69 @@ func (r *Runner) Run(ctx context.Context, req RunRequest) (*RunResult, error) {
 		}
 	}
 
+	captureCacheSnapshot()
 	return result, nil
+}
+
+// RunForked 基于父会话冻结的 ForkSnapshot 启动一次隔离的缓存共享后台子代理（对标 Claude Code runForkedAgent）：
+// 严格保持父会话的 SystemPrompt、Tool Schema、Model、PromptCacheKey 与历史前缀字节级一致，
+// 仅在末尾追加本次子任务指令，并通过 CanUseTool 在运行时收敛工具权限边界，且绝不污染父会话消息记录。
+func (r *Runner) RunForked(ctx context.Context, req ForkRunRequest) (*RunResult, error) {
+	if req.Snapshot == nil || len(req.Snapshot.Messages) == 0 {
+		return nil, errors.New("RunForked 缺少有效的父会话缓存快照")
+	}
+	directive := strings.TrimSpace(req.Directive)
+	if directive == "" {
+		return nil, errors.New("RunForked 缺少子代理任务指令")
+	}
+	maxTurns := req.MaxTurns
+	if maxTurns <= 0 {
+		maxTurns = 5
+	}
+	timeout := req.Timeout
+	if timeout <= 0 {
+		timeout = 45 * time.Second
+	}
+	maxTokens := req.MaxTotalTokens
+	if maxTokens <= 0 {
+		maxTokens = 200_000
+	}
+	agentID := strings.TrimSpace(req.AgentID)
+	if agentID == "" {
+		agentID = "fork-worker"
+	}
+
+	forkLLM := req.Snapshot.LLMRequest
+	forkLLM.Background = true
+
+	forkMsgs := make([]llm.Message, 0, len(req.Snapshot.Messages)+1)
+	forkMsgs = append(forkMsgs, slicesCloneMessages(req.Snapshot.Messages)...)
+	forkMsgs = append(forkMsgs, llm.Message{
+		Role:    "user",
+		Content: directive,
+	})
+
+	var toolsClone *Registry
+	if req.Snapshot.Tools != nil {
+		toolsClone = req.Snapshot.Tools.Clone()
+	}
+
+	return r.Run(ctx, RunRequest{
+		AgentID:             agentID,
+		ParentAgentID:       req.ParentAgentID,
+		Depth:               1,
+		MaxTurns:            maxTurns,
+		ContextWindowTokens: req.Snapshot.ContextWindowTokens,
+		MaxTotalTokens:      maxTokens,
+		LLMRequest:          forkLLM,
+		SystemPrompt:        req.Snapshot.SystemPrompt,
+		Messages:            forkMsgs,
+		Tools:               toolsClone,
+		CanUseTool:          req.CanUseTool,
+		Timeout:             timeout,
+		OnEvent:             req.OnEvent,
+		isForkChild:         true,
+	})
 }
 
 func isTruncatedFinishReason(reason string) bool {
@@ -1028,6 +1175,18 @@ func (r *Runner) streamTurn(ctx context.Context, chatReq llm.ChatRequest, stream
 			flushBuf(&reasonLine, "💭 ")
 			flushBuf(&textLine, "✦ ")
 			emit(Event{Kind: "ai", Text: "⚙ 正在调用工具：" + delta.ToolName, ToolName: delta.ToolName})
+		case "web_search":
+			flushBuf(&reasonLine, "💭 ")
+			flushBuf(&textLine, "✦ ")
+			msg := strings.TrimSpace(delta.Text)
+			if msg == "" {
+				msg = "🌐 模型正在联网搜索..."
+			}
+			toolName := strings.TrimSpace(delta.ToolName)
+			if toolName == "" {
+				toolName = "web_search"
+			}
+			emit(Event{Kind: "search", Text: msg, ToolName: toolName})
 		case "tool_call_ready":
 			if streamExec != nil && delta.ToolCall != nil {
 				streamExec.OnToolCallReady(*delta.ToolCall)
@@ -1076,19 +1235,33 @@ func execSingleTool(ctx context.Context, reg *Registry, tc llm.ToolCall, emit fu
 	if !ok || tool.Execute == nil {
 		return ToolResult{Output: "error: unknown tool " + tc.Name, IsError: true}
 	}
-	// Fork 子 Agent 为保护 Prompt Cache 保留了父级完整工具 Schema，但运行时强制拦截递归、人工挂起与只读越权写工具。
-	if rt := runtimeContextFrom(ctx); rt != nil && rt.isForkChild {
-		switch tc.Name {
-		case "spawn_subagent", "ask_user", "request_plan_review", "update_plan":
-			return ToolResult{
-				Output:  fmt.Sprintf("error: Fork 子 Agent 禁止调用 %s，请专注直接完成分配的子任务。", tc.Name),
-				IsError: true,
+	// 运行时权限门禁（CanUseTool）与 Fork 子代理守卫：
+	// 在不改动 Tool Schema（保护 Prompt Cache）的前提下强制收敛当前阶段允许执行的工具集合。
+	if rt := runtimeContextFrom(ctx); rt != nil {
+		if rt.canUseTool != nil {
+			if allowed, reason := rt.canUseTool(tc.Name, tc.Arguments); !allowed {
+				if strings.TrimSpace(reason) == "" {
+					reason = fmt.Sprintf("当前运行阶段禁止调用工具 %s", tc.Name)
+				}
+				return ToolResult{
+					Output:  "error: " + reason,
+					IsError: true,
+				}
 			}
 		}
-		if rt.forkReadOnly && !canExecuteInParallel(tool, tc.Arguments) {
-			return ToolResult{
-				Output:  fmt.Sprintf("error: 当前只读 Fork 子 Agent 禁止调用带副作用的工具 %s。", tc.Name),
-				IsError: true,
+		if rt.isForkChild {
+			switch tc.Name {
+			case "spawn_subagent", "ask_user", "request_plan_review", "update_plan":
+				return ToolResult{
+					Output:  fmt.Sprintf("error: Fork 子 Agent 禁止调用 %s，请专注直接完成分配的子任务。", tc.Name),
+					IsError: true,
+				}
+			}
+			if rt.forkReadOnly && !canExecuteInParallel(tool, tc.Arguments) {
+				return ToolResult{
+					Output:  fmt.Sprintf("error: 当前只读 Fork 子 Agent 禁止调用带副作用的工具 %s。", tc.Name),
+					IsError: true,
+				}
 			}
 		}
 	}

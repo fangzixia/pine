@@ -207,11 +207,22 @@ export class PineDevicePreview extends LitElement {
     return '';
   }
 
+  /** 判断目标预览地址是否与当前控制台跨源；仅跨源页面允许在 iframe 中保留自身 origin 与设备权限。 */
+  private isCrossOriginUrl(target: string): boolean {
+    if (!target || typeof window === 'undefined' || !window.location?.origin) return false;
+    try {
+      return new URL(target, window.location.origin).origin !== window.location.origin;
+    } catch {
+      return false;
+    }
+  }
+
   override render() {
     const safeUrl = this.sanitizePreviewUrl(this.url);
     const sep = safeUrl.includes('?') ? '&' : '?';
     const inspectQuery = this.inspectMode ? '&pine_inspect=1' : '';
     const iframeSrc = safeUrl ? `${safeUrl}${sep}_r=${this.refreshNonce}${inspectQuery}` : '';
+    const crossOrigin = this.isCrossOriginUrl(iframeSrc);
 
     const frameClass =
       this.viewport === 'mobile'
@@ -329,11 +340,18 @@ export class PineDevicePreview extends LitElement {
               ? html`<div class="notch-bar"><span>9:41</span><span class="notch"></span><span>5G</span></div>`
               : null}
             ${iframeSrc
-              ? html`<iframe
-                  src=${iframeSrc}
-                  title=${this.title}
-                  sandbox="allow-scripts allow-forms allow-popups allow-downloads"
-                ></iframe>`
+              ? crossOrigin
+                ? html`<iframe
+                    src=${iframeSrc}
+                    title=${this.title}
+                    sandbox="allow-scripts allow-forms allow-popups allow-downloads allow-modals allow-same-origin"
+                    allow="microphone; camera; clipboard-read; clipboard-write; autoplay; fullscreen"
+                  ></iframe>`
+                : html`<iframe
+                    src=${iframeSrc}
+                    title=${this.title}
+                    sandbox="allow-scripts allow-forms allow-popups allow-downloads allow-modals"
+                  ></iframe>`
               : html`
                   <div class="empty">
                     ${pineIcon('eye', 28)}

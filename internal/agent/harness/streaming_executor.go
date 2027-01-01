@@ -52,6 +52,11 @@ func (e *streamingToolExecutor) OnToolCallReady(tc llm.ToolCall) {
 	if !ok || !canExecuteInParallel(t, tc.Arguments) {
 		return
 	}
+	if rt := runtimeContextFrom(e.ctx); rt != nil && rt.canUseTool != nil {
+		if allowed, _ := rt.canUseTool(tc.Name, tc.Arguments); !allowed {
+			return
+		}
+	}
 
 	e.mu.Lock()
 	if e.discarded {

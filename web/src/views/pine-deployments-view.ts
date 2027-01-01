@@ -9,8 +9,9 @@ import {
   type Job,
   type JobLog,
   type ProjectDetail,
+  type Requirement,
 } from '../api/client';
-import { appState, formatLocalTime, formatRelativeTime } from '../state/app-state';
+import { appState, formatLocalTime, formatRelativeTime, resolveHostedAppUrl } from '../state/app-state';
 import {
   pineBadgeStyles,
   pineBaseStyles,
@@ -106,6 +107,55 @@ export class PineDeploymentsView extends LitElement {
         border: 1px solid var(--pine-border);
         font-size: 12.5px;
         margin-bottom: 6px;
+      }
+      .rel-req-list {
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+      }
+      .rel-req-row {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+        padding: 8px 12px;
+        border-radius: 8px;
+        border: 1px solid var(--pine-border);
+        background: var(--pine-surface);
+        font-size: 13px;
+        cursor: pointer;
+        transition: border-color 140ms ease, background 140ms ease;
+      }
+      .rel-req-row:hover {
+        border-color: var(--pine-primary-border);
+        background: var(--pine-surface-subtle);
+      }
+      .rel-req-left {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        min-width: 0;
+        flex: 1;
+      }
+      .modal-req-box {
+        max-height: 200px;
+        overflow-y: auto;
+        border: 1px solid var(--pine-border);
+        border-radius: 8px;
+        background: var(--pine-surface-subtle);
+        padding: 8px 10px;
+        margin-bottom: 14px;
+      }
+      .modal-req-item {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        font-size: 12.5px;
+        padding: 4px 2px;
+        border-bottom: 1px solid var(--pine-border-subtle);
+      }
+      .modal-req-item:last-child {
+        border-bottom: none;
       }
       @media (max-width: 900px) {
         .expand-inner {
@@ -285,25 +335,18 @@ export class PineDeploymentsView extends LitElement {
   private async deploy(e: Event): Promise<void> {
     e.preventDefault();
     const envId = this.defaultEnvId();
-    if (!this.versionTag.trim()) return;
-    const ok = await appState.confirm({
-      title: `确认发布版本 ${this.versionTag.trim()}？`,
-      message: '提交后将立即构建并部署到生产环境，请确认当前线上业务可接受本次更新。',
-      confirmText: '确认发布',
-      cancelText: '取消',
-      tone: 'danger',
-    });
-    if (!ok) return;
+    const tag = this.versionTag.trim();
+    if (!tag) return;
     this.deploying = true;
     try {
       const dep = await api.triggerDeployment(this.projectId, {
         environment_id: envId,
-        version_tag: this.versionTag.trim(),
+        version_tag: tag,
       });
       this.showDeployModal = false;
       this.expandedDepId = dep.id;
       this.versionTag = `v1.0.${(this.detail?.deployments?.length ?? 0) + 2}`;
-      appState.showToast(`已提交版本 ${dep.version_tag} 的真实部署任务`, 'success');
+      appState.showToast(`已提交版本 ${dep.version_tag} 的项目发布任务`, 'success');
       await this.load();
     } catch (err) {
       appState.showToast(err instanceof ApiClientError ? err.message : '发起部署失败', 'danger');
@@ -381,6 +424,12 @@ export class PineDeploymentsView extends LitElement {
     const activeTarget = d.deploy_targets?.find((t) => t.is_active) ?? d.deploy_targets?.[0];
     const provider = activeTarget?.provider ?? 'docker_local';
     const deps = d.deployments ?? [];
+    const reqById = new Map<string, Requirement>((d.requirements ?? []).map((r) => [r.id, r]));
+    const pendingReqs = d.pending_release_requirements ?? [];
+    const defBranch = d.project.default_branch || 'main';
+    const hasRunningDeploy = deps.some((x) =>
+      ['queued', 'building', 'deploying', 'health_checking'].includes(x.status)
+    );
     const latestActive = deps.find((x) => x.status === 'active' || x.status === 'succeeded');
     const envMap = new Map((d.env_vars ?? []).map((ev) => [ev.key, ev.value]));
     const sshHost = envMap.get('DEPLOY_SSH_HOST') ?? '';
@@ -398,10 +447,7 @@ export class PineDeploymentsView extends LitElement {
             ? `http://${sshHost}:8080`
             : ''
           : `/apps/${d.project.slug}/`);
-    const liveUrl =
-      rawLiveUrl.startsWith('/') && typeof window !== 'undefined' && window.location?.origin
-        ? `${window.location.origin}${rawLiveUrl}`
-        : rawLiveUrl;
+    const liveUrl = resolveHostedAppUrl(rawLiveUrl, d.project.project_type);
 
     return html`
       <pine-list-layout heading="上线发布">
@@ -423,11 +469,17 @@ export class PineDeploymentsView extends LitElement {
                 slot="header-actions"
                 type="button"
                 class="btn btn-primary"
+                ?disabled=${hasRunningDeploy || this.deploying}
                 @click=${() => {
                   this.showDeployModal = true;
                 }}
               >
-                ${pineIcon('rocket', 15)} 发布新版本
+                ${pineIcon('rocket', 15)}
+                ${hasRunningDeploy
+                  ? '发布执行中...'
+                  : pendingReqs.length > 0
+                    ? `发布新版本（${pendingReqs.length} 个需求）`
+                    : '发布新版本'}
               </button>
             `
           : null}
@@ -470,6 +522,10 @@ export class PineDeploymentsView extends LitElement {
 
         <div class="summary-stats">
           <div class="stat-item">
+            <span class="stat-label">待发布需求</span>
+            <span class="stat-val tnum">${pendingReqs.length} 个</span>
+          </div>
+          <div class="stat-item">
             <span class="stat-label">累计发布</span>
             <span class="stat-val tnum">${deps.length} 次</span>
           </div>
@@ -496,6 +552,77 @@ export class PineDeploymentsView extends LitElement {
 
       <div class="card">
         <div class="card-header">
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+            <span style="font-weight:600;">待发布需求</span>
+            <span class="badge st-neutral mono">${defBranch}</span>
+            <span class="badge ${pendingReqs.length > 0 ? 'st-info' : 'st-ok'} tnum">
+              ${pendingReqs.length > 0 ? `${pendingReqs.length} 个已合入待发布` : '与线上版本一致'}
+            </span>
+          </div>
+          ${canDeploy && pendingReqs.length > 0
+            ? html`
+                <button
+                  type="button"
+                  class="btn btn-primary btn-sm"
+                  ?disabled=${hasRunningDeploy || this.deploying}
+                  @click=${() => {
+                    this.showDeployModal = true;
+                  }}
+                >
+                  ${pineIcon('rocket', 13)} 统一发布全部 ${pendingReqs.length} 个需求
+                </button>
+              `
+            : null}
+        </div>
+        <div class="card-pad">
+          ${pendingReqs.length === 0
+            ? html`
+                <pine-empty-state
+                  compact
+                  icon="check"
+                  title="当前无待发布需求"
+                  actionLabel="查看需求看板"
+                  @action=${() => appState.navigate(`/projects/${this.projectId}/requirements`)}
+                ></pine-empty-state>
+              `
+            : html`
+                <div class="rel-req-list">
+                  ${pendingReqs.map(
+                    (req) => html`
+                      <div
+                        class="rel-req-row"
+                        role="link"
+                        tabindex="0"
+                        @click=${() => appState.navigate(`/projects/${this.projectId}/requirements/${req.id}`)}
+                        @keydown=${(e: KeyboardEvent) => {
+                          if (e.key === 'Enter' || e.key === ' ') {
+                            e.preventDefault();
+                            appState.navigate(`/projects/${this.projectId}/requirements/${req.id}`);
+                          }
+                        }}
+                      >
+                        <div class="rel-req-left">
+                          <span class="mono muted" style="font-size:12px;flex-shrink:0;">#${req.seq_number}</span>
+                          <span class="truncate" style="font-weight:500;">${req.title}</span>
+                        </div>
+                        <div style="display:flex;align-items:center;gap:8px;flex-shrink:0;">
+                          ${req.release_tag
+                            ? html`<span class="badge st-neutral mono">${req.release_tag}</span>`
+                            : null}
+                          <span class="muted" style="font-size:12px;">
+                            ${formatRelativeTime(req.accepted_at || req.updated_at)}
+                          </span>
+                        </div>
+                      </div>
+                    `
+                  )}
+                </div>
+              `}
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
           <span style="font-weight:600;">历史发布版本</span>
         </div>
         <div class="table-wrap">
@@ -503,6 +630,7 @@ export class PineDeploymentsView extends LitElement {
             <thead>
               <tr>
                 <th>版本号</th>
+                <th>包含需求</th>
                 <th>运行方式</th>
                 <th>状态</th>
                 <th>耗时</th>
@@ -514,7 +642,7 @@ export class PineDeploymentsView extends LitElement {
               ${deps.length === 0
                 ? html`
                     <tr>
-                      <td colspan="6" style="padding:16px;">
+                      <td colspan="7" style="padding:16px;">
                         <pine-empty-state compact icon="rocket" title="暂无发布记录"></pine-empty-state>
                       </td>
                     </tr>
@@ -525,6 +653,10 @@ export class PineDeploymentsView extends LitElement {
                     const job = this.findJobForDeployment(dep);
                     const logs = this.logsByDepId[dep.id] ?? [];
                     const steps = dep.steps ?? [];
+                    const depReqIds = dep.requirement_ids ?? [];
+                    const depReqs = depReqIds
+                      .map((rid) => reqById.get(rid))
+                      .filter((x): x is Requirement => Boolean(x));
                     const rawProv = String(job?.payload?.['provider'] ?? provider);
                     const provLabel = rawProv === 'docker_ssh' ? '自定义服务器' : '平台全托管';
                     return html`
@@ -547,6 +679,13 @@ export class PineDeploymentsView extends LitElement {
                         <td class="mono" style="font-weight:600;">
                           ${pineIcon(isExpanded ? 'chevron-down' : 'chevron-right', 13)} ${dep.version_tag}
                         </td>
+                        <td>
+                          ${dep.previous_deployment_id
+                            ? html`<span class="badge st-warn">回滚版本</span>`
+                            : depReqIds.length > 0
+                              ? html`<span class="badge st-neutral tnum">${depReqIds.length} 个需求</span>`
+                              : html`<span class="muted" style="font-size:12px;">主分支重部署</span>`}
+                        </td>
                         <td class="muted">${provLabel}</td>
                         <td>
                           <span class="badge ${badge.cls}">
@@ -560,7 +699,7 @@ export class PineDeploymentsView extends LitElement {
                             ? html`
                                 <button
                                   class="btn btn-secondary btn-sm"
-                                  ?disabled=${this.deploying}
+                                  ?disabled=${hasRunningDeploy || this.deploying}
                                   @click=${(e: Event) => void this.rollback(e, dep)}
                                 >
                                   回退到此版本
@@ -572,9 +711,39 @@ export class PineDeploymentsView extends LitElement {
                       ${isExpanded
                         ? html`
                             <tr class="expand-row">
-                              <td colspan="6">
+                              <td colspan="7">
                                 <div class="expand-inner">
                                   <div>
+                                    ${depReqs.length > 0
+                                      ? html`
+                                          <div
+                                            style="font-size:12px;font-weight:600;color:var(--pine-text-muted);margin-bottom:8px;"
+                                          >
+                                            本版本包含需求（${depReqs.length} 个）
+                                          </div>
+                                          <div style="display:flex;flex-direction:column;gap:5px;margin-bottom:14px;">
+                                            ${depReqs.map(
+                                              (req) => html`
+                                                <div
+                                                  class="pipe-step"
+                                                  style="cursor:pointer;margin-bottom:0;"
+                                                  @click=${(e: Event) => {
+                                                    e.stopPropagation();
+                                                    appState.navigate(
+                                                      `/projects/${this.projectId}/requirements/${req.id}`
+                                                    );
+                                                  }}
+                                                >
+                                                  <span class="truncate" style="display:flex;align-items:center;gap:6px;min-width:0;">
+                                                    <span class="mono muted">#${req.seq_number}</span>
+                                                    <span class="truncate">${req.title}</span>
+                                                  </span>
+                                                </div>
+                                              `
+                                            )}
+                                          </div>
+                                        `
+                                      : null}
                                     <div
                                       style="font-size:12px;font-weight:600;color:var(--pine-text-muted);margin-bottom:8px;"
                                     >
@@ -693,8 +862,29 @@ export class PineDeploymentsView extends LitElement {
         }}
       >
         <pine-alert tone="info" compact style="margin-bottom:14px;">
-          目标：${provider === 'docker_ssh' ? `远程 SSH (${sshUser}@${sshHost || '未配置'})` : '本平台 Docker 本地托管'}
+          发布基准：<span class="mono">${defBranch}</span> · 目标：${provider === 'docker_ssh'
+            ? `远程 SSH (${sshUser}@${sshHost || '未配置'})`
+            : '本平台 Docker 本地托管'}
         </pine-alert>
+        <div style="font-size:12.5px;font-weight:600;margin-bottom:6px;">
+          ${pendingReqs.length > 0
+            ? `本次发布将包含主分支全部 ${pendingReqs.length} 个已合入需求`
+            : `主分支 ${defBranch} 暂无新增待发布需求，将重新构建并部署当前最新代码`}
+        </div>
+        ${pendingReqs.length > 0
+          ? html`
+              <div class="modal-req-box">
+                ${pendingReqs.map(
+                  (req) => html`
+                    <div class="modal-req-item">
+                      <span class="mono muted">#${req.seq_number}</span>
+                      <span class="truncate">${req.title}</span>
+                    </div>
+                  `
+                )}
+              </div>
+            `
+          : null}
         <form id="deploy-submit-form" @submit=${this.deploy}>
           <pine-form-field label="发布版本标签" required flush>
             <input
@@ -717,7 +907,13 @@ export class PineDeploymentsView extends LitElement {
         >
           取消
         </button>
-        <button slot="footer" type="submit" form="deploy-submit-form" class="btn btn-primary" ?disabled=${this.deploying}>
+        <button
+          slot="footer"
+          type="submit"
+          form="deploy-submit-form"
+          class="btn btn-primary"
+          ?disabled=${this.deploying || hasRunningDeploy}
+        >
           ${this.deploying ? '正在提交...' : '确认发布'}
         </button>
       </pine-modal>

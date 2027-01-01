@@ -3,6 +3,7 @@ package server
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"strconv"
@@ -131,29 +132,13 @@ func (s *Server) handleTransitionRequirement(w http.ResponseWriter, r *http.Requ
 	if err := decodeJSON(r, &body); err != nil {
 		return err
 	}
-	// 验收通过会合并主分支并打版本标签，上线发布（deploying）会触发生产部署，分别按权限点校验。
+	// 验收通过会合并主分支并打版本标签，需要 requirement:accept 权限。
 	if body.TargetStatus == domain.StatusAccepted && !s.authz.Can(org.Role, org.OrganizationID, authz.PermRequirementAccept) {
 		return apperr.Forbidden("验收通过需要 requirement:accept 权限")
-	}
-	if body.TargetStatus == domain.StatusDeploying && !s.authz.Can(org.Role, org.OrganizationID, authz.PermProjectDeploy) {
-		return apperr.Forbidden("上线发布需要 project:deploy 权限")
 	}
 	curDet, detErr := s.repo.GetRequirementDetail(r.Context(), org.OrganizationID, r.PathValue("id"))
 	if detErr != nil {
 		return detErr
-	}
-	if body.TargetStatus == domain.StatusDeploying {
-		projDet, perr := s.repo.GetProjectDetail(r.Context(), org.OrganizationID, curDet.Requirement.ProjectID)
-		if perr != nil {
-			return perr
-		}
-		profile, ok := domain.ProfileForProjectType(projDet.Project.ProjectType)
-		if !ok {
-			return apperr.Validation("项目尚未设置有效的项目类型，请先在项目设置中明确项目类型", map[string]string{"project_type": "无效的项目类型"})
-		}
-		if !profile.SupportsHostedDeployment() {
-			return apperr.Validation("CLI 与桌面端项目不部署到服务器，请直接在验收台下载构建产物", map[string]string{"project_type": "无需部署"})
-		}
 	}
 	// 职责分离：多人组织中，验收人不能是需求提交人本人；单人工作区允许自验（并在审计元数据中标注）。
 	selfAccepted := false
@@ -166,64 +151,28 @@ func (s *Server) handleTransitionRequirement(w http.ResponseWriter, r *http.Requ
 			selfAccepted = true
 		}
 	}
-	updated, jobID, err := s.repo.TransitionRequirement(r.Context(), org.OrganizationID, r.PathValue("id"), body.TargetStatus, body.Note)
-	if err != nil {
-		return err
-	}
-
-	// 退回修改进入新一轮 AI 分析优化时：记录本轮验收报告结论为 rejected，并触发后台自主记忆整理沉淀用户纠偏。
-	if body.TargetStatus == domain.StatusPlanning && curDet.Requirement.Status == domain.StatusReviewing {
-		if derr := s.repo.RecordAcceptanceDecision(r.Context(), org.OrganizationID, updated.ID, "rejected", body.Note, time.Now()); derr != nil {
-			s.logger.WarnContext(r.Context(), "记录验收驳回结论失败", "requirement_id", updated.ID, "error", derr)
-		}
-		if s.worker != nil {
-			s.worker.EnqueueLearn(r.Context(), org.OrganizationID, updated.ProjectID, updated.ID, "review_rejected", body.Note)
-		}
-	}
-	// 取消或停止进行中的分析/开发/测试/部署任务时，一并通知运行中 AgentSession 停止、取消数据库与内存中的全部在途 Job。
-	if body.TargetStatus == domain.StatusCancelled {
-		if sess, serr := s.repo.GetAgentSessionByScope(r.Context(), org.OrganizationID, "requirement", updated.ID); serr == nil {
-			if s.worker != nil {
-				s.worker.Controls().Stop(sess.ID)
-			}
-			sess.Status = "stopped"
-			sess.PendingInteraction = nil
-			_, _ = s.repo.UpsertAgentSession(r.Context(), sess)
-		}
-		// 若需求在部署中取消，同时尝试停止关联的部署 Agent 会话。
-		for _, dep := range curDet.Deployments {
-			if dep.Status == "deploying" {
-				if dsess, dserr := s.repo.GetAgentSessionByScope(r.Context(), org.OrganizationID, "deployment", dep.ID); dserr == nil {
-					if s.worker != nil {
-						s.worker.Controls().Stop(dsess.ID)
-					}
-					dsess.Status = "stopped"
-					dsess.PendingInteraction = nil
-					_, _ = s.repo.UpsertAgentSession(r.Context(), dsess)
-				}
-			}
-		}
-		canceledIDs, _ := s.repo.CancelActiveJobsByRequirement(r.Context(), org.OrganizationID, updated.ID)
-		if curDet.ActiveJobID != "" {
-			_ = s.repo.CancelJob(r.Context(), org.OrganizationID, curDet.ActiveJobID)
-		}
-		if s.worker != nil {
-			s.worker.CancelRunningJobsByRequirement(updated.ID)
-			if curDet.ActiveJobID != "" {
-				s.worker.CancelRunningJob(curDet.ActiveJobID)
-			}
-			for _, cid := range canceledIDs {
-				s.worker.CancelRunningJob(cid)
-			}
-		}
-	}
-
-	// 人工验收通过（accepted）时自动执行代码合并至主分支与不可变版本标签（Tag）操作，与后续纯发布部署解耦。
+	// 人工验收通过（reviewing -> accepted）：
+	// 1. 先原子流转至 merging 锁定该需求，避免并发重复点击验收，且绝不在合入主分支成功前提前写入 accepted；
+	// 2. 在共享按仓库串行锁保护下尝试快速合并与不可变打标；
+	// 3. 若命中真实 Git 合并冲突，自动创建并入队异步 merge 任务，由隔离沙箱内的 AI 智能体解决冲突、复核构建并提交合入；
+	// 4. 若遇非冲突类致命错误（如网络/鉴权失败），立即回退至 reviewing 并返回明确原因。
 	if body.TargetStatus == domain.StatusAccepted {
-		releaseTag := fmt.Sprintf("v1.0.%d-r%d", updated.SeqNumber, max(1, updated.CurrentRound))
-		mergedSHA := updated.LatestCommitSHA
+		mergingReq, _, merr := s.repo.TransitionRequirement(r.Context(), org.OrganizationID, r.PathValue("id"), domain.StatusMerging, body.Note)
+		if merr != nil {
+			return merr
+		}
+		releaseTag := fmt.Sprintf("v1.0.%d-r%d", mergingReq.SeqNumber, max(1, mergingReq.CurrentRound))
+		mergedSHA := mergingReq.LatestCommitSHA
+		type conflictSummaryItem struct {
+			RepoName  string   `json:"repo_name"`
+			MountPath string   `json:"mount_path"`
+			Files     []string `json:"files,omitempty"`
+		}
+		var conflictItems []conflictSummaryItem
 		var mergeFailures []string
-		if projDet, perr := s.repo.GetProjectDetail(r.Context(), org.OrganizationID, updated.ProjectID); perr != nil {
+
+		gc := s.gitClient()
+		if projDet, perr := s.repo.GetProjectDetail(r.Context(), org.OrganizationID, mergingReq.ProjectID); perr != nil {
 			mergeFailures = append(mergeFailures, "读取项目仓库配置失败: "+perr.Error())
 		} else if projDet.Project.IsManaged() {
 			// 平台托管项目始终按当前 PINE_DATA_DIR 动态解析本地仓库目录，不依赖数据库历史绝对路径，
@@ -236,28 +185,53 @@ func (s *Server) handleTransitionRequirement(w http.ResponseWriter, r *http.Requ
 				if defBranch == "" {
 					defBranch = "main"
 				}
-				gc := gitops.NewClient()
-				mergeCtx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
-				sha, merr := gc.MergeAndTag(mergeCtx, repoDir, defBranch, updated.BranchName, releaseTag, "")
+				mergeCtx, cancel := context.WithTimeout(r.Context(), 45*time.Second)
+				sha, err := gc.MergeAndTagWithOptions(mergeCtx, repoDir, defBranch, mergingReq.BranchName, releaseTag, "", gitops.MergeOptions{})
 				cancel()
-				if merr != nil {
-					mergeFailures = append(mergeFailures, fmt.Sprintf("%s: %v", projDet.Project.Slug, merr))
+				if err != nil {
+					if cerr, ok := errors.AsType[*gitops.MergeConflictError](err); ok {
+						mp := projDet.Project.Slug
+						if primary, ok := projDet.Project.PrimaryRepository(); ok && strings.TrimSpace(primary.MountPath) != "" {
+							mp = primary.MountPath
+						}
+						conflictItems = append(conflictItems, conflictSummaryItem{
+							RepoName:  projDet.Project.Slug,
+							MountPath: mp,
+							Files:     cerr.ConflictedFiles,
+						})
+					} else {
+						mergeFailures = append(mergeFailures, fmt.Sprintf("%s: %v", projDet.Project.Slug, err))
+					}
 				} else if sha != "" {
 					mergedSHA = sha
 				}
 			}
 		} else if len(projDet.Project.Repositories) > 0 {
-			gitToken := s.resolveProjectGitToken(r.Context(), org.OrganizationID, updated.ProjectID)
+			gitToken := s.resolveProjectGitToken(r.Context(), org.OrganizationID, mergingReq.ProjectID)
 			defBranch := strings.TrimSpace(projDet.Project.DefaultBranch)
 			if defBranch == "" {
 				defBranch = "main"
 			}
-			gc := gitops.NewClient()
-			mergeCtx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+			multiRepo := len(projDet.Project.Repositories) > 1
+			mergeCtx, cancel := context.WithTimeout(r.Context(), 60*time.Second)
 			for _, repoItem := range projDet.Project.Repositories {
-				sha, merr := gc.MergeAndTag(mergeCtx, repoItem.RepoURL, defBranch, updated.BranchName, releaseTag, gitToken)
-				if merr != nil {
-					mergeFailures = append(mergeFailures, fmt.Sprintf("%s: %v", repoItem.Name, merr))
+				sha, err := gc.MergeAndTagWithOptions(mergeCtx, repoItem.RepoURL, defBranch, mergingReq.BranchName, releaseTag, gitToken, gitops.MergeOptions{
+					SkipMissingFeatureBranch: multiRepo,
+				})
+				if err != nil {
+					if cerr, ok := errors.AsType[*gitops.MergeConflictError](err); ok {
+						mp := domain.NormalizeMountPath(repoItem.MountPath)
+						if mp == "" {
+							mp = domain.DeriveRepoMountPath(repoItem.RepoURL, repoItem.Name)
+						}
+						conflictItems = append(conflictItems, conflictSummaryItem{
+							RepoName:  repoItem.Name,
+							MountPath: mp,
+							Files:     cerr.ConflictedFiles,
+						})
+						continue
+					}
+					mergeFailures = append(mergeFailures, fmt.Sprintf("%s: %v", repoItem.Name, err))
 					continue
 				}
 				if sha != "" && (repoItem.IsPrimary || mergedSHA == "") {
@@ -266,13 +240,58 @@ func (s *Server) handleTransitionRequirement(w http.ResponseWriter, r *http.Requ
 			}
 			cancel()
 		}
+
+		// 若命中代码合并冲突且无其他阻断性故障，自动入队 merge 任务交由 AI 智能体解决冲突并提交合入。
+		if len(conflictItems) > 0 && len(mergeFailures) == 0 {
+			acceptNote := strings.TrimSpace(body.Note)
+			if acceptNote == "" {
+				acceptNote = "验收通过"
+			}
+			mergeJob, jerr := s.repo.CreateJob(r.Context(), domain.Job{
+				OrganizationID: org.OrganizationID,
+				ProjectID:      mergingReq.ProjectID,
+				RequirementID:  mergingReq.ID,
+				Kind:           "merge",
+				Title:          fmt.Sprintf("AI 解决合并冲突 · #%d %s (%s)", mergingReq.SeqNumber, mergingReq.Title, releaseTag),
+				Payload: map[string]any{
+					"release_tag":   releaseTag,
+					"note":          acceptNote,
+					"self_accepted": selfAccepted,
+					"actor_user_id": org.UserID,
+					"actor_email":   org.Email,
+					"conflicts":     conflictItems,
+				},
+			})
+			if jerr != nil {
+				_ = s.repo.UpdateRequirementRuntime(r.Context(), org.OrganizationID, mergingReq.ID, domain.StatusReviewing, "", "")
+				return fmt.Errorf("创建 AI 冲突解决任务失败: %w", jerr)
+			}
+			if s.worker != nil {
+				s.worker.Enqueue(r.Context(), mergeJob.ID)
+			}
+			s.recordAudit(r.Context(), org, "requirement.accept_merge_conflict", "requirement", mergingReq.ID,
+				fmt.Sprintf("需求 #%d 验收合并存在代码冲突，已自动调度 AI 解决冲突并完成提交（标签 %s）", mergingReq.SeqNumber, releaseTag),
+				map[string]any{"release_tag": releaseTag, "job_id": mergeJob.ID, "conflicts": conflictItems})
+			writeJSON(w, http.StatusOK, map[string]any{
+				"requirement":        mergingReq,
+				"job_id":             mergeJob.ID,
+				"conflict_resolving": true,
+			}, reqID)
+			return nil
+		}
+
 		if len(mergeFailures) > 0 {
 			// 合并或打标失败时不得吞错：回退需求至待验收，避免出现“已验收但主分支未合并、无版本标签”的假成功。
-			_ = s.repo.UpdateRequirementRuntime(r.Context(), org.OrganizationID, updated.ID, domain.StatusReviewing, "", "")
-			s.recordAudit(r.Context(), org, "requirement.accept_release_failed", "requirement", updated.ID,
-				fmt.Sprintf("需求 #%d 验收后合并主分支或打版本标签 %s 失败，已退回待验收", updated.SeqNumber, releaseTag),
+			_ = s.repo.UpdateRequirementRuntime(r.Context(), org.OrganizationID, mergingReq.ID, domain.StatusReviewing, "", "")
+			s.recordAudit(r.Context(), org, "requirement.accept_release_failed", "requirement", mergingReq.ID,
+				fmt.Sprintf("需求 #%d 验收后合并主分支或打版本标签 %s 失败，已退回待验收", mergingReq.SeqNumber, releaseTag),
 				map[string]any{"release_tag": releaseTag, "errors": mergeFailures})
 			return apperr.New(http.StatusBadGateway, "RELEASE_MERGE_FAILED", "验收后合并主分支或打版本标签失败，需求已退回待验收："+strings.Join(mergeFailures, "; "))
+		}
+
+		updated, _, aerr := s.repo.TransitionRequirement(r.Context(), org.OrganizationID, mergingReq.ID, domain.StatusAccepted, body.Note)
+		if aerr != nil {
+			return fmt.Errorf("更新需求验收通过状态失败: %w", aerr)
 		}
 		if refreshed, uerr := s.repo.UpdateRequirementMeta(r.Context(), org.OrganizationID, updated.ID, map[string]any{
 			"release_tag":       releaseTag,
@@ -292,84 +311,46 @@ func (s *Server) handleTransitionRequirement(w http.ResponseWriter, r *http.Requ
 		s.recordAudit(r.Context(), org, "requirement.accept_release", "requirement", updated.ID,
 			fmt.Sprintf("需求 #%d 验收通过，已合并主分支并打版本标签 %s", updated.SeqNumber, releaseTag),
 			map[string]any{"release_tag": releaseTag, "merged_commit_sha": mergedSHA, "self_accepted": selfAccepted})
+		writeJSON(w, http.StatusOK, map[string]any{"requirement": updated, "job_id": ""}, reqID)
+		return nil
 	}
 
-	// 当需求从 accepted 跃迁至 deploying 时，自动创建真实部署记录并入队纯发布 deploy 流水线任务。
-	if body.TargetStatus == domain.StatusDeploying && s.worker != nil {
-		if projDet, perr := s.repo.GetProjectDetail(r.Context(), org.OrganizationID, updated.ProjectID); perr == nil {
-			envID, envKind := "", "production"
-			for _, e := range projDet.Environments {
-				if e.Kind == "production" {
-					envID = e.ID
-					envKind = e.Kind
-					break
-				}
-			}
-			if envID == "" && len(projDet.Environments) > 0 {
-				envID = projDet.Environments[0].ID
-				envKind = projDet.Environments[0].Kind
-			}
-			providerName := "docker_local"
-			targetURL := ""
-			for _, t := range projDet.DeployTargets {
-				if t.IsActive {
-					providerName = t.Provider
-					if u, ok := t.Config["target_url"].(string); ok {
-						targetURL = u
-					}
-					break
-				}
-			}
-			// 若为 docker_ssh 且环境变量存有主机信息，自动组装 user@host。
-			if providerName == "docker_ssh" && targetURL == "" {
-				var sshHost, sshUser string
-				for _, ev := range projDet.EnvVars {
-					switch ev.Key {
-					case "DEPLOY_SSH_HOST":
-						sshHost = strings.TrimSpace(ev.Value)
-					case "DEPLOY_SSH_USER":
-						sshUser = strings.TrimSpace(ev.Value)
-					}
-				}
-				if sshHost != "" {
-					if sshUser != "" {
-						targetURL = sshUser + "@" + sshHost
-					} else {
-						targetURL = sshHost
-					}
-				}
-			}
+	updated, jobID, err := s.repo.TransitionRequirement(r.Context(), org.OrganizationID, r.PathValue("id"), body.TargetStatus, body.Note)
+	if err != nil {
+		return err
+	}
 
-			versionTag := strings.TrimSpace(updated.ReleaseTag)
-			if versionTag == "" {
-				versionTag = fmt.Sprintf("v1.0.%d-r%d", updated.SeqNumber, max(1, updated.CurrentRound))
+	// 退回修改进入新一轮 AI 分析优化时：记录本轮验收报告结论为 rejected，并触发后台自主记忆整理沉淀用户纠偏。
+	if body.TargetStatus == domain.StatusPlanning && curDet.Requirement.Status == domain.StatusReviewing {
+		if derr := s.repo.RecordAcceptanceDecision(r.Context(), org.OrganizationID, updated.ID, "rejected", body.Note, time.Now()); derr != nil {
+			s.logger.WarnContext(r.Context(), "记录验收驳回结论失败", "requirement_id", updated.ID, "error", derr)
+		}
+		if s.worker != nil {
+			s.worker.EnqueueLearn(r.Context(), org.OrganizationID, updated.ProjectID, updated.ID, "review_rejected", body.Note)
+		}
+	}
+	// 取消或停止进行中的分析/开发/测试/合并/部署任务时，一并通知运行中 AgentSession 停止、取消数据库与内存中的全部在途 Job。
+	if body.TargetStatus == domain.StatusCancelled {
+		if sess, serr := s.repo.GetAgentSessionByScope(r.Context(), org.OrganizationID, "requirement", updated.ID); serr == nil {
+			if s.worker != nil {
+				s.worker.Controls().Stop(sess.ID)
 			}
-			dep, derr := s.repo.TriggerDeployment(r.Context(), org.OrganizationID, updated.ProjectID, envID, versionTag, []string{updated.ID}, "")
-			if derr != nil {
-				return fmt.Errorf("创建发布记录失败: %w", derr)
+			sess.Status = "stopped"
+			sess.PendingInteraction = nil
+			_, _ = s.repo.UpsertAgentSession(r.Context(), sess)
+		}
+		canceledIDs, _ := s.repo.CancelActiveJobsByRequirement(r.Context(), org.OrganizationID, updated.ID)
+		if curDet.ActiveJobID != "" {
+			_ = s.repo.CancelJob(r.Context(), org.OrganizationID, curDet.ActiveJobID)
+		}
+		if s.worker != nil {
+			s.worker.CancelRunningJobsByRequirement(updated.ID)
+			if curDet.ActiveJobID != "" {
+				s.worker.CancelRunningJob(curDet.ActiveJobID)
 			}
-			j, jerr := s.repo.CreateJob(r.Context(), domain.Job{
-				OrganizationID: org.OrganizationID,
-				ProjectID:      updated.ProjectID,
-				RequirementID:  updated.ID,
-				Kind:           "deploy",
-				Title:          fmt.Sprintf("部署发布 · #%d %s (%s)", updated.SeqNumber, updated.Title, versionTag),
-				Payload: map[string]any{
-					"deployment_id":  dep.ID,
-					"requirement_id": updated.ID,
-					"branch_name":    updated.BranchName,
-					"provider":       providerName,
-					"version_tag":    versionTag,
-					"environment":    envKind,
-					"target_url":     targetURL,
-				},
-			})
-			if jerr != nil {
-				_ = s.repo.UpdateDeploymentStatus(r.Context(), dep.ID, "failed", "", nil, 0)
-				return fmt.Errorf("创建部署后台任务失败: %w", jerr)
+			for _, cid := range canceledIDs {
+				s.worker.CancelRunningJob(cid)
 			}
-			jobID = j.ID
-			_ = s.repo.BindDeploymentJob(r.Context(), dep.ID, j.ID)
 		}
 	}
 
@@ -428,48 +409,37 @@ func (s *Server) handleListDeployments(w http.ResponseWriter, r *http.Request, o
 
 func (s *Server) handleTriggerDeployment(w http.ResponseWriter, r *http.Request, org *auth.OrgContext, reqID string) error {
 	var body struct {
-		EnvironmentID  string   `json:"environment_id"`
-		VersionTag     string   `json:"version_tag"`
-		RequirementIDs []string `json:"requirement_ids"`
-		RollbackOf     string   `json:"rollback_of"`
+		EnvironmentID string `json:"environment_id"`
+		VersionTag    string `json:"version_tag"`
+		RollbackOf    string `json:"rollback_of"`
 	}
 	if err := decodeJSON(r, &body); err != nil {
 		return err
-	}
-	if body.VersionTag == "" {
-		body.VersionTag = "v1.9.0"
 	}
 	projDet, perr := s.repo.GetProjectDetail(r.Context(), org.OrganizationID, r.PathValue("id"))
 	if perr != nil {
 		return perr
 	}
-	// 严格校验跨表关联的 environment_id / rollback_of / requirement_ids 均归属当前组织与项目，防止跨租户引用注入。
+	body.VersionTag = strings.TrimSpace(body.VersionTag)
+	if body.VersionTag == "" {
+		body.VersionTag = fmt.Sprintf("v1.0.%d", len(projDet.Deployments)+1)
+	}
+	// 严格校验跨表关联的 environment_id / rollback_of 均归属当前组织与项目，防止跨租户引用注入。
 	body.EnvironmentID = strings.TrimSpace(body.EnvironmentID)
 	if body.EnvironmentID != "" && !projectHasEnvironment(projDet, body.EnvironmentID) {
 		return apperr.Validation("指定的部署环境不存在或不属于当前项目", map[string]string{"environment_id": "无效环境"})
 	}
 	body.RollbackOf = strings.TrimSpace(body.RollbackOf)
+	var rollbackTarget *domain.Deployment
 	if body.RollbackOf != "" {
-		foundPrev := false
-		for _, prev := range projDet.Deployments {
-			if prev.ID == body.RollbackOf {
-				foundPrev = true
+		for i := range projDet.Deployments {
+			if projDet.Deployments[i].ID == body.RollbackOf {
+				rollbackTarget = &projDet.Deployments[i]
 				break
 			}
 		}
-		if !foundPrev {
+		if rollbackTarget == nil {
 			return apperr.Validation("指定的回滚目标部署记录不存在或不属于当前项目", map[string]string{"rollback_of": "无效部署记录"})
-		}
-	}
-	if len(body.RequirementIDs) > 0 {
-		validReqs := make(map[string]struct{}, len(projDet.Requirements))
-		for _, reqItem := range projDet.Requirements {
-			validReqs[reqItem.ID] = struct{}{}
-		}
-		for _, rid := range body.RequirementIDs {
-			if _, exists := validReqs[strings.TrimSpace(rid)]; !exists {
-				return apperr.Validation("包含不存在或不属于当前项目的需求 ID", map[string]string{"requirement_ids": "无效需求"})
-			}
 		}
 	}
 	profile, ok := domain.ProfileForProjectType(projDet.Project.ProjectType)
@@ -479,17 +449,32 @@ func (s *Server) handleTriggerDeployment(w http.ResponseWriter, r *http.Request,
 	if !profile.SupportsHostedDeployment() {
 		return apperr.Validation("CLI 与桌面端项目不部署到服务器，请直接在验收台下载构建产物", map[string]string{"project_type": "无需部署"})
 	}
-	dep, err := s.repo.TriggerDeployment(r.Context(), org.OrganizationID, r.PathValue("id"), body.EnvironmentID, body.VersionTag, body.RequirementIDs, body.RollbackOf)
+
+	// 单次发布始终以当前默认主分支（main）上的全部已合入待发布需求为准，不提供单需求旁路或局部挑选。
+	var includedReqIDs []string
+	if rollbackTarget != nil {
+		includedReqIDs = append(includedReqIDs, rollbackTarget.RequirementIDs...)
+	} else {
+		for _, pendingReq := range projDet.PendingReleaseRequirements {
+			includedReqIDs = append(includedReqIDs, pendingReq.ID)
+		}
+	}
+
+	dep, err := s.repo.TriggerDeployment(r.Context(), org.OrganizationID, r.PathValue("id"), body.EnvironmentID, body.VersionTag, includedReqIDs, body.RollbackOf)
 	if err != nil {
 		return err
 	}
 	auditAction := "deployment.trigger"
-	auditSummary := "触发环境发布 " + dep.VersionTag
+	auditSummary := fmt.Sprintf("触发项目版本发布 %s（包含 %d 个已合入需求）", dep.VersionTag, len(includedReqIDs))
 	if body.RollbackOf != "" {
 		auditAction = "deployment.rollback"
 		auditSummary = "触发一键回滚至历史版本 " + dep.VersionTag
 	}
-	s.recordAudit(r.Context(), org, auditAction, "deployment", dep.ID, auditSummary, map[string]any{"rollback_of": body.RollbackOf})
+	s.recordAudit(r.Context(), org, auditAction, "deployment", dep.ID, auditSummary, map[string]any{
+		"rollback_of":       body.RollbackOf,
+		"requirement_ids":   includedReqIDs,
+		"requirement_count": len(includedReqIDs),
+	})
 	if s.worker != nil {
 		providerName := "docker_local"
 		envKind := "production"

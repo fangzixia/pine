@@ -471,8 +471,55 @@ func applySameOriginSandboxHeaders(h http.Header) {
 	h.Set("Content-Security-Policy", "sandbox allow-scripts allow-forms allow-popups allow-downloads allow-modals")
 }
 
-// ServeByKey 按路径键（requirementID、sandboxID 或托管应用键）代理实时应用或静态目录，未注册或所属组织非 active 时返回 false。
+// applyIsolatedOriginHeaders 为独立跨源域名（<slug>.localhost、<slug>.<AppBaseDomain>、已验证自定义域名、
+// <id>.preview.localhost 等）下服务的租户应用设置基础防嗅探头；由于已与控制台严格跨源隔离且控制面路由不可达，
+// 不再注入 CSP sandbox，从而允许麦克风/摄像头、localStorage、IndexedDB 等完整浏览器能力正常工作。
+func applyIsolatedOriginHeaders(h http.Header) {
+	h.Set("X-Content-Type-Options", "nosniff")
+}
+
+// HasRoute 判断指定路由键是否存在活跃且所属组织为 active 的实时端点或静态目录路由。
+func (p *Proxy) HasRoute(ctx context.Context, key string) bool {
+	if p == nil {
+		return false
+	}
+	kind, target, ownerOrg, ok := p.resolveRouteWithOrg(ctx, strings.TrimSpace(key))
+	if !ok {
+		return false
+	}
+	p.mu.RLock()
+	store := p.store
+	p.mu.RUnlock()
+	if store != nil && ownerOrg != "" {
+		active, err := store.IsOrgActive(ctx, ownerOrg)
+		if err != nil || !active {
+			p.EvictOrg(ownerOrg)
+			return false
+		}
+	}
+	if kind == routeKindTarget {
+		u, err := url.Parse(target)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			return false
+		}
+		return hostReachable(ctx, u)
+	}
+	return target != ""
+}
+
+// ServeByKey 按路径键（requirementID、sandboxID 或托管应用键）在控制台同源路径下代理实时应用或静态目录，
+// 始终附带 CSP sandbox 隔离头；未注册或所属组织非 active 时返回 false。
 func (p *Proxy) ServeByKey(w http.ResponseWriter, r *http.Request, key, subPath string) bool {
+	return p.serveByKey(w, r, key, subPath, false)
+}
+
+// ServeIsolatedByKey 按路径键在独立跨源域名下代理实时应用或静态目录（不注入 CSP sandbox），
+// 调用方必须已确保请求 Host 与控制台严格跨源隔离；未注册或所属组织非 active 时返回 false。
+func (p *Proxy) ServeIsolatedByKey(w http.ResponseWriter, r *http.Request, key, subPath string) bool {
+	return p.serveByKey(w, r, key, subPath, true)
+}
+
+func (p *Proxy) serveByKey(w http.ResponseWriter, r *http.Request, key, subPath string, isolated bool) bool {
 	kind, target, ownerOrg, ok := p.resolveRouteWithOrg(r.Context(), strings.TrimSpace(key))
 	if !ok {
 		return false
@@ -492,6 +539,10 @@ func (p *Proxy) ServeByKey(w http.ResponseWriter, r *http.Request, key, subPath 
 	if !strings.HasPrefix(subPath, "/") {
 		subPath = "/" + subPath
 	}
+	applyHeaders := applySameOriginSandboxHeaders
+	if isolated {
+		applyHeaders = applyIsolatedOriginHeaders
+	}
 	if kind == routeKindTarget {
 		u, err := url.Parse(target)
 		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
@@ -505,7 +556,7 @@ func (p *Proxy) ServeByKey(w http.ResponseWriter, r *http.Request, key, subPath 
 		r2.URL.Path = subPath
 		rp := httputil.NewSingleHostReverseProxy(u)
 		rp.ModifyResponse = func(resp *http.Response) error {
-			applySameOriginSandboxHeaders(resp.Header)
+			applyHeaders(resp.Header)
 			return nil
 		}
 		if inspect {
@@ -518,7 +569,7 @@ func (p *Proxy) ServeByKey(w http.ResponseWriter, r *http.Request, key, subPath 
 		rp.ServeHTTP(w, r2)
 		return true
 	}
-	applySameOriginSandboxHeaders(w.Header())
+	applyHeaders(w.Header())
 	r2 := r.Clone(r.Context())
 	r2.URL.Path = subPath
 	if inspect {
@@ -555,11 +606,16 @@ func hostReachable(ctx context.Context, u *url.URL) bool {
 	return true
 }
 
-// ExtractSandboxID 判断当前请求的 Host 是否属于预览泛域名，并解析出对应的沙箱 ID。
+// ExtractSandboxID 判断当前请求的 Host 是否属于预览泛域名，并解析出对应的沙箱/需求 ID。
+// 本地统一使用 <id>.preview.localhost（保留 <slug>.localhost 给已发布托管应用），
+// 线上可配置 <id>.preview.<base> 或独立非 localhost 泛域名 <id>.<base>。
 func (p *Proxy) ExtractSandboxID(host string) (string, bool) {
-	hostOnly, _, _ := strings.Cut(strings.ToLower(host), ":")
-	// 支持 <sandboxID>.preview.<base> 或 <sandboxID>.lvh.me 本地回退域名。
-	for _, suffix := range []string{"." + p.baseDomain, ".preview." + p.baseDomain, ".lvh.me"} {
+	hostOnly, _, _ := strings.Cut(strings.ToLower(strings.TrimSpace(host)), ":")
+	suffixes := []string{".preview.localhost"}
+	if p.baseDomain != "" && p.baseDomain != "localhost" {
+		suffixes = append(suffixes, ".preview."+p.baseDomain, "."+p.baseDomain)
+	}
+	for _, suffix := range suffixes {
 		if sub, ok := strings.CutSuffix(hostOnly, suffix); ok {
 			if sub != "" && !strings.Contains(sub, ".") {
 				return sub, true
@@ -637,13 +693,34 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	inspect := r.URL.Query().Get("pine_inspect") == "1"
 	if kind == routeKindTarget {
 		u, err := url.Parse(target)
 		if err != nil {
 			http.Error(w, "预览沙箱地址无效", http.StatusBadGateway)
 			return
 		}
-		httputil.NewSingleHostReverseProxy(u).ServeHTTP(w, r)
+		rp := httputil.NewSingleHostReverseProxy(u)
+		rp.ModifyResponse = func(resp *http.Response) error {
+			applyIsolatedOriginHeaders(resp.Header)
+			return nil
+		}
+		if inspect {
+			r2 := r.Clone(r.Context())
+			r2.Header.Del("Accept-Encoding")
+			iw := &htmlInjectWriter{ResponseWriter: w}
+			rp.ServeHTTP(iw, r2)
+			iw.flush()
+			return
+		}
+		rp.ServeHTTP(w, r)
+		return
+	}
+	applyIsolatedOriginHeaders(w.Header())
+	if inspect {
+		iw := &htmlInjectWriter{ResponseWriter: w}
+		http.FileServer(http.Dir(target)).ServeHTTP(iw, r)
+		iw.flush()
 		return
 	}
 	http.FileServer(http.Dir(target)).ServeHTTP(w, r)

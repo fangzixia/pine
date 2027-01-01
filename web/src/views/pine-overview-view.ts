@@ -1,7 +1,7 @@
 import { LitElement, css, html } from 'lit';
 import { customElement, property, state } from 'lit/decorators.js';
 import { api, primaryRepoDisplay, projectTypeLabel, type ProjectDetail, type Requirement } from '../api/client';
-import { appState, formatRelativeTime, requirementStatusMeta } from '../state/app-state';
+import { appState, formatRelativeTime, requirementStatusMeta, resolveHostedAppUrl } from '../state/app-state';
 import {
   pineBadgeStyles,
   pineBaseStyles,
@@ -285,12 +285,13 @@ export class PineOverviewView extends LitElement {
     const prodEnv = envs.find((e) => e.kind === 'production') ?? envs[0];
     const isHostedProject = p.project_type === 'web' || p.project_type === 'backend';
     const hasDeployed = isHostedProject && deps.some((x) => x.status === 'active' || x.status === 'succeeded');
-    const liveUrl = isHostedProject ? prodEnv?.url || (hasDeployed && p.slug ? `/apps/${p.slug}/` : '') : '';
+    const rawLiveUrl = isHostedProject ? prodEnv?.url || (hasDeployed && p.slug ? `/apps/${p.slug}/` : '') : '';
+    const liveUrl = rawLiveUrl ? resolveHostedAppUrl(rawLiveUrl, p.project_type) : '';
 
     const alignCount = reqs.filter((r) => ['draft', 'planning', 'plan_review'].includes(r.status)).length;
-    const activeCount = reqs.filter((r) => ['developing', 'testing'].includes(r.status)).length;
+    const activeCount = reqs.filter((r) => ['developing', 'testing', 'merging'].includes(r.status)).length;
     const reviewCount = reqs.filter((r) => r.status === 'reviewing').length;
-    const doneCount = reqs.filter((r) => ['accepted', 'deployed'].includes(r.status)).length;
+    const doneCount = reqs.filter((r) => r.status === 'accepted').length;
     const totalReqs = reqs.length;
     const donePct = totalReqs > 0 ? Math.round((doneCount / totalReqs) * 100) : 0;
 
@@ -311,7 +312,7 @@ export class PineOverviewView extends LitElement {
     const barOutputK = recentReqs.length > 0 ? recentReqs.map((r) => Math.round((r.token_output ?? 0) / 1000)) : [0];
 
     const focusReqs = [
-      ...reqs.filter((r) => r.status === 'reviewing'),
+      ...reqs.filter((r) => r.status === 'reviewing' || r.status === 'merging'),
       ...reqs.filter((r) => ['developing', 'testing', 'plan_review', 'planning', 'draft'].includes(r.status)),
     ].slice(0, 8);
 

@@ -19,10 +19,9 @@ var allowedTransitions = map[RequirementStatus][]RequirementStatus{
 	StatusPlanReview: {StatusPlanning, StatusDeveloping, StatusCancelled},
 	StatusDeveloping: {StatusTesting, StatusFailed, StatusCancelled},
 	StatusTesting:    {StatusReviewing, StatusDeveloping, StatusFailed, StatusCancelled},
-	StatusReviewing:  {StatusPlanning, StatusAccepted, StatusCancelled},
-	StatusAccepted:   {StatusDeploying, StatusPlanning},
-	StatusDeploying:  {StatusDeployed, StatusAccepted, StatusFailed, StatusCancelled},
-	StatusDeployed:   {StatusPlanning},
+	StatusReviewing:  {StatusPlanning, StatusMerging, StatusAccepted, StatusCancelled},
+	StatusMerging:    {StatusAccepted, StatusReviewing, StatusCancelled},
+	StatusAccepted:   {StatusPlanning},
 	StatusFailed:     {StatusPlanning, StatusDeveloping, StatusCancelled},
 	StatusCancelled:  {StatusDraft, StatusPlanning},
 }
@@ -69,21 +68,16 @@ func AvailableActions(status RequirementStatus) []ActionDescriptor {
 			{Action: "view_logs", Label: "查看测试日志", Style: "outline"},
 			{Action: "stop", Label: "停止", Style: "danger"},
 		}
-	case StatusDeploying:
-		return []ActionDescriptor{
-			{Action: "stop", Label: "停止", Style: "danger"},
-		}
 	case StatusReviewing:
 		return []ActionDescriptor{
 			{Action: "approve", Label: "验收通过", Style: "primary"},
 			{Action: "reject", Label: "退回修改", Style: "outline"},
 		}
-	case StatusAccepted:
+	case StatusMerging:
 		return []ActionDescriptor{
-			{Action: "deploy", Label: "部署上线", Style: "primary"},
-			{Action: "reject", Label: "发起新一轮优化", Style: "outline"},
+			{Action: "stop", Label: "停止", Style: "danger"},
 		}
-	case StatusDeployed:
+	case StatusAccepted:
 		return []ActionDescriptor{
 			{Action: "reject", Label: "发起新一轮优化", Style: "outline"},
 		}

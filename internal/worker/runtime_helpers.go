@@ -85,10 +85,11 @@ func (w *Worker) resolveLLMRequestTier(ctx context.Context, orgID string, proj d
 		model = proj.LLMModelOverride
 	}
 	return llm.ChatRequest{
-		ProviderType: chosen.ProviderType,
-		BaseURL:      baseURL,
-		Model:        model,
-		APIKey:       apiKey,
+		ProviderType:    chosen.ProviderType,
+		BaseURL:         baseURL,
+		Model:           model,
+		APIKey:          apiKey,
+		EnableWebSearch: chosen.EnableWebSearch,
 	}
 }
 

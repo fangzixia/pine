@@ -12,13 +12,30 @@ import (
 	openai "github.com/sashabaranov/go-openai"
 )
 
+const (
+	moonshotBuiltinWebSearchTool = "$web_search"
+	maxMoonshotWebSearchRounds   = 5
+)
+
 // buildOpenAIChatCompletionReq 构造标准 OpenAI Chat Completions API（/v1/chat/completions）请求载荷，
-// 完整支持多轮工具调用、多模态图片输入、ReasoningContent 与流式 Usage 统计。
+// 完整支持多轮工具调用、多模态图片输入、ReasoningContent、流式 Usage 统计与各厂商内置联网搜索协议定制兼容。
 func (g *Gateway) buildOpenAIChatCompletionReq(req ChatRequest, stream bool) (*openai.Client, openai.ChatCompletionRequest) {
 	cfg := openai.DefaultConfig(req.APIKey)
 	cfg.HTTPClient = g.httpClient
 	if baseURL := strings.TrimRight(req.BaseURL, "/"); baseURL != "" {
 		cfg.BaseURL = baseURL
+	}
+
+	vendor := DetectWebSearchVendor(req.ProviderType, req.BaseURL)
+	if req.EnableWebSearch && vendor == WebSearchVendorQwen {
+		// 通义千问 DashScope compatible-mode 通过请求体顶层字段启用联网搜索，不走 tools 数组。
+		cfg.HTTPClient = g.httpClientWithJSONFields(map[string]any{
+			"enable_search": true,
+			"search_options": map[string]any{
+				"search_strategy": "agent",
+				"enable_source":   true,
+			},
+		})
 	}
 	client := openai.NewClientWithConfig(cfg)
 
@@ -105,7 +122,7 @@ func (g *Gateway) buildOpenAIChatCompletionReq(req ChatRequest, stream bool) (*o
 
 	var tools []openai.Tool
 	if len(req.Tools) > 0 {
-		tools = make([]openai.Tool, 0, len(req.Tools))
+		tools = make([]openai.Tool, 0, len(req.Tools)+2)
 		for _, t := range req.Tools {
 			tools = append(tools, openai.Tool{
 				Type: openai.ToolTypeFunction,
@@ -114,6 +131,47 @@ func (g *Gateway) buildOpenAIChatCompletionReq(req ChatRequest, stream bool) (*o
 					Description: t.Description,
 					Parameters:  t.Parameters,
 				},
+			})
+		}
+	}
+	if req.EnableWebSearch {
+		switch vendor {
+		case WebSearchVendorDeepSeek:
+			// DeepSeek 官方内置工具：deepseek_web_search + deepseek_read_url（禁止与通用 web_search 混传）。
+			tools = append(tools,
+				openai.Tool{
+					Type:       openai.ToolType("deepseek_web_search"),
+					Parameters: map[string]any{"name": "deepseek_web_search"},
+				},
+				openai.Tool{
+					Type:       openai.ToolType("deepseek_read_url"),
+					Parameters: map[string]any{"name": "deepseek_read_url"},
+				},
+			)
+		case WebSearchVendorZhipu:
+			// 智谱 BigModel 专属 web_search 工具结构。
+			tools = append(tools, openai.Tool{
+				Type: openai.ToolType("web_search"),
+				Parameters: map[string]any{
+					"web_search": map[string]any{
+						"enable":        true,
+						"search_result": true,
+					},
+				},
+			})
+		case WebSearchVendorKimi:
+			// Moonshot Kimi 内置 $web_search（需在收到 tool_call 后原样回传 arguments）。
+			tools = append(tools, openai.Tool{
+				Type: openai.ToolType("builtin_function"),
+				Function: &openai.FunctionDefinition{
+					Name: moonshotBuiltinWebSearchTool,
+				},
+			})
+		case WebSearchVendorQwen:
+			// 已通过顶层 enable_search / search_options 注入，无需追加 tools。
+		default:
+			tools = append(tools, openai.Tool{
+				Type: openai.ToolType("web_search"),
 			})
 		}
 	}
@@ -133,69 +191,112 @@ func (g *Gateway) buildOpenAIChatCompletionReq(req ChatRequest, stream bool) (*o
 	return client, chatReq
 }
 
-// chatOpenAIChatCompletions 使用标准 OpenAI Chat Completions API（非流式）发起调用，内置 429/5xx 指数退避重试。
+// chatOpenAIChatCompletions 使用标准 OpenAI Chat Completions API（非流式）发起调用，
+// 内置 429/5xx 指数退避重试与 Moonshot Kimi $web_search 透明原样回传闭环。
 func (g *Gateway) chatOpenAIChatCompletions(ctx context.Context, req ChatRequest) (*ChatResponse, error) {
 	client, chatReq := g.buildOpenAIChatCompletionReq(req, false)
 
-	maxAttempts := max(1, g.maxRetries+1)
-	var resp openai.ChatCompletionResponse
-	var err error
-	for attempt := range maxAttempts {
-		resp, err = client.CreateChatCompletion(ctx, chatReq)
-		if err == nil {
-			break
-		}
-		if req.Background && isOverloaded529Error(err) {
-			return nil, fmt.Errorf("调用 OpenAI Chat Completions API 失败: %w", err)
-		}
-		if attempt+1 >= maxAttempts || !isRetryableError(err) {
-			return nil, fmt.Errorf("调用 OpenAI Chat Completions API 失败: %w", err)
-		}
-		if sleepErr := g.sleepRetry(ctx, attempt, extractRetryAfter(err)); sleepErr != nil {
-			return nil, sleepErr
-		}
-	}
-
-	var content, reasoning string
-	var toolCalls []ToolCall
+	var totalIn, totalCached, totalOut int64
+	var contentBuf, reasonBuf strings.Builder
 	finish := "stop"
-	if len(resp.Choices) > 0 {
-		ch := resp.Choices[0]
-		content = ch.Message.Content
-		reasoning = ch.Message.ReasoningContent
-		if fr := string(ch.FinishReason); fr != "" {
-			finish = fr
+
+	for round := 0; round <= maxMoonshotWebSearchRounds; round++ {
+		maxAttempts := max(1, g.maxRetries+1)
+		var resp openai.ChatCompletionResponse
+		var err error
+		for attempt := range maxAttempts {
+			resp, err = client.CreateChatCompletion(ctx, chatReq)
+			if err == nil {
+				break
+			}
+			if req.Background && isOverloaded529Error(err) {
+				return nil, fmt.Errorf("调用 OpenAI Chat Completions API 失败: %w", err)
+			}
+			if attempt+1 >= maxAttempts || !isRetryableError(err) {
+				return nil, fmt.Errorf("调用 OpenAI Chat Completions API 失败: %w", err)
+			}
+			if sleepErr := g.sleepRetry(ctx, attempt, extractRetryAfter(err)); sleepErr != nil {
+				return nil, sleepErr
+			}
 		}
-		for _, tc := range ch.Message.ToolCalls {
-			if tc.Function.Name == "" {
+
+		totalIn += int64(resp.Usage.PromptTokens)
+		totalOut += int64(resp.Usage.CompletionTokens)
+		if resp.Usage.PromptTokensDetails != nil {
+			totalCached += int64(resp.Usage.PromptTokensDetails.CachedTokens)
+		}
+
+		var toolCalls []ToolCall
+		var moonshotCalls []openai.ToolCall
+		if len(resp.Choices) > 0 {
+			ch := resp.Choices[0]
+			if ch.Message.Content != "" {
+				contentBuf.WriteString(ch.Message.Content)
+			}
+			if ch.Message.ReasoningContent != "" {
+				reasonBuf.WriteString(ch.Message.ReasoningContent)
+			}
+			if fr := string(ch.FinishReason); fr != "" {
+				finish = fr
+			}
+			for _, tc := range ch.Message.ToolCalls {
+				if tc.Function.Name == "" {
+					continue
+				}
+				if tc.Function.Name == moonshotBuiltinWebSearchTool {
+					moonshotCalls = append(moonshotCalls, tc)
+					continue
+				}
+				args := make(map[string]any)
+				if raw := strings.TrimSpace(tc.Function.Arguments); raw != "" {
+					if uerr := json.Unmarshal([]byte(raw), &args); uerr != nil {
+						args["_raw_arguments"] = raw
+						args["_parse_error"] = uerr.Error()
+					}
+				}
+				toolCalls = append(toolCalls, ToolCall{
+					ID:        tc.ID,
+					Name:      tc.Function.Name,
+					Arguments: args,
+				})
+			}
+
+			// Kimi $web_search 需要客户端把模型生成的 arguments 原始字符串原样作为 role=tool 回传，服务端再完成搜索与回答。
+			if len(moonshotCalls) > 0 && len(toolCalls) == 0 && round < maxMoonshotWebSearchRounds {
+				chatReq.Messages = append(chatReq.Messages, openai.ChatCompletionMessage{
+					Role:      openai.ChatMessageRoleAssistant,
+					Content:   ch.Message.Content,
+					ToolCalls: moonshotCalls,
+				})
+				for _, mc := range moonshotCalls {
+					chatReq.Messages = append(chatReq.Messages, openai.ChatCompletionMessage{
+						Role:       openai.ChatMessageRoleTool,
+						ToolCallID: mc.ID,
+						Name:       mc.Function.Name,
+						Content:    mc.Function.Arguments,
+					})
+				}
 				continue
 			}
-			args := make(map[string]any)
-			if raw := strings.TrimSpace(tc.Function.Arguments); raw != "" {
-				if uerr := json.Unmarshal([]byte(raw), &args); uerr != nil {
-					args["_raw_arguments"] = raw
-					args["_parse_error"] = uerr.Error()
-				}
-			}
-			toolCalls = append(toolCalls, ToolCall{
-				ID:        tc.ID,
-				Name:      tc.Function.Name,
-				Arguments: args,
-			})
 		}
+
+		return &ChatResponse{
+			Content:           contentBuf.String(),
+			Reasoning:         reasonBuf.String(),
+			ToolCalls:         toolCalls,
+			TokenInput:        totalIn,
+			CachedInputTokens: totalCached,
+			TokenOutput:       totalOut,
+			FinishReason:      finish,
+		}, nil
 	}
 
-	var cachedIn int64
-	if resp.Usage.PromptTokensDetails != nil {
-		cachedIn = int64(resp.Usage.PromptTokensDetails.CachedTokens)
-	}
 	return &ChatResponse{
-		Content:           content,
-		Reasoning:         reasoning,
-		ToolCalls:         toolCalls,
-		TokenInput:        int64(resp.Usage.PromptTokens),
-		CachedInputTokens: cachedIn,
-		TokenOutput:       int64(resp.Usage.CompletionTokens),
+		Content:           contentBuf.String(),
+		Reasoning:         reasonBuf.String(),
+		TokenInput:        totalIn,
+		CachedInputTokens: totalCached,
+		TokenOutput:       totalOut,
 		FinishReason:      finish,
 	}, nil
 }
@@ -247,141 +348,201 @@ func (g *Gateway) chatOpenAIChatCompletionsStream(ctx context.Context, req ChatR
 
 func (g *Gateway) chatOpenAIChatCompletionsStreamOnce(ctx context.Context, req ChatRequest, onDelta func(StreamDelta)) (*ChatResponse, bool, error) {
 	client, chatReq := g.buildOpenAIChatCompletionReq(req, true)
-	stream, err := client.CreateChatCompletionStream(ctx, chatReq)
-	if err != nil {
-		if isRetryableError(err) {
-			return nil, false, fmt.Errorf("调用 OpenAI Chat Completions Stream 失败: %w", err)
-		}
-		// 部分兼容网关不支持 stream_options 或流式 SSE，回退非流式保证可用性。
-		return nil, true, fmt.Errorf("调用 OpenAI Chat Completions Stream 失败: %w", err)
-	}
-	defer func() { _ = stream.Close() }()
 
-	if ct := strings.ToLower(stream.Header().Get("Content-Type")); ct != "" && !strings.Contains(ct, "text/event-stream") {
-		return nil, true, errors.New("响应非 text/event-stream，回退非流式")
-	}
-
-	type pendingCall struct {
-		id       string
-		name     string
-		notified bool
-		args     strings.Builder
-	}
-	pending := make(map[int]*pendingCall)
 	var contentBuf, reasonBuf strings.Builder
-	var tokIn, cachedIn, tokOut int64
+	var totalIn, totalCached, totalOut int64
 	finish := "stop"
 
-	for {
-		chunk, err := stream.Recv()
-		if errors.Is(err, io.EOF) {
-			break
-		}
+	for round := 0; round <= maxMoonshotWebSearchRounds; round++ {
+		stream, err := client.CreateChatCompletionStream(ctx, chatReq)
 		if err != nil {
-			return nil, false, fmt.Errorf("读取 OpenAI Chat Completions 流失败: %w", err)
+			if isRetryableError(err) {
+				return nil, false, fmt.Errorf("调用 OpenAI Chat Completions Stream 失败: %w", err)
+			}
+			// 部分兼容网关不支持 stream_options 或流式 SSE，仅首轮回退非流式保证可用性。
+			return nil, round == 0, fmt.Errorf("调用 OpenAI Chat Completions Stream 失败: %w", err)
 		}
-		if chunk.Usage != nil {
-			tokIn = int64(chunk.Usage.PromptTokens)
-			tokOut = int64(chunk.Usage.CompletionTokens)
-			if chunk.Usage.PromptTokensDetails != nil {
-				cachedIn = int64(chunk.Usage.PromptTokensDetails.CachedTokens)
-			}
+
+		if ct := strings.ToLower(stream.Header().Get("Content-Type")); ct != "" && !strings.Contains(ct, "text/event-stream") {
+			_ = stream.Close()
+			return nil, round == 0, errors.New("响应非 text/event-stream，回退非流式")
 		}
-		for _, ch := range chunk.Choices {
-			if fr := string(ch.FinishReason); fr != "" {
-				finish = fr
+
+		type pendingCall struct {
+			id       string
+			name     string
+			notified bool
+			args     strings.Builder
+		}
+		pending := make(map[int]*pendingCall)
+		var roundContent strings.Builder
+		var tokIn, cachedIn, tokOut int64
+		var recvErr error
+
+		for {
+			chunk, err := stream.Recv()
+			if errors.Is(err, io.EOF) {
+				break
 			}
-			if ch.Delta.ReasoningContent != "" {
-				reasonBuf.WriteString(ch.Delta.ReasoningContent)
-				onDelta(StreamDelta{Kind: "reasoning", Text: ch.Delta.ReasoningContent})
+			if err != nil {
+				recvErr = fmt.Errorf("读取 OpenAI Chat Completions 流失败: %w", err)
+				break
 			}
-			if ch.Delta.Content != "" {
-				contentBuf.WriteString(ch.Delta.Content)
-				onDelta(StreamDelta{Kind: "text", Text: ch.Delta.Content})
+			if chunk.Usage != nil {
+				tokIn = int64(chunk.Usage.PromptTokens)
+				tokOut = int64(chunk.Usage.CompletionTokens)
+				if chunk.Usage.PromptTokensDetails != nil {
+					cachedIn = int64(chunk.Usage.PromptTokensDetails.CachedTokens)
+				}
 			}
-			for pos, tc := range ch.Delta.ToolCalls {
-				idx := pos
-				if tc.Index != nil {
-					idx = *tc.Index
+			for _, ch := range chunk.Choices {
+				if fr := string(ch.FinishReason); fr != "" {
+					finish = fr
 				}
-				pc, exists := pending[idx]
-				if !exists {
-					pc = &pendingCall{}
-					pending[idx] = pc
+				if ch.Delta.ReasoningContent != "" {
+					reasonBuf.WriteString(ch.Delta.ReasoningContent)
+					onDelta(StreamDelta{Kind: "reasoning", Text: ch.Delta.ReasoningContent})
 				}
-				if tc.ID != "" {
-					pc.id = tc.ID
+				if ch.Delta.Content != "" {
+					roundContent.WriteString(ch.Delta.Content)
+					contentBuf.WriteString(ch.Delta.Content)
+					onDelta(StreamDelta{Kind: "text", Text: ch.Delta.Content})
 				}
-				if tc.Function.Name != "" {
-					pc.name += tc.Function.Name
-					if !pc.notified {
-						pc.notified = true
-						onDelta(StreamDelta{Kind: "tool_call", ToolName: pc.name})
+				for pos, tc := range ch.Delta.ToolCalls {
+					idx := pos
+					if tc.Index != nil {
+						idx = *tc.Index
+					}
+					pc, exists := pending[idx]
+					if !exists {
+						pc = &pendingCall{}
+						pending[idx] = pc
+					}
+					if tc.ID != "" {
+						pc.id = tc.ID
+					}
+					if tc.Function.Name != "" {
+						pc.name += tc.Function.Name
+						if !pc.notified {
+							pc.notified = true
+							if pc.name == moonshotBuiltinWebSearchTool {
+								onDelta(StreamDelta{Kind: "web_search", ToolName: moonshotBuiltinWebSearchTool, Text: "🌐 模型正在联网搜索..."})
+							} else {
+								onDelta(StreamDelta{Kind: "tool_call", ToolName: pc.name})
+							}
+						}
+					}
+					if tc.Function.Arguments != "" {
+						pc.args.WriteString(tc.Function.Arguments)
 					}
 				}
-				if tc.Function.Arguments != "" {
-					pc.args.WriteString(tc.Function.Arguments)
+			}
+		}
+		_ = stream.Close()
+		if recvErr != nil {
+			return nil, false, recvErr
+		}
+
+		totalIn += tokIn
+		totalCached += cachedIn
+		totalOut += tokOut
+
+		indices := make([]int, 0, len(pending))
+		for idx := range pending {
+			indices = append(indices, idx)
+		}
+		sort.Ints(indices)
+
+		toolCalls := make([]ToolCall, 0, len(indices))
+		var moonshotCalls []openai.ToolCall
+		for _, idx := range indices {
+			pc := pending[idx]
+			if pc == nil || pc.name == "" {
+				continue
+			}
+			callID := pc.id
+			if callID == "" {
+				callID = fmt.Sprintf("call_%d", idx)
+			}
+			rawArgs := pc.args.String()
+			if pc.name == moonshotBuiltinWebSearchTool {
+				moonshotCalls = append(moonshotCalls, openai.ToolCall{
+					ID:   callID,
+					Type: openai.ToolTypeFunction,
+					Function: openai.FunctionCall{
+						Name:      pc.name,
+						Arguments: rawArgs,
+					},
+				})
+				continue
+			}
+			args := make(map[string]any)
+			if trimmed := strings.TrimSpace(rawArgs); trimmed != "" {
+				if uerr := json.Unmarshal([]byte(trimmed), &args); uerr != nil {
+					args["_raw_arguments"] = trimmed
+					args["_parse_error"] = uerr.Error()
 				}
 			}
+			toolCalls = append(toolCalls, ToolCall{
+				ID:        callID,
+				Name:      pc.name,
+				Arguments: args,
+			})
 		}
-	}
 
-	indices := make([]int, 0, len(pending))
-	for idx := range pending {
-		indices = append(indices, idx)
-	}
-	sort.Ints(indices)
-
-	toolCalls := make([]ToolCall, 0, len(indices))
-	for _, idx := range indices {
-		pc := pending[idx]
-		if pc == nil || pc.name == "" {
+		if len(moonshotCalls) > 0 && len(toolCalls) == 0 && round < maxMoonshotWebSearchRounds {
+			chatReq.Messages = append(chatReq.Messages, openai.ChatCompletionMessage{
+				Role:      openai.ChatMessageRoleAssistant,
+				Content:   roundContent.String(),
+				ToolCalls: moonshotCalls,
+			})
+			for _, mc := range moonshotCalls {
+				chatReq.Messages = append(chatReq.Messages, openai.ChatCompletionMessage{
+					Role:       openai.ChatMessageRoleTool,
+					ToolCallID: mc.ID,
+					Name:       mc.Function.Name,
+					Content:    mc.Function.Arguments,
+				})
+			}
 			continue
 		}
-		callID := pc.id
-		if callID == "" {
-			callID = fmt.Sprintf("call_%d", idx)
-		}
-		args := make(map[string]any)
-		if raw := strings.TrimSpace(pc.args.String()); raw != "" {
-			if uerr := json.Unmarshal([]byte(raw), &args); uerr != nil {
-				args["_raw_arguments"] = raw
-				args["_parse_error"] = uerr.Error()
-			}
-		}
-		toolCalls = append(toolCalls, ToolCall{
-			ID:        callID,
-			Name:      pc.name,
-			Arguments: args,
-		})
-	}
 
-	if tokIn == 0 && tokOut == 0 {
-		var inChars, outChars int
-		for _, m := range req.Messages {
-			inChars += len([]rune(m.Content))
-		}
-		outChars = len([]rune(contentBuf.String())) + len([]rune(reasonBuf.String()))
-		for _, tc := range toolCalls {
-			if b, err := json.Marshal(tc.Arguments); err == nil {
-				outChars += len([]rune(string(b)))
+		if totalIn == 0 && totalOut == 0 {
+			var inChars, outChars int
+			for _, m := range req.Messages {
+				inChars += len([]rune(m.Content))
+			}
+			outChars = len([]rune(contentBuf.String())) + len([]rune(reasonBuf.String()))
+			for _, tc := range toolCalls {
+				if b, err := json.Marshal(tc.Arguments); err == nil {
+					outChars += len([]rune(string(b)))
+				}
+			}
+			if inChars > 0 {
+				totalIn = int64(max(1, inChars/2))
+			}
+			if outChars > 0 {
+				totalOut = int64(max(1, outChars/2))
 			}
 		}
-		if inChars > 0 {
-			tokIn = int64(max(1, inChars/2))
-		}
-		if outChars > 0 {
-			tokOut = int64(max(1, outChars/2))
-		}
+
+		return &ChatResponse{
+			Content:           contentBuf.String(),
+			Reasoning:         reasonBuf.String(),
+			ToolCalls:         toolCalls,
+			TokenInput:        totalIn,
+			CachedInputTokens: totalCached,
+			TokenOutput:       totalOut,
+			FinishReason:      finish,
+		}, false, nil
 	}
 
 	return &ChatResponse{
 		Content:           contentBuf.String(),
 		Reasoning:         reasonBuf.String(),
-		ToolCalls:         toolCalls,
-		TokenInput:        tokIn,
-		CachedInputTokens: cachedIn,
-		TokenOutput:       tokOut,
+		TokenInput:        totalIn,
+		CachedInputTokens: totalCached,
+		TokenOutput:       totalOut,
 		FinishReason:      finish,
 	}, false, nil
 }

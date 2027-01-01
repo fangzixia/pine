@@ -245,6 +245,7 @@ export class PineStatsView extends LitElement {
       analyze: '需求分析',
       develop: 'AI 编码',
       verify: '人工验收',
+      merge: '冲突合并',
       deploy: '发布上线',
       clarify: '需求澄清',
       assistant: '智能助手',

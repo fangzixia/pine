@@ -247,7 +247,7 @@ func (p *PGStore) UpdateOrgSettings(ctx context.Context, orgID string, settings 
 // ListLLMProviders 列出指定组织配置的自有 LLM 渠道列表。
 func (p *PGStore) ListLLMProviders(ctx context.Context, orgID string) ([]domain.OrgLLMProvider, error) {
 	rows, err := p.pool.Query(ctx, `
-		SELECT id::text, organization_id::text, provider_type, display_name, base_url, default_model, COALESCE(secret_id::text, ''), is_default, enabled, created_at
+		SELECT id::text, organization_id::text, provider_type, display_name, base_url, default_model, COALESCE(secret_id::text, ''), is_default, enable_web_search, enabled, created_at
 		FROM org_llm_providers WHERE organization_id = $1::uuid AND deleted_at IS NULL ORDER BY created_at DESC
 	`, orgID)
 	if err != nil {
@@ -257,7 +257,7 @@ func (p *PGStore) ListLLMProviders(ctx context.Context, orgID string) ([]domain.
 	var out []domain.OrgLLMProvider
 	for rows.Next() {
 		var item domain.OrgLLMProvider
-		if err := rows.Scan(&item.ID, &item.OrganizationID, &item.ProviderType, &item.DisplayName, &item.BaseURL, &item.DefaultModel, &item.SecretID, &item.IsDefault, &item.Enabled, &item.CreatedAt); err != nil {
+		if err := rows.Scan(&item.ID, &item.OrganizationID, &item.ProviderType, &item.DisplayName, &item.BaseURL, &item.DefaultModel, &item.SecretID, &item.IsDefault, &item.EnableWebSearch, &item.Enabled, &item.CreatedAt); err != nil {
 			return nil, err
 		}
 		out = append(out, item)
@@ -283,12 +283,30 @@ func (p *PGStore) CreateLLMProvider(ctx context.Context, item domain.OrgLLMProvi
 		}
 	}
 	if _, err := tx.Exec(ctx, `
-		INSERT INTO org_llm_providers (id, organization_id, provider_type, display_name, base_url, default_model, secret_id, is_default, enabled)
-		VALUES ($1, $2::uuid, $3, $4, $5, $6, NULLIF($7, '')::uuid, $8, $9)
-	`, item.ID, item.OrganizationID, item.ProviderType, item.DisplayName, item.BaseURL, item.DefaultModel, item.SecretID, item.IsDefault, item.Enabled); err != nil {
+		INSERT INTO org_llm_providers (id, organization_id, provider_type, display_name, base_url, default_model, secret_id, is_default, enable_web_search, enabled)
+		VALUES ($1, $2::uuid, $3, $4, $5, $6, NULLIF($7, '')::uuid, $8, $9, $10)
+	`, item.ID, item.OrganizationID, item.ProviderType, item.DisplayName, item.BaseURL, item.DefaultModel, item.SecretID, item.IsDefault, item.EnableWebSearch, item.Enabled); err != nil {
 		return domain.OrgLLMProvider{}, err
 	}
 	return item, tx.Commit(ctx)
+}
+
+// UpdateLLMProviderWebSearch 更新指定组织自有 LLM 渠道的内置联网搜索开关并返回最新记录。
+func (p *PGStore) UpdateLLMProviderWebSearch(ctx context.Context, orgID, providerID string, enabled bool) (domain.OrgLLMProvider, error) {
+	var item domain.OrgLLMProvider
+	err := p.pool.QueryRow(ctx, `
+		UPDATE org_llm_providers
+		SET enable_web_search = $3
+		WHERE id = $1::uuid AND organization_id = $2::uuid AND deleted_at IS NULL
+		RETURNING id::text, organization_id::text, provider_type, display_name, base_url, default_model, COALESCE(secret_id::text, ''), is_default, enable_web_search, enabled, created_at
+	`, providerID, orgID, enabled).Scan(
+		&item.ID, &item.OrganizationID, &item.ProviderType, &item.DisplayName, &item.BaseURL,
+		&item.DefaultModel, &item.SecretID, &item.IsDefault, &item.EnableWebSearch, &item.Enabled, &item.CreatedAt,
+	)
+	if err != nil {
+		return domain.OrgLLMProvider{}, err
+	}
+	return item, nil
 }
 
 // DeleteLLMProvider 软删除组织下指定的 LLM 渠道配置。
@@ -311,7 +329,7 @@ func (p *PGStore) GetDashboard(ctx context.Context, orgID string) (DashboardSumm
 	_ = p.pool.QueryRow(ctx, `
 		SELECT COUNT(*) FROM requirements r
 		JOIN projects p ON p.id = r.project_id AND p.deleted_at IS NULL
-		WHERE r.organization_id = $1::uuid AND r.deleted_at IS NULL AND r.status IN ('planning','plan_review','developing','testing','failed','deploying')
+		WHERE r.organization_id = $1::uuid AND r.deleted_at IS NULL AND r.status IN ('planning','plan_review','developing','testing','merging','failed')
 	`, orgID).Scan(&sum.ActiveReqCount)
 	_ = p.pool.QueryRow(ctx, `
 		SELECT COUNT(*) FROM requirements r
@@ -330,7 +348,7 @@ func (p *PGStore) GetDashboard(ctx context.Context, orgID string) (DashboardSumm
 		switch r.Status {
 		case domain.StatusReviewing:
 			sum.PendingReviewItems = append(sum.PendingReviewItems, r)
-		case domain.StatusPlanning, domain.StatusPlanReview, domain.StatusDeveloping, domain.StatusTesting, domain.StatusFailed, domain.StatusDeploying:
+		case domain.StatusPlanning, domain.StatusPlanReview, domain.StatusDeveloping, domain.StatusTesting, domain.StatusMerging, domain.StatusFailed:
 			sum.InProgressItems = append(sum.InProgressItems, r)
 		}
 	}
@@ -384,7 +402,7 @@ func buildDashboardTelemetry(reqs []domain.Requirement, deps []domain.Deployment
 	}
 
 	for _, r := range reqs {
-		if r.Status != domain.StatusAccepted && r.Status != domain.StatusDeployed {
+		if r.Status != domain.StatusAccepted {
 			continue
 		}
 		key := r.UpdatedAt.In(loc).Format("2006-01-02")

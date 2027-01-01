@@ -92,7 +92,7 @@ const LLM_PRESETS: LLMPreset[] = [
     id: 'deepseek',
     label: 'DeepSeek',
     icon: 'brand-deepseek',
-    providerType: 'openai_chat',
+    providerType: 'openai_compat',
     baseUrl: 'https://api.deepseek.com/v1',
     models: ['deepseek-flash', 'deepseek-v4-pro', 'deepseek-chat', 'deepseek-reasoner'],
   },
@@ -130,6 +130,74 @@ const LLM_PRESETS: LLMPreset[] = [
   },
 ];
 
+interface WebSearchCapabilityHint {
+  supported: boolean;
+  defaultEnabled: boolean;
+  isLocal: boolean;
+}
+
+/** 判断 Base URL 是否指向本机回环或容器宿主机地址（Ollama 等本地模型）。 */
+function isLocalEndpointUrl(rawUrl: string): boolean {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return false;
+  try {
+    const host = new URL(trimmed).hostname.toLowerCase();
+    return host === 'localhost' || host === '127.0.0.1' || host === '::1' || host === 'host.docker.internal';
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * 与后端 ResolveWebSearchCapability 保持一致的在售主流模型内置联网搜索默认判定：
+ * 支持的官方主流模型默认开启，不支持的及本地模型默认关闭（均可手动覆盖）。
+ */
+function resolveWebSearchHint(
+  providerType: LLMProviderType,
+  baseUrl: string,
+  model: string
+): WebSearchCapabilityHint {
+  if (isLocalEndpointUrl(baseUrl)) {
+    return { supported: false, defaultEnabled: false, isLocal: true };
+  }
+  const m = model.trim().toLowerCase();
+  let host = '';
+  if (baseUrl.trim()) {
+    try {
+      host = new URL(baseUrl.trim()).hostname.toLowerCase();
+    } catch {
+      host = baseUrl.trim().toLowerCase();
+    }
+  }
+
+  let supported = false;
+  if (host.includes('deepseek.com')) {
+    supported =
+      (providerType === 'openai_compat' || providerType === 'openai_chat') &&
+      /^(deepseek-flash|deepseek-v4-pro|deepseek-chat|deepseek-reasoner)/.test(m);
+  } else if (host.includes('dashscope') && host.includes('aliyuncs.com')) {
+    supported =
+      providerType === 'openai_chat' &&
+      !/omni|-vl|audio/.test(m) &&
+      /^(qwen4|qwen3\.[5-9]|qwen-deep-research|qwen-max|qwen-plus|qwen-flash|qwen-coder-plus)/.test(m);
+  } else if (host.includes('bigmodel.cn') || host === 'api.z.ai' || host.endsWith('.z.ai')) {
+    supported =
+      providerType === 'openai_chat' &&
+      !/^glm-[0-9]+v/.test(m) &&
+      /^(glm-5($|[.-])|glm-4\.[5-9]|glm-4-plus)/.test(m);
+  } else if (host.includes('moonshot.cn') || host.includes('moonshot.ai')) {
+    supported = providerType === 'openai_chat' && /^kimi-k[23]/.test(m);
+  } else if (providerType === 'anthropic' && (!host || host.includes('anthropic.com'))) {
+    supported = /^claude-/.test(m) && /(?:^|-)(4|5)(?:$|[.-])/.test(m);
+  } else if (providerType === 'gemini' && (!host || host.includes('generativelanguage.googleapis.com'))) {
+    supported = /^gemini-[34]/.test(m);
+  } else if (providerType === 'openai_compat' && (!host || host.includes('api.openai.com'))) {
+    supported = /^(gpt-6|gpt-5|gpt-4\.1|gpt-4o|o4-mini)/.test(m) || m === 'o3' || (m.startsWith('o3-') && !m.startsWith('o3-mini'));
+  }
+
+  return { supported, defaultEnabled: supported, isLocal: false };
+}
+
 /**
  * 平台设置视图（左侧纵向菜单：AI 引擎/模型渠道/运行环境/密钥库/外部通知渠道/MCP 外部工具/操作审计/外观）。
  */
@@ -151,9 +219,12 @@ export class PineSettingsView extends LitElement {
   @state() private llmModel = 'gpt-6.3-astra';
   @state() private llmKey = '';
   @state() private llmDefault = true;
+  @state() private llmWebSearch = true;
+  @state() private llmWebSearchManual = false;
   @state() private llmTesting = false;
   @state() private llmTestResult: { ok: boolean; message: string; latencyMs: number } | null = null;
   @state() private rowTestingId = '';
+  @state() private rowWebSearchUpdatingId = '';
   @state() private rowTestResults: Record<string, { ok: boolean; message: string; latencyMs: number }> = {};
 
   @state() private secretName = '';
@@ -339,12 +410,20 @@ export class PineSettingsView extends LitElement {
     }
   }
 
+  private syncDraftWebSearchDefault(force = false): void {
+    if (!force && this.llmWebSearchManual) return;
+    const hint = resolveWebSearchHint(this.llmType, this.llmBaseUrl, this.llmModel);
+    this.llmWebSearch = hint.defaultEnabled;
+  }
+
   private selectPreset(preset: LLMPreset): void {
     this.llmPresetId = preset.id;
     this.llmType = preset.providerType;
     this.llmName = preset.label;
     this.llmBaseUrl = preset.baseUrl;
     this.llmModel = preset.models[0] ?? '';
+    this.llmWebSearchManual = false;
+    this.syncDraftWebSearchDefault(true);
     this.llmTestResult = null;
   }
 
@@ -377,6 +456,7 @@ export class PineSettingsView extends LitElement {
         base_url: this.llmBaseUrl.trim(),
         default_model: this.llmModel.trim(),
         api_key: this.llmKey.trim(),
+        enable_web_search: this.llmWebSearch,
       });
       this.llmTestResult = { ok: res.ok, message: res.message, latencyMs: res.latency_ms };
       appState.showToast(res.message, res.ok ? 'success' : 'danger');
@@ -426,6 +506,23 @@ export class PineSettingsView extends LitElement {
     }
   }
 
+  private async toggleProviderWebSearch(p: OrgLLMProvider, checked: boolean): Promise<void> {
+    if (!appState.can('org:manage')) {
+      appState.showToast('当前角色无权修改模型渠道', 'warning');
+      return;
+    }
+    this.rowWebSearchUpdatingId = p.id;
+    try {
+      const updated = await api.updateLLMProvider(p.id, { enable_web_search: checked });
+      this.providers = this.providers.map((item) => (item.id === p.id ? updated : item));
+      appState.showToast(checked ? '已开启内置联网搜索' : '已关闭内置联网搜索', 'success');
+    } catch (err) {
+      appState.showToast(err instanceof ApiClientError ? err.message : '更新联网搜索开关失败', 'danger');
+    } finally {
+      this.rowWebSearchUpdatingId = '';
+    }
+  }
+
   private async addLLMProvider(e: Event): Promise<void> {
     e.preventDefault();
     if (!appState.can('org:manage')) {
@@ -441,9 +538,11 @@ export class PineSettingsView extends LitElement {
         default_model: this.llmModel.trim(),
         api_key: this.llmKey.trim(),
         is_default: this.llmDefault,
+        enable_web_search: this.llmWebSearch,
       });
       this.llmName = '';
       this.llmKey = '';
+      this.llmWebSearchManual = false;
       await this.refreshProvidersAndEngines();
       appState.showToast('模型渠道已保存', 'success');
     } catch (err) {
@@ -633,6 +732,7 @@ export class PineSettingsView extends LitElement {
                         .value=${this.llmType}
                         @change=${(e: Event) => {
                           this.llmType = (e.target as HTMLSelectElement).value as LLMProviderType;
+                          this.syncDraftWebSearchDefault();
                         }}
                       >
                         <option value="openai_compat">OpenAI Responses API / 兼容</option>
@@ -659,6 +759,7 @@ export class PineSettingsView extends LitElement {
                         .value=${this.llmModel}
                         @input=${(e: Event) => {
                           this.llmModel = (e.target as HTMLInputElement).value;
+                          this.syncDraftWebSearchDefault();
                         }}
                       />
                     </pine-form-field>
@@ -672,6 +773,7 @@ export class PineSettingsView extends LitElement {
                           class="model-chip ${this.llmModel === m ? 'active' : ''}"
                           @click=${() => {
                             this.llmModel = m;
+                            this.syncDraftWebSearchDefault();
                           }}
                         >
                           ${m}
@@ -687,6 +789,7 @@ export class PineSettingsView extends LitElement {
                         .value=${this.llmBaseUrl}
                         @input=${(e: Event) => {
                           this.llmBaseUrl = (e.target as HTMLInputElement).value;
+                          this.syncDraftWebSearchDefault();
                         }}
                       />
                     </pine-form-field>
@@ -702,6 +805,33 @@ export class PineSettingsView extends LitElement {
                       />
                     </pine-form-field>
                   </div>
+
+                  ${(() => {
+                    const wsHint = resolveWebSearchHint(this.llmType, this.llmBaseUrl, this.llmModel);
+                    const badgeLabel = wsHint.supported
+                      ? '原生支持'
+                      : wsHint.isLocal
+                        ? '本地默认关闭'
+                        : '默认关闭';
+                    const badgeCls = wsHint.supported ? 'st-ok' : 'st-neutral';
+                    return html`
+                      <div class="setting-row" style="padding:10px 0 14px;margin-bottom:14px;">
+                        <div class="row-gap">
+                          <span style="font-weight:500;font-size:13.5px;">模型内置联网搜索</span>
+                          <span class="badge ${badgeCls}">${badgeLabel}</span>
+                        </div>
+                        <pine-switch
+                          ariaLabel="模型内置联网搜索"
+                          ?checked=${this.llmWebSearch}
+                          ?disabled=${!canOrgManage}
+                          @change=${(e: CustomEvent<{ checked: boolean }>) => {
+                            this.llmWebSearch = e.detail.checked;
+                            this.llmWebSearchManual = true;
+                          }}
+                        ></pine-switch>
+                      </div>
+                    `;
+                  })()}
 
                   ${this.llmTestResult
                     ? html`
@@ -755,6 +885,7 @@ export class PineSettingsView extends LitElement {
                       <th>渠道名称</th>
                       <th>协议</th>
                       <th>默认模型</th>
+                      <th>联网搜索</th>
                       <th>Endpoint</th>
                       <th>连通状态</th>
                       <th style="text-align:right;">操作</th>
@@ -778,6 +909,15 @@ export class PineSettingsView extends LitElement {
                             <span class="badge st-neutral">${PROVIDER_TYPE_LABELS[p.provider_type] ?? p.provider_type}</span>
                           </td>
                           <td class="mono">${p.default_model}</td>
+                          <td>
+                            <pine-switch
+                              ariaLabel="内置联网搜索"
+                              ?checked=${p.enable_web_search}
+                              ?disabled=${!canOrgManage || this.rowWebSearchUpdatingId === p.id}
+                              @change=${(e: CustomEvent<{ checked: boolean }>) =>
+                                this.toggleProviderWebSearch(p, e.detail.checked)}
+                            ></pine-switch>
+                          </td>
                           <td class="mono muted" style="font-size:12px;">${p.base_url || '默认官方端点'}</td>
                           <td>
                             ${tr

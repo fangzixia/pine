@@ -55,19 +55,20 @@ type Message struct {
 
 // ChatRequest 描述一次统一的 LLM 调用请求。
 type ChatRequest struct {
-	ProviderType   string
-	BaseURL        string
-	Model          string
-	APIKey         string
-	AccountID      string            // 可选订阅工作区/账号 ID（如 Codex 订阅的 ChatGPT-Account-Id）
-	ExtraHeaders   map[string]string // 可选透传的协议扩展请求头
-	EngineCode     string            // 平台内置引擎编码；组织自有渠道或 Mock 时为空
-	PromptCacheKey string            // 可选稳定缓存路由键（如会话 ID），用于提升 OpenAI Responses API Prompt Cache 命中率
-	FallbackModel  string            // 可选备用模型：主模型连续遭遇 529 过载时自动切换重试
-	Background     bool              // 后台非阻塞调用（摘要/整理等）：遇 529 过载快速放弃，避免雪崩放大
-	Messages       []Message
-	Tools          []ToolDef
-	MaxTokens      int
+	ProviderType    string
+	BaseURL         string
+	Model           string
+	APIKey          string
+	AccountID       string            // 可选订阅工作区/账号 ID（如 Codex 订阅的 ChatGPT-Account-Id）
+	ExtraHeaders    map[string]string // 可选透传的协议扩展请求头
+	EngineCode      string            // 平台内置引擎编码；组织自有渠道或 Mock 时为空
+	PromptCacheKey  string            // 可选稳定缓存路由键（如会话 ID），用于提升 OpenAI Responses API Prompt Cache 命中率
+	FallbackModel   string            // 可选备用模型：主模型连续遭遇 529 过载时自动切换重试
+	Background      bool              // 后台非阻塞调用（摘要/整理等）：遇 529 过载快速放弃，避免雪崩放大
+	EnableWebSearch bool              // 是否启用模型服务端内置联网搜索工具（按厂商协议定制兼容）
+	Messages        []Message
+	Tools           []ToolDef
+	MaxTokens       int
 }
 
 // ChatResponse 返回模型输出文本、思考摘要、工具调用与 Token 用量（含 Prompt Cache 命中统计）。
@@ -160,9 +161,9 @@ func (g *Gateway) WithRetryPolicy(maxRetries int, baseDelay time.Duration) *Gate
 	return g
 }
 
-// StreamDelta 表示流式模型输出的一段增量事件（思考摘要、正文文本、工具调用启动/就绪、重试提示或流重置）。
+// StreamDelta 表示流式模型输出的一段增量事件（思考摘要、正文文本、工具调用启动/就绪、服务端联网搜索、重试提示或流重置）。
 type StreamDelta struct {
-	Kind     string    // reasoning | text | tool_call | tool_call_ready | retry | stream_reset
+	Kind     string    // reasoning | text | tool_call | tool_call_ready | web_search | retry | stream_reset
 	Text     string
 	ToolName string
 	ToolCall *ToolCall // Kind == "tool_call_ready" 时携带已完整解析的单条工具调用，供流式预执行使用
@@ -572,13 +573,6 @@ func (g *Gateway) buildOpenAIResponseReq(req ChatRequest) (*openai.Client, opena
 		})
 	}
 
-	var input any = inputItems
-	if len(inputItems) == 1 && len(req.Tools) == 0 {
-		if content, ok := inputItems[0]["content"].(string); ok && inputItems[0]["role"] == "user" {
-			input = content
-		}
-	}
-
 	var tools []openai.ResponseTool
 	for _, t := range req.Tools {
 		tools = append(tools, openai.NewResponseFunctionTool(openai.FunctionDefinition{
@@ -586,6 +580,32 @@ func (g *Gateway) buildOpenAIResponseReq(req ChatRequest) (*openai.Client, opena
 			Description: t.Description,
 			Parameters:  t.Parameters,
 		}))
+	}
+	if req.EnableWebSearch {
+		if DetectWebSearchVendor(req.ProviderType, req.BaseURL) == WebSearchVendorDeepSeek {
+			// DeepSeek 官方要求使用专属服务端工具 deepseek_web_search + deepseek_read_url，且禁止与通用 web_search 混传。
+			tools = append(tools,
+				openai.ResponseTool{
+					Type:       openai.ToolType("deepseek_web_search"),
+					Parameters: map[string]any{"name": "deepseek_web_search"},
+				},
+				openai.ResponseTool{
+					Type:       openai.ToolType("deepseek_read_url"),
+					Parameters: map[string]any{"name": "deepseek_read_url"},
+				},
+			)
+		} else {
+			tools = append(tools, openai.ResponseTool{
+				Type: openai.ToolType("web_search"),
+			})
+		}
+	}
+
+	var input any = inputItems
+	if len(inputItems) == 1 && len(tools) == 0 {
+		if content, ok := inputItems[0]["content"].(string); ok && inputItems[0]["role"] == "user" {
+			input = content
+		}
 	}
 
 	respReq := openai.CreateResponseRequest{
@@ -691,23 +711,38 @@ func (g *Gateway) chatOpenAICompatStreamOnce(ctx context.Context, req ChatReques
 				onDelta(StreamDelta{Kind: "reasoning", Text: ev.Delta})
 			}
 		case "response.output_item.added":
-			if ev.Item != nil && ev.Item.Type == "function_call" {
-				key := ev.Item.ID
-				if key == "" {
-					key = ev.Item.CallID
-				}
-				callID := ev.Item.CallID
-				if callID == "" {
-					callID = key
-				}
-				if _, exists := pending[key]; !exists {
-					pending[key] = &pendingCall{callID: callID, name: ev.Item.Name}
-					callOrder = append(callOrder, key)
-				}
-				if ev.Item.Name != "" {
-					onDelta(StreamDelta{Kind: "tool_call", ToolName: ev.Item.Name})
+			if ev.Item != nil {
+				switch {
+				case ev.Item.Type == "function_call":
+					key := ev.Item.ID
+					if key == "" {
+						key = ev.Item.CallID
+					}
+					callID := ev.Item.CallID
+					if callID == "" {
+						callID = key
+					}
+					if _, exists := pending[key]; !exists {
+						pending[key] = &pendingCall{callID: callID, name: ev.Item.Name}
+						callOrder = append(callOrder, key)
+					}
+					if ev.Item.Name != "" {
+						onDelta(StreamDelta{Kind: "tool_call", ToolName: ev.Item.Name})
+					}
+				case isResponsesWebSearchItem(ev.Item.Type, ev.Item.Name):
+					toolLabel := strings.TrimSpace(ev.Item.Name)
+					if toolLabel == "" {
+						toolLabel = ev.Item.Type
+					}
+					msg := "🌐 模型正在联网搜索..."
+					if strings.Contains(strings.ToLower(toolLabel), "read_url") {
+						msg = "🌐 模型正在读取网页正文..."
+					}
+					onDelta(StreamDelta{Kind: "web_search", ToolName: toolLabel, Text: msg})
 				}
 			}
+		case "response.web_search_call.searching":
+			onDelta(StreamDelta{Kind: "web_search", ToolName: "web_search", Text: "🌐 模型正在联网搜索..."})
 		case "response.function_call_arguments.delta":
 			if pc, ok := pending[ev.ItemID]; ok && ev.Delta != "" {
 				pc.args.WriteString(ev.Delta)

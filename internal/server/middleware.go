@@ -47,7 +47,9 @@ func (s *Server) ginSecurityHeaders() gin.HandlerFunc {
 		if !isUserAppPath {
 			h.Set("Referrer-Policy", "no-referrer")
 			h.Set("X-Frame-Options", "SAMEORIGIN")
-			h.Set("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+			// 保留 camera/microphone 为浏览器默认 'self'，使控制台内嵌的跨源应用预览 iframe
+			// 可以通过 allow="microphone; camera" 显式申请麦克风与摄像头权限。
+			h.Set("Permissions-Policy", "geolocation=()")
 		}
 		c.Next()
 	}

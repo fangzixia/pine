@@ -3,7 +3,6 @@ import { customElement, property, state } from 'lit/decorators.js';
 import {
   api,
   ApiClientError,
-  projectSupportsDeployment,
   type LiveActivityEvent,
   type LiveRequirementStateEvent,
   type Requirement,
@@ -60,24 +59,18 @@ const KANBAN_COLS: KanbanColumn[] = [
     key: 'reviewing',
     label: '待验收',
     dotColor: 'var(--pine-warning)',
-    match: (s) => s === 'reviewing',
+    match: (s) => s === 'reviewing' || s === 'merging',
   },
   {
     key: 'accepted',
-    label: '已通过',
-    dotColor: 'var(--pine-primary)',
-    match: (s) => s === 'accepted' || s === 'deploying',
-  },
-  {
-    key: 'deployed',
-    label: '发布上线',
+    label: '已合入',
     dotColor: 'var(--pine-success)',
-    match: (s) => s === 'deployed',
+    match: (s) => s === 'accepted',
   },
 ];
 
 /**
- * 项目需求 6 列看板与列表双视图（1:1 对齐 design/requirements.html）。
+ * 项目需求 5 列看板与列表双视图（研发与验收流止步于「已合入」，发布上线独立归属项目发布中心）。
  */
 @customElement('pine-requirements-view')
 export class PineRequirementsView extends LitElement {
@@ -388,25 +381,6 @@ export class PineRequirementsView extends LitElement {
     return liveEvents.getRequirementActivity(req.id)?.text ?? req.latest_activity?.text ?? fallback;
   }
 
-  private async quickDeploy(e: Event, req: Requirement): Promise<void> {
-    e.stopPropagation();
-    const ok = await appState.confirm({
-      title: `确认发布需求 #${req.seq_number} 到生产环境？`,
-      message: `「${req.title}」将通过上线发布流程部署到生产环境。`,
-      confirmText: '确认发布',
-      cancelText: '取消',
-      tone: 'primary',
-    });
-    if (!ok) return;
-    try {
-      await api.transitionRequirement(req.id, 'deploying', '看板一键部署到生产');
-      appState.showToast(`需求 #${req.seq_number} 已进入生产部署`, 'success');
-      await this.load();
-    } catch (err) {
-      appState.showToast(err instanceof ApiClientError ? err.message : '触发部署失败', 'danger');
-    }
-  }
-
   private resetModal(syncRoute = true): void {
     this.showModal = false;
     this.draftAttachments = [];
@@ -479,13 +453,8 @@ export class PineRequirementsView extends LitElement {
       return true;
     });
 
-    const curProject = appState.projects.find((p) => p.id === this.projectId);
-    const supportsDeploy = projectSupportsDeployment(curProject?.project_type);
-    const canDeploy = supportsDeploy && appState.can('project:deploy');
     const canWrite = appState.can('project:write');
-    const visibleCols = supportsDeploy
-      ? KANBAN_COLS
-      : KANBAN_COLS.filter((c) => c.key !== 'deployed');
+    const visibleCols = KANBAN_COLS;
 
     return html`
       <pine-list-layout heading="需求看板">
@@ -547,7 +516,7 @@ export class PineRequirementsView extends LitElement {
                             r.status === 'planning' ||
                             r.status === 'developing' ||
                             r.status === 'testing' ||
-                            r.status === 'deploying';
+                            r.status === 'merging';
                           const fallbackLive =
                             r.status === 'planning'
                               ? 'AI 分析中'
@@ -555,7 +524,7 @@ export class PineRequirementsView extends LitElement {
                                 ? '构建中'
                                 : r.status === 'testing'
                                   ? '自动门禁检查中'
-                                  : '部署发布中';
+                                  : 'AI 解决合并冲突中';
                           const liveText = isAiRunning ? this.liveMessage(r, fallbackLive) : '';
                           return html`
                             <div
@@ -606,18 +575,6 @@ export class PineRequirementsView extends LitElement {
                                   `
                                 : null}
 
-                              ${r.status === 'accepted' && canDeploy
-                                ? html`
-                                    <button
-                                      class="btn btn-primary btn-sm"
-                                      style="width:100%;margin-top:8px;"
-                                      @click=${(e: Event) => this.quickDeploy(e, r)}
-                                    >
-                                      ${pineIcon('rocket', 12)} 部署到生产
-                                    </button>
-                                  `
-                                : null}
-
                               <div class="k-foot">
                                 <span class="tnum">第 ${Math.max(1, r.current_round)} 轮</span>
                                 <span>${formatRelativeTime(r.updated_at)}</span>
@@ -649,7 +606,7 @@ export class PineRequirementsView extends LitElement {
                       r.status === 'planning' ||
                       r.status === 'developing' ||
                       r.status === 'testing' ||
-                      r.status === 'deploying';
+                      r.status === 'merging';
                     const liveText = isAiRunning ? this.liveMessage(r, meta.label) : '';
                     return html`
                       <tr

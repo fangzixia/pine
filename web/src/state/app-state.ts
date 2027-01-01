@@ -504,7 +504,7 @@ export function formatLocalDateTime(iso?: string): string {
 }
 
 /**
- * 需求 11 状态中文标签与色调映射。
+ * 需求 10 状态中文标签与色调映射（上线发布归属项目级版本发布中心，不再作为需求状态）。
  */
 export function requirementStatusMeta(status: string): { label: string; tone: string } {
   const map: Record<string, { label: string; tone: string }> = {
@@ -514,11 +514,46 @@ export function requirementStatusMeta(status: string): { label: string; tone: st
     developing: { label: 'AI 编码中', tone: 'ai' },
     testing: { label: '自动测试中', tone: 'info' },
     reviewing: { label: '待验收', tone: 'primary' },
-    accepted: { label: '已通过验收', tone: 'success' },
-    deploying: { label: '部署发布中', tone: 'info' },
-    deployed: { label: '已发布上线', tone: 'success' },
+    merging: { label: '冲突合并中', tone: 'ai' },
+    accepted: { label: '已验收合入', tone: 'success' },
     failed: { label: '失败待修复', tone: 'danger' },
     cancelled: { label: '已取消', tone: 'neutral' },
   };
   return map[status] ?? { label: status, tone: 'neutral' };
+}
+
+/**
+ * 将托管应用访问路径解析为独立跨源完整地址。
+ * Web 项目在配置 PINE_APP_BASE_DOMAIN 或本机回环访问下优先升级为独立子域
+ * （如 http://<slug>.localhost:<port>/ 或 https://<slug>.<app_base_domain>/），
+ * 以获得真实浏览器安全上下文与完整设备/存储权限；后端接口类项目保持 /apps/<slug>/ 基地址。
+ */
+export function resolveHostedAppUrl(rawUrl: string, projectType?: string): string {
+  const trimmed = (rawUrl ?? '').trim();
+  if (!trimmed) return '';
+  if (trimmed.startsWith('http://') || trimmed.startsWith('https://')) {
+    return trimmed;
+  }
+  if (typeof window === 'undefined' || !window.location) {
+    return trimmed;
+  }
+  const appMatch = trimmed.match(/^\/apps\/([a-z0-9][a-z0-9-]*)(?:\/(.*))?$/i);
+  const matchedSlug = appMatch?.[1];
+  if (matchedSlug && projectType === 'web') {
+    const slug = matchedSlug.toLowerCase();
+    const rest = appMatch[2] ?? '';
+    const appBase = (appState.user?.app_base_domain ?? '').trim().replace(/^\.+|\.+$/g, '');
+    if (appBase) {
+      return `${window.location.protocol}//${slug}.${appBase}/${rest}`;
+    }
+    const host = window.location.hostname.toLowerCase();
+    if (host === '127.0.0.1' || host === 'localhost' || host === '::1' || host === '[::1]') {
+      const portSuffix = window.location.port ? `:${window.location.port}` : '';
+      return `http://${slug}.localhost${portSuffix}/${rest}`;
+    }
+  }
+  if (trimmed.startsWith('/')) {
+    return `${window.location.origin}${trimmed}`;
+  }
+  return trimmed;
 }

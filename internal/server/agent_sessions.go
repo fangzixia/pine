@@ -215,8 +215,8 @@ func (s *Server) handleStopAgentSession(w http.ResponseWriter, r *http.Request, 
 	if sess.JobID != "" {
 		_ = s.repo.CancelJob(r.Context(), org.OrganizationID, sess.JobID)
 	}
-	// 同步取消该需求下全部排队中/运行中的任务（含 analyze/develop/test/deploy）并标记需求为 cancelled，
-	// 避免开发阶段已结束但测试/验收/部署阶段仍在运行时停止按钮失效。
+	// 同步取消该需求下全部排队中/运行中的任务（含 analyze/develop/test/merge）并标记需求为 cancelled，
+	// 避免开发阶段已结束但测试/冲突合并阶段仍在运行时停止按钮失效。
 	if sess.ScopeType == "requirement" {
 		if canceledIDs, cerr := s.repo.CancelActiveJobsByRequirement(r.Context(), org.OrganizationID, sess.ScopeID); cerr == nil && len(canceledIDs) > 0 {
 			stopped = true
@@ -231,7 +231,7 @@ func (s *Server) handleStopAgentSession(w http.ResponseWriter, r *http.Request, 
 		}
 		if det, derr := s.repo.GetRequirementDetail(r.Context(), org.OrganizationID, sess.ScopeID); derr == nil {
 			switch det.Requirement.Status {
-			case domain.StatusPlanning, domain.StatusDeveloping, domain.StatusTesting, domain.StatusDeploying:
+			case domain.StatusPlanning, domain.StatusDeveloping, domain.StatusTesting, domain.StatusMerging:
 				_ = s.repo.UpdateRequirementRuntime(r.Context(), org.OrganizationID, sess.ScopeID, domain.StatusCancelled, "", det.Requirement.ActiveSandboxID)
 			}
 		}
@@ -277,16 +277,14 @@ func (s *Server) resumeAgentSession(
 			},
 		})
 	case "deployment":
-		// 继承原部署任务 payload 与 requirement_id，附带用户答复或确认指令重新入队续跑。
+		// 继承原项目级部署任务 payload，附带用户答复或确认指令重新入队续跑（部署与单需求解耦）。
 		payload := map[string]any{
 			"deployment_id":     sess.ScopeID,
 			"instruction":       instruction,
 			"resume_session_id": sess.ID,
 		}
-		var reqIDRef string
 		if sess.JobID != "" {
 			if prevJob, jerr := s.repo.GetJobByID(r.Context(), sess.JobID); jerr == nil {
-				reqIDRef = prevJob.RequirementID
 				for k, v := range prevJob.Payload {
 					if _, exists := payload[k]; !exists {
 						payload[k] = v
@@ -297,7 +295,6 @@ func (s *Server) resumeAgentSession(
 		job, err = s.repo.CreateJob(r.Context(), domain.Job{
 			OrganizationID: org.OrganizationID,
 			ProjectID:      sess.ProjectID,
-			RequirementID:  reqIDRef,
 			Kind:           "deploy",
 			Title:          fmt.Sprintf("AI 续跑部署 · %s", sess.ID[:min(8, len(sess.ID))]),
 			Payload:        payload,

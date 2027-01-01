@@ -112,9 +112,20 @@ func (g *Gateway) buildAnthropicParams(req ChatRequest) (anthropic.Client, anthr
 			},
 		})
 	}
+	if req.EnableWebSearch {
+		tools = append(tools, anthropic.ToolUnionParam{
+			OfWebSearchTool20250305: &anthropic.WebSearchTool20250305Param{},
+		})
+	}
 	// Prompt Caching 断点 2：在最后一个 tool 定义打 ephemeral 缓存标记，缓存整个静态工具定义表。
-	if len(tools) > 0 && tools[len(tools)-1].OfTool != nil {
-		tools[len(tools)-1].OfTool.CacheControl = anthropic.NewCacheControlEphemeralParam()
+	if len(tools) > 0 {
+		lastTool := &tools[len(tools)-1]
+		switch {
+		case lastTool.OfTool != nil:
+			lastTool.OfTool.CacheControl = anthropic.NewCacheControlEphemeralParam()
+		case lastTool.OfWebSearchTool20250305 != nil:
+			lastTool.OfWebSearchTool20250305.CacheControl = anthropic.NewCacheControlEphemeralParam()
+		}
 	}
 
 	// Prompt Caching 断点 3：在末尾消息块打缓存断点，让多轮前缀增量复用。
@@ -242,8 +253,16 @@ func (g *Gateway) chatAnthropicStream(ctx context.Context, req ChatRequest, onDe
 					onDelta(StreamDelta{Kind: "text", Text: td.Text})
 				}
 			case anthropic.ContentBlockStartEvent:
-				if tu, ok := v.ContentBlock.AsAny().(anthropic.ToolUseBlock); ok && tu.Name != "" {
-					onDelta(StreamDelta{Kind: "tool_call", ToolName: tu.Name})
+				switch cb := v.ContentBlock.AsAny().(type) {
+				case anthropic.ToolUseBlock:
+					if cb.Name != "" {
+						onDelta(StreamDelta{Kind: "tool_call", ToolName: cb.Name})
+					}
+				case anthropic.ServerToolUseBlock:
+					name := string(cb.Name)
+					if strings.Contains(strings.ToLower(name), "web_search") || strings.Contains(strings.ToLower(name), "web_fetch") {
+						onDelta(StreamDelta{Kind: "web_search", ToolName: name, Text: "🌐 模型正在联网搜索..."})
+					}
 				}
 			case anthropic.ContentBlockStopEvent:
 				idx := int(v.Index)
@@ -426,7 +445,10 @@ func (g *Gateway) buildGeminiRequest(ctx context.Context, req ChatRequest) (*gen
 				ParametersJsonSchema: t.Parameters,
 			})
 		}
-		cfg.Tools = []*genai.Tool{{FunctionDeclarations: decls}}
+		cfg.Tools = append(cfg.Tools, &genai.Tool{FunctionDeclarations: decls})
+	}
+	if req.EnableWebSearch {
+		cfg.Tools = append(cfg.Tools, &genai.Tool{GoogleSearch: &genai.GoogleSearch{}})
 	}
 	return client, model, contents, cfg, nil
 }

@@ -10,8 +10,11 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/url"
 	"runtime"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"pine/internal/agent"
@@ -20,7 +23,9 @@ import (
 	"pine/internal/authz"
 	"pine/internal/config"
 	"pine/internal/crypto"
+	"pine/internal/domain"
 	"pine/internal/eventbus"
+	"pine/internal/gitops"
 	"pine/internal/llm"
 	"pine/internal/mail"
 	"pine/internal/monitor"
@@ -31,27 +36,37 @@ import (
 	"pine/internal/worker"
 )
 
+type cachedDomainEntry struct {
+	proj      domain.Project
+	found     bool
+	expiresAt time.Time
+}
+
 // Server 封装 HTTP 路由与所有领域服务依赖。
 type Server struct {
-	cfg        config.Config
-	logger     *slog.Logger
-	repo       store.Repository
-	authSvc    *auth.Service
-	tokenSvc   *tokens.Service
-	preview    *preview.Proxy
-	gateway    *llm.Gateway
-	cipher     *crypto.Cipher
-	worker     *worker.Worker
-	notifier   *notify.Service
-	bus        *eventbus.Bus
-	spaFS      fs.FS
-	engine     *gin.Engine
-	authz      *authz.Service
+	cfg            config.Config
+	logger         *slog.Logger
+	repo           store.Repository
+	authSvc        *auth.Service
+	tokenSvc       *tokens.Service
+	preview        *preview.Proxy
+	gateway        *llm.Gateway
+	cipher         *crypto.Cipher
+	git            *gitops.Client
+	worker         *worker.Worker
+	notifier       *notify.Service
+	bus            *eventbus.Bus
+	spaFS          fs.FS
+	engine         *gin.Engine
+	authz          *authz.Service
 	mailer         mail.Sender
 	orgLimiter     *orgRateLimiter
 	codexRefresher *llm.CodexTokenRefresher
 	agOAuth        *agent.AntigravityOAuthManager
 	monitor        *monitor.Service
+	controlHost    string
+	domainMu       sync.RWMutex
+	domainCache    map[string]cachedDomainEntry
 }
 
 // New 创建并注册完整 HTTP 路由表。
@@ -68,20 +83,27 @@ func New(
 		// 注入预览路由持久化仓储，保证控制面与 Worker 注册的路由在重启与多副本下可恢复。
 		px.SetRouteStore(repo)
 	}
+	var controlHost string
+	if u, perr := url.Parse(strings.TrimSpace(cfg.PublicBaseURL)); perr == nil {
+		controlHost = strings.ToLower(strings.TrimSpace(u.Hostname()))
+	}
 	s := &Server{
-		cfg:        cfg,
-		logger:     logger,
-		repo:       repo,
-		authSvc:    authSvc,
-		tokenSvc:   tokenSvc,
-		preview:    px,
-		gateway:    llm.NewGateway(),
-		notifier:   notify.NewService(repo, logger),
-		spaFS:      spaFS,
+		cfg:            cfg,
+		logger:         logger,
+		repo:           repo,
+		authSvc:        authSvc,
+		tokenSvc:       tokenSvc,
+		preview:        px,
+		gateway:        llm.NewGateway(),
+		git:            gitops.NewClient(),
+		notifier:       notify.NewService(repo, logger),
+		spaFS:          spaFS,
 		mailer:         mail.New(cfg, logger),
 		orgLimiter:     newOrgRateLimiter(),
 		codexRefresher: llm.NewCodexTokenRefresher(),
 		agOAuth:        agent.NewAntigravityOAuthManager(),
+		controlHost:    controlHost,
+		domainCache:    make(map[string]cachedDomainEntry),
 	}
 	az, err := authz.NewService(context.Background(), repo)
 	if err != nil {
@@ -103,10 +125,21 @@ func (s *Server) SetMailer(m mail.Sender) {
 // AttachRuntime 注入后台异步流水线 Worker、LLM 网关与密钥加密器。
 func (s *Server) AttachRuntime(w *worker.Worker, gw *llm.Gateway, c *crypto.Cipher) {
 	s.worker = w
+	if w != nil && w.Git() != nil {
+		s.git = w.Git()
+	}
 	if gw != nil {
 		s.gateway = gw
 	}
 	s.cipher = c
+}
+
+// gitClient 返回与后台 Worker 共用的 Git 客户端实例，确保同一进程内按仓库串行化锁生效。
+func (s *Server) gitClient() *gitops.Client {
+	if s.git == nil {
+		s.git = gitops.NewClient()
+	}
+	return s.git
 }
 
 // SetEventBus 注入实时领域事件总线，供组织级概览流与单任务详情流统一订阅。
@@ -119,7 +152,8 @@ func (s *Server) SetMonitor(m *monitor.Service) {
 	s.monitor = m
 }
 
-// Handler 返回支持泛域名预览隔离与主控制面路由的根处理器。
+// Handler 返回支持泛域名预览隔离、独立托管应用域名、自定义域名与主控制面路由的根处理器。
+// 命中隔离域名的请求不会落入 s.engine 控制面，从根源阻断托管应用访问控制台 API 与会话 Cookie。
 func (s *Server) Handler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if s.preview != nil {
@@ -127,6 +161,14 @@ func (s *Server) Handler() http.Handler {
 				s.preview.ServeHTTP(w, r)
 				return
 			}
+		}
+		if slug, ok := s.extractHostedAppSlug(r.Host); ok {
+			s.handleIsolatedHostedAppBySlug(w, r, slug)
+			return
+		}
+		if proj, ok := s.resolveCustomDomainProject(r.Context(), r.Host); ok {
+			s.serveHostedApp(w, r, proj, r.URL.Path, true)
+			return
 		}
 		s.engine.ServeHTTP(w, r)
 	})
@@ -195,6 +237,7 @@ func (s *Server) registerRoutes() {
 	s.api("PATCH /api/v1/org/settings", authz.PermOrgManage, s.handleUpdateOrgSettings)
 	s.api("GET /api/v1/org/llm-providers", authz.PermMemberRead, s.handleListLLMProviders)
 	s.api("POST /api/v1/org/llm-providers", authz.PermOrgManage, s.handleCreateLLMProvider)
+	s.api("PATCH /api/v1/org/llm-providers/{id}", authz.PermOrgManage, s.handleUpdateLLMProvider)
 	s.api("POST /api/v1/org/llm-providers/test", authz.PermOrgManage, s.handleTestLLMProvider)
 	s.api("DELETE /api/v1/org/llm-providers/{id}", authz.PermOrgManage, s.handleDeleteLLMProvider)
 	s.api("GET /api/v1/org/ai-engines/status", authz.PermMemberRead, s.handleGetAIEnginesStatus)
@@ -271,10 +314,11 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request, reqID stri
 }
 
 func (s *Server) handleMe(w http.ResponseWriter, r *http.Request, org *auth.OrgContext, reqID string) error {
-	// 返回当前角色在当前组织内生效的权限列表与策略版本，前端只据此控制界面显隐；后端仍以接口鉴权为准。
+	// 返回当前角色在当前组织内生效的权限列表、策略版本与托管应用基础域名；前端只据此控制界面显隐与拼接访问链接。
 	out := *org
 	out.Permissions = s.authz.PermissionsForOrg(org.Role, org.OrganizationID)
 	out.AuthzVersion = s.authz.Version()
+	out.AppBaseDomain = s.cfg.AppBaseDomain
 	writeJSON(w, http.StatusOK, &out, reqID)
 	return nil
 }

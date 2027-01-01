@@ -263,6 +263,7 @@ func (s *Server) handleVerifyProjectDomain(w http.ResponseWriter, r *http.Reques
 	if err := s.repo.MarkProjectDomainVerified(r.Context(), org.OrganizationID, domainID); err != nil {
 		return err
 	}
+	s.invalidateDomainCache(target.Hostname)
 	safeUpstream := resolveManagedDomainUpstream()
 	caddySynced := syncRouteToCaddyAdmin(r.Context(), target.Hostname, safeUpstream)
 	s.recordAudit(r.Context(), org, "domain.verify", "project_domain", domainID, "域名归属验证通过并激活 "+target.Hostname, map[string]any{"caddy_synced": caddySynced})
@@ -341,6 +342,7 @@ func (s *Server) handleDeleteProjectDomain(w http.ResponseWriter, r *http.Reques
 	if err := s.repo.DeleteProjectDomain(r.Context(), org.OrganizationID, domainID); err != nil {
 		return err
 	}
+	s.invalidateDomainCache(hostname)
 	// 删除域名后同步撤销边缘反向代理路由，避免残留路由继续把流量引向旧上游或内网地址。
 	routeRemoved := false
 	if hostname != "" {

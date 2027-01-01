@@ -11,9 +11,8 @@ export type RequirementStatus =
   | 'developing'
   | 'testing'
   | 'reviewing'
+  | 'merging'
   | 'accepted'
-  | 'deploying'
-  | 'deployed'
   | 'failed'
   | 'cancelled';
 
@@ -43,7 +42,6 @@ export interface Requirement {
   token_output?: number;
   token_total?: number;
   accepted_at?: string;
-  deployed_at?: string;
   latest_activity?: LiveActivity;
   created_at: string;
   updated_at: string;
@@ -258,6 +256,15 @@ export interface SelfTestCheck {
   error?: string;
 }
 
+/** 需求相对于项目当前线上生效版本的派生发布状态（独立于需求状态机）。 */
+export interface RequirementReleaseInfo {
+  state: 'unreleased' | 'deploying' | 'deployed';
+  active_version_tag?: string;
+  deployment_id?: string;
+  deployed_at?: string;
+  pending_total_count: number;
+}
+
 export interface RequirementDetail {
   requirement: Requirement;
   actions: ActionDescriptor[];
@@ -269,6 +276,7 @@ export interface RequirementDetail {
   attachments?: RequirementAttachment[];
   annotations?: PreviewAnnotation[];
   deployments: Deployment[];
+  release_info?: RequirementReleaseInfo;
   project_access_url?: string;
   active_job_id?: string;
   latest_job_id?: string;

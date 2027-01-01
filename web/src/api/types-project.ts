@@ -277,7 +277,7 @@ export interface Job {
   organization_id: string;
   project_id?: string;
   requirement_id?: string;
-  kind: 'analyze' | 'develop' | 'test' | 'preview' | 'deploy' | 'build' | 'learn' | 'export';
+  kind: 'analyze' | 'develop' | 'test' | 'preview' | 'merge' | 'deploy' | 'build' | 'learn' | 'export';
   title: string;
   status: 'queued' | 'running' | 'succeeded' | 'failed' | 'canceled' | 'dead';
   progress: number;
@@ -364,6 +364,7 @@ export interface ProjectDetail {
   env_vars: ProjectEnvVar[];
   activities: ProjectActivity[];
   requirements: Requirement[];
+  pending_release_requirements?: Requirement[];
   deployments: Deployment[];
   domains?: ProjectDomain[];
   style?: ProjectStyle;

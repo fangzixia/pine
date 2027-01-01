@@ -65,15 +65,25 @@ type Worker struct {
 	processing     map[string]struct{}           // jobID 去重，避免同一进程内并发重复执行同一任务
 	runningCancels map[string]context.CancelFunc // jobID -> 运行中任务取消函数，支撑主动取消与组织停用实时中断
 	runningJobOrgs map[string]string             // jobID -> organizationID，支撑按组织批量中止在途任务
-	runningJobReqs map[string]string             // jobID -> requirementID，支撑按需求一键中止全部在途阶段任务
-	wg             sync.WaitGroup                // 追踪全部后台协程以便进程退出时优雅等待收尾
-	controls       *harness.ControlHub
-	codexRefresher *llm.CodexTokenRefresher
+	runningJobReqs  map[string]string // jobID -> requirementID，支撑按需求一键中止全部在途阶段任务
+	projectMemMu    sync.Mutex
+	projectMemLocks map[string]*sync.Mutex // projectID -> 记忆写入互斥锁，串行化同项目热提取与 Auto-Dream 巩固
+	wg              sync.WaitGroup         // 追踪全部后台协程以便进程退出时优雅等待收尾
+	controls        *harness.ControlHub
+	codexRefresher  *llm.CodexTokenRefresher
 }
 
 // Controls 返回运行中 Agent 会话的实时控制中心（供 HTTP 层注入纠偏指令或发送停止信号）。
 func (w *Worker) Controls() *harness.ControlHub {
 	return w.controls
+}
+
+// Git 返回 Worker 持有的共享 Git 客户端（携带按仓库串行化锁，供控制面与后台任务共用）。
+func (w *Worker) Git() *gitops.Client {
+	if w == nil {
+		return nil
+	}
+	return w.deps.Git
 }
 
 // New 创建异步研发流水线 Worker。
@@ -111,11 +121,35 @@ func New(deps Deps) *Worker {
 		retainedSbx:    make(map[string]time.Time),
 		processing:     make(map[string]struct{}),
 		runningCancels: make(map[string]context.CancelFunc),
-		runningJobOrgs: make(map[string]string),
-		runningJobReqs: make(map[string]string),
-		controls:       harness.NewControlHub(),
-		codexRefresher: llm.NewCodexTokenRefresher(),
+		runningJobOrgs:  make(map[string]string),
+		runningJobReqs:  make(map[string]string),
+		projectMemLocks: make(map[string]*sync.Mutex),
+		controls:        harness.NewControlHub(),
+		codexRefresher:  llm.NewCodexTokenRefresher(),
 	}
+}
+
+// withProjectMemoryLock 按项目串行化长期记忆的写入与整理操作，避免热缓存提取与 Auto-Dream 并发覆盖。
+func (w *Worker) withProjectMemoryLock(projectID string, fn func()) {
+	if w == nil || fn == nil {
+		return
+	}
+	key := strings.TrimSpace(projectID)
+	if key == "" {
+		fn()
+		return
+	}
+	w.projectMemMu.Lock()
+	mu, ok := w.projectMemLocks[key]
+	if !ok {
+		mu = &sync.Mutex{}
+		w.projectMemLocks[key] = mu
+	}
+	w.projectMemMu.Unlock()
+
+	mu.Lock()
+	defer mu.Unlock()
+	fn()
 }
 
 // Enqueue 唤醒后台 Worker 立即从 PostgreSQL 原子领取任务。
@@ -355,6 +389,8 @@ func (w *Worker) processByID(ctx context.Context, jobID string) {
 		w.runDevelop(jobCtx, job)
 	case "test", "preview":
 		w.runTest(jobCtx, job)
+	case "merge":
+		w.runMerge(jobCtx, job)
 	case "deploy":
 		w.runDeploy(jobCtx, job)
 	case "learn":

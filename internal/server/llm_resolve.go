@@ -91,15 +91,23 @@ func (s *Server) resolveOrgLLMRequest(ctx context.Context, orgID string) llm.Cha
 		return req
 	}
 	for _, p := range providers {
-		if p.Enabled && p.IsDefault && p.SecretID != "" && s.cipher != nil {
-			if ct, nonce, err := s.repo.GetEncryptedSecret(ctx, orgID, p.SecretID); err == nil {
-				if raw, derr := s.cipher.DecryptSecret(ct, nonce); derr == nil && raw != "" {
-					return llm.ChatRequest{
-						ProviderType: p.ProviderType,
-						BaseURL:      p.BaseURL,
-						Model:        p.DefaultModel,
-						APIKey:       raw,
+		if p.Enabled && p.IsDefault && (p.SecretID != "" || llm.IsLocalEndpoint(p.BaseURL)) {
+			var apiKey string
+			if p.SecretID != "" && s.cipher != nil {
+				if ct, nonce, err := s.repo.GetEncryptedSecret(ctx, orgID, p.SecretID); err == nil {
+					if raw, derr := s.cipher.DecryptSecret(ct, nonce); derr == nil {
+						apiKey = raw
 					}
+				}
+			}
+			baseURL := llm.RewriteLocalEndpointForContainer(p.BaseURL)
+			if strings.TrimSpace(apiKey) != "" || llm.IsLocalEndpoint(baseURL) {
+				return llm.ChatRequest{
+					ProviderType:    p.ProviderType,
+					BaseURL:         baseURL,
+					Model:           p.DefaultModel,
+					APIKey:          apiKey,
+					EnableWebSearch: p.EnableWebSearch,
 				}
 			}
 			break

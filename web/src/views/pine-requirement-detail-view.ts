@@ -12,7 +12,7 @@ import {
   type RequirementDetail,
   type RequirementStatus,
 } from '../api/client';
-import { appState, formatLocalTime, formatRelativeTime, requirementStatusMeta } from '../state/app-state';
+import { appState, formatLocalTime, formatRelativeTime, requirementStatusMeta, resolveHostedAppUrl } from '../state/app-state';
 import {
   pineBadgeStyles,
   pineBaseStyles,
@@ -71,8 +71,6 @@ export class PineRequirementDetailView extends LitElement {
   @state() private detail: RequirementDetail | null = null;
   @state() private agentSession: AgentSession | null = null;
   @state() private agentRunning = false;
-  @state() private deploySession: AgentSession | null = null;
-  @state() private deployRunning = false;
   @state() private logs: JobLog[] = [];
   @state() private tab: DetailTab = 'acceptance';
   @state() private acceptanceDrawer: AcceptanceDrawer = 'none';
@@ -188,7 +186,7 @@ export class PineRequirementDetailView extends LitElement {
       this.pollTimer = null;
       if (!this.isConnected || seq !== this.loadSeq) return;
       const st = this.detail?.requirement.status;
-      if (st === 'planning' || st === 'testing' || st === 'developing' || st === 'deploying') {
+      if (st === 'planning' || st === 'testing' || st === 'developing' || st === 'merging') {
         void this.load(true);
       }
     }, 1000);
@@ -267,7 +265,7 @@ export class PineRequirementDetailView extends LitElement {
       }
       void this.refreshAgentSession();
       if (autoPickTab) {
-        if (d.requirement.status === 'reviewing' || d.requirement.status === 'accepted' || d.requirement.status === 'deployed') {
+        if (d.requirement.status === 'reviewing' || d.requirement.status === 'accepted') {
           this.tab = 'acceptance';
         } else if (
           d.requirement.status === 'draft' ||
@@ -308,7 +306,6 @@ export class PineRequirementDetailView extends LitElement {
         for (const l of visibleLogs) this.seenLogIds.add(l.id);
         this.pendingLogs.length = 0;
         this.logs = visibleLogs;
-        void this.refreshDeploySession(d, this.logs);
         if (jr.job.status === 'running' || jr.job.status === 'queued') {
           this.stopSSE?.();
           const lastLogId = visibleLogs.length > 0 ? visibleLogs[visibleLogs.length - 1]?.id ?? 0 : 0;
@@ -342,7 +339,6 @@ export class PineRequirementDetailView extends LitElement {
               }
               if (log.kind === 'plan' || log.kind === 'question' || log.kind === 'todo') {
                 void this.refreshAgentSession();
-                void this.refreshDeploySession(this.detail, this.logs);
               }
             },
             () => {
@@ -360,17 +356,16 @@ export class PineRequirementDetailView extends LitElement {
           d.requirement.status === 'planning' ||
           d.requirement.status === 'developing' ||
           d.requirement.status === 'testing' ||
-          d.requirement.status === 'deploying'
+          d.requirement.status === 'merging'
         ) {
           this.schedulePollReload();
         }
       } else {
-        void this.refreshDeploySession(d, this.logs);
         if (
           d.requirement.status === 'planning' ||
           d.requirement.status === 'developing' ||
           d.requirement.status === 'testing' ||
-          d.requirement.status === 'deploying'
+          d.requirement.status === 'merging'
         ) {
           this.schedulePollReload();
         }
@@ -566,12 +561,17 @@ export class PineRequirementDetailView extends LitElement {
   }
 
   /**
-   * 统一中止当前运行中的分析、编码、测试或部署任务（兼顾沙箱初始化期、自动化门禁期与 Agent 会话运行期）。
+   * 统一中止当前运行中的分析、编码、测试或冲突合并任务（兼顾沙箱初始化期、自动化门禁期与 Agent 会话运行期）。
    * 对话框外独立停止按钮需要二次确认，对话框内停止按钮点击即停无需确认。
    */
   private async onStopRunningTask(requireConfirm: boolean): Promise<void> {
     const status = this.detail?.requirement.status;
-    if (status === 'planning' || status === 'developing' || status === 'testing' || status === 'deploying') {
+    if (
+      status === 'planning' ||
+      status === 'developing' ||
+      status === 'testing' ||
+      status === 'merging'
+    ) {
       await this.transition('cancelled', '', '停止', !requireConfirm);
       return;
     }
@@ -603,77 +603,6 @@ export class PineRequirementDetailView extends LitElement {
     }
   }
 
-  private async refreshDeploySession(d: RequirementDetail | null, logs: JobLog[]): Promise<void> {
-    if (!d) return;
-    try {
-      // 1. 优先从关联部署记录中查找 deployment 会话。
-      const latestDep = (d.deployments ?? [])[0];
-      if (latestDep?.id) {
-        const sr = await api.getAgentSessionByScope('deployment', latestDep.id);
-        if (sr.session) {
-          this.deploySession = sr.session;
-          this.deployRunning = sr.running;
-          return;
-        }
-      }
-      // 2. 兜底从当前任务日志 meta.session_id 精准拉取（兼容未提前建 deployment 记录的场景）。
-      for (let i = logs.length - 1; i >= 0; i--) {
-        const sid = logs[i]?.meta?.['session_id'];
-        if (typeof sid === 'string' && sid) {
-          const sr = await api.getAgentSession(sid);
-          if (sr.session && sr.session.profile === 'deploy') {
-            this.deploySession = sr.session;
-            this.deployRunning = sr.running;
-            return;
-          }
-          break;
-        }
-      }
-      // 3. 若当前有活跃部署 Job，也尝试按 job_id scope 探测。
-      if (d.active_job_id && d.requirement.status === 'deploying') {
-        const sr = await api.getAgentSessionByScope('deployment', d.active_job_id);
-        if (sr.session) {
-          this.deploySession = sr.session;
-          this.deployRunning = sr.running;
-        }
-      }
-    } catch {
-      // 静默忽略未建部署会话场景
-    }
-  }
-
-  private async runSessionAction(
-    sess: AgentSession | null,
-    action: 'approve' | 'revise' | 'answer' | 'steer' | 'stop',
-    payload = ''
-  ): Promise<void> {
-    if (!sess) return;
-    this.busyAction = true;
-    try {
-      if (action === 'approve') {
-        await api.approveAgentPlan(sess.id, payload);
-        appState.showToast('已确认方案，Agent 将在同一会话继续执行', 'success');
-      } else if (action === 'revise') {
-        await api.reviseAgentPlan(sess.id, payload);
-        appState.showToast('已发送调整意见，Agent 正在修订方案', 'success');
-      } else if (action === 'answer') {
-        await api.answerAgentQuestion(sess.id, payload);
-        appState.showToast('已回复 AI，任务已恢复执行', 'success');
-      } else if (action === 'steer') {
-        const res = await api.steerAgentSession(sess.id, payload);
-        appState.showToast(res.injected ? '纠偏指令已实时注入，将在下一轮生效' : '已唤醒会话继续执行', 'success');
-      } else {
-        await api.stopAgentSession(sess.id);
-        appState.showToast('已发送停止信号并保存会话检查点', 'info');
-      }
-      await this.load(false);
-    } catch (err) {
-      appState.showToast(err instanceof ApiClientError ? err.message : '执行会话操作失败', 'danger');
-    } finally {
-      this.busyAction = false;
-    }
-  }
-
   private async handleAction(act: ActionDescriptor): Promise<void> {
     if (act.action === 'view_logs') {
       this.tab = 'progress';
@@ -687,7 +616,6 @@ export class PineRequirementDetailView extends LitElement {
       stop: 'cancelled',
       approve: 'accepted',
       reject: 'planning',
-      deploy: 'deploying',
       ai_fix: 'developing',
       reopen: 'draft',
     };
@@ -719,25 +647,16 @@ export class PineRequirementDetailView extends LitElement {
     if (target === 'accepted') {
       const ok = await appState.confirm({
         title: '确认通过验收？',
-        message: '通过后本轮改动会合并到主分支并生成发布版本标签，验收标准与证据将一并归档。',
+        message: '通过后本轮改动会合并到主分支并归档验收证据，后续可在项目「上线发布」页统一发布。',
         confirmText: '确认通过验收',
         cancelText: '再看看',
-        tone: 'primary',
-      });
-      if (!ok) return;
-    } else if (target === 'deploying') {
-      const ok = await appState.confirm({
-        title: '确认上线发布？',
-        message: '将使用当前已通过验收的版本发起上线发布，发布完成后用户将访问生产环境。',
-        confirmText: '确认发布',
-        cancelText: '取消',
         tone: 'primary',
       });
       if (!ok) return;
     } else if (
       target === 'planning' &&
       current !== undefined &&
-      ['reviewing', 'accepted', 'deployed'].includes(current)
+      ['reviewing', 'accepted'].includes(current)
     ) {
       const ok = await appState.confirm({
         title: current === 'reviewing' ? '确认退回修改？' : '确认发起新一轮优化？',
@@ -766,11 +685,20 @@ export class PineRequirementDetailView extends LitElement {
       this.followUpAttachments = [];
       this.analysisAdjustNote = '';
       this.analysisAttachments = [];
-      appState.showToast(`操作「${label}」成功`, 'success');
+      if (res.conflict_resolving || res.requirement.status === 'merging') {
+        appState.showToast('检测到代码合并冲突，已调度 AI 自动解决冲突并完成提交', 'info');
+      } else {
+        appState.showToast(`操作「${label}」成功`, 'success');
+      }
       await this.load(false);
       if (target === 'planning') {
         this.tab = 'align';
-      } else if (target === 'deploying' || target === 'developing' || res.job_id) {
+      } else if (
+        target === 'developing' ||
+        res.conflict_resolving ||
+        res.requirement.status === 'merging' ||
+        res.job_id
+      ) {
         this.tab = 'progress';
       }
     } catch (err) {
@@ -1132,11 +1060,11 @@ export class PineRequirementDetailView extends LitElement {
     const clean = detail.text.trim();
     if (!clean && detail.attachments.length === 0) return;
     const status = this.detail?.requirement.status;
-    if (status === 'testing' || status === 'deploying') {
-      appState.showToast('当前正在执行自动检查或发布流程，请等待完成后再发起新一轮修改', 'warning');
+    if (status === 'testing') {
+      appState.showToast('当前正在执行自动门禁检查，请等待完成后再发起新一轮修改', 'warning');
       return;
     }
-    if ((status === 'developing' || status === 'planning') && !this.agentSession) {
+    if ((status === 'developing' || status === 'planning' || status === 'merging') && !this.agentSession) {
       appState.showToast('AI 正在当前阶段运行中，请等待本轮结束或先停止后再追加指令', 'warning');
       return;
     }
@@ -1152,8 +1080,8 @@ export class PineRequirementDetailView extends LitElement {
     }
     const note = this.composeNoteWithAttachments(clean, uploadedNames, '请结合以下附件调整，');
 
-    // 运行中状态直接注入纠偏，绝不重复触发 developing -> developing 状态跃迁。
-    if (status === 'developing' || status === 'planning') {
+    // 运行中状态直接注入纠偏，绝不重复触发状态跃迁。
+    if (status === 'developing' || status === 'planning' || status === 'merging') {
       if (this.agentSession) {
         try {
           const res = await api.steerAgentSession(this.agentSession.id, note);
@@ -1173,16 +1101,9 @@ export class PineRequirementDetailView extends LitElement {
     await this.transition('planning', note, '按补充意见重新分析');
   }
 
-  private resolveDeployedAccessUrl(d: RequirementDetail, deployedSlug: string): string {
+  private resolveDeployedAccessUrl(d: RequirementDetail, deployedSlug: string, projectType: string): string {
     const raw = (d.project_access_url || (deployedSlug ? `/apps/${deployedSlug}/` : '')).trim();
-    if (!raw) return '';
-    if (raw.startsWith('http://') || raw.startsWith('https://')) {
-      return raw;
-    }
-    if (raw.startsWith('/') && typeof window !== 'undefined' && window.location?.origin) {
-      return `${window.location.origin}${raw}`;
-    }
-    return raw;
+    return resolveHostedAppUrl(raw, projectType);
   }
 
   private async copyAccessUrl(url: string): Promise<void> {
@@ -1217,13 +1138,11 @@ export class PineRequirementDetailView extends LitElement {
     const canHostedDeploy = projectType === 'web' || projectType === 'backend';
     const canWriteProject = appState.can('project:write');
     const canAcceptRequirement = appState.can('requirement:accept');
-    const canDeployProject = appState.can('project:deploy');
-    // AI 分析优化与 AI 编码运行中时，「停止」收口到对应进度框下方，避免在页面顶部重复展示。
-    const hideHeaderStop = r.status === 'planning' || r.status === 'developing';
+    // AI 分析优化、编码与冲突合并运行中时，「停止」收口到对应进度框下方，避免在页面顶部重复展示。
+    const hideHeaderStop = r.status === 'planning' || r.status === 'developing' || r.status === 'merging';
     const actions = (d.actions ?? []).filter((act) => {
-      if (act.action === 'deploy' && (!canHostedDeploy || !canDeployProject)) return false;
       if (act.action === 'approve' && !canAcceptRequirement) return false;
-      if (act.action !== 'deploy' && act.action !== 'approve' && !canWriteProject) return false;
+      if (act.action !== 'approve' && !canWriteProject) return false;
       if (hideHeaderStop && act.action === 'stop') return false;
       return true;
     });
@@ -1234,22 +1153,24 @@ export class PineRequirementDetailView extends LitElement {
     const desktopVer = extractDesktopVerification(d);
     const deliverables = extractDeliverables(d);
     const latestPreview =
-      reports[0]?.preview_url || (isWebProject && (r.status === 'reviewing' || r.status === 'accepted' || r.status === 'deployed') ? `/preview/${r.id}/` : '');
-    const isRunning = Boolean(d.active_job_id) || r.status === 'developing';
+      reports[0]?.preview_url || (isWebProject && (r.status === 'reviewing' || r.status === 'accepted') ? `/preview/${r.id}/` : '');
+    const isRunning = Boolean(d.active_job_id) || r.status === 'developing' || r.status === 'merging';
     const annotations = d.annotations ?? [];
     const openAnnotations = annotations.filter((a) => a.status === 'open');
     const attachments = d.attachments ?? [];
     const selfTest = buildSelfTestData(d);
-    const canRetest = !['draft', 'planning', 'plan_review', 'developing', 'testing', 'deploying'].includes(r.status);
+    const canRetest = !['draft', 'planning', 'plan_review', 'developing', 'testing', 'merging'].includes(r.status);
     const snapshotArtifacts = (this.detail?.artifacts ?? []).filter(
       (a) =>
         typeof a['storage_path'] === 'string' &&
         String(a['storage_path']).startsWith('/api/v1/artifacts/file/')
     );
-    const isPipelineBusy = ['developing', 'planning', 'testing', 'deploying'].includes(r.status);
-    const canSubmitFeedback = ['reviewing', 'accepted', 'deployed', 'failed'].includes(r.status);
+    const isPipelineBusy = ['developing', 'planning', 'testing', 'merging'].includes(r.status);
+    const canSubmitFeedback = ['reviewing', 'accepted', 'failed'].includes(r.status);
+    const releaseInfo = d.release_info;
+    const isLiveDeployed = r.status === 'accepted' && canHostedDeploy && releaseInfo?.state === 'deployed';
     const deployedSlug = appState.projects.find((p) => p.id === this.projectId)?.slug || '';
-    const deployedAccessUrl = this.resolveDeployedAccessUrl(d, deployedSlug);
+    const deployedAccessUrl = this.resolveDeployedAccessUrl(d, deployedSlug, projectType);
     const criteriaVerification = reports[0]?.gate_results?.['criteria_verification'] as
       | { passed?: boolean; status?: string; tier?: string; summary?: string; verification_method?: string; issues?: string[] }
       | undefined;
@@ -1306,7 +1227,7 @@ export class PineRequirementDetailView extends LitElement {
 
         <div slot="banner" class="stack-sm">
           <pine-status-stepper .status=${r.status} .failedPhase=${d.latest_job_kind ?? ''}></pine-status-stepper>
-          ${r.status === 'deployed' && canHostedDeploy && deployedAccessUrl
+          ${isLiveDeployed && deployedAccessUrl
             ? html`
                 <div
                   class="card card-pad"
@@ -1316,9 +1237,9 @@ export class PineRequirementDetailView extends LitElement {
                     <div class="tile tile-sm tile-emerald">${pineIcon('globe', 15)}</div>
                     <div style="min-width:0;flex:1;">
                       <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:2px;">
-                        <span style="font-size:13px;font-weight:600;color:var(--pine-text);">项目已上线 · 访问地址</span>
-                        ${r.release_tag
-                          ? html`<span class="badge st-ok mono">${r.release_tag}</span>`
+                        <span style="font-size:13px;font-weight:600;color:var(--pine-text);">已随项目版本上线</span>
+                        ${releaseInfo?.active_version_tag
+                          ? html`<span class="badge st-ok mono">${releaseInfo.active_version_tag}</span>`
                           : html`<span class="badge st-ok">已上线</span>`}
                       </div>
                       <a
@@ -1351,7 +1272,43 @@ export class PineRequirementDetailView extends LitElement {
                   </div>
                 </div>
               `
-            : null}
+            : r.status === 'accepted' && canHostedDeploy && releaseInfo
+              ? html`
+                  <div
+                    class="card card-pad"
+                    style="display:flex;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap;background:var(--pine-surface);"
+                  >
+                    <div style="display:flex;align-items:center;gap:12px;min-width:0;flex:1;">
+                      <div class="tile tile-sm ${releaseInfo.state === 'deploying' ? 'tile-indigo' : 'tile-sky'}">
+                        ${pineIcon('rocket', 15)}
+                      </div>
+                      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0;">
+                        <span style="font-size:13px;font-weight:600;color:var(--pine-text);">
+                          ${releaseInfo.state === 'deploying' ? '正随项目版本发布中' : '已合入主分支 · 待统一发布'}
+                        </span>
+                        ${releaseInfo.state === 'deploying' && releaseInfo.active_version_tag
+                          ? html`
+                              <span class="badge st-ai mono">
+                                <span class="dot pulse"></span>${releaseInfo.active_version_tag}
+                              </span>
+                            `
+                          : html`
+                              <span class="badge st-info tnum">
+                                当前共 ${Math.max(1, releaseInfo.pending_total_count)} 个待发布需求
+                              </span>
+                            `}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      class="btn btn-outline btn-sm"
+                      @click=${() => appState.navigate(`/projects/${this.projectId}/deployments`)}
+                    >
+                      ${pineIcon('rocket', 13)} 前往上线发布
+                    </button>
+                  </div>
+                `
+              : null}
           ${r.status === 'failed' &&
           (d.latest_job_error || this.logs.some((l) => l.kind === 'err' || l.kind === 'error'))
             ? html`
@@ -1603,7 +1560,7 @@ export class PineRequirementDetailView extends LitElement {
                           </button>
                         `
                       : html`
-                          ${canWriteProject && ['reviewing', 'accepted', 'deployed', 'failed'].includes(r.status)
+                          ${canWriteProject && ['reviewing', 'accepted', 'failed'].includes(r.status)
                             ? html`
                                 <button
                                   type="button"
@@ -1627,7 +1584,7 @@ export class PineRequirementDetailView extends LitElement {
                                 </button>
                               `
                             : null}
-                          ${r.status === 'deployed' && deployedAccessUrl && canHostedDeploy
+                          ${isLiveDeployed && deployedAccessUrl
                             ? html`
                                 <a
                                   class="btn btn-secondary btn-sm"
@@ -1745,10 +1702,10 @@ export class PineRequirementDetailView extends LitElement {
               <div class="card card-pad">
                 <div class="section-head">
                   <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-                    <h2 style="margin:0;">AI 编码与实时协作</h2>
+                    <h2 style="margin:0;">${r.status === 'merging' ? 'AI 冲突合并与实时协作' : 'AI 编码与实时协作'}</h2>
                     <span class="badge ${isRunning ? 'st-ai' : r.status === 'failed' ? 'st-err' : 'st-ok'}">
                       <span class="dot ${isRunning ? 'pulse' : ''}"></span>
-                      ${isRunning ? '正在构建中' : r.status === 'failed' ? '执行中断' : '本轮已完成'}
+                      ${isRunning ? (r.status === 'merging' ? '冲突合并中' : '正在构建中') : r.status === 'failed' ? '执行中断' : '本轮已完成'}
                     </span>
                   </div>
                   <div class="muted tnum" style="display:flex;align-items:center;gap:10px;font-size:12px;flex-wrap:wrap;">
@@ -1759,7 +1716,11 @@ export class PineRequirementDetailView extends LitElement {
                 </div>
 
                 ${this.renderLiveLogStream(
-                  isRunning ? '正在拉起隔离沙箱并初始化编码会话...' : '暂无编码过程日志',
+                  isRunning
+                    ? r.status === 'merging'
+                      ? '正在拉取最新主分支并启动 AI 冲突解决会话...'
+                      : '正在拉起隔离沙箱并初始化编码会话...'
+                    : '暂无编码过程日志',
                   '180px',
                   '340px'
                 )}
@@ -1809,26 +1770,6 @@ export class PineRequirementDetailView extends LitElement {
                   ></pine-ai-composer>
                 </div>
               </div>
-
-              ${this.deploySession
-                ? html`
-                    <pine-agent-session-panel
-                      .session=${this.deploySession}
-                      .logs=${this.logs}
-                      .running=${this.deployRunning}
-                      .busy=${this.busyAction}
-                      @approve-plan=${(e: CustomEvent<{ note?: string }>) =>
-                        void this.runSessionAction(this.deploySession, 'approve', e.detail?.note ?? '')}
-                      @revise-plan=${(e: CustomEvent<{ feedback: string }>) =>
-                        void this.runSessionAction(this.deploySession, 'revise', e.detail.feedback)}
-                      @answer-question=${(e: CustomEvent<{ answer: string }>) =>
-                        void this.runSessionAction(this.deploySession, 'answer', e.detail.answer)}
-                      @steer-agent=${(e: CustomEvent<{ instruction: string }>) =>
-                        void this.runSessionAction(this.deploySession, 'steer', e.detail.instruction)}
-                      @stop-agent=${() => void this.runSessionAction(this.deploySession, 'stop')}
-                    ></pine-agent-session-panel>
-                  `
-                : null}
 
               <pine-self-test-card
                 .status=${selfTest.status}

@@ -112,9 +112,15 @@ export const authAndAdminApi = {
     default_model: string;
     api_key: string;
     is_default: boolean;
+    enable_web_search: boolean;
   }) =>
     request<OrgLLMProvider>('/api/v1/org/llm-providers', {
       method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  updateLLMProvider: (id: string, payload: { enable_web_search: boolean }) =>
+    request<OrgLLMProvider>(`/api/v1/org/llm-providers/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
       body: JSON.stringify(payload),
     }),
   deleteLLMProvider: (id: string) =>
@@ -127,6 +133,7 @@ export const authAndAdminApi = {
     base_url?: string;
     default_model?: string;
     api_key?: string;
+    enable_web_search?: boolean;
   }) =>
     request<{
       ok: boolean;

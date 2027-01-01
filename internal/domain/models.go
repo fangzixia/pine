@@ -18,9 +18,8 @@ const (
 	StatusDeveloping RequirementStatus = "developing"
 	StatusTesting    RequirementStatus = "testing"
 	StatusReviewing  RequirementStatus = "reviewing"
+	StatusMerging    RequirementStatus = "merging"
 	StatusAccepted   RequirementStatus = "accepted"
-	StatusDeploying  RequirementStatus = "deploying"
-	StatusDeployed   RequirementStatus = "deployed"
 	StatusFailed     RequirementStatus = "failed"
 	StatusCancelled  RequirementStatus = "cancelled"
 )
@@ -84,16 +83,17 @@ func NormalizeSystemEngine(raw string) string {
 
 // OrgLLMProvider 表示组织级自有模型渠道配置（供内置 Harness 使用）。
 type OrgLLMProvider struct {
-	ID             string    `json:"id"`
-	OrganizationID string    `json:"organization_id"`
-	ProviderType   string    `json:"provider_type"` // openai_compat | openai_chat | anthropic | gemini
-	DisplayName    string    `json:"display_name"`
-	BaseURL        string    `json:"base_url"`
-	DefaultModel   string    `json:"default_model"`
-	SecretID       string    `json:"secret_id"`
-	IsDefault      bool      `json:"is_default"`
-	Enabled        bool      `json:"enabled"`
-	CreatedAt      time.Time `json:"created_at"`
+	ID              string    `json:"id"`
+	OrganizationID  string    `json:"organization_id"`
+	ProviderType    string    `json:"provider_type"` // openai_compat | openai_chat | anthropic | gemini
+	DisplayName     string    `json:"display_name"`
+	BaseURL         string    `json:"base_url"`
+	DefaultModel    string    `json:"default_model"`
+	SecretID        string    `json:"secret_id"`
+	IsDefault       bool      `json:"is_default"`
+	EnableWebSearch bool      `json:"enable_web_search"`
+	Enabled         bool      `json:"enabled"`
+	CreatedAt       time.Time `json:"created_at"`
 }
 
 // AIUsageEvent 记录单次 AI 调用的统一 Token 遥测明细（归属组织/项目/需求/阶段）。
@@ -340,7 +340,6 @@ type Requirement struct {
 	TokenOutput        int64             `json:"token_output"`
 	TokenTotal         int64             `json:"token_total"`
 	AcceptedAt         *time.Time        `json:"accepted_at,omitempty"`
-	DeployedAt         *time.Time        `json:"deployed_at,omitempty"`
 	LatestActivity     *LiveActivity     `json:"latest_activity,omitempty"`
 	CreatedAt          time.Time         `json:"created_at"`
 	UpdatedAt          time.Time         `json:"updated_at"`

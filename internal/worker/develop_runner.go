@@ -356,10 +356,15 @@ func (w *Worker) runDevelop(ctx context.Context, job domain.Job) {
 	sess.PendingInteraction = nil
 	_, _ = w.deps.Repo.UpsertAgentSession(ctx, sess)
 
+	// 内置 Harness 编码刚结束、服务端 Prompt Cache 尚热时，异步派生独立记忆提取代理（外部引擎 Snapshot 为 nil，不受影响）。
+	if res.MemoryForkSnapshot != nil {
+		w.spawnMemoryExtract(ctx, job.OrganizationID, job.ProjectID, job.RequirementID, job.ID, "develop", res.MemoryForkSnapshot)
+	}
+
 	commitSHA := "dev-" + db.NewUUIDv7()[:7]
 	if repoReady {
 		commitMsg := fmt.Sprintf("feat: #%d %s", reqDet.Requirement.SeqNumber, reqDet.Requirement.Title)
-		if sha := w.commitAndPushWorkspaceRepositories(ctx, sbx, inst, projDet.Project, reqDet.Requirement.BranchName, commitMsg, gitToken, res.FileChanges, logFn); sha != "" {
+		if sha := w.commitAndPushWorkspaceRepositories(ctx, sbx, inst, projDet.Project, reqDet.Requirement.BranchName, commitMsg, gitToken, res.FileChanges, baseSHAs, logFn); sha != "" {
 			commitSHA = sha
 		}
 	}

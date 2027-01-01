@@ -351,6 +351,7 @@ func (r *Runner) compactViaChunksFallback(
 		sumBase = *compactLLM
 	}
 	sumBase.Tools = nil
+	sumBase.EnableWebSearch = false
 	sumBase.Background = true
 
 	partSummaries := make([]string, 0, len(chunks))

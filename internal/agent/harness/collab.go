@@ -311,7 +311,7 @@ func RegisterCollabTools(reg *Registry, opts CollabOptions) {
 					if readOnly {
 						childTools = reg.FilterReadOnly()
 					} else {
-						childTools = reg.CloneExcluding("ask_user", "request_plan_review", "update_plan")
+						childTools = reg.CloneExcluding("ask_user", "request_plan_review", "update_plan", "memory_write", "memory_delete")
 					}
 					if nextDepth >= maxSubagentDepth {
 						childTools = childTools.CloneExcluding("spawn_subagent")
@@ -352,10 +352,12 @@ func RegisterCollabTools(reg *Registry, opts CollabOptions) {
 				var sharedBudget *sharedTokenBudget
 				var persister ToolResultPersister
 				var ctxWindow int64
+				var canUseTool func(name string, args map[string]any) (bool, string)
 				if rt != nil {
 					sharedBudget = rt.sharedBudget
 					persister = rt.toolResultPersister
 					ctxWindow = rt.contextWindowTokens
+					canUseTool = rt.canUseTool
 				}
 
 				subRes, err := opts.Runner.Run(ctx, RunRequest{
@@ -368,6 +370,7 @@ func RegisterCollabTools(reg *Registry, opts CollabOptions) {
 					SystemPrompt:         childSys,
 					Messages:             childMsgs,
 					Tools:                childTools,
+					CanUseTool:           canUseTool,
 					Timeout:              subTimeout,
 					MaxTotalTokens:       subMaxTokens,
 					ToolResultPersister:  persister,

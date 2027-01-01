@@ -435,7 +435,11 @@ export class PineDashboardView extends LitElement {
         Boolean(d?.active_jobs?.length) ||
         Boolean(
           d?.in_progress_items?.some(
-            (r) => r.status === 'planning' || r.status === 'developing' || r.status === 'testing' || r.status === 'deploying'
+            (r) =>
+              r.status === 'planning' ||
+              r.status === 'developing' ||
+              r.status === 'testing' ||
+              r.status === 'merging'
           )
         );
       if (hasActive) {
@@ -599,13 +603,17 @@ export class PineDashboardView extends LitElement {
       if (this.reqFilter === 'all') return true;
       if (this.reqFilter === 'confirm') return r.status === 'plan_review';
       if (this.reqFilter === 'developing') return r.status === 'planning' || r.status === 'developing';
-      if (this.reqFilter === 'testing') return r.status === 'testing' || r.status === 'deploying';
+      if (this.reqFilter === 'testing') return r.status === 'testing' || r.status === 'merging';
       if (this.reqFilter === 'failed') return r.status === 'failed';
       return true;
     });
 
     const aiRunningReqs = inProgress.filter(
-      (r) => r.status === 'planning' || r.status === 'developing' || r.status === 'testing' || r.status === 'deploying'
+      (r) =>
+        r.status === 'planning' ||
+        r.status === 'developing' ||
+        r.status === 'testing' ||
+        r.status === 'merging'
     );
     const aiConfirmReqs = inProgress.filter((r) => r.status === 'plan_review');
     const aiWorkReqs = inProgress.filter(
@@ -614,7 +622,7 @@ export class PineDashboardView extends LitElement {
         r.status === 'plan_review' ||
         r.status === 'developing' ||
         r.status === 'testing' ||
-        r.status === 'deploying'
+        r.status === 'merging'
     );
     const hasAiRunning = activeJobs.length > 0 || aiRunningReqs.length > 0;
     const hasAiPanel = hasAiRunning || aiConfirmReqs.length > 0;
@@ -1007,7 +1015,7 @@ export class PineDashboardView extends LitElement {
                                 r.status === 'planning' ||
                                 r.status === 'developing' ||
                                 r.status === 'testing' ||
-                                r.status === 'deploying';
+                                r.status === 'merging';
                               const liveText = isRunning ? this.liveReqMessage(r, meta.label) : meta.label;
                               return html`
                                 <tr @click=${() => appState.navigate(`/projects/${r.project_id}/requirements/${r.id}`)}>

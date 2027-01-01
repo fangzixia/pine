@@ -424,6 +424,10 @@ func (w *Worker) runTest(ctx context.Context, job domain.Job) {
 				if handleTestCanceled() {
 					return
 				}
+				// 内置 Harness 深度验收刚结束、Prompt Cache 尚热时，异步派生独立记忆提取代理（外部引擎 Snapshot 为 nil，不受影响）。
+				if verifyRes != nil && verifyRes.MemoryForkSnapshot != nil {
+					w.spawnMemoryExtract(ctx, job.OrganizationID, job.ProjectID, job.RequirementID, job.ID, "verify", verifyRes.MemoryForkSnapshot)
+				}
 				if verr != nil {
 					logFn("info", fmt.Sprintf("独立验收智能体执行遇到异常（已保留客观门禁结果）：%v", verr))
 				}
@@ -527,7 +531,11 @@ func (w *Worker) runTest(ctx context.Context, job domain.Job) {
 		}
 		_ = w.deps.Repo.UpdateRequirementRuntime(ctx, job.OrganizationID, job.RequirementID, domain.StatusReviewing, commitSHA, sbxID)
 		_ = w.deps.Repo.UpdateJobState(ctx, job.ID, "succeeded", 100, "")
-		w.EnqueueLearn(ctx, job.OrganizationID, job.ProjectID, job.RequirementID, "verify_completed", "")
+		if !w.resolveSystemEngine(ctx, job.OrganizationID, projDet.Project).IsExternal() {
+			w.EnqueueAutoDreamIfDue(ctx, job.OrganizationID, job.ProjectID, job.RequirementID)
+		} else {
+			w.EnqueueLearn(ctx, job.OrganizationID, job.ProjectID, job.RequirementID, "verify_completed", "")
+		}
 		if w.deps.Notifier != nil {
 			reviewBody := fmt.Sprintf("项目「%s」的需求「%s」已完成开发与验收标准核验，点击进入验收确认。", projDet.Project.Name, reqDet.Requirement.Title)
 			w.deps.Notifier.Send(ctx, job.OrganizationID, domain.NotifyEventReviewReady,
@@ -549,6 +557,7 @@ func (w *Worker) runTest(ctx context.Context, job domain.Job) {
 				logFn("err", "✗ "+limitMsg)
 				_ = w.deps.Repo.UpdateRequirementRuntime(ctx, job.OrganizationID, job.RequirementID, domain.StatusFailed, commitSHA, sbxID)
 				_ = w.deps.Repo.UpdateJobState(ctx, job.ID, "failed", 100, limitMsg)
+				w.EnqueueLearn(ctx, job.OrganizationID, job.ProjectID, job.RequirementID, "verify_failed", "")
 				return
 			}
 			logFn("cmd", fmt.Sprintf("最终客观门禁未通过，正在把失败报告送回同一会话与沙箱继续修复（第 %d 轮，自动修复上限 %d 轮）", nextRound, maxAutoFixRounds))

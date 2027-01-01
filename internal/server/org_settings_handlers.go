@@ -3,11 +3,13 @@ package server
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"pine/internal/agent"
 	"pine/internal/apperr"
 	"pine/internal/auth"
@@ -190,12 +192,13 @@ func (s *Server) handleListLLMProviders(w http.ResponseWriter, r *http.Request, 
 
 func (s *Server) handleCreateLLMProvider(w http.ResponseWriter, r *http.Request, org *auth.OrgContext, reqID string) error {
 	var body struct {
-		ProviderType string `json:"provider_type"`
-		DisplayName  string `json:"display_name"`
-		BaseURL      string `json:"base_url"`
-		DefaultModel string `json:"default_model"`
-		APIKey       string `json:"api_key"`
-		IsDefault    bool   `json:"is_default"`
+		ProviderType    string `json:"provider_type"`
+		DisplayName     string `json:"display_name"`
+		BaseURL         string `json:"base_url"`
+		DefaultModel    string `json:"default_model"`
+		APIKey          string `json:"api_key"`
+		IsDefault       bool   `json:"is_default"`
+		EnableWebSearch *bool  `json:"enable_web_search"`
 	}
 	if err := decodeJSON(r, &body); err != nil {
 		return err
@@ -215,6 +218,10 @@ func (s *Server) handleCreateLLMProvider(w http.ResponseWriter, r *http.Request,
 	if trimmedKey == "" && !llm.IsLocalEndpoint(body.BaseURL) {
 		return apperr.Validation("远端模型渠道必须填写 API Key（仅本地 Ollama 等回环端点允许留空）", map[string]string{"api_key": "必填"})
 	}
+	enableWebSearch := llm.ResolveWebSearchCapability(body.ProviderType, body.BaseURL, body.DefaultModel).DefaultEnabled
+	if body.EnableWebSearch != nil {
+		enableWebSearch = *body.EnableWebSearch
+	}
 	var secretID string
 	if trimmedKey != "" {
 		meta, err := s.authSvc.StoreSecret(r.Context(), org, "", "org", "llm_byok", body.DisplayName+" Key", trimmedKey, nil)
@@ -224,21 +231,51 @@ func (s *Server) handleCreateLLMProvider(w http.ResponseWriter, r *http.Request,
 		secretID = meta.ID
 	}
 	created, err := s.repo.CreateLLMProvider(r.Context(), domain.OrgLLMProvider{
-		OrganizationID: org.OrganizationID,
-		ProviderType:   body.ProviderType,
-		DisplayName:    body.DisplayName,
-		BaseURL:        body.BaseURL,
-		DefaultModel:   body.DefaultModel,
-		SecretID:       secretID,
-		IsDefault:      body.IsDefault,
-		Enabled:        true,
+		OrganizationID:  org.OrganizationID,
+		ProviderType:    body.ProviderType,
+		DisplayName:     body.DisplayName,
+		BaseURL:         body.BaseURL,
+		DefaultModel:    body.DefaultModel,
+		SecretID:        secretID,
+		IsDefault:       body.IsDefault,
+		EnableWebSearch: enableWebSearch,
+		Enabled:         true,
 	})
 	if err != nil {
 		return err
 	}
 	s.recordAudit(r.Context(), org, "llm_provider.create", "llm_provider", created.ID,
-		"新增自有模型渠道 "+created.DisplayName, map[string]any{"provider_type": created.ProviderType, "default_model": created.DefaultModel})
+		"新增自有模型渠道 "+created.DisplayName, map[string]any{
+			"provider_type":     created.ProviderType,
+			"default_model":     created.DefaultModel,
+			"enable_web_search": created.EnableWebSearch,
+		})
 	writeJSON(w, http.StatusCreated, created, reqID)
+	return nil
+}
+
+func (s *Server) handleUpdateLLMProvider(w http.ResponseWriter, r *http.Request, org *auth.OrgContext, reqID string) error {
+	var body struct {
+		EnableWebSearch *bool `json:"enable_web_search"`
+	}
+	if err := decodeJSON(r, &body); err != nil {
+		return err
+	}
+	if body.EnableWebSearch == nil {
+		return apperr.Validation("请提供需要更新的配置字段", map[string]string{"enable_web_search": "必填"})
+	}
+	providerID := strings.TrimSpace(r.PathValue("id"))
+	updated, err := s.repo.UpdateLLMProviderWebSearch(r.Context(), org.OrganizationID, providerID, *body.EnableWebSearch)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return apperr.NotFound("模型渠道不存在")
+		}
+		return err
+	}
+	s.recordAudit(r.Context(), org, "llm_provider.update", "llm_provider", updated.ID,
+		fmt.Sprintf("更新模型渠道 %s 联网搜索开关", updated.DisplayName),
+		map[string]any{"enable_web_search": updated.EnableWebSearch})
+	writeJSON(w, http.StatusOK, updated, reqID)
 	return nil
 }
 
@@ -253,11 +290,12 @@ func (s *Server) handleDeleteLLMProvider(w http.ResponseWriter, r *http.Request,
 
 func (s *Server) handleTestLLMProvider(w http.ResponseWriter, r *http.Request, org *auth.OrgContext, reqID string) error {
 	var body struct {
-		ProviderID   string `json:"provider_id"`
-		ProviderType string `json:"provider_type"`
-		BaseURL      string `json:"base_url"`
-		DefaultModel string `json:"default_model"`
-		APIKey       string `json:"api_key"`
+		ProviderID      string `json:"provider_id"`
+		ProviderType    string `json:"provider_type"`
+		BaseURL         string `json:"base_url"`
+		DefaultModel    string `json:"default_model"`
+		APIKey          string `json:"api_key"`
+		EnableWebSearch *bool  `json:"enable_web_search"`
 	}
 	if err := decodeJSON(r, &body); err != nil {
 		return err
@@ -267,6 +305,10 @@ func (s *Server) handleTestLLMProvider(w http.ResponseWriter, r *http.Request, o
 	baseURL := strings.TrimSpace(body.BaseURL)
 	model := strings.TrimSpace(body.DefaultModel)
 	apiKey := strings.TrimSpace(body.APIKey)
+	enableWebSearch := false
+	if body.EnableWebSearch != nil {
+		enableWebSearch = *body.EnableWebSearch
+	}
 
 	if pid := strings.TrimSpace(body.ProviderID); pid != "" {
 		providers, err := s.repo.ListLLMProviders(r.Context(), org.OrganizationID)
@@ -291,6 +333,9 @@ func (s *Server) handleTestLLMProvider(w http.ResponseWriter, r *http.Request, o
 		}
 		if model == "" {
 			model = found.DefaultModel
+		}
+		if body.EnableWebSearch == nil {
+			enableWebSearch = found.EnableWebSearch
 		}
 		if apiKey == "" && found.SecretID != "" && s.cipher != nil {
 			if ct, nonce, gerr := s.repo.GetEncryptedSecret(r.Context(), org.OrganizationID, found.SecretID); gerr == nil {
@@ -329,28 +374,37 @@ func (s *Server) handleTestLLMProvider(w http.ResponseWriter, r *http.Request, o
 	defer cancel()
 	start := time.Now()
 	resp, err := s.gateway.Chat(testCtx, llm.ChatRequest{
-		ProviderType: pType,
-		BaseURL:      baseURL,
-		Model:        model,
-		APIKey:       apiKey,
-		Messages:     []llm.Message{{Role: "user", Content: "Reply with OK only."}},
+		ProviderType:    pType,
+		BaseURL:         baseURL,
+		Model:           model,
+		APIKey:          apiKey,
+		EnableWebSearch: enableWebSearch,
+		Messages:        []llm.Message{{Role: "user", Content: "Reply with OK only."}},
 	})
 	latency := time.Since(start).Milliseconds()
 	if err != nil {
+		msg := "连接失败: " + err.Error()
+		if enableWebSearch && llm.IsWebSearchUnsupportedError(err) {
+			msg = "该模型或网关不支持内置联网搜索（建议关闭联网搜索开关）: " + err.Error()
+		}
 		writeJSON(w, http.StatusOK, map[string]any{
 			"ok":         false,
 			"latency_ms": latency,
 			"model":      model,
-			"message":    "连接失败: " + err.Error(),
+			"message":    msg,
 		}, reqID)
 		return nil
+	}
+	msg := fmt.Sprintf("模型 %s 连通成功（耗时 %dms）", model, latency)
+	if enableWebSearch {
+		msg = fmt.Sprintf("模型 %s 连通成功，内置联网搜索已验证（耗时 %dms）", model, latency)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":         true,
 		"latency_ms": latency,
 		"model":      model,
 		"reply":      strings.TrimSpace(resp.Content),
-		"message":    fmt.Sprintf("模型 %s 连通成功（耗时 %dms）", model, latency),
+		"message":    msg,
 	}, reqID)
 	return nil
 }

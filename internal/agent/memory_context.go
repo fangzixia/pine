@@ -95,8 +95,8 @@ func BuildMemoryIndex(ctx context.Context, store MemoryStore, orgID, projectID, 
 	return strings.TrimSpace(sb.String())
 }
 
-// FormatMemoryPromptSection 将紧凑索引封装为统一的渐进式记忆上下文片段，并明确核验优先原则。
-func FormatMemoryPromptSection(memoryIndex string, readOnly bool) string {
+// FormatMemoryPromptSection 将紧凑索引封装为统一的只读渐进式记忆上下文片段，并明确核验优先与后台维护分工。
+func FormatMemoryPromptSection(memoryIndex string) string {
 	idx := strings.TrimSpace(memoryIndex)
 	var sb strings.Builder
 	sb.WriteString("\n【长期工程记忆索引（渐进式披露）】\n")
@@ -110,10 +110,35 @@ func FormatMemoryPromptSection(memoryIndex string, readOnly bool) string {
 	if idx != "" {
 		sb.WriteString("- 需要了解某主题详情时，调用 memory_read(scope, topic_key) 按需读取。\n")
 	}
-	if !readOnly {
-		sb.WriteString("- 若执行过程中证实了非显而易见且具长期复用价值的踩坑、环境特性、架构不变量或用户纠偏，可调用 memory_write 沉淀或更新对应主题；若发现旧记忆与当前代码矛盾，可及时更新或调用 memory_delete 删除。切勿写入临时任务进度或可直接从清单文件推导的常规信息。\n")
-	}
+	sb.WriteString("- 长期记忆的新增、更新与淘汰由独立后台记忆代理在任务结束后自动完成，当前主流程专注任务本身，无需调用 memory_write 或 memory_delete。\n")
 	return sb.String()
+}
+
+// MainFlowMemoryReadOnlyGate 返回主流程（编码/验收）使用的运行时工具拦截器：
+// 在保留 memory_write / memory_delete 工具 Schema 以保障后续热缓存 Fork 复用 Prompt Cache 的前提下，
+// 强制禁止主流程直接修改或删除长期记忆。
+func MainFlowMemoryReadOnlyGate() func(name string, args map[string]any) (bool, string) {
+	return func(name string, _ map[string]any) (bool, string) {
+		switch name {
+		case "memory_write", "memory_delete":
+			return false, "长期记忆维护由独立后台记忆代理在任务结束后自动执行，主流程仅允许通过 memory_read 读取记忆"
+		default:
+			return true, ""
+		}
+	}
+}
+
+// MemoryExtractorToolGate 返回后台热缓存记忆提取代理（MemoryExtractor）使用的运行时工具拦截器：
+// 严格仅放行 memory_read / memory_write / memory_delete，杜绝任何代码、命令或交互工具副作用。
+func MemoryExtractorToolGate() func(name string, args map[string]any) (bool, string) {
+	return func(name string, _ map[string]any) (bool, string) {
+		switch name {
+		case "memory_read", "memory_write", "memory_delete":
+			return true, ""
+		default:
+			return false, fmt.Sprintf("后台记忆提取代理仅允许调用 memory_read / memory_write / memory_delete，禁止调用 %s", name)
+		}
+	}
 }
 
 // RegisterMemoryTools 向工具注册表挂载渐进式记忆读写工具，确保租户与项目边界严格收敛在调用方上下文中。
@@ -184,7 +209,7 @@ func RegisterMemoryTools(reg *harness.Registry, store MemoryStore, opts MemoryTo
 		ReadOnly: false,
 		Def: llm.ToolDef{
 			Name:        "memory_write",
-			Description: "新建或合并更新一条长期记忆主题（Markdown）。仅沉淀经实际验证、非显而易见且对后续需求有长期复用价值的客观事实与教训，同类主题应复写原 topic_key 避免碎片化。",
+			Description: "【仅供后台记忆维护代理调用】新建或合并更新一条长期记忆主题（Markdown）。仅沉淀经实际验证、非显而易见且对后续需求有长期复用价值的客观事实与教训，同类主题应先核对后复写原 topic_key 避免碎片化。",
 			Parameters: map[string]any{
 				"type":     "object",
 				"required": []string{"topic_key", "title", "summary", "content_markdown"},
@@ -259,7 +284,7 @@ func RegisterMemoryTools(reg *harness.Registry, store MemoryStore, opts MemoryTo
 		ReadOnly: false,
 		Def: llm.ToolDef{
 			Name:        "memory_delete",
-			Description: "删除已过时、已被代码重构证伪或重复冗余的长期记忆主题。",
+			Description: "【仅供后台记忆维护代理调用】删除已过时、已被代码重构证伪或重复冗余的长期记忆主题。",
 			Parameters: map[string]any{
 				"type":     "object",
 				"required": []string{"topic_key"},

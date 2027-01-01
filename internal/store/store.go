@@ -10,6 +10,13 @@ import (
 	"pine/internal/tokens"
 )
 
+// AutoDreamGateStats 描述单个项目用于后台 Auto-Dream 记忆巩固三道门禁决策的活跃度与并发状态。
+type AutoDreamGateStats struct {
+	HasActiveLearnJob      bool
+	LastConsolidatedAt     *time.Time
+	CompletedSessionsSince int
+}
+
 // DashboardTrendPoint 表示工作台按天聚合的交付与验收趋势点。
 type DashboardTrendPoint struct {
 	Date           string `json:"date"`
@@ -45,6 +52,7 @@ type RequirementDetail struct {
 	Attachments      []domain.RequirementAttachment `json:"attachments"`
 	Annotations      []domain.PreviewAnnotation     `json:"annotations"`
 	Deployments      []domain.Deployment            `json:"deployments"`
+	ReleaseInfo      *domain.RequirementReleaseInfo `json:"release_info,omitempty"`
 	ProjectAccessURL string                         `json:"project_access_url,omitempty"`
 	ActiveJobID      string                         `json:"active_job_id,omitempty"`
 	LatestJobID      string                         `json:"latest_job_id,omitempty"`
@@ -61,8 +69,9 @@ type ProjectDetail struct {
 	DeployTargets []domain.ProjectDeployTarget `json:"deploy_targets"`
 	EnvVars       []domain.ProjectEnvVar       `json:"env_vars"`
 	Activities    []domain.ProjectActivity     `json:"activities"`
-	Requirements  []domain.Requirement         `json:"requirements"`
-	Deployments   []domain.Deployment          `json:"deployments"`
+	Requirements               []domain.Requirement         `json:"requirements"`
+	PendingReleaseRequirements []domain.Requirement         `json:"pending_release_requirements"`
+	Deployments                []domain.Deployment          `json:"deployments"`
 	Domains       []domain.ProjectDomain       `json:"domains"`
 	Style         *domain.ProjectStyle         `json:"style,omitempty"`
 }
@@ -75,8 +84,10 @@ type Repository interface {
 	GetDashboard(ctx context.Context, orgID string) (DashboardSummary, error)
 	ListProjects(ctx context.Context, orgID string) ([]domain.Project, error)
 	GetProjectDetail(ctx context.Context, orgID, projectID string) (*ProjectDetail, error)
-	// GetProjectBySlug 按全平台唯一的活跃项目 slug 定位项目（公开托管入口 /apps/{slug} 使用）。
+	// GetProjectBySlug 按全平台唯一的活跃项目 slug 定位项目（公开托管入口使用）。
 	GetProjectBySlug(ctx context.Context, slug string) (domain.Project, error)
+	// GetProjectByActiveDomain 按已通过归属验证且激活的自定义域名定位所属活跃项目。
+	GetProjectByActiveDomain(ctx context.Context, hostname string) (domain.Project, error)
 	// ProjectSlugExists 判断某个 slug 是否已被任一活跃项目占用。
 	ProjectSlugExists(ctx context.Context, slug string) (bool, error)
 	CreateProject(ctx context.Context, p domain.Project, envs []domain.ProjectEnvironment, res []domain.ProjectResource, targets []domain.ProjectDeployTarget) (domain.Project, error)
@@ -128,6 +139,7 @@ type Repository interface {
 
 	ListLLMProviders(ctx context.Context, orgID string) ([]domain.OrgLLMProvider, error)
 	CreateLLMProvider(ctx context.Context, p domain.OrgLLMProvider) (domain.OrgLLMProvider, error)
+	UpdateLLMProviderWebSearch(ctx context.Context, orgID, providerID string, enabled bool) (domain.OrgLLMProvider, error)
 	DeleteLLMProvider(ctx context.Context, orgID, providerID string) error
 	UpdateEncryptedSecret(ctx context.Context, orgID, secretID string, ciphertext, nonce []byte, expiresAt *time.Time) error
 	DeleteSecretsByKind(ctx context.Context, orgID, kind string) error
@@ -165,6 +177,7 @@ type Repository interface {
 	DeleteAgentMemoryByTopic(ctx context.Context, orgID, scopeType, projectID, topicKey string) (bool, error)
 	TouchAgentMemoryHit(ctx context.Context, orgID, memID string) error
 	PruneAgentMemories(ctx context.Context, orgID, scopeType, projectID string, maxTopics int) (int64, error)
+	GetAutoDreamGateStats(ctx context.Context, orgID, projectID string) (AutoDreamGateStats, error)
 
 	ListProjectDomains(ctx context.Context, orgID, projectID string) ([]domain.ProjectDomain, error)
 	CreateProjectDomain(ctx context.Context, d domain.ProjectDomain) (domain.ProjectDomain, error)

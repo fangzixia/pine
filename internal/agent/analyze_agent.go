@@ -341,7 +341,7 @@ func buildAnalyzeSystemPrompt(req AnalyzeRequest) string {
 		sb.WriteString("\n【项目约束与设计规范】\n" + truncateAnalyzeRunes(s, 2500) + "\n")
 	}
 	if req.MemoryStore != nil || strings.TrimSpace(req.MemoryIndex) != "" {
-		sb.WriteString(FormatMemoryPromptSection(req.MemoryIndex, true))
+		sb.WriteString(FormatMemoryPromptSection(req.MemoryIndex))
 	}
 	return sb.String()
 }

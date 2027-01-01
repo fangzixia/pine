@@ -223,3 +223,45 @@ func (p *PGStore) PruneAgentMemories(ctx context.Context, orgID, scopeType, proj
 	}
 	return ct.RowsAffected(), nil
 }
+
+// GetAutoDreamGateStats 按租户与项目汇总后台 Auto-Dream 记忆巩固的三道门禁指标：
+// 1）是否已有排队/执行中的 learn 任务；2）最近一次成功巩固时间；3）自上次巩固以来完成的不同需求执行会话数。
+func (p *PGStore) GetAutoDreamGateStats(ctx context.Context, orgID, projectID string) (AutoDreamGateStats, error) {
+	var stats AutoDreamGateStats
+	if strings.TrimSpace(orgID) == "" || strings.TrimSpace(projectID) == "" {
+		return stats, nil
+	}
+	err := p.pool.QueryRow(ctx, `
+		WITH last_learn AS (
+			SELECT MAX(COALESCE(finished_at, created_at)) AS ts
+			FROM jobs
+			WHERE organization_id = $1::uuid
+			  AND project_id = $2::uuid
+			  AND kind = 'learn'
+			  AND status = 'succeeded'
+		)
+		SELECT
+			EXISTS (
+				SELECT 1 FROM jobs
+				WHERE organization_id = $1::uuid
+				  AND project_id = $2::uuid
+				  AND kind = 'learn'
+				  AND status IN ('queued', 'running')
+			),
+			(SELECT ts FROM last_learn),
+			(
+				SELECT COUNT(DISTINCT requirement_id)::int
+				FROM jobs
+				WHERE organization_id = $1::uuid
+				  AND project_id = $2::uuid
+				  AND requirement_id IS NOT NULL
+				  AND kind IN ('develop', 'test')
+				  AND status = 'succeeded'
+				  AND ((SELECT ts FROM last_learn) IS NULL OR COALESCE(finished_at, created_at) > (SELECT ts FROM last_learn))
+			)
+	`, orgID, projectID).Scan(&stats.HasActiveLearnJob, &stats.LastConsolidatedAt, &stats.CompletedSessionsSince)
+	if err != nil {
+		return AutoDreamGateStats{}, fmt.Errorf("查询 Auto-Dream 门禁指标失败: %w", err)
+	}
+	return stats, nil
+}

@@ -58,7 +58,7 @@ export const requirementsAndJobsApi = {
   getRequirement: (id: string) =>
     request<RequirementDetail>(`/api/v1/requirements/${encodeURIComponent(id)}`),
   transitionRequirement: (id: string, target_status: RequirementStatus, note = '') =>
-    request<{ requirement: Requirement; job_id?: string }>(
+    request<{ requirement: Requirement; job_id?: string; conflict_resolving?: boolean }>(
       `/api/v1/requirements/${encodeURIComponent(id)}/transition`,
       {
         method: 'POST',

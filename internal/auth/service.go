@@ -59,9 +59,10 @@ type OrgContext struct {
 	Role           string `json:"role"` // owner | admin | member
 	PlatformRole   string `json:"platform_role,omitempty"`
 	OrgStatus      string `json:"org_status,omitempty"`
-	// Permissions 与 AuthzVersion 仅在 /auth/me 响应中填充，供前端按权限控制界面显隐。
-	Permissions  []string `json:"permissions,omitempty"`
-	AuthzVersion int      `json:"authz_version,omitempty"`
+	// Permissions、AuthzVersion 与 AppBaseDomain 仅在 /auth/me 响应中填充，供前端按权限控制界面显隐与拼接独立托管域名。
+	Permissions   []string `json:"permissions,omitempty"`
+	AuthzVersion  int      `json:"authz_version,omitempty"`
+	AppBaseDomain string   `json:"app_base_domain,omitempty"`
 }
 
 // IsSystemAdmin 判断当前用户是否拥有平台级系统管理员角色。

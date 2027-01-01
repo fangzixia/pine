@@ -16,6 +16,7 @@ import (
 	"pine/internal/agent"
 	"pine/internal/db"
 	"pine/internal/domain"
+	"pine/internal/gitops"
 	"pine/internal/llm"
 	"pine/internal/sandbox"
 	"pine/internal/storage"
@@ -333,6 +334,7 @@ func shellQuote(s string) string {
 // 避免向沙箱容器挂载控制面数据卷导致跨租户暴露，同时兼容 Docker Named Volume 与远程 Docker Daemon。
 func syncLocalManagedRepoToDocker(
 	ctx context.Context,
+	gitClient *gitops.Client,
 	sbx sandbox.Provider,
 	sandboxID, mp, repoPath, defaultBranch, branchName string,
 	logFn func(kind, text string),
@@ -352,9 +354,40 @@ func syncLocalManagedRepoToDocker(
 		return true
 	}
 
-	// 检查托管仓库是否已有提交（空仓库直接初始化分支）。
-	cntOut, cntErr := exec.CommandContext(ctx, "git", "-c", "safe.directory=*", "-C", repoPath, "rev-list", "--all", "--count").CombinedOutput()
-	hasCommits := cntErr == nil && strings.TrimSpace(string(cntOut)) != "" && strings.TrimSpace(string(cntOut)) != "0"
+	tmpDir, err := os.MkdirTemp("", "pine-bundle-sync-*")
+	if err != nil {
+		logFn("err", fmt.Sprintf("创建托管仓库同步临时目录失败: %v", err))
+		return false
+	}
+	defer func() { _ = os.RemoveAll(tmpDir) }()
+	bundleHostPath := filepath.Join(tmpDir, "repo.bundle")
+
+	// 在仓库独占锁保护下探测提交并打包 bundle，防止与并发需求推送或主分支验收合并发生索引/引用竞态。
+	var hasCommits bool
+	var bundleErrMsg string
+	packFn := func() error {
+		cntOut, cntErr := exec.CommandContext(ctx, "git", "-c", "safe.directory=*", "-C", repoPath, "rev-list", "--all", "--count").CombinedOutput()
+		hasCommits = cntErr == nil && strings.TrimSpace(string(cntOut)) != "" && strings.TrimSpace(string(cntOut)) != "0"
+		if !hasCommits {
+			return nil
+		}
+		if out, berr := exec.CommandContext(ctx, "git", "-c", "safe.directory=*", "-C", repoPath, "bundle", "create", bundleHostPath, "--all").CombinedOutput(); berr != nil {
+			bundleErrMsg = strings.TrimSpace(string(out))
+			return berr
+		}
+		return nil
+	}
+	var packErr error
+	if gitClient != nil {
+		packErr = gitClient.WithRepoLock(repoPath, packFn)
+	} else {
+		packErr = packFn()
+	}
+	if packErr != nil {
+		logFn("err", fmt.Sprintf("打包托管仓库 [%s/] 失败: %s", mp, bundleErrMsg))
+		return false
+	}
+
 	if !hasCommits {
 		initCmd := fmt.Sprintf(`set -e
 mkdir -p %s
@@ -374,17 +407,6 @@ git config user.email "ai-agent@pine.local"`,
 		return true
 	}
 
-	tmpDir, err := os.MkdirTemp("", "pine-bundle-sync-*")
-	if err != nil {
-		logFn("err", fmt.Sprintf("创建托管仓库同步临时目录失败: %v", err))
-		return false
-	}
-	defer func() { _ = os.RemoveAll(tmpDir) }()
-	bundleHostPath := filepath.Join(tmpDir, "repo.bundle")
-	if out, berr := exec.CommandContext(ctx, "git", "-c", "safe.directory=*", "-C", repoPath, "bundle", "create", bundleHostPath, "--all").CombinedOutput(); berr != nil {
-		logFn("err", fmt.Sprintf("打包托管仓库 [%s/] 失败: %s", mp, strings.TrimSpace(string(out))))
-		return false
-	}
 	bundleBytes, rerr := os.ReadFile(bundleHostPath)
 	if rerr != nil {
 		logFn("err", fmt.Sprintf("读取托管仓库同步包失败: %v", rerr))
@@ -436,6 +458,7 @@ git config user.email "ai-agent@pine.local"`,
 // commitAndPushLocalManagedRepoFromDocker 在 Docker 沙箱提交变更后通过 git bundle 安全回推至控制面托管仓库分支。
 func commitAndPushLocalManagedRepoFromDocker(
 	ctx context.Context,
+	gitClient *gitops.Client,
 	sbx sandbox.Provider,
 	sandboxID, mp, repoPath, branchName, commitMsg string,
 	logFn func(kind, text string),
@@ -502,16 +525,34 @@ echo "SHA=$sha"`,
 		return sha
 	}
 	bundleHead := fields[0]
-	currentOut, cerr := exec.CommandContext(ctx, "git", "-c", "safe.directory=*", "-C", repoPath, "rev-parse", "--verify", "refs/heads/"+branchName).Output()
-	if cerr == nil && strings.TrimSpace(string(currentOut)) == bundleHead {
+	var syncErrOut string
+	var updatedBranch bool
+	applyFn := func() error {
+		currentOut, cerr := exec.CommandContext(ctx, "git", "-c", "safe.directory=*", "-C", repoPath, "rev-parse", "--verify", "refs/heads/"+branchName).Output()
+		if cerr == nil && strings.TrimSpace(string(currentOut)) == bundleHead {
+			return nil
+		}
+		refSpec := fmt.Sprintf("+HEAD:refs/heads/%s", branchName)
+		if out, ferr := exec.CommandContext(ctx, "git", "-c", "safe.directory=*", "-C", repoPath, "fetch", bundleHostPath, refSpec).CombinedOutput(); ferr != nil {
+			syncErrOut = strings.TrimSpace(string(out))
+			return ferr
+		}
+		updatedBranch = true
+		return nil
+	}
+	var applyErr error
+	if gitClient != nil {
+		applyErr = gitClient.WithRepoLock(repoPath, applyFn)
+	} else {
+		applyErr = applyFn()
+	}
+	if applyErr != nil {
+		logFn("err", fmt.Sprintf("托管仓库 [%s/] 已提交 %s，但同步到平台托管分支 %s 失败: %s", mp, sha, branchName, syncErrOut))
 		return sha
 	}
-	refSpec := fmt.Sprintf("+HEAD:refs/heads/%s", branchName)
-	if out, ferr := exec.CommandContext(ctx, "git", "-c", "safe.directory=*", "-C", repoPath, "fetch", bundleHostPath, refSpec).CombinedOutput(); ferr != nil {
-		logFn("err", fmt.Sprintf("托管仓库 [%s/] 已提交 %s，但同步到平台托管分支 %s 失败: %s", mp, sha, branchName, strings.TrimSpace(string(out))))
-		return sha
+	if updatedBranch {
+		logFn("ok", fmt.Sprintf("✓ 沙箱仓库 [%s/] 提交 %s 已安全同步至平台托管分支 %s", mp, sha, branchName))
 	}
-	logFn("ok", fmt.Sprintf("✓ 沙箱仓库 [%s/] 提交 %s 已安全同步至平台托管分支 %s", mp, sha, branchName))
 	return sha
 }
 
@@ -625,16 +666,18 @@ func commitAndPushDockerSandboxGit(
 	authURL := injectGitTokenIntoURL(repoURL, gitToken)
 	cmd := fmt.Sprintf(
 		`set -e
-cd %q
+cd %s
 git add -A
-if git diff --cached --quiet; then
+if ! git diff --cached --quiet; then
+  git commit -m %s >/dev/null
+fi
+sha=$(git rev-parse --short HEAD 2>/dev/null || echo "")
+if [ -z "$sha" ]; then
   exit 0
 fi
-git commit -m %q >/dev/null
-sha=$(git rev-parse --short HEAD 2>/dev/null || echo "")
 push_err=""
-if [ -n %q ]; then
-  if ! push_out=$(git push %q HEAD:%q 2>&1); then
+if [ -n %s ]; then
+  if ! push_out=$(git push %s HEAD:%s 2>&1); then
     push_err="$push_out"
   fi
 fi
@@ -642,7 +685,7 @@ echo "SHA=$sha"
 if [ -n "$push_err" ]; then
   echo "PUSH_ERR=$push_err"
 fi`,
-		mp, commitMsg, authURL, authURL, branchName,
+		shellQuote(mp), shellQuote(commitMsg), shellQuote(authURL), shellQuote(authURL), shellQuote(branchName),
 	)
 	res, err := sbx.Exec(ctx, sandboxID, sandbox.ExecCmd{Command: cmd, Timeout: 30 * time.Second}, nil)
 	if err != nil || res.ExitCode != 0 {
@@ -688,7 +731,7 @@ func (w *Worker) syncWorkspaceRepositories(
 		}
 		mp := managedRepoMountPath(proj)
 		if inst.Driver == "docker" || inst.Driver == "cloud" {
-			return syncLocalManagedRepoToDocker(ctx, sbx, inst.ID, mp, repoDir, proj.DefaultBranch, branchName, logFn)
+			return syncLocalManagedRepoToDocker(ctx, w.deps.Git, sbx, inst.ID, mp, repoDir, proj.DefaultBranch, branchName, logFn)
 		}
 		logFn("err", fmt.Sprintf("当前沙箱驱动 [%s] 不支持自动同步仓库 [%s/]", inst.Driver, mp))
 		return false
@@ -915,6 +958,7 @@ func (w *Worker) commitAndPushWorkspaceRepositories(
 	proj domain.Project,
 	branchName, commitMsg, gitToken string,
 	changes []domain.FileChange,
+	baseSHAs map[string]string,
 	logFn func(kind, text string),
 ) string {
 	latestSHA := ""
@@ -925,11 +969,11 @@ func (w *Worker) commitAndPushWorkspaceRepositories(
 			return ""
 		}
 		mp := managedRepoMountPath(proj)
-		if !repoHasDirtyChanges(ctx, sbx, inst, mp, changes) {
+		if !repoHasDirtyChanges(ctx, sbx, inst, mp, changes, baseSHAs[mp]) {
 			return ""
 		}
 		if inst.Driver == "docker" || inst.Driver == "cloud" {
-			return commitAndPushLocalManagedRepoFromDocker(ctx, sbx, inst.ID, mp, repoDir, branchName, commitMsg, logFn)
+			return commitAndPushLocalManagedRepoFromDocker(ctx, w.deps.Git, sbx, inst.ID, mp, repoDir, branchName, commitMsg, logFn)
 		}
 		return ""
 	}
@@ -938,7 +982,7 @@ func (w *Worker) commitAndPushWorkspaceRepositories(
 		if mp == "" {
 			mp = domain.DeriveRepoMountPath(repo.RepoURL, repo.Name)
 		}
-		if !repoHasDirtyChanges(ctx, sbx, inst, mp, changes) {
+		if !repoHasDirtyChanges(ctx, sbx, inst, mp, changes, baseSHAs[mp]) {
 			continue
 		}
 		if inst.Driver == "docker" || inst.Driver == "cloud" {
@@ -950,7 +994,7 @@ func (w *Worker) commitAndPushWorkspaceRepositories(
 	return latestSHA
 }
 
-func repoHasDirtyChanges(ctx context.Context, sbx sandbox.Provider, inst *sandbox.Instance, mountPath string, changes []domain.FileChange) bool {
+func repoHasDirtyChanges(ctx context.Context, sbx sandbox.Provider, inst *sandbox.Instance, mountPath string, changes []domain.FileChange, baseSHA string) bool {
 	if repoHasChanges(mountPath, changes) {
 		return true
 	}
@@ -964,6 +1008,20 @@ func repoHasDirtyChanges(ctx context.Context, sbx sandbox.Provider, inst *sandbo
 		scancel()
 		if serr == nil && sres != nil && sres.ExitCode == 0 && strings.TrimSpace(sres.Stdout) != "" {
 			return true
+		}
+		if strings.TrimSpace(baseSHA) != "" {
+			hctx, hcancel := context.WithTimeout(ctx, 10*time.Second)
+			hres, herr := sbx.Exec(hctx, inst.ID, sandbox.ExecCmd{
+				Command: "git rev-parse HEAD",
+				WorkDir: mountPath,
+				Timeout: 10 * time.Second,
+			}, nil)
+			hcancel()
+			if herr == nil && hres != nil && hres.ExitCode == 0 {
+				if cur := strings.TrimSpace(hres.Stdout); cur != "" && cur != strings.TrimSpace(baseSHA) {
+					return true
+				}
+			}
 		}
 	}
 	return false

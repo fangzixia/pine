@@ -88,7 +88,6 @@ type exportedRequirementJSON struct {
 	Attachments        []exportedAttachmentJSON `json:"attachments,omitempty"`
 	CreatedAt          time.Time                `json:"created_at"`
 	AcceptedAt         *time.Time               `json:"accepted_at,omitempty"`
-	DeployedAt         *time.Time               `json:"deployed_at,omitempty"`
 }
 
 type exportedAttachmentJSON struct {
@@ -450,7 +449,6 @@ func (e *Exporter) exportRequirements(
 			Attachments:        exportedAtts,
 			CreatedAt:          r.CreatedAt,
 			AcceptedAt:         r.AcceptedAt,
-			DeployedAt:         r.DeployedAt,
 		})
 	}
 
@@ -584,9 +582,6 @@ func renderRequirementMarkdown(r domain.Requirement, atts []exportedAttachmentJS
 	fmt.Fprintf(&b, "- **创建时间**：%s\n", timeutil.InLocal(r.CreatedAt).Format(time.RFC3339))
 	if r.AcceptedAt != nil {
 		fmt.Fprintf(&b, "- **验收通过时间**：%s\n", timeutil.InLocal(*r.AcceptedAt).Format(time.RFC3339))
-	}
-	if r.DeployedAt != nil {
-		fmt.Fprintf(&b, "- **上线时间**：%s\n", timeutil.InLocal(*r.DeployedAt).Format(time.RFC3339))
 	}
 	if strings.TrimSpace(r.BranchName) != "" {
 		fmt.Fprintf(&b, "- **关联分支**：`%s`\n", r.BranchName)

@@ -14,6 +14,8 @@ export interface OrgContext {
   /** 当前角色生效权限点（仅 /auth/me 返回），前端据此控制界面显隐。 */
   permissions?: string[];
   authz_version?: number;
+  /** 托管应用独立泛域名基础域（可选，配置 PINE_APP_BASE_DOMAIN 时返回）。 */
+  app_base_domain?: string;
 }
 
 export type PlatformRole = '' | 'system_admin';
@@ -257,6 +259,7 @@ export interface OrgLLMProvider {
   default_model: string;
   secret_id: string;
   is_default: boolean;
+  enable_web_search: boolean;
   enabled: boolean;
   created_at: string;
 }

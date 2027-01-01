@@ -240,15 +240,35 @@ export function renderTechDetailsDrawer(params: {
                       </tr>
                     </thead>
                     <tbody>
-                      ${deployments.map(
-                        (dep) => html`
+                      ${deployments.map((dep) => {
+                        const depLabel =
+                          dep.status === 'active' || dep.status === 'succeeded'
+                            ? '已上线'
+                            : dep.status === 'deploying'
+                              ? '部署中'
+                              : dep.status === 'superseded'
+                                ? '已替换'
+                                : dep.status === 'rolled_back'
+                                  ? '已回滚'
+                                  : dep.status === 'failed'
+                                    ? '失败'
+                                    : dep.status;
+                        const depCls =
+                          dep.status === 'active' || dep.status === 'succeeded'
+                            ? 'st-ok'
+                            : dep.status === 'deploying'
+                              ? 'st-ai'
+                              : dep.status === 'failed'
+                                ? 'st-err'
+                                : 'st-muted';
+                        return html`
                           <tr>
                             <td class="mono" style="font-weight:600;">${dep.version_tag}</td>
-                            <td><span class="badge st-info">${dep.status}</span></td>
+                            <td><span class="badge ${depCls}">${depLabel}</span></td>
                             <td class="muted" style="text-align:right;">${formatRelativeTime(dep.created_at)}</td>
                           </tr>
-                        `
-                      )}
+                        `;
+                      })}
                     </tbody>
                   </table>
                 </div>

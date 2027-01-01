@@ -142,7 +142,7 @@ func (s *Server) handleRetestRequirement(w http.ResponseWriter, r *http.Request,
 		return err
 	}
 	st := det.Requirement.Status
-	if st == domain.StatusDraft || st == domain.StatusPlanning || st == domain.StatusPlanReview || st == domain.StatusDeveloping || st == domain.StatusTesting || st == domain.StatusDeploying {
+	if st == domain.StatusDraft || st == domain.StatusPlanning || st == domain.StatusPlanReview || st == domain.StatusDeveloping || st == domain.StatusTesting || st == domain.StatusMerging {
 		return apperr.BadRequest("REQUIREMENT_BUSY", "当前需求尚未完成编码或正在执行中，暂不可重新自测")
 	}
 

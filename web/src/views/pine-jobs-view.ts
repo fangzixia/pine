@@ -313,6 +313,8 @@ export class PineJobsView extends LitElement {
         return { label: '自动化测试', tile: 'tile-amber', icon: 'check' };
       case 'preview':
         return { label: '预览环境', tile: 'tile-sky', icon: 'eye' };
+      case 'merge':
+        return { label: '冲突合并', tile: 'tile-violet', icon: 'git' };
       case 'deploy':
         return { label: '构建部署', tile: 'tile-emerald', icon: 'rocket' };
       case 'learn':

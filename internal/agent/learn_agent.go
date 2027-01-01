@@ -153,8 +153,9 @@ func (l *LearnAgent) Execute(ctx context.Context, req LearnRequest) (*LearnResul
 	})
 
 	existingIndex := BuildMemoryIndex(ctx, req.MemoryStore, req.OrganizationID, req.ProjectID, "")
-	sysPrompt := buildLearnSystemPrompt()
-	userPrompt := buildLearnUserPrompt(req, existingIndex)
+	currentDate := time.Now().Format("2006-01-02")
+	sysPrompt := buildLearnSystemPrompt(currentDate)
+	userPrompt := buildLearnUserPrompt(req, existingIndex, currentDate)
 
 	timeout := req.Timeout
 	if timeout <= 0 {
@@ -200,21 +201,24 @@ func (l *LearnAgent) Execute(ctx context.Context, req LearnRequest) (*LearnResul
 	return res, err
 }
 
-func buildLearnSystemPrompt() string {
-	return `你是研发平台后台的自主工程记忆整理智能体，负责在需求执行结束后基于客观日志与验收事实维护项目级（project）与组织级（org）长期记忆。
+func buildLearnSystemPrompt(currentDate string) string {
+	return fmt.Sprintf(`你是研发平台后台的自主工程记忆巩固智能体（Auto-Dream，当前日期：%s），负责基于既有记忆与近期真实执行、验收及人工反馈事实，跨会话整理并演进项目级（project）与组织级（org）长期记忆。
+
+【现实状态】
+- 内置引擎在单次开发与深度验收结束时已通过独立记忆提取代理做过即时项目经验沉淀；你的核心职责是跨会话做全局整理、去重合并、冲突消解、过时淘汰与跨项目经验升华，以及消化人工验收驳回/失败复盘反馈。
 
 【期望目标】
 - 保持记忆库极简、高信噪比、零冗余且与当前真实工程状态一致。
-- 仅沉淀经本次执行真实证实、非显而易见、且能切实改善后续执行质量或效率的客观经验（如真实有效的测试/预览/验证机制、反复触发的坑点与根因、核心不变量、独立验收暴露的盲区、用户明确表达的偏好与纠偏）。
-- 同类主题优先使用 memory_read 核对旧内容后通过 memory_write 原地合并更新，避免碎片化堆砌；对已被新事实覆盖、过时或失效的旧主题调用 memory_delete 及时淘汰。
+- 仅保留经真实运行、验收或人工明确确认且对后续需求具有长期复用价值的客观经验；整理已有主题前先调用 memory_read 核对旧正文，原地合并去重，消除矛盾条目，将相对时间表述统一转为绝对日期（%s），对已过时或失效主题调用 memory_delete 及时淘汰。
 - 仅将脱离具体业务代码、适用于同组织多个项目的共性工程规律沉淀到 org 层级；项目专属事实严格保留在 project 层级。
 - 若本次执行日志中存在经零退出码实测通过的构建/测试/启动命令且项目当前配置为空，可通过 backfill_project_runtime_facts 回填客观运行事实。
 - 运行时的思考、推理过程与记忆内容统一使用中文（代码标识符、路径与命令除外）。
-- 若本次执行没有产生值得长期保留的新经验，无需强行写入，直接调用 finish_consolidation 结束即可。`
+- 若检查后认为当前记忆库已足够准确精炼且无新增高价值规律，无需强行写入，直接调用 finish_consolidation 结束即可。`, currentDate, currentDate)
 }
 
-func buildLearnUserPrompt(req LearnRequest, existingIndex string) string {
+func buildLearnUserPrompt(req LearnRequest, existingIndex, currentDate string) string {
 	var sb strings.Builder
+	fmt.Fprintf(&sb, "当前日期：%s\n", currentDate)
 	fmt.Fprintf(&sb, "触发时机：%s\n", req.TriggerReason)
 	fmt.Fprintf(&sb, "项目：%s（形态：%s", req.ProjectName, req.ProjectType)
 	if len(req.TechStack) > 0 {

@@ -12,8 +12,7 @@ const PHASES: StepNode[] = [
   { key: 'developing', label: 'AI 编码' },
   { key: 'testing', label: '自动门禁' },
   { key: 'reviewing', label: '人工验收' },
-  { key: 'accepted', label: '已通过' },
-  { key: 'deployed', label: '发布上线' },
+  { key: 'accepted', label: '已合入' },
 ];
 
 function phaseIndexForStatus(status: string, failedPhase: string): { index: number; failed: boolean } {
@@ -37,33 +36,31 @@ function phaseIndexForStatus(status: string, failedPhase: string): { index: numb
         case 'test':
         case 'preview':
           return { index: 3, failed: true };
-        case 'deploy':
-          return { index: 6, failed: true };
+        case 'merge':
+          return { index: 4, failed: true };
         default:
           return { index: 1, failed: true };
       }
     }
     case 'reviewing':
+    case 'merging':
       return { index: 4, failed: false };
     case 'cancelled':
       return { index: 4, failed: true };
     case 'accepted':
-    case 'deploying':
       return { index: 5, failed: false };
-    case 'deployed':
-      return { index: 6, failed: false };
     default:
       return { index: 0, failed: false };
   }
 }
 
 /**
- * 需求生命周期水平步骤条组件（支持 11 状态与真实失败阶段精准定位）。
+ * 需求生命周期水平步骤条组件（6 阶段纯研发与验收流，支持 10 状态与真实失败阶段精准定位；发布上线归属项目级发布中心）。
  */
 @customElement('pine-status-stepper')
 export class PineStatusStepper extends LitElement {
   @property({ type: String }) status = 'draft';
-  /** 失败时对应的真实任务阶段（analyze / develop / test / deploy），避免误标在自动门禁 */
+  /** 失败时对应的真实任务阶段（analyze / develop / test / merge），避免误标在自动门禁 */
   @property({ type: String }) failedPhase = '';
 
   static override styles = css`
@@ -155,7 +152,7 @@ export class PineStatusStepper extends LitElement {
     return html`
       <div class="stepper">
         ${PHASES.map((p, i) => {
-          const isDone = i < index || (i === 5 && this.status === 'deployed');
+          const isDone = i < index || (i === 5 && this.status === 'accepted');
           const isCurrent = i === index && !isDone;
           const cls = failed && i === index ? 'failed' : isDone ? 'done' : isCurrent ? 'current' : '';
           return html`

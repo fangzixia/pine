@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"time"
 
 	"pine/internal/netguard"
@@ -110,11 +111,89 @@ func validateRepoTarget(ctx context.Context, repoURL string) error {
 	return ValidateRemoteURL(ctx, repoURL)
 }
 
-// Client 提供标准 Git 操作能力。
-type Client struct{}
+// MergeConflictError 表示将需求分支合并至目标主分支时存在 Git 合并冲突。
+type MergeConflictError struct {
+	DefaultBranch   string
+	FeatureBranch   string
+	ConflictedFiles []string
+	Detail          string
+}
+
+// Error 返回可读的合并冲突说明。
+func (e *MergeConflictError) Error() string {
+	if e == nil {
+		return "合并分支存在冲突"
+	}
+	if len(e.ConflictedFiles) > 0 {
+		return fmt.Sprintf("合并需求分支 %s 至 %s 存在代码冲突（冲突文件：%s）",
+			e.FeatureBranch, e.DefaultBranch, strings.Join(e.ConflictedFiles, ", "))
+	}
+	if strings.TrimSpace(e.Detail) != "" {
+		return fmt.Sprintf("合并需求分支 %s 至 %s 存在代码冲突: %s", e.FeatureBranch, e.DefaultBranch, strings.TrimSpace(e.Detail))
+	}
+	return fmt.Sprintf("合并需求分支 %s 至 %s 存在代码冲突", e.FeatureBranch, e.DefaultBranch)
+}
+
+// MergeOptions 控制验收合并行为。
+type MergeOptions struct {
+	// SkipMissingFeatureBranch 为 true 时，若该仓库不存在需求分支（如多仓库项目中未改动的副仓库），
+	// 则跳过分支合并并直接在默认主分支当前 HEAD 上打发布标签。
+	SkipMissingFeatureBranch bool
+}
+
+// Client 提供标准 Git 操作与按仓库串行化锁能力。
+type Client struct {
+	repoLocksMu sync.Mutex
+	repoLocks   map[string]*sync.Mutex
+}
 
 // NewClient 创建 Git 客户端。
-func NewClient() *Client { return &Client{} }
+func NewClient() *Client {
+	return &Client{
+		repoLocks: make(map[string]*sync.Mutex),
+	}
+}
+
+// LockRepo 获取指定仓库地址或本地托管目录的进程内独占锁，返回释放函数；
+// 用于串行化多需求并发推送与验收合并，避免本地托管仓库索引锁冲突或主分支推送竞态。
+func (c *Client) LockRepo(repoTarget string) func() {
+	key := normalizeRepoLockKey(repoTarget)
+	c.repoLocksMu.Lock()
+	if c.repoLocks == nil {
+		c.repoLocks = make(map[string]*sync.Mutex)
+	}
+	mu, ok := c.repoLocks[key]
+	if !ok {
+		mu = &sync.Mutex{}
+		c.repoLocks[key] = mu
+	}
+	c.repoLocksMu.Unlock()
+	mu.Lock()
+	return mu.Unlock
+}
+
+// WithRepoLock 在目标仓库独占锁保护下执行回调操作。
+func (c *Client) WithRepoLock(repoTarget string, fn func() error) error {
+	unlock := c.LockRepo(repoTarget)
+	defer unlock()
+	return fn()
+}
+
+func normalizeRepoLockKey(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "_default"
+	}
+	if !strings.Contains(trimmed, "://") && !strings.HasPrefix(trimmed, "git@") {
+		if abs, err := filepath.Abs(filepath.Clean(trimmed)); err == nil {
+			if runtime.GOOS == "windows" {
+				return strings.ToLower(abs)
+			}
+			return abs
+		}
+	}
+	return strings.TrimSuffix(trimmed, "/")
+}
 
 // Clone 将远程仓库或平台本地托管仓库克隆到指定工作目录，支持注入 PAT 凭据与开发期容器内 localhost 自动回退。
 func (c *Client) Clone(ctx context.Context, repoURL, branch, destDir, token string) error {
@@ -259,39 +338,154 @@ func (c *Client) RemoteBranchExists(ctx context.Context, repoURL, branch, token 
 	return strings.TrimSpace(out) != "", nil
 }
 
+// cloneForMerge 克隆完整提交历史的仓库至临时合并目录（不加 --depth=1），
+// 确保多需求并发导致主分支推进后仍具备完整共同祖先（merge-base），避免浅克隆引发无关历史或误报冲突。
+func (c *Client) cloneForMerge(ctx context.Context, repoURL, branch, destDir, token string) error {
+	if err := validateRepoTarget(ctx, repoURL); err != nil {
+		return err
+	}
+	managedLocal := isManagedRepoDir(repoURL)
+	if managedLocal {
+		if st, err := os.Stat(filepath.Join(strings.TrimSpace(repoURL), ".git")); err != nil || !st.IsDir() {
+			return fmt.Errorf("平台托管仓库目录不存在或未初始化（%s）", strings.TrimSpace(repoURL))
+		}
+	}
+	buildArgs := func(target string) []string {
+		args := []string{"clone"}
+		if branch != "" {
+			args = append(args, "--branch", branch)
+		}
+		return append(args, "--", target, destDir)
+	}
+	_, err := c.runGit(ctx, "", token, buildArgs(repoURL)...)
+	if err != nil && !managedLocal && netguard.AllowPrivate() && isLocalhostURL(repoURL) {
+		altURL := rewriteLocalhostForContainer(repoURL)
+		_ = os.RemoveAll(destDir)
+		_ = os.MkdirAll(destDir, 0o755)
+		if _, altErr := c.runGit(ctx, "", token, buildArgs(altURL)...); altErr == nil {
+			return nil
+		} else if !strings.Contains(altErr.Error(), "Could not connect to server") {
+			return altErr
+		}
+	}
+	return err
+}
+
 // MergeAndTag 在临时工作区将需求分支合并至默认主分支、创建不可变版本标签并推送到远端。
 // 用于人工验收通过（reviewing -> accepted）阶段，与纯发布部署解耦。
 func (c *Client) MergeAndTag(ctx context.Context, repoURL, defaultBranch, featureBranch, tagName, token string) (string, error) {
+	return c.MergeAndTagWithOptions(ctx, repoURL, defaultBranch, featureBranch, tagName, token, MergeOptions{})
+}
+
+// MergeAndTagWithOptions 在按仓库串行锁保护下将需求分支合并至默认主分支、打不可变版本标签并推送到远端；
+// 支持远端主分支并发推进时的推送竞态自动重试，并在检测到代码冲突时返回结构化 *MergeConflictError。
+func (c *Client) MergeAndTagWithOptions(ctx context.Context, repoURL, defaultBranch, featureBranch, tagName, token string, opts MergeOptions) (string, error) {
 	if strings.TrimSpace(repoURL) == "" {
 		return "", fmt.Errorf("仓库地址为空")
 	}
 	if strings.TrimSpace(defaultBranch) == "" {
 		defaultBranch = "main"
 	}
+	unlock := c.LockRepo(repoURL)
+	defer unlock()
+
 	tmpDir, err := os.MkdirTemp("", "pine-merge-tag-*")
 	if err != nil {
 		return "", fmt.Errorf("创建临时合并目录失败: %w", err)
 	}
 	defer func() { _ = os.RemoveAll(tmpDir) }()
 
-	if err := c.Clone(ctx, repoURL, defaultBranch, tmpDir, token); err != nil {
-		return "", fmt.Errorf("克隆主分支 %s 失败: %w", defaultBranch, err)
+	fb := strings.TrimSpace(featureBranch)
+	needMerge := fb != "" && fb != defaultBranch
+	if err := c.cloneForMerge(ctx, repoURL, defaultBranch, tmpDir, token); err != nil {
+		// 兼容首次空仓库场景：若远端尚无默认主分支但已存在需求分支，则基于需求分支初始化主分支并推送。
+		if needMerge {
+			if fbExists, chkErr := c.RemoteBranchExists(ctx, repoURL, fb, token); chkErr == nil && fbExists {
+				_ = os.RemoveAll(tmpDir)
+				if mkErr := os.MkdirAll(tmpDir, 0o755); mkErr != nil {
+					return "", fmt.Errorf("重建临时合并目录失败: %w", mkErr)
+				}
+				if fbErr := c.cloneForMerge(ctx, repoURL, fb, tmpDir, token); fbErr != nil {
+					return "", fmt.Errorf("克隆主分支 %s 与需求分支 %s 均失败: %w", defaultBranch, fb, err)
+				}
+				if _, coErr := c.runGit(ctx, tmpDir, "", "checkout", "-B", defaultBranch); coErr != nil {
+					return "", fmt.Errorf("初始化主分支 %s 失败: %w", defaultBranch, coErr)
+				}
+				if err := c.ensureLocalReceiveUpdateInstead(ctx, repoURL); err != nil {
+					return "", fmt.Errorf("配置本地托管仓库接收策略失败: %w", err)
+				}
+				if _, pushErr := c.runGit(ctx, tmpDir, token, "push", "-u", "origin", defaultBranch); pushErr != nil {
+					return "", fmt.Errorf("推送初始化主分支 %s 失败: %w", defaultBranch, pushErr)
+				}
+				needMerge = false
+			} else {
+				return "", fmt.Errorf("克隆主分支 %s 失败: %w", defaultBranch, err)
+			}
+		} else {
+			return "", fmt.Errorf("克隆主分支 %s 失败: %w", defaultBranch, err)
+		}
 	}
 	_, _ = c.runGit(ctx, tmpDir, "", "config", "user.name", "Release Bot")
 	_, _ = c.runGit(ctx, tmpDir, "", "config", "user.email", "release@pine.local")
 
-	if fb := strings.TrimSpace(featureBranch); fb != "" && fb != defaultBranch {
-		if _, err := c.runGit(ctx, tmpDir, token, "fetch", "origin", fb); err != nil {
-			return "", fmt.Errorf("拉取需求分支 %s 失败: %w", fb, err)
+	if needMerge {
+		lsOut, lsErr := c.runGit(ctx, tmpDir, token, "ls-remote", "--heads", "origin", "refs/heads/"+fb)
+		if lsErr != nil {
+			return "", fmt.Errorf("检查远端需求分支 %s 失败: %w", fb, lsErr)
 		}
-		if _, err := c.runGit(ctx, tmpDir, "", "merge", "--no-ff", "FETCH_HEAD", "-m", fmt.Sprintf("merge: 验收通过合并 %s (%s)", fb, tagName)); err != nil {
-			return "", fmt.Errorf("合并需求分支 %s 至 %s 存在冲突或失败: %w", fb, defaultBranch, err)
+		if strings.TrimSpace(lsOut) == "" {
+			if !opts.SkipMissingFeatureBranch {
+				return "", fmt.Errorf("远端仓库中不存在需求分支 %s，无法合并至 %s", fb, defaultBranch)
+			}
+			needMerge = false
 		}
-		if err := c.ensureLocalReceiveUpdateInstead(ctx, repoURL); err != nil {
-			return "", fmt.Errorf("配置本地托管仓库接收策略失败: %w", err)
-		}
-		if _, err := c.runGit(ctx, tmpDir, token, "push", "origin", defaultBranch); err != nil {
-			return "", fmt.Errorf("推送合并后的主分支 %s 失败: %w", defaultBranch, err)
+	}
+
+	if needMerge {
+		const maxPushAttempts = 3
+		for attempt := range maxPushAttempts {
+			if attempt > 0 {
+				_, _ = c.runGit(ctx, tmpDir, "", "merge", "--abort")
+				if _, ferr := c.runGit(ctx, tmpDir, token, "fetch", "origin", defaultBranch); ferr != nil {
+					return "", fmt.Errorf("并发重试前拉取最新主分支 %s 失败: %w", defaultBranch, ferr)
+				}
+				if _, rerr := c.runGit(ctx, tmpDir, "", "reset", "--hard", "FETCH_HEAD"); rerr != nil {
+					return "", fmt.Errorf("并发重试前重置主分支 %s 失败: %w", defaultBranch, rerr)
+				}
+			}
+			if _, err := c.runGit(ctx, tmpDir, token, "fetch", "origin", fb); err != nil {
+				return "", fmt.Errorf("拉取需求分支 %s 失败: %w", fb, err)
+			}
+			mergeMsg := fmt.Sprintf("merge: 验收通过合并 %s (%s)", fb, tagName)
+			if _, merr := c.runGit(ctx, tmpDir, "", "merge", "--no-ff", "FETCH_HEAD", "-m", mergeMsg); merr != nil {
+				conflictFiles := c.listUnmergedFiles(ctx, tmpDir)
+				if len(conflictFiles) > 0 || isGitConflictOutput(merr.Error()) {
+					_, _ = c.runGit(ctx, tmpDir, "", "merge", "--abort")
+					return "", &MergeConflictError{
+						DefaultBranch:   defaultBranch,
+						FeatureBranch:   fb,
+						ConflictedFiles: conflictFiles,
+						Detail:          merr.Error(),
+					}
+				}
+				return "", fmt.Errorf("合并需求分支 %s 至 %s 失败: %w", fb, defaultBranch, merr)
+			}
+			if err := c.ensureLocalReceiveUpdateInstead(ctx, repoURL); err != nil {
+				return "", fmt.Errorf("配置本地托管仓库接收策略失败: %w", err)
+			}
+			_, pushErr := c.runGit(ctx, tmpDir, token, "push", "origin", defaultBranch)
+			if pushErr == nil {
+				break
+			}
+			if attempt+1 < maxPushAttempts && isPushRaceError(pushErr.Error()) {
+				select {
+				case <-ctx.Done():
+					return "", ctx.Err()
+				case <-time.After(time.Duration(attempt+1) * 200 * time.Millisecond):
+				}
+				continue
+			}
+			return "", fmt.Errorf("推送合并后的主分支 %s 失败: %w", defaultBranch, pushErr)
 		}
 	}
 
@@ -326,6 +520,37 @@ func (c *Client) MergeAndTag(ctx context.Context, repoURL, defaultBranch, featur
 		}
 	}
 	return strings.TrimSpace(sha), nil
+}
+
+func (c *Client) listUnmergedFiles(ctx context.Context, dir string) []string {
+	out, err := c.runGit(ctx, dir, "", "diff", "--name-only", "--diff-filter=U")
+	if err != nil {
+		return nil
+	}
+	var files []string
+	for line := range strings.SplitSeq(strings.TrimSpace(out), "\n") {
+		if f := strings.TrimSpace(line); f != "" {
+			files = append(files, f)
+		}
+	}
+	return files
+}
+
+func isGitConflictOutput(msg string) bool {
+	lower := strings.ToLower(msg)
+	return strings.Contains(lower, "conflict (") ||
+		strings.Contains(lower, "automatic merge failed") ||
+		strings.Contains(lower, "merge conflict") ||
+		strings.Contains(lower, "fix conflicts and then commit")
+}
+
+func isPushRaceError(msg string) bool {
+	lower := strings.ToLower(msg)
+	return strings.Contains(lower, "non-fast-forward") ||
+		strings.Contains(lower, "fetch first") ||
+		strings.Contains(lower, "failed to push some refs") ||
+		strings.Contains(lower, "cannot lock ref") ||
+		strings.Contains(lower, "reference already exists")
 }
 
 func isLocalhostURL(u string) bool {
@@ -371,7 +596,15 @@ func (c *Client) runGit(ctx context.Context, dir, token string, args ...string) 
 		cmd.Stdout = &stdout
 		cmd.Stderr = &stderr
 		if err := cmd.Run(); err != nil {
-			return "", fmt.Errorf("git %v 失败: %w (%s)", args, err, strings.TrimSpace(stderr.String()))
+			detail := strings.TrimSpace(stderr.String())
+			if outStr := strings.TrimSpace(stdout.String()); outStr != "" {
+				if detail != "" {
+					detail = detail + "\n" + outStr
+				} else {
+					detail = outStr
+				}
+			}
+			return "", fmt.Errorf("git %v 失败: %w (%s)", args, err, detail)
 		}
 		return stdout.String(), nil
 	}

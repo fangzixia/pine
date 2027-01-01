@@ -19,7 +19,8 @@ type Config struct {
 	Environment       string   // 运行环境：production | development（默认 production）
 	Mode              string   // 运行模式：all | api | worker | proxy
 	ListenAddr        string   // 主 HTTP 服务监听地址
-	PreviewBaseDomain string   // 预览泛域名基础域（如 preview.pine.local 或 lvh.me）
+	PreviewBaseDomain string   // 预览泛域名基础域（如 localhost:8080 或 preview.pine.example.com）
+	AppBaseDomain     string   // 托管应用独立泛域名基础域（可选，如 apps.pine.example.com；本地回环默认使用 <slug>.localhost）
 	DatabaseURL       string   // PostgreSQL 连接字符串（必填）
 	MasterKeyHex      string   // 32 字节 AES-256-GCM 主密钥（64 位十六进制，必填）
 	SandboxDriver     string   // 沙箱驱动：docker | cloud（默认 docker）
@@ -47,7 +48,8 @@ func Load(ctx context.Context) (Config, error) {
 		Environment:       strings.ToLower(envOr("PINE_ENV", "production")),
 		Mode:              strings.ToLower(envOr("PINE_MODE", "all")),
 		ListenAddr:        envOr("PINE_LISTEN_ADDR", ":8080"),
-		PreviewBaseDomain: envOr("PINE_PREVIEW_BASE_DOMAIN", "lvh.me:8080"),
+		PreviewBaseDomain: envOr("PINE_PREVIEW_BASE_DOMAIN", "localhost:8080"),
+		AppBaseDomain:     strings.Trim(strings.ToLower(strings.TrimSpace(os.Getenv("PINE_APP_BASE_DOMAIN"))), "."),
 		DatabaseURL:       strings.TrimSpace(os.Getenv("PINE_DATABASE_URL")),
 		MasterKeyHex:      strings.TrimSpace(os.Getenv("PINE_MASTER_KEY")),
 		SandboxDriver:     strings.ToLower(envOr("PINE_SANDBOX_DRIVER", "docker")),

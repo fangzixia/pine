@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -83,6 +84,35 @@ func (p *PGStore) GetProjectBySlug(ctx context.Context, slug string) (domain.Pro
 	if err != nil {
 		if err == pgx.ErrNoRows {
 			return domain.Project{}, apperr.NotFound("项目不存在")
+		}
+		return domain.Project{}, err
+	}
+	return proj, nil
+}
+
+// GetProjectByActiveDomain 按已激活的自定义域名（project_domains.status = 'active'）定位所属活跃项目。
+// 同步校验项目未删除且所属组织处于 active 状态，避免已停用组织的自定义域名继续对外服务。
+func (p *PGStore) GetProjectByActiveDomain(ctx context.Context, hostname string) (domain.Project, error) {
+	hostname = strings.ToLower(strings.TrimSpace(hostname))
+	if hostname == "" {
+		return domain.Project{}, apperr.NotFound("域名绑定不存在")
+	}
+	proj, err := scanProject(p.pool.QueryRow(ctx, `
+		SELECT p.id::text, p.organization_id::text, p.slug, p.name, p.description, p.project_type, p.avatar_color, p.tech_stack,
+		       p.repo_provider, p.default_branch, p.branch_prefix, p.repo_auth_type, COALESCE(p.git_secret_id::text, ''),
+		       p.last_commit_sha, p.last_synced_at, p.runtime_image, p.install_cmd, p.build_cmd, p.test_cmd,
+		       p.dockerfile_mode, p.coding_guidelines, p.managed_mode, p.template_id, p.detected_summary,
+		       p.agent_mode, p.agent_cli_driver, COALESCE(p.llm_provider_id::text, ''), p.llm_model_override, p.created_at, p.updated_at
+		FROM project_domains pd
+		JOIN projects p ON p.id = pd.project_id AND p.organization_id = pd.organization_id
+		JOIN organizations o ON o.id = p.organization_id
+		WHERE pd.hostname = $1 AND pd.status = 'active'
+		  AND p.deleted_at IS NULL AND o.deleted_at IS NULL AND o.status = 'active'
+		LIMIT 1
+	`, hostname))
+	if err != nil {
+		if err == pgx.ErrNoRows {
+			return domain.Project{}, apperr.NotFound("域名绑定不存在")
 		}
 		return domain.Project{}, err
 	}
@@ -187,6 +217,7 @@ func (p *PGStore) GetProjectDetail(ctx context.Context, orgID, projectID string)
 
 	det.Requirements, _ = p.ListRequirements(ctx, orgID, projectID)
 	det.Deployments, _ = p.ListDeployments(ctx, orgID, projectID)
+	det.PendingReleaseRequirements = domain.PendingReleaseRequirements(det.Requirements, det.Deployments)
 	det.Domains, _ = p.ListProjectDomains(ctx, orgID, projectID)
 	det.Style, _ = p.GetProjectStyle(ctx, orgID, projectID)
 	return det, nil
@@ -467,7 +498,7 @@ func (p *PGStore) ListRequirements(ctx context.Context, orgID, projectID string)
 		SELECT id::text, organization_id::text, project_id::text, COALESCE(created_by::text, ''), seq_number, title, description, status,
 		       branch_name, base_commit_sha, COALESCE(pr_number, 0), pr_url, plan_markdown, COALESCE(clarified_prd, ''), COALESCE(acceptance_criteria, ''), COALESCE(business_summary, ''), COALESCE(codebase_handoff, ''), current_round,
 		       COALESCE(agent_mode_override, ''), COALESCE(active_sandbox_id::text, ''), latest_commit_sha,
-		       accepted_at, deployed_at, created_at, updated_at
+		       accepted_at, created_at, updated_at
 		FROM requirements WHERE organization_id = $1::uuid AND deleted_at IS NULL`
 	args := []any{orgID}
 	if projectID != "" {
@@ -486,7 +517,7 @@ func (p *PGStore) ListRequirements(ctx context.Context, orgID, projectID string)
 		if err := rows.Scan(
 			&r.ID, &r.OrganizationID, &r.ProjectID, &r.CreatedBy, &r.SeqNumber, &r.Title, &r.Description, &r.Status,
 			&r.BranchName, &r.BaseCommitSHA, &r.PRNumber, &r.PRURL, &r.PlanMarkdown, &r.ClarifiedPRD, &r.AcceptanceCriteria, &r.BusinessSummary, &r.CodebaseHandoff, &r.CurrentRound,
-			&r.AgentModeOverride, &r.ActiveSandboxID, &r.LatestCommitSHA, &r.AcceptedAt, &r.DeployedAt, &r.CreatedAt, &r.UpdatedAt,
+			&r.AgentModeOverride, &r.ActiveSandboxID, &r.LatestCommitSHA, &r.AcceptedAt, &r.CreatedAt, &r.UpdatedAt,
 		); err != nil {
 			return nil, err
 		}
@@ -596,13 +627,13 @@ func (p *PGStore) GetRequirementDetail(ctx context.Context, orgID, reqID string)
 		       branch_name, base_commit_sha, COALESCE(pr_number, 0), pr_url, plan_markdown, COALESCE(clarified_prd, ''), COALESCE(acceptance_criteria, ''), COALESCE(business_summary, ''), COALESCE(codebase_handoff, ''), current_round,
 		       COALESCE(agent_mode_override, ''), COALESCE(active_sandbox_id::text, ''), latest_commit_sha,
 		       COALESCE(release_tag, ''), COALESCE(merged_commit_sha, ''),
-		       accepted_at, deployed_at, created_at, updated_at
+		       accepted_at, created_at, updated_at
 		FROM requirements WHERE id = $1::uuid AND organization_id = $2::uuid AND deleted_at IS NULL
 	`, reqID, orgID).Scan(
 		&r.ID, &r.OrganizationID, &r.ProjectID, &r.CreatedBy, &r.SeqNumber, &r.Title, &r.Description, &r.Status,
 		&r.BranchName, &r.BaseCommitSHA, &r.PRNumber, &r.PRURL, &r.PlanMarkdown, &r.ClarifiedPRD, &r.AcceptanceCriteria, &r.BusinessSummary, &r.CodebaseHandoff, &r.CurrentRound,
 		&r.AgentModeOverride, &r.ActiveSandboxID, &r.LatestCommitSHA, &r.ReleaseTag, &r.MergedCommitSHA,
-		&r.AcceptedAt, &r.DeployedAt, &r.CreatedAt, &r.UpdatedAt,
+		&r.AcceptedAt, &r.CreatedAt, &r.UpdatedAt,
 	)
 	if err != nil {
 		if err == pgx.ErrNoRows {
@@ -706,12 +737,22 @@ func (p *PGStore) GetRequirementDetail(ctx context.Context, orgID, reqID string)
 		ORDER BY created_at DESC LIMIT 1
 	`, reqID, orgID).Scan(&det.LatestJobID, &det.LatestJobKind, &det.LatestJobStatus, &det.LatestJobError)
 
-	// 聚合项目已上线访问地址（优先已验证自定义域名，其次生产环境记录地址，最后平台托管入口 /apps/<slug>/）。
+	// 聚合项目级派生发布状态与已上线访问地址（发布独立于需求状态机，按项目当前生效版本反推）。
 	var projSlug, projType string
 	if p.pool.QueryRow(ctx, `
 		SELECT slug, project_type FROM projects WHERE id = $1::uuid AND organization_id = $2::uuid AND deleted_at IS NULL
 	`, r.ProjectID, orgID).Scan(&projSlug, &projType) == nil {
 		if profile, ok := domain.ProfileForProjectType(projType); ok && profile.SupportsHostedDeployment() {
+			projDeps, _ := p.ListDeployments(ctx, orgID, r.ProjectID)
+			for _, dep := range projDeps {
+				if slices.Contains(dep.RequirementIDs, r.ID) {
+					det.Deployments = append(det.Deployments, dep)
+				}
+			}
+			if r.Status == domain.StatusAccepted {
+				projReqs, _ := p.ListRequirements(ctx, orgID, r.ProjectID)
+				det.ReleaseInfo = domain.ResolveRequirementReleaseInfo(r, projReqs, projDeps)
+			}
 			var activeHost, tlsMode string
 			_ = p.pool.QueryRow(ctx, `
 				SELECT hostname, tls_mode FROM project_domains
@@ -734,7 +775,7 @@ func (p *PGStore) GetRequirementDetail(ctx context.Context, orgID, reqID string)
 				`, r.ProjectID, orgID).Scan(&envURL)
 				det.ProjectAccessURL = strings.TrimSpace(envURL)
 			}
-			if det.ProjectAccessURL == "" && r.Status == domain.StatusDeployed && strings.TrimSpace(projSlug) != "" {
+			if det.ProjectAccessURL == "" && det.ReleaseInfo != nil && det.ReleaseInfo.State == "deployed" && strings.TrimSpace(projSlug) != "" {
 				det.ProjectAccessURL = "/apps/" + strings.TrimSpace(projSlug) + "/"
 			}
 		}
@@ -830,7 +871,7 @@ func (p *PGStore) TransitionRequirement(ctx context.Context, orgID, reqID string
 	switch target {
 	case domain.StatusPlanning:
 		switch domain.RequirementStatus(curStatus) {
-		case domain.StatusReviewing, domain.StatusAccepted, domain.StatusDeployed:
+		case domain.StatusReviewing, domain.StatusAccepted:
 			currentRound++
 		default:
 			if currentRound <= 0 {
@@ -906,7 +947,6 @@ func (p *PGStore) TransitionRequirement(ctx context.Context, orgID, reqID string
 	if _, err = tx.Exec(ctx, `
 		UPDATE requirements SET status = $3, current_round = $4,
 		       accepted_at = CASE WHEN $3 = 'accepted' THEN NOW() ELSE accepted_at END,
-		       deployed_at = CASE WHEN $3 = 'deployed' THEN NOW() ELSE deployed_at END,
 		       updated_at = NOW()
 		WHERE id = $1::uuid AND organization_id = $2::uuid
 	`, reqID, orgID, string(target), currentRound); err != nil {
@@ -1270,6 +1310,20 @@ func (p *PGStore) TriggerDeployment(ctx context.Context, orgID, projectID, envID
 	}
 	if targetID == "" || envID == "" {
 		return domain.Deployment{}, apperr.BadRequest("NO_DEPLOY_TARGET", "项目尚未配置部署环境或部署目标")
+	}
+	// 同一项目与环境同一时刻仅允许一个进行中的发布任务，防止并发构建互相覆盖线上槽位。
+	var runningID string
+	_ = p.pool.QueryRow(ctx, `
+		SELECT id::text FROM deployments
+		WHERE organization_id = $1::uuid AND project_id = $2::uuid AND environment_id = $3::uuid
+		  AND status IN ('queued', 'building', 'deploying', 'health_checking')
+		ORDER BY created_at DESC LIMIT 1
+	`, orgID, projectID, envID).Scan(&runningID)
+	if runningID != "" {
+		return domain.Deployment{}, apperr.Conflict("DEPLOY_IN_PROGRESS", "当前环境已有正在执行中的发布任务，请等待完成后再发起新版本")
+	}
+	if reqIDs == nil {
+		reqIDs = []string{}
 	}
 	now := time.Now()
 	d := domain.Deployment{

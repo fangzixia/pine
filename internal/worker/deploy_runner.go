@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -30,11 +31,6 @@ func (w *Worker) runDeploy(ctx context.Context, job domain.Job) {
 		_, _ = w.deps.Repo.AppendJobLog(ctx, job.ID, kind, text)
 	}
 	depID, _ := job.Payload["deployment_id"].(string)
-	reqID, _ := job.Payload["requirement_id"].(string)
-	if reqID == "" {
-		reqID = job.RequirementID
-	}
-	branchName, _ := job.Payload["branch_name"].(string)
 	providerName, _ := job.Payload["provider"].(string)
 	versionTag, _ := job.Payload["version_tag"].(string)
 	envKind, _ := job.Payload["environment"].(string)
@@ -42,7 +38,7 @@ func (w *Worker) runDeploy(ctx context.Context, job domain.Job) {
 	rollbackOf, _ := job.Payload["rollback_of"].(string)
 
 	failDeploy := func(reason string) {
-		if w.isRunCanceled(ctx, job.OrganizationID, reqID, job.ID) {
+		if w.isRunCanceled(ctx, job.OrganizationID, "", job.ID) {
 			cleanCtx, cleanCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 			defer cleanCancel()
 			_, _ = w.deps.Repo.AppendJobLog(cleanCtx, job.ID, "info", "部署任务已按用户请求停止")
@@ -55,10 +51,6 @@ func (w *Worker) runDeploy(ctx context.Context, job domain.Job) {
 		logFn("err", "发布失败: "+reason)
 		if depID != "" {
 			_ = w.deps.Repo.UpdateDeploymentStatus(ctx, depID, "failed", "", []domain.DeploymentStep{{Name: "执行部署", Status: "failed"}}, 0)
-		}
-		// 已通过验收的需求在部署阶段失败时，保持 accepted 状态（不回退到门禁失败），方便修正部署配置后直接重试发布。
-		if reqID != "" {
-			_ = w.deps.Repo.UpdateRequirementRuntime(ctx, job.OrganizationID, reqID, domain.StatusAccepted, "", "")
 		}
 		_ = w.deps.Repo.UpdateJobState(ctx, job.ID, "failed", 100, reason)
 		if w.deps.Notifier != nil {
@@ -118,8 +110,8 @@ func (w *Worker) runDeploy(ctx context.Context, job domain.Job) {
 					return
 				}
 				_ = os.Rename(tmpDir, backupDir)
-				manifest := fmt.Sprintf(`{"version_tag":%q,"commit_sha":%q,"requirement_id":%q,"rollback_of":%q,"deployed_at":%q}`,
-					targetTag, commitSHA, reqID, rollbackOf, timeutil.Now().Format(time.RFC3339))
+				manifest := fmt.Sprintf(`{"version_tag":%q,"commit_sha":%q,"deployment_id":%q,"rollback_of":%q,"deployed_at":%q}`,
+					targetTag, commitSHA, depID, rollbackOf, timeutil.Now().Format(time.RFC3339))
 				if werr := os.WriteFile(filepath.Join(liveDir, ".pine-release.json"), []byte(manifest), 0o644); werr != nil {
 					logFn("err", "写入回滚发布清单失败: "+werr.Error())
 				}
@@ -137,9 +129,6 @@ func (w *Worker) runDeploy(ctx context.Context, job domain.Job) {
 						{Name: "定位历史发布版本 " + targetTag, Status: "succeeded", DurationMS: max(50, durMS/2)},
 						{Name: "切换静态发布目录 " + livePath, Status: "succeeded", DurationMS: max(50, durMS/2)},
 					}, durMS)
-				}
-				if reqID != "" {
-					_ = w.deps.Repo.UpdateRequirementRuntime(ctx, job.OrganizationID, reqID, domain.StatusDeployed, commitSHA, "")
 				}
 				_ = w.deps.Repo.UpdateJobState(ctx, job.ID, "succeeded", 100, "")
 				w.notifyDeploySucceeded(ctx, job.OrganizationID, depID, projDet.Project.Name, targetTag, "静态应用已一键回滚至 "+livePath)
@@ -207,21 +196,18 @@ func (w *Worker) runDeploy(ctx context.Context, job domain.Job) {
 	// 部署任务结束后无论成功、失败或取消，一律清理本次拉取的临时源码目录，不在磁盘残留垃圾。
 	defer func() { _ = os.RemoveAll(deployDir) }()
 
-	// 1. 纯发布拉码：按已验收的不可变版本标签（Tag）或项目主分支拉取代码（代码合并与打标已在验收通过阶段完成）。
+	// 1. 纯发布拉码：始终基于项目默认主分支（如 main）拉取当前全部已合入的代码，严禁回退至未合入的需求特性分支。
 	gitToken := w.resolveProjectGitToken(ctx, job.OrganizationID, job.ProjectID)
 	if w.deps.Git != nil && (projDet.Project.IsManaged() || len(projDet.Project.Repositories) > 0) {
-		defBranch := projDet.Project.DefaultBranch
+		defBranch := strings.TrimSpace(projDet.Project.DefaultBranch)
 		if defBranch == "" {
 			defBranch = "main"
-		}
-		releaseRef := strings.TrimSpace(versionTag)
-		if releaseRef == "" {
-			releaseRef = defBranch
 		}
 		type deployRepoSource struct {
 			mountPath string
 			targetURL string
 			token     string
+			isPrimary bool
 		}
 		var sources []deployRepoSource
 		if projDet.Project.IsManaged() {
@@ -233,6 +219,7 @@ func (w *Worker) runDeploy(ctx context.Context, job domain.Job) {
 			sources = append(sources, deployRepoSource{
 				mountPath: managedRepoMountPath(projDet.Project),
 				targetURL: repoDir,
+				isPrimary: true,
 			})
 		} else {
 			for _, repo := range projDet.Project.Repositories {
@@ -244,33 +231,27 @@ func (w *Worker) runDeploy(ctx context.Context, job domain.Job) {
 					mountPath: mp,
 					targetURL: repo.RepoURL,
 					token:     gitToken,
+					isPrimary: repo.IsPrimary,
 				})
 			}
 		}
 		for _, src := range sources {
 			repoDest := filepath.Join(deployDir, filepath.FromSlash(src.mountPath))
 			_ = os.MkdirAll(repoDest, 0o755)
-			usedRef := releaseRef
-			// 每次尝试独立计时，避免回退分支复用首次 clone 已耗尽的超时上下文。
-			cloneAttempt := func(ref string) error {
-				attemptCtx, attemptCancel := context.WithTimeout(ctx, 20*time.Second)
-				defer attemptCancel()
-				return w.deps.Git.Clone(attemptCtx, src.targetURL, ref, repoDest, src.token)
-			}
-			cerr := cloneAttempt(releaseRef)
-			if cerr != nil && releaseRef != defBranch {
-				// 若该仓库未打该标签，回退拉取已合并的默认主分支（或需求分支兼容历史数据）。
-				usedRef = defBranch
-				cerr = cloneAttempt(defBranch)
-			}
-			if cerr != nil && branchName != "" && branchName != defBranch {
-				usedRef = branchName
-				cerr = cloneAttempt(branchName)
-			}
+			attemptCtx, attemptCancel := context.WithTimeout(ctx, 25*time.Second)
+			cerr := w.deps.Git.Clone(attemptCtx, src.targetURL, defBranch, repoDest, src.token)
+			attemptCancel()
 			if cerr != nil {
 				logFn("cmd", fmt.Sprintf("拉取发布源码 [%s/] 提示: %v", src.mountPath, cerr))
 			} else {
-				logFn("ok", fmt.Sprintf("✓ 已按发布基准拉取源码 [%s/] (%s)", src.mountPath, usedRef))
+				logFn("ok", fmt.Sprintf("✓ 已拉取主分支发布源码 [%s/] (%s)", src.mountPath, defBranch))
+				if src.isPrimary || commitSHA == "" {
+					if out, rerr := exec.CommandContext(ctx, "git", "-C", repoDest, "rev-parse", "HEAD").Output(); rerr == nil {
+						if sha := strings.TrimSpace(string(out)); sha != "" {
+							commitSHA = sha
+						}
+					}
+				}
 			}
 		}
 	}
@@ -307,9 +288,9 @@ func (w *Worker) runDeploy(ctx context.Context, job domain.Job) {
 			failDeploy("拷贝静态发布产物失败: " + err.Error())
 			return
 		}
-		// 写入版本清单，便于验收版本与上线版本一致性核对。
-		manifest := fmt.Sprintf(`{"version_tag":%q,"commit_sha":%q,"requirement_id":%q,"deployed_at":%q}`,
-			versionTag, commitSHA, reqID, timeutil.Now().Format(time.RFC3339))
+		// 写入版本清单，便于线上版本核对与回滚追溯。
+		manifest := fmt.Sprintf(`{"version_tag":%q,"commit_sha":%q,"deployment_id":%q,"deployed_at":%q}`,
+			versionTag, commitSHA, depID, timeutil.Now().Format(time.RFC3339))
 		if werr := os.WriteFile(filepath.Join(stagingDir, ".pine-release.json"), []byte(manifest), 0o644); werr != nil {
 			_ = os.RemoveAll(stagingDir)
 			failDeploy("写入发布清单失败: " + werr.Error())
@@ -348,13 +329,10 @@ func (w *Worker) runDeploy(ctx context.Context, job domain.Job) {
 		logFn("ok", fmt.Sprintf("✓ 静态应用已发布至本平台托管：%s（版本 %s）", livePath, versionTag))
 		if depID != "" {
 			_ = w.deps.Repo.UpdateDeploymentStatus(ctx, depID, "active", "blue", []domain.DeploymentStep{
-				{Name: "拉取合并分支", Status: "succeeded", DurationMS: max(50, durMS/3)},
+				{Name: "拉取主分支源码", Status: "succeeded", DurationMS: max(50, durMS/3)},
 				{Name: "发布静态产物", Status: "succeeded", DurationMS: max(50, durMS/3)},
 				{Name: "挂载托管路由 " + livePath, Status: "succeeded", DurationMS: max(50, durMS/3)},
 			}, durMS)
-		}
-		if reqID != "" {
-			_ = w.deps.Repo.UpdateRequirementRuntime(ctx, job.OrganizationID, reqID, domain.StatusDeployed, commitSHA, "")
 		}
 		_ = w.deps.Repo.UpdateJobState(ctx, job.ID, "succeeded", 100, "")
 		w.notifyDeploySucceeded(ctx, job.OrganizationID, depID, projDet.Project.Name, versionTag, "静态应用已发布至 "+livePath)
@@ -551,9 +529,6 @@ func (w *Worker) runDeploy(ctx context.Context, job domain.Job) {
 								{Name: "健康探测与资源清理", Status: "succeeded", DurationMS: 200},
 							}, durMS)
 						}
-						if reqID != "" {
-							_ = w.deps.Repo.UpdateRequirementRuntime(ctx, job.OrganizationID, reqID, domain.StatusDeployed, commitSHA, "")
-						}
 						_ = w.deps.Repo.UpdateJobState(ctx, job.ID, "succeeded", 100, "")
 						w.notifyDeploySucceeded(ctx, job.OrganizationID, depID, projDet.Project.Name, versionTag, firstNonEmptyStr(accessURL, rawAccessURL, "应用已通过项目部署脚本完成快速发布"))
 						return
@@ -573,7 +548,6 @@ func (w *Worker) runDeploy(ctx context.Context, job domain.Job) {
 		runCtx = llm.WithUsageScope(runCtx, llm.UsageScope{
 			OrganizationID: job.OrganizationID,
 			ProjectID:      job.ProjectID,
-			RequirementID:  reqID,
 			JobID:          job.ID,
 			Phase:          "deploy",
 		})
@@ -676,7 +650,7 @@ func (w *Worker) runDeploy(ctx context.Context, job domain.Job) {
 		}
 
 		if aiErr != nil || aiRes == nil || !aiRes.Success {
-			canceled := (aiRes != nil && aiRes.StopReason == "canceled") || w.isRunCanceled(ctx, job.OrganizationID, reqID, job.ID)
+			canceled := (aiRes != nil && aiRes.StopReason == "canceled") || w.isRunCanceled(ctx, job.OrganizationID, "", job.ID)
 			cleanCtx, cleanCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 			defer cleanCancel()
 			if canceled {
@@ -724,9 +698,6 @@ func (w *Worker) runDeploy(ctx context.Context, job domain.Job) {
 				{Name: fmt.Sprintf("AI 编写与验证部署脚本（%d 轮 · %d 次操作）", aiRes.Rounds, aiRes.ToolCalls), Status: "succeeded", DurationMS: max(100, aiRes.DurationMS-300)},
 				{Name: "健康探测与资源清理", Status: "succeeded", DurationMS: 200},
 			}, aiRes.DurationMS)
-		}
-		if reqID != "" {
-			_ = w.deps.Repo.UpdateRequirementRuntime(ctx, job.OrganizationID, reqID, domain.StatusDeployed, commitSHA, "")
 		}
 		_ = w.deps.Repo.UpdateJobState(ctx, job.ID, "succeeded", 100, "")
 		w.notifyDeploySucceeded(ctx, job.OrganizationID, depID, projDet.Project.Name, versionTag, firstNonEmptyStr(accessURL, aiRes.AccessURL, "应用已通过 AI 脚本化部署并完成健康验证"))
@@ -782,9 +753,6 @@ func (w *Worker) runDeploy(ctx context.Context, job domain.Job) {
 			{Name: "构建发布产物", Status: "succeeded", DurationMS: max(100, res.DurationMS/2)},
 			{Name: "健康检查与资源清理", Status: "succeeded", DurationMS: max(50, res.DurationMS/2)},
 		}, res.DurationMS)
-	}
-	if reqID != "" {
-		_ = w.deps.Repo.UpdateRequirementRuntime(ctx, job.OrganizationID, reqID, domain.StatusDeployed, commitSHA, "")
 	}
 	_ = w.deps.Repo.UpdateJobState(ctx, job.ID, "succeeded", 100, "")
 	w.notifyDeploySucceeded(ctx, job.OrganizationID, depID, projDet.Project.Name, versionTag, res.Message)

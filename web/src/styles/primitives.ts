@@ -735,6 +735,7 @@ export const pineBadgeStyles = css`
   }
 
   .badge-developing,
+  .badge-merging,
   .badge-ai,
   .st-ai {
     background: var(--pine-ai-soft);
@@ -764,13 +765,7 @@ export const pineBadgeStyles = css`
     border-color: var(--pine-warning-border);
   }
 
-  .badge-accepted {
-    background: var(--pine-primary-soft);
-    color: var(--pine-primary);
-    border-color: var(--pine-primary-border);
-  }
-
-  .badge-deployed,
+  .badge-accepted,
   .badge-success,
   .st-ok {
     background: var(--pine-success-soft);
