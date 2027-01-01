@@ -196,13 +196,19 @@ func (w *Worker) runDeploy(ctx context.Context, job domain.Job) {
 	// 部署任务结束后无论成功、失败或取消，一律清理本次拉取的临时源码目录，不在磁盘残留垃圾。
 	defer func() { _ = os.RemoveAll(deployDir) }()
 
-	// 1. 纯发布拉码：始终基于项目默认主分支（如 main）拉取当前全部已合入的代码，严禁回退至未合入的需求特性分支。
+	defBranch := strings.TrimSpace(projDet.Project.DefaultBranch)
+	if defBranch == "" {
+		defBranch = "main"
+	}
+	sourceRef, _ := job.Payload["source_ref"].(string)
+	sourceRef = strings.TrimSpace(sourceRef)
+	if sourceRef == "" {
+		sourceRef = defBranch
+	}
+
+	// 1. 纯发布拉码：按选定的验收版本标签（或尚无验收标签时的默认主分支）检出对应不可变代码快照。
 	gitToken := w.resolveProjectGitToken(ctx, job.OrganizationID, job.ProjectID)
 	if w.deps.Git != nil && (projDet.Project.IsManaged() || len(projDet.Project.Repositories) > 0) {
-		defBranch := strings.TrimSpace(projDet.Project.DefaultBranch)
-		if defBranch == "" {
-			defBranch = "main"
-		}
 		type deployRepoSource struct {
 			mountPath string
 			targetURL string
@@ -239,12 +245,28 @@ func (w *Worker) runDeploy(ctx context.Context, job domain.Job) {
 			repoDest := filepath.Join(deployDir, filepath.FromSlash(src.mountPath))
 			_ = os.MkdirAll(repoDest, 0o755)
 			attemptCtx, attemptCancel := context.WithTimeout(ctx, 25*time.Second)
-			cerr := w.deps.Git.Clone(attemptCtx, src.targetURL, defBranch, repoDest, src.token)
+			cerr := w.deps.Git.Clone(attemptCtx, src.targetURL, sourceRef, repoDest, src.token)
 			attemptCancel()
+			if cerr != nil && sourceRef != defBranch && !src.isPrimary {
+				logFn("cmd", fmt.Sprintf("副仓库 [%s/] 未找到版本标签 %s，回退拉取主分支 %s", src.mountPath, sourceRef, defBranch))
+				_ = os.RemoveAll(repoDest)
+				_ = os.MkdirAll(repoDest, 0o755)
+				fbCtx, fbCancel := context.WithTimeout(ctx, 25*time.Second)
+				cerr = w.deps.Git.Clone(fbCtx, src.targetURL, defBranch, repoDest, src.token)
+				fbCancel()
+			}
 			if cerr != nil {
+				if sourceRef != defBranch && src.isPrimary {
+					failDeploy(fmt.Sprintf("拉取验收版本标签 %s 源码失败: %v", sourceRef, cerr))
+					return
+				}
 				logFn("cmd", fmt.Sprintf("拉取发布源码 [%s/] 提示: %v", src.mountPath, cerr))
 			} else {
-				logFn("ok", fmt.Sprintf("✓ 已拉取主分支发布源码 [%s/] (%s)", src.mountPath, defBranch))
+				if sourceRef != defBranch {
+					logFn("ok", fmt.Sprintf("✓ 已检出验收版本标签源码 [%s/] (%s)", src.mountPath, sourceRef))
+				} else {
+					logFn("ok", fmt.Sprintf("✓ 已拉取主分支发布源码 [%s/] (%s)", src.mountPath, defBranch))
+				}
 				if src.isPrimary || commitSHA == "" {
 					if out, rerr := exec.CommandContext(ctx, "git", "-C", repoDest, "rev-parse", "HEAD").Output(); rerr == nil {
 						if sha := strings.TrimSpace(string(out)); sha != "" {
@@ -328,8 +350,12 @@ func (w *Worker) runDeploy(ctx context.Context, job domain.Job) {
 		_ = w.deps.Repo.UpdateProjectEnvironmentURL(ctx, job.OrganizationID, job.ProjectID, envKind, livePath)
 		logFn("ok", fmt.Sprintf("✓ 静态应用已发布至本平台托管：%s（版本 %s）", livePath, versionTag))
 		if depID != "" {
+			pullStepName := "拉取主分支源码"
+			if sourceRef != defBranch {
+				pullStepName = "检出版本标签 " + sourceRef + " 源码"
+			}
 			_ = w.deps.Repo.UpdateDeploymentStatus(ctx, depID, "active", "blue", []domain.DeploymentStep{
-				{Name: "拉取主分支源码", Status: "succeeded", DurationMS: max(50, durMS/3)},
+				{Name: pullStepName, Status: "succeeded", DurationMS: max(50, durMS/3)},
 				{Name: "发布静态产物", Status: "succeeded", DurationMS: max(50, durMS/3)},
 				{Name: "挂载托管路由 " + livePath, Status: "succeeded", DurationMS: max(50, durMS/3)},
 			}, durMS)

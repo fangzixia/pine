@@ -159,7 +159,7 @@ export class PineRequirementsView extends LitElement {
       }
       .kanban-board {
         display: grid;
-        grid-template-columns: repeat(6, minmax(175px, 1fr));
+        grid-template-columns: repeat(5, minmax(200px, 1fr));
         gap: 12px;
         overflow-x: auto;
         padding-bottom: 12px;
@@ -217,9 +217,33 @@ export class PineRequirementsView extends LitElement {
         border-color: var(--pine-border-strong);
       }
       .k-card:focus-visible,
+      button.dashed-new:focus-visible,
       .pine-table tbody tr:focus-visible {
         outline: 2px solid var(--pine-primary);
         outline-offset: 2px;
+      }
+      button.dashed-new {
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        width: 100%;
+        border-radius: var(--pine-radius-md);
+        border: 1.5px dashed var(--pine-border-strong);
+        background: var(--pine-surface);
+        padding: 22px 16px;
+        text-align: center;
+        font-family: inherit;
+        font-size: inherit;
+        color: inherit;
+        cursor: pointer;
+        transition:
+          border-color var(--pine-dur-fast) var(--pine-ease),
+          background var(--pine-dur-fast) var(--pine-ease);
+      }
+      button.dashed-new:hover {
+        border-color: var(--pine-primary-border);
+        background: var(--pine-primary-soft);
       }
       .k-card-top {
         display: flex;
@@ -510,7 +534,9 @@ export class PineRequirementsView extends LitElement {
                     </div>
 
                     ${colItems.length === 0
-                      ? html`<pine-empty-state compact icon="layers" title="暂无需求"></pine-empty-state>`
+                      ? col.key === 'draft' && canWrite
+                        ? null
+                        : html`<pine-empty-state compact icon="layers" title="暂无需求"></pine-empty-state>`
                       : colItems.map((r) => {
                           const isAiRunning =
                             r.status === 'planning' ||
@@ -582,6 +608,20 @@ export class PineRequirementsView extends LitElement {
                             </div>
                           `;
                         })}
+                    ${col.key === 'draft' && canWrite
+                      ? html`
+                          <button
+                            type="button"
+                            class="dashed-new"
+                            @click=${() => {
+                              this.showModal = true;
+                            }}
+                          >
+                            <span class="tile tile-indigo">${pineIcon('plus', 18)}</span>
+                            <div style="margin-top:10px;font-weight:600;font-size:13.5px;">新建需求</div>
+                          </button>
+                        `
+                      : null}
                   </div>
                 `;
               })}

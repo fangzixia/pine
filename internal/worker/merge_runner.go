@@ -19,6 +19,7 @@ import (
 	"pine/internal/llm"
 	"pine/internal/sandbox"
 	"pine/internal/storage"
+	"pine/internal/timeutil"
 )
 
 // maxMergeConflictRounds 限制单个合并任务中 AI 解决冲突与应对主分支并发推进的最大轮次，避免无限循环。
@@ -57,11 +58,15 @@ func (w *Worker) runMerge(ctx context.Context, job domain.Job) {
 		return
 	}
 
-	releaseTag, _ := job.Payload["release_tag"].(string)
-	releaseTag = strings.TrimSpace(releaseTag)
-	if releaseTag == "" {
-		releaseTag = fmt.Sprintf("v1.0.%d-r%d", reqDet.Requirement.SeqNumber, max(1, reqDet.Requirement.CurrentRound))
+	nextFreshReleaseTag := func(tagCtx context.Context) string {
+		reqs := projDet.Requirements
+		if latestProj, lerr := w.deps.Repo.GetProjectDetail(tagCtx, job.OrganizationID, job.ProjectID); lerr == nil {
+			reqs = latestProj.Requirements
+		}
+		return domain.NextReleaseTag(timeutil.Now(), domain.CollectRequirementReleaseTags(reqs))
 	}
+	// 始终在真正执行合入打标时刻生成最新的日期时间戳标签，保证最后合并的功能标签号最大。
+	releaseTag := nextFreshReleaseTag(ctx)
 	acceptNote, _ := job.Payload["note"].(string)
 	acceptNote = strings.TrimSpace(acceptNote)
 	if acceptNote == "" {
@@ -482,7 +487,8 @@ func (w *Worker) runMerge(ctx context.Context, job domain.Job) {
 			}
 		}
 
-		// 在按仓库串行锁保护下将更新后的需求分支合入主分支并打不可变版本标签。
+		// 在按仓库串行锁保护下将更新后的需求分支合入主分支并打最新日期版本标签，保证后合入的功能标签号最大。
+		releaseTag = nextFreshReleaseTag(runCtx)
 		mergedSHA, nextConflicts, nextFatal := w.tryMergeReleaseTargets(runCtx, targets, defBranch, featureBranch, releaseTag)
 		if len(nextFatal) > 0 {
 			failMerge("推送已解决冲突分支后合入主分支或打标签失败：" + strings.Join(nextFatal, "; "))

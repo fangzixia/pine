@@ -16,6 +16,7 @@ import (
 	"pine/internal/domain"
 	"pine/internal/gitops"
 	"pine/internal/storage"
+	"pine/internal/timeutil"
 )
 
 func (s *Server) handleListRequirements(w http.ResponseWriter, r *http.Request, org *auth.OrgContext, reqID string) error {
@@ -161,7 +162,7 @@ func (s *Server) handleTransitionRequirement(w http.ResponseWriter, r *http.Requ
 		if merr != nil {
 			return merr
 		}
-		releaseTag := fmt.Sprintf("v1.0.%d-r%d", mergingReq.SeqNumber, max(1, mergingReq.CurrentRound))
+		releaseTag := domain.NextReleaseTag(timeutil.Now(), nil)
 		mergedSHA := mergingReq.LatestCommitSHA
 		type conflictSummaryItem struct {
 			RepoName  string   `json:"repo_name"`
@@ -174,71 +175,74 @@ func (s *Server) handleTransitionRequirement(w http.ResponseWriter, r *http.Requ
 		gc := s.gitClient()
 		if projDet, perr := s.repo.GetProjectDetail(r.Context(), org.OrganizationID, mergingReq.ProjectID); perr != nil {
 			mergeFailures = append(mergeFailures, "读取项目仓库配置失败: "+perr.Error())
-		} else if projDet.Project.IsManaged() {
-			// 平台托管项目始终按当前 PINE_DATA_DIR 动态解析本地仓库目录，不依赖数据库历史绝对路径，
-			// 避免迁移数据目录或跨宿主机/容器运行时误触发外部 Git URL 校验。
-			repoDir, rerr := storage.ResolveManagedRepoDir(projDet.Project.OrganizationID, projDet.Project.Slug)
-			if rerr != nil {
-				mergeFailures = append(mergeFailures, fmt.Sprintf("%s: %v", projDet.Project.Slug, rerr))
-			} else {
+		} else {
+			releaseTag = domain.NextReleaseTag(timeutil.Now(), domain.CollectRequirementReleaseTags(projDet.Requirements))
+			if projDet.Project.IsManaged() {
+				// 平台托管项目始终按当前 PINE_DATA_DIR 动态解析本地仓库目录，不依赖数据库历史绝对路径，
+				// 避免迁移数据目录或跨宿主机/容器运行时误触发外部 Git URL 校验。
+				repoDir, rerr := storage.ResolveManagedRepoDir(projDet.Project.OrganizationID, projDet.Project.Slug)
+				if rerr != nil {
+					mergeFailures = append(mergeFailures, fmt.Sprintf("%s: %v", projDet.Project.Slug, rerr))
+				} else {
+					defBranch := strings.TrimSpace(projDet.Project.DefaultBranch)
+					if defBranch == "" {
+						defBranch = "main"
+					}
+					mergeCtx, cancel := context.WithTimeout(r.Context(), 45*time.Second)
+					sha, err := gc.MergeAndTagWithOptions(mergeCtx, repoDir, defBranch, mergingReq.BranchName, releaseTag, "", gitops.MergeOptions{})
+					cancel()
+					if err != nil {
+						if cerr, ok := errors.AsType[*gitops.MergeConflictError](err); ok {
+							mp := projDet.Project.Slug
+							if primary, ok := projDet.Project.PrimaryRepository(); ok && strings.TrimSpace(primary.MountPath) != "" {
+								mp = primary.MountPath
+							}
+							conflictItems = append(conflictItems, conflictSummaryItem{
+								RepoName:  projDet.Project.Slug,
+								MountPath: mp,
+								Files:     cerr.ConflictedFiles,
+							})
+						} else {
+							mergeFailures = append(mergeFailures, fmt.Sprintf("%s: %v", projDet.Project.Slug, err))
+						}
+					} else if sha != "" {
+						mergedSHA = sha
+					}
+				}
+			} else if len(projDet.Project.Repositories) > 0 {
+				gitToken := s.resolveProjectGitToken(r.Context(), org.OrganizationID, mergingReq.ProjectID)
 				defBranch := strings.TrimSpace(projDet.Project.DefaultBranch)
 				if defBranch == "" {
 					defBranch = "main"
 				}
-				mergeCtx, cancel := context.WithTimeout(r.Context(), 45*time.Second)
-				sha, err := gc.MergeAndTagWithOptions(mergeCtx, repoDir, defBranch, mergingReq.BranchName, releaseTag, "", gitops.MergeOptions{})
-				cancel()
-				if err != nil {
-					if cerr, ok := errors.AsType[*gitops.MergeConflictError](err); ok {
-						mp := projDet.Project.Slug
-						if primary, ok := projDet.Project.PrimaryRepository(); ok && strings.TrimSpace(primary.MountPath) != "" {
-							mp = primary.MountPath
+				multiRepo := len(projDet.Project.Repositories) > 1
+				mergeCtx, cancel := context.WithTimeout(r.Context(), 60*time.Second)
+				for _, repoItem := range projDet.Project.Repositories {
+					sha, err := gc.MergeAndTagWithOptions(mergeCtx, repoItem.RepoURL, defBranch, mergingReq.BranchName, releaseTag, gitToken, gitops.MergeOptions{
+						SkipMissingFeatureBranch: multiRepo,
+					})
+					if err != nil {
+						if cerr, ok := errors.AsType[*gitops.MergeConflictError](err); ok {
+							mp := domain.NormalizeMountPath(repoItem.MountPath)
+							if mp == "" {
+								mp = domain.DeriveRepoMountPath(repoItem.RepoURL, repoItem.Name)
+							}
+							conflictItems = append(conflictItems, conflictSummaryItem{
+								RepoName:  repoItem.Name,
+								MountPath: mp,
+								Files:     cerr.ConflictedFiles,
+							})
+							continue
 						}
-						conflictItems = append(conflictItems, conflictSummaryItem{
-							RepoName:  projDet.Project.Slug,
-							MountPath: mp,
-							Files:     cerr.ConflictedFiles,
-						})
-					} else {
-						mergeFailures = append(mergeFailures, fmt.Sprintf("%s: %v", projDet.Project.Slug, err))
-					}
-				} else if sha != "" {
-					mergedSHA = sha
-				}
-			}
-		} else if len(projDet.Project.Repositories) > 0 {
-			gitToken := s.resolveProjectGitToken(r.Context(), org.OrganizationID, mergingReq.ProjectID)
-			defBranch := strings.TrimSpace(projDet.Project.DefaultBranch)
-			if defBranch == "" {
-				defBranch = "main"
-			}
-			multiRepo := len(projDet.Project.Repositories) > 1
-			mergeCtx, cancel := context.WithTimeout(r.Context(), 60*time.Second)
-			for _, repoItem := range projDet.Project.Repositories {
-				sha, err := gc.MergeAndTagWithOptions(mergeCtx, repoItem.RepoURL, defBranch, mergingReq.BranchName, releaseTag, gitToken, gitops.MergeOptions{
-					SkipMissingFeatureBranch: multiRepo,
-				})
-				if err != nil {
-					if cerr, ok := errors.AsType[*gitops.MergeConflictError](err); ok {
-						mp := domain.NormalizeMountPath(repoItem.MountPath)
-						if mp == "" {
-							mp = domain.DeriveRepoMountPath(repoItem.RepoURL, repoItem.Name)
-						}
-						conflictItems = append(conflictItems, conflictSummaryItem{
-							RepoName:  repoItem.Name,
-							MountPath: mp,
-							Files:     cerr.ConflictedFiles,
-						})
+						mergeFailures = append(mergeFailures, fmt.Sprintf("%s: %v", repoItem.Name, err))
 						continue
 					}
-					mergeFailures = append(mergeFailures, fmt.Sprintf("%s: %v", repoItem.Name, err))
-					continue
+					if sha != "" && (repoItem.IsPrimary || mergedSHA == "") {
+						mergedSHA = sha
+					}
 				}
-				if sha != "" && (repoItem.IsPrimary || mergedSHA == "") {
-					mergedSHA = sha
-				}
+				cancel()
 			}
-			cancel()
 		}
 
 		// 若命中代码合并冲突且无其他阻断性故障，自动入队 merge 任务交由 AI 智能体解决冲突并提交合入。
@@ -420,10 +424,12 @@ func (s *Server) handleTriggerDeployment(w http.ResponseWriter, r *http.Request,
 	if perr != nil {
 		return perr
 	}
-	body.VersionTag = strings.TrimSpace(body.VersionTag)
-	if body.VersionTag == "" {
-		body.VersionTag = fmt.Sprintf("v1.0.%d", len(projDet.Deployments)+1)
+	branchName := strings.TrimSpace(projDet.Project.DefaultBranch)
+	if branchName == "" {
+		branchName = "main"
 	}
+	taggedReqs := domain.AcceptedReleaseTagRequirements(projDet.Requirements)
+	body.VersionTag = strings.TrimSpace(body.VersionTag)
 	// 严格校验跨表关联的 environment_id / rollback_of 均归属当前组织与项目，防止跨租户引用注入。
 	body.EnvironmentID = strings.TrimSpace(body.EnvironmentID)
 	if body.EnvironmentID != "" && !projectHasEnvironment(projDet, body.EnvironmentID) {
@@ -450,13 +456,36 @@ func (s *Server) handleTriggerDeployment(w http.ResponseWriter, r *http.Request,
 		return apperr.Validation("CLI 与桌面端项目不部署到服务器，请直接在验收台下载构建产物", map[string]string{"project_type": "无需部署"})
 	}
 
-	// 单次发布始终以当前默认主分支（main）上的全部已合入待发布需求为准，不提供单需求旁路或局部挑选。
+	// 普通发布以验收创建的不可变版本标签为准（默认取最新标签），检出该标签对应的代码快照构建部署；
+	// 当项目尚无验收标签（如首次导入已有代码仓库）时允许基于默认主分支发布。
+	sourceRef := branchName
 	var includedReqIDs []string
 	if rollbackTarget != nil {
+		if body.VersionTag == "" {
+			body.VersionTag = rollbackTarget.VersionTag + "-rb"
+		}
 		includedReqIDs = append(includedReqIDs, rollbackTarget.RequirementIDs...)
 	} else {
-		for _, pendingReq := range projDet.PendingReleaseRequirements {
-			includedReqIDs = append(includedReqIDs, pendingReq.ID)
+		if body.VersionTag == "" {
+			if len(taggedReqs) > 0 {
+				body.VersionTag = taggedReqs[0].ReleaseTag
+			} else {
+				body.VersionTag = branchName
+			}
+		}
+		if selectedTagReq, ok := domain.FindRequirementByReleaseTag(projDet.Requirements, body.VersionTag); ok {
+			sourceRef = strings.TrimSpace(selectedTagReq.ReleaseTag)
+			for _, pendingReq := range projDet.PendingReleaseRequirements {
+				if domain.IsRequirementAtOrBeforeTag(pendingReq, *selectedTagReq) {
+					includedReqIDs = append(includedReqIDs, pendingReq.ID)
+				}
+			}
+		} else if len(taggedReqs) > 0 && body.VersionTag != branchName {
+			return apperr.Validation("指定的发布版本标签不存在，请从已验收版本标签中选择", map[string]string{"version_tag": "无效的版本标签"})
+		} else {
+			for _, pendingReq := range projDet.PendingReleaseRequirements {
+				includedReqIDs = append(includedReqIDs, pendingReq.ID)
+			}
 		}
 	}
 
@@ -472,6 +501,7 @@ func (s *Server) handleTriggerDeployment(w http.ResponseWriter, r *http.Request,
 	}
 	s.recordAudit(r.Context(), org, auditAction, "deployment", dep.ID, auditSummary, map[string]any{
 		"rollback_of":       body.RollbackOf,
+		"source_ref":        sourceRef,
 		"requirement_ids":   includedReqIDs,
 		"requirement_count": len(includedReqIDs),
 	})
@@ -479,10 +509,6 @@ func (s *Server) handleTriggerDeployment(w http.ResponseWriter, r *http.Request,
 		providerName := "docker_local"
 		envKind := "production"
 		targetURL := ""
-		branchName := "main"
-		if projDet.Project.DefaultBranch != "" {
-			branchName = projDet.Project.DefaultBranch
-		}
 		for _, t := range projDet.DeployTargets {
 			if t.IsActive {
 				providerName = t.Provider
@@ -528,6 +554,7 @@ func (s *Server) handleTriggerDeployment(w http.ResponseWriter, r *http.Request,
 				"environment":   envKind,
 				"target_url":    targetURL,
 				"branch_name":   branchName,
+				"source_ref":    sourceRef,
 				"rollback_of":   body.RollbackOf,
 			},
 		})

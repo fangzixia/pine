@@ -153,8 +153,82 @@ export interface AreaSeries {
   values: number[];
 }
 
+interface AreaXTick {
+  index: number;
+  x: number;
+  anchor: 'start' | 'middle' | 'end';
+}
+
 /**
- * 多序列平滑面积趋势图（含 Y 轴刻度、虚线网格、X 轴与实时悬浮准线/浮窗）。
+ * 估算 11px 坐标轴标签的渲染像素宽度，用于动态计算不重叠刻度。
+ */
+function estimateAxisLabelWidth(label: string): number {
+  let width = 0;
+  for (const ch of label) {
+    width += ch.charCodeAt(0) > 127 ? 11.5 : 6.8;
+  }
+  return Math.max(16, Math.ceil(width));
+}
+
+/**
+ * 按当前绘图区像素宽度与标签文本长度计算不重叠的 X 轴刻度集合。
+ * 首尾标签贴齐绘图区左右边界，内部刻度等距抽样并做像素包围盒防碰撞过滤。
+ */
+function computeAreaXTicks(labels: string[], left: number, cw: number): AreaXTick[] {
+  const count = labels.length;
+  if (count === 0) return [];
+  if (count === 1) {
+    return [{ index: 0, x: left, anchor: 'start' }];
+  }
+
+  const xOf = (idx: number): number => left + (cw * idx) / (count - 1);
+  const widths = labels.map((l) => estimateAxisLabelWidth(l));
+  const maxLabelW = Math.max(...widths);
+  const minGap = 16;
+  const targetSpacing = Math.max(68, Math.ceil(maxLabelW * 1.35) + minGap);
+  const maxTicks = Math.max(2, Math.floor(cw / targetSpacing) + 1);
+  const tickCount = Math.min(count, maxTicks);
+
+  const boxOf = (idx: number, anchor: 'start' | 'middle' | 'end'): [number, number] => {
+    const x = xOf(idx);
+    const w = widths[idx] ?? maxLabelW;
+    if (anchor === 'start') return [x, x + w];
+    if (anchor === 'end') return [x - w, x];
+    return [x - w / 2, x + w / 2];
+  };
+
+  const firstTick: AreaXTick = { index: 0, x: xOf(0), anchor: 'start' };
+  const firstBox = boxOf(0, 'start');
+  const lastIndex = count - 1;
+  const lastTick: AreaXTick = { index: lastIndex, x: xOf(lastIndex), anchor: 'end' };
+  const lastBox = boxOf(lastIndex, 'end');
+  const canShowLast = lastBox[0] >= firstBox[1] + minGap;
+
+  const ticks: AreaXTick[] = [firstTick];
+  let prevRight = firstBox[1];
+
+  if (tickCount > 2) {
+    const seen = new Set<number>([0, lastIndex]);
+    for (let k = 1; k < tickCount - 1; k++) {
+      const idx = Math.round((k * lastIndex) / (tickCount - 1));
+      if (seen.has(idx)) continue;
+      seen.add(idx);
+      const [boxLeft, boxRight] = boxOf(idx, 'middle');
+      if (boxLeft < prevRight + minGap) continue;
+      if (canShowLast && boxRight + minGap > lastBox[0]) continue;
+      ticks.push({ index: idx, x: xOf(idx), anchor: 'middle' });
+      prevRight = boxRight;
+    }
+  }
+
+  if (canShowLast) {
+    ticks.push(lastTick);
+  }
+  return ticks;
+}
+
+/**
+ * 多序列平滑面积趋势图（含 Y 轴刻度、虚线网格、自适应防重叠 X 轴与实时悬浮准线/浮窗）。
  */
 @customElement('pine-area-trend')
 export class PineAreaTrend extends LitElement {
@@ -169,8 +243,10 @@ export class PineAreaTrend extends LitElement {
   /** 可选固定 Y 轴最大值（如百分比指标可设为 100） */
   @property({ type: Number }) maxValue = 0;
   @state() private hoverIdx: number | null = null;
+  @state() private chartWidth = 680;
 
   private readonly uid = ++chartUid;
+  private resizeObserver: ResizeObserver | null = null;
 
   static override styles = css`
     :host {
@@ -223,23 +299,56 @@ export class PineAreaTrend extends LitElement {
     }
   `;
 
-  private handleMove(e: MouseEvent, left: number, cw: number, count: number): void {
+  override connectedCallback(): void {
+    super.connectedCallback();
+    this.syncWidth();
+    if (typeof ResizeObserver !== 'undefined') {
+      this.resizeObserver = new ResizeObserver((entries) => {
+        const width = entries[0]?.contentRect.width ?? this.clientWidth;
+        this.updateWidth(width);
+      });
+      this.resizeObserver.observe(this);
+    }
+  }
+
+  override disconnectedCallback(): void {
+    this.resizeObserver?.disconnect();
+    this.resizeObserver = null;
+    super.disconnectedCallback();
+  }
+
+  override firstUpdated(): void {
+    this.syncWidth();
+  }
+
+  private syncWidth(): void {
+    if (this.clientWidth > 0) {
+      this.updateWidth(this.clientWidth);
+    }
+  }
+
+  private updateWidth(rawWidth: number): void {
+    const next = Math.max(240, Math.round(rawWidth));
+    if (Math.abs(next - this.chartWidth) >= 2) {
+      this.chartWidth = next;
+    }
+  }
+
+  private handleMove(e: MouseEvent, w: number, left: number, cw: number, count: number): void {
     const svgEl = e.currentTarget as SVGSVGElement;
     const rect = svgEl.getBoundingClientRect();
     if (rect.width <= 0 || count <= 1) return;
-    const xInSvg = ((e.clientX - rect.left) / rect.width) * 680;
+    const xInSvg = ((e.clientX - rect.left) / rect.width) * w;
     const rel = Math.max(0, Math.min(cw, xInSvg - left));
     this.hoverIdx = Math.round((rel / cw) * (count - 1));
   }
 
   override render() {
-    const w = 680;
+    const w = this.chartWidth;
     const h = this.height;
-    const left = this.unit ? 44 : 30;
     const right = 12;
     const bottom = 26;
     const top = 12;
-    const cw = w - left - right;
     const all = this.series.flatMap((s) => s.values);
     const computedMax = Math.max(4, Math.ceil((Math.max(...all, 1) * 1.2) / 4) * 4);
     const max = this.maxValue > 0 ? this.maxValue : computedMax;
@@ -252,6 +361,11 @@ export class PineAreaTrend extends LitElement {
       const n = Math.abs(v - Math.round(v)) < 0.05 ? String(Math.round(v)) : v.toFixed(1);
       return this.unit ? `${n} ${this.unit}` : n;
     };
+    const yTickLabels = [0, 1, 2, 3, 4].map((i) => formatTick(max - (max * i) / 4));
+    const maxYTickW = Math.max(...yTickLabels.map((lbl) => estimateAxisLabelWidth(lbl)));
+    const left = Math.max(this.unit ? 44 : 32, maxYTickW + 12);
+    const cw = Math.max(80, w - left - right);
+    const xTicks = computeAreaXTicks(this.labels, left, cw);
 
     const mapped = this.series.map((s) =>
       mapPoints(s.values, cw, h - bottom, top, 0, max).map(([x, y]): [number, number] => [x + left, y])
@@ -262,7 +376,8 @@ export class PineAreaTrend extends LitElement {
       activeIdx !== null
         ? Math.min(...mapped.map((pts) => pts[activeIdx]?.[1] ?? h - bottom))
         : top;
-    const tipLeftPct = Math.min(84, Math.max(24, (activeX / w) * 100));
+    const tipHalfW = 78;
+    const tipLeftPx = Math.min(Math.max(activeX, tipHalfW), Math.max(tipHalfW, w - tipHalfW));
 
     return html`
       <div class="wrap">
@@ -271,7 +386,7 @@ export class PineAreaTrend extends LitElement {
           aria-label=${`面积趋势图：${this.series.length} 组序列，横轴 ${this.labels.length} 个时间点`}
           viewBox="0 0 ${w} ${h}"
           style="width:100%;height:${h}px;display:block;cursor:crosshair"
-          @mousemove=${(e: MouseEvent) => this.handleMove(e, left, cw, count)}
+          @mousemove=${(e: MouseEvent) => this.handleMove(e, w, left, cw, count)}
           @mouseleave=${() => {
             this.hoverIdx = null;
           }}
@@ -287,18 +402,16 @@ export class PineAreaTrend extends LitElement {
                 `
               )}
             </defs>
-            ${[0, 1, 2, 3, 4].map((i) => {
+            ${yTickLabels.map((lbl, i) => {
               const y = top + ((h - top - bottom) * i) / 4;
               return svg`
                 <line x1="${left}" x2="${w - right}" y1="${y}" y2="${y}" stroke="var(--pine-chart-grid, var(--pine-border-subtle))" stroke-dasharray="${i === 4 ? '' : '3 4'}" />
-                <text x="${left - 8}" y="${y + 4}" text-anchor="end" font-size="11" fill="var(--pine-text-faint)">${formatTick(max - (max * i) / 4)}</text>
+                <text x="${left - 8}" y="${y + 4}" text-anchor="end" font-size="11" fill="var(--pine-text-faint)">${lbl}</text>
               `;
             })}
-            ${this.labels.map((l, i) => {
-              const step = this.labels.length > 16 ? 4 : this.labels.length > 8 ? 2 : 1;
-              if (i % step !== 0 && i !== this.labels.length - 1) return null;
-              const x = left + (cw * i) / Math.max(1, this.labels.length - 1);
-              return svg`<text x="${x.toFixed(1)}" y="${h - 6}" text-anchor="middle" font-size="11" fill="var(--pine-text-faint)">${l}</text>`;
+            ${xTicks.map((tick) => {
+              const label = this.labels[tick.index] ?? '';
+              return svg`<text x="${tick.x.toFixed(1)}" y="${h - 6}" text-anchor="${tick.anchor}" font-size="11" fill="var(--pine-text-faint)">${label}</text>`;
             })}
             ${this.series.map((s, idx) => {
               const pts = mapped[idx] ?? [];
@@ -325,7 +438,7 @@ export class PineAreaTrend extends LitElement {
           ? html`
               <div
                 class="tooltip"
-                style="left:${tipLeftPct.toFixed(1)}%;top:${Math.max(54, activeTopY)}px;"
+                style="left:${tipLeftPx.toFixed(1)}px;top:${Math.max(54, activeTopY)}px;"
               >
                 <div class="tip-title">${this.labels[activeIdx]}</div>
                 ${this.series.map(

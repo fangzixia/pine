@@ -83,6 +83,11 @@ export class PineStatusStepper extends LitElement {
       min-width: 112px;
     }
 
+    .step:last-child {
+      flex: 0 0 auto;
+      min-width: 0;
+    }
+
     .dot {
       width: 24px;
       height: 24px;

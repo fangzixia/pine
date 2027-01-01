@@ -1,5 +1,6 @@
 import { LitElement, css, html } from 'lit';
 import { customElement, property, state } from 'lit/decorators.js';
+import { live } from 'lit/directives/live.js';
 import {
   api,
   ApiClientError,
@@ -26,6 +27,58 @@ import '../components/pine-empty-state';
 import '../components/ui';
 import '../components/templates';
 import './pine-project-ops-panel';
+
+interface ReleaseTagOption {
+  tag: string;
+  req: Requirement | null;
+  isLatest: boolean;
+  isActive: boolean;
+}
+
+const DATE_RELEASE_TAG_RE = /^v\d{8}-\d{6}$/;
+
+function isDateReleaseTag(tag: string): boolean {
+  return DATE_RELEASE_TAG_RE.test(tag.trim());
+}
+
+function reqAcceptedTs(req: Requirement): number {
+  const raw = req.accepted_at || req.updated_at || '';
+  const ts = Date.parse(raw);
+  return Number.isFinite(ts) ? ts : 0;
+}
+
+/**
+ * 按验收版本标签从新到旧排序（与后端 domain.CompareReleaseTagRequirements 一致）。
+ */
+function compareReleaseTagRequirements(a: Requirement, b: Requirement): number {
+  const aTag = (a.release_tag ?? '').trim();
+  const bTag = (b.release_tag ?? '').trim();
+  const aDate = isDateReleaseTag(aTag);
+  const bDate = isDateReleaseTag(bTag);
+  if (aDate && bDate) {
+    if (aTag !== bTag) return bTag.localeCompare(aTag);
+  } else if (aDate !== bDate) {
+    return aDate ? -1 : 1;
+  }
+  const tsDiff = reqAcceptedTs(b) - reqAcceptedTs(a);
+  if (tsDiff !== 0) return tsDiff;
+  if (aTag !== bTag) return bTag.localeCompare(aTag);
+  return b.seq_number - a.seq_number;
+}
+
+/**
+ * 判断需求是否已包含在目标验收标签对应的代码快照中。
+ */
+function isReqAtOrBeforeTag(r: Requirement, tagReq: Requirement): boolean {
+  if (r.id === tagReq.id) return true;
+  const rTag = (r.release_tag ?? '').trim();
+  const tTag = (tagReq.release_tag ?? '').trim();
+  const rDate = isDateReleaseTag(rTag);
+  const tDate = isDateReleaseTag(tTag);
+  if (tDate && rDate) return rTag <= tTag;
+  if (!tDate && rDate) return false;
+  return reqAcceptedTs(r) <= reqAcceptedTs(tagReq);
+}
 
 /**
  * 项目真实部署与发布记录视图：展示真实部署目标、实时部署任务日志流与历史发布记录。
@@ -215,8 +268,9 @@ export class PineDeploymentsView extends LitElement {
       this.deployJobs = (jobs ?? []).filter(
         (j) => j.kind === 'deploy' && j.project_id === targetProjectId
       );
-      if (!this.versionTag) {
-        this.versionTag = `v1.0.${(d.deployments?.length ?? 0) + 1}`;
+      const options = this.buildReleaseTagOptions(d);
+      if (!this.versionTag || !options.some((o) => o.tag === this.versionTag)) {
+        this.versionTag = options[0]?.tag ?? '';
       }
       if (!this.expandedDepId && d.deployments?.[0]) {
         this.expandedDepId = d.deployments[0].id;
@@ -326,6 +380,61 @@ export class PineDeploymentsView extends LitElement {
     }
   }
 
+  /**
+   * 汇总项目所有已完成验收打标的版本标签（最新标签排在首位），无验收标签时回退默认主分支。
+   */
+  private buildReleaseTagOptions(d: ProjectDetail): ReleaseTagOption[] {
+    const defBranch = d.project.default_branch || 'main';
+    const latestActiveTag =
+      (d.deployments ?? []).find((x) => x.status === 'active' || x.status === 'succeeded')?.version_tag?.trim() ?? '';
+    const accepted = (d.requirements ?? [])
+      .filter((r) => r.status === 'accepted' && Boolean(r.release_tag?.trim()))
+      .sort(compareReleaseTagRequirements);
+
+    const seen = new Set<string>();
+    const options: ReleaseTagOption[] = [];
+    for (const req of accepted) {
+      const tag = (req.release_tag ?? '').trim();
+      if (!tag || seen.has(tag)) continue;
+      seen.add(tag);
+      options.push({
+        tag,
+        req,
+        isLatest: options.length === 0,
+        isActive: tag === latestActiveTag,
+      });
+    }
+    if (options.length === 0) {
+      options.push({
+        tag: defBranch,
+        req: null,
+        isLatest: true,
+        isActive: defBranch === latestActiveTag,
+      });
+    }
+    return options;
+  }
+
+  private formatTagOptionLabel(opt: ReleaseTagOption): string {
+    if (!opt.req) {
+      return `${opt.tag}（最新主分支）`;
+    }
+    const marks: string[] = [];
+    if (opt.isLatest) marks.push('最新');
+    if (opt.isActive) marks.push('当前线上');
+    const title = opt.req.title.length > 26 ? `${opt.req.title.slice(0, 26)}…` : opt.req.title;
+    const prefix = marks.length > 0 ? `${marks.join(' · ')} · ` : '';
+    return `${opt.tag}（${prefix}#${opt.req.seq_number} ${title}）`;
+  }
+
+  private openDeployModal(): void {
+    if (this.detail) {
+      const options = this.buildReleaseTagOptions(this.detail);
+      this.versionTag = options[0]?.tag ?? '';
+    }
+    this.showDeployModal = true;
+  }
+
   private defaultEnvId(): string {
     const envs = this.detail?.environments ?? [];
     const prod = envs.find((e) => e.kind === 'production');
@@ -345,7 +454,6 @@ export class PineDeploymentsView extends LitElement {
       });
       this.showDeployModal = false;
       this.expandedDepId = dep.id;
-      this.versionTag = `v1.0.${(this.detail?.deployments?.length ?? 0) + 2}`;
       appState.showToast(`已提交版本 ${dep.version_tag} 的项目发布任务`, 'success');
       await this.load();
     } catch (err) {
@@ -427,6 +535,13 @@ export class PineDeploymentsView extends LitElement {
     const reqById = new Map<string, Requirement>((d.requirements ?? []).map((r) => [r.id, r]));
     const pendingReqs = d.pending_release_requirements ?? [];
     const defBranch = d.project.default_branch || 'main';
+    const releaseTagOptions = this.buildReleaseTagOptions(d);
+    const selectedTagOption =
+      releaseTagOptions.find((o) => o.tag === this.versionTag) ?? releaseTagOptions[0] ?? null;
+    const selectedTag = selectedTagOption?.tag ?? defBranch;
+    const modalPendingReqs = selectedTagOption?.req
+      ? pendingReqs.filter((r) => isReqAtOrBeforeTag(r, selectedTagOption.req!))
+      : pendingReqs;
     const hasRunningDeploy = deps.some((x) =>
       ['queued', 'building', 'deploying', 'health_checking'].includes(x.status)
     );
@@ -470,9 +585,7 @@ export class PineDeploymentsView extends LitElement {
                 type="button"
                 class="btn btn-primary"
                 ?disabled=${hasRunningDeploy || this.deploying}
-                @click=${() => {
-                  this.showDeployModal = true;
-                }}
+                @click=${() => this.openDeployModal()}
               >
                 ${pineIcon('rocket', 15)}
                 ${hasRunningDeploy
@@ -565,9 +678,7 @@ export class PineDeploymentsView extends LitElement {
                   type="button"
                   class="btn btn-primary btn-sm"
                   ?disabled=${hasRunningDeploy || this.deploying}
-                  @click=${() => {
-                    this.showDeployModal = true;
-                  }}
+                  @click=${() => this.openDeployModal()}
                 >
                   ${pineIcon('rocket', 13)} 统一发布全部 ${pendingReqs.length} 个需求
                 </button>
@@ -862,19 +973,21 @@ export class PineDeploymentsView extends LitElement {
         }}
       >
         <pine-alert tone="info" compact style="margin-bottom:14px;">
-          发布基准：<span class="mono">${defBranch}</span> · 目标：${provider === 'docker_ssh'
+          发布版本：<span class="mono">${selectedTag}</span> · 目标：${provider === 'docker_ssh'
             ? `远程 SSH (${sshUser}@${sshHost || '未配置'})`
             : '本平台 Docker 本地托管'}
         </pine-alert>
         <div style="font-size:12.5px;font-weight:600;margin-bottom:6px;">
-          ${pendingReqs.length > 0
-            ? `本次发布将包含主分支全部 ${pendingReqs.length} 个已合入需求`
-            : `主分支 ${defBranch} 暂无新增待发布需求，将重新构建并部署当前最新代码`}
+          ${selectedTagOption && !selectedTagOption.isLatest && selectedTagOption.req
+            ? `将检出历史验收标签 ${selectedTagOption.tag}（#${selectedTagOption.req.seq_number} ${selectedTagOption.req.title}）对应代码构建并部署`
+            : modalPendingReqs.length > 0
+              ? `本次发布将包含 ${modalPendingReqs.length} 个待发布需求`
+              : `主分支 ${defBranch} 暂无新增待发布需求，将重新构建并部署当前最新代码`}
         </div>
-        ${pendingReqs.length > 0
+        ${modalPendingReqs.length > 0
           ? html`
               <div class="modal-req-box">
-                ${pendingReqs.map(
+                ${modalPendingReqs.map(
                   (req) => html`
                     <div class="modal-req-item">
                       <span class="mono muted">#${req.seq_number}</span>
@@ -887,14 +1000,22 @@ export class PineDeploymentsView extends LitElement {
           : null}
         <form id="deploy-submit-form" @submit=${this.deploy}>
           <pine-form-field label="发布版本标签" required flush>
-            <input
-              class="input mono"
+            <select
+              class="select mono"
               required
-              .value=${this.versionTag}
-              @input=${(e: Event) => {
-                this.versionTag = (e.target as HTMLInputElement).value;
+              .value=${live(selectedTag)}
+              @change=${(e: Event) => {
+                this.versionTag = (e.target as HTMLSelectElement).value;
               }}
-            />
+            >
+              ${releaseTagOptions.map(
+                (opt) => html`
+                  <option value=${opt.tag} ?selected=${opt.tag === selectedTag}>
+                    ${this.formatTagOptionLabel(opt)}
+                  </option>
+                `
+              )}
+            </select>
           </pine-form-field>
         </form>
         <button
