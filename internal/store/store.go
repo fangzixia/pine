@@ -219,7 +219,7 @@ type Repository interface {
 	// 平台管理端与可配置 RBAC 权限策略
 	SetUserPlatformRoleByEmail(ctx context.Context, email, role string) error
 	SetUserPlatformRole(ctx context.Context, userID, role string) (domain.AdminUser, error)
-	ListAdminUsers(ctx context.Context, q string, limit int) ([]domain.AdminUser, error)
+	ListConsoleUsers(ctx context.Context, q string, limit int) ([]domain.AdminUser, error)
 	GetAdminUser(ctx context.Context, userID string) (*domain.AdminUser, error)
 	CreateAdminUser(ctx context.Context, input domain.CreateAdminUserInput) (*domain.AdminUser, error)
 	UpdateAdminUser(ctx context.Context, userID string, input domain.UpdateAdminUserInput) (*domain.AdminUser, error)

@@ -89,18 +89,18 @@ type ExecuteResult struct {
 	FileChanges        []domain.FileChange
 }
 
-// DualExecutor 通过统一五引擎注册表调度 Pine 自研内置 Harness 与四大外部官方引擎（Codex / Antigravity / CodeBuddy / Cursor）。
-type DualExecutor struct {
+// SystemEngineExecutor 通过统一五引擎注册表调度 Pine 自研内置 Harness 与四大外部官方引擎（Codex / Antigravity / CodeBuddy / Cursor）。
+type SystemEngineExecutor struct {
 	gateway *llm.Gateway
 }
 
-// NewDualExecutor 创建统一系统引擎执行器。
-func NewDualExecutor(gateway *llm.Gateway) *DualExecutor {
-	return &DualExecutor{gateway: gateway}
+// NewSystemEngineExecutor 创建统一系统引擎执行器。
+func NewSystemEngineExecutor(gateway *llm.Gateway) *SystemEngineExecutor {
+	return &SystemEngineExecutor{gateway: gateway}
 }
 
 // Execute 在隔离沙箱内按当前系统 AI 引擎（builtin | codex | antigravity | codebuddy | cursor）执行编码与自主验证任务。
-func (d *DualExecutor) Execute(ctx context.Context, sbx sandbox.Provider, req ExecuteRequest) (*ExecuteResult, error) {
+func (e *SystemEngineExecutor) Execute(ctx context.Context, sbx sandbox.Provider, req ExecuteRequest) (*ExecuteResult, error) {
 	var initialMsgs []llm.Message
 	if len(req.ResumeMessages) > 0 {
 		initialMsgs = append(initialMsgs, req.ResumeMessages...)
@@ -125,14 +125,14 @@ func (d *DualExecutor) Execute(ctx context.Context, sbx sandbox.Provider, req Ex
 			ContentBase64: a.ContentBase64,
 		})
 	}
-	cliPrompt := buildCLITaskPrompt(req)
+	taskPrompt := buildCodingTaskPrompt(req)
 	resumeExternalID := strings.TrimSpace(req.ResumeExternalID)
 	if resumeExternalID != "" && strings.TrimSpace(req.Instruction) != "" {
-		cliPrompt = fmt.Sprintf("## 本轮追改/补充指令\n\n%s\n\n请基于已有会话上下文与当前工作区完成上述变更及必要验证，并用简洁中文汇报结果。\n", strings.TrimSpace(req.Instruction))
+		taskPrompt = fmt.Sprintf("## 本轮追改/补充指令\n\n%s\n\n请基于已有会话上下文与当前工作区完成上述变更及必要验证，并用简洁中文汇报结果。\n", strings.TrimSpace(req.Instruction))
 	}
 
-	runRes, err := runSystemEngine(ctx, d.gateway, sbx, req.SandboxID, req.Engine, systemEngineRunOpts{
-		Prompt:          cliPrompt,
+	runRes, err := runSystemEngine(ctx, e.gateway, sbx, req.SandboxID, req.Engine, systemEngineRunOpts{
+		Prompt:          taskPrompt,
 		ReadOnly:        false,
 		Timeout:         req.Timeout,
 		SteerProvider:   req.SteerProvider,

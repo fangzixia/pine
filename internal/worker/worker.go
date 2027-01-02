@@ -37,7 +37,7 @@ type Deps struct {
 	Cipher    *crypto.Cipher
 	Sandbox   *sandbox.Manager
 	Gateway   *llm.Gateway
-	Executor  *agent.DualExecutor
+	Executor  *agent.SystemEngineExecutor
 	Gate      *testgate.Gate
 	Git       *gitops.Client
 	Deployers *deploy.Registry
@@ -98,7 +98,7 @@ func New(deps Deps) *Worker {
 		deps.Gateway = llm.NewGateway()
 	}
 	if deps.Executor == nil {
-		deps.Executor = agent.NewDualExecutor(deps.Gateway)
+		deps.Executor = agent.NewSystemEngineExecutor(deps.Gateway)
 	}
 	if deps.Gate == nil {
 		deps.Gate = testgate.NewGate()

@@ -303,7 +303,7 @@ func (s *Server) handleAdminDeleteOrg(w http.ResponseWriter, r *http.Request, ac
 
 func (s *Server) handleAdminListUsers(w http.ResponseWriter, r *http.Request, _ *auth.OrgContext, reqID string) error {
 	limit, _ := strconv.Atoi(strings.TrimSpace(r.URL.Query().Get("limit")))
-	items, err := s.repo.ListAdminUsers(r.Context(), strings.TrimSpace(r.URL.Query().Get("q")), limit)
+	items, err := s.repo.ListConsoleUsers(r.Context(), strings.TrimSpace(r.URL.Query().Get("q")), limit)
 	if err != nil {
 		return err
 	}

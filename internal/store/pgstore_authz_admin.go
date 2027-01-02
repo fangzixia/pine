@@ -97,10 +97,10 @@ func (p *PGStore) SetUserPlatformRole(ctx context.Context, userID, role string) 
 	return u, nil
 }
 
-// ListAdminUsers 返回平台管理端可管理的账号列表（仅元数据）：
+// ListConsoleUsers 返回平台管理控制台可管理的账号列表（仅元数据）：
 // 管理员账号（系统管理员，或在非个人工作区的团队组织中担任所有者/管理员的账号），
 // 以及当前不属于任何有效组织的无组织账号（供平台查看并清理）；其余普通成员账号由组织管理员管理。
-func (p *PGStore) ListAdminUsers(ctx context.Context, q string, limit int) ([]domain.AdminUser, error) {
+func (p *PGStore) ListConsoleUsers(ctx context.Context, q string, limit int) ([]domain.AdminUser, error) {
 	if limit <= 0 || limit > 200 {
 		limit = 100
 	}

@@ -67,7 +67,7 @@ func runAdminCommand(ctx context.Context, repo *store.PGStore, args []string) er
 		_, err = fmt.Fprintf(os.Stdout, "已初始化系统管理员 %s（ID: %s）与初始组织 %s（slug: %s）\n", user.Email, user.ID, org.Name, org.Slug)
 		return err
 	case "list":
-		users, err := repo.ListAdminUsers(ctx, "", 200)
+		users, err := repo.ListConsoleUsers(ctx, "", 200)
 		if err != nil {
 			return err
 		}

@@ -157,8 +157,8 @@ func extractStructuredJSON(raw string, dst any) error {
 	return fmt.Errorf("未在引擎输出中解析到合法 JSON 结构（原文片段：%s）", engine.TruncateText(trimmed, 240))
 }
 
-// buildCLITaskPrompt 构造以客观现实与目标结果为核心的编码任务上下文。
-func buildCLITaskPrompt(req ExecuteRequest) string {
+// buildCodingTaskPrompt 构造以客观现实与目标结果为核心的编码任务上下文。
+func buildCodingTaskPrompt(req ExecuteRequest) string {
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "# 任务目标：%s\n\n", strings.TrimSpace(req.Title))
 	if pt := strings.TrimSpace(req.ProjectType); pt != "" {

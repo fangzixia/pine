@@ -38,7 +38,7 @@ const ENGINE_LABELS: Record<SystemAIEngine, string> = {
 
 /**
  * 平台设置「AI 引擎」主面板：
- * 统一管理 Pine 内置 Harness、OpenAI Codex、Google Antigravity、CodeBuddy Code 与 Cursor 五个平级系统 AI 引擎，
+ * 统一管理 Pine 内置 Harness、OpenAI Codex、Google Antigravity、CodeBuddy Code 与 Grok Build（原 Cursor）五个平级系统 AI 引擎，
  * 所有引擎（含内置 Harness）的配置均下沉至 views/engines/ 独立子组件并就地内联展开。
  */
 @customElement('pine-settings-engine-panel')

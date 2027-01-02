@@ -147,7 +147,7 @@ func main() {
 			Cipher:        cipher,
 			Sandbox:       sbxMgr,
 			Gateway:       gw,
-			Executor:      agent.NewDualExecutor(gw),
+			Executor:      agent.NewSystemEngineExecutor(gw),
 			Gate:          testgate.NewGate(),
 			Git:           gitops.NewClient(),
 			Deployers:     deployReg,
