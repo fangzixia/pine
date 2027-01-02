@@ -13,6 +13,7 @@ import (
 	"pine/internal/agent"
 	"pine/internal/db"
 	"pine/internal/domain"
+	"pine/internal/engine/builtin"
 	"pine/internal/llm"
 	"pine/internal/mcp"
 )
@@ -67,12 +68,7 @@ func (w *Worker) runDevelop(ctx context.Context, job domain.Job) {
 		return
 	}
 
-	envMap := make(map[string]string, len(projDet.EnvVars))
-	for _, ev := range projDet.EnvVars {
-		if !ev.IsSecret {
-			envMap[ev.Key] = ev.Value
-		}
-	}
+	envMap, _ := w.resolveProjectRuntimeEnv(ctx, job.OrganizationID, job.ProjectID, projDet.EnvVars)
 	inst, _, err := w.ensureRequirementSandbox(ctx, sbx, job, &projDet.Project, projDet.Resources, envMap, reqDet.Requirement, logFn)
 	if err != nil {
 		if w.isRunCanceled(ctx, job.OrganizationID, job.RequirementID, job.ID) {
@@ -212,10 +208,14 @@ func (w *Worker) runDevelop(ctx context.Context, job domain.Job) {
 	baseSessIn := sess.TotalInputTokens
 	baseSessOut := sess.TotalOutputTokens
 	var sessMu sync.Mutex
-	devMemIndex := agent.BuildMemoryIndex(ctx, w.deps.Repo, job.OrganizationID, job.ProjectID, "develop")
+	devMemIndex := builtin.BuildMemoryIndex(ctx, w.deps.Repo, job.OrganizationID, job.ProjectID, "develop")
 	var readOnlyLLM *llm.ChatRequest
 	if stdLLM := w.resolveLLMRequestTier(ctx, job.OrganizationID, projDet.Project, "standard"); stdLLM.ProviderType != "" && stdLLM.ProviderType != "mock" {
 		readOnlyLLM = &stdLLM
+	}
+	resumeExternalID := ""
+	if engineCfg.IsExternal() && sess.ExternalEngine == engineCfg.EffectiveType() {
+		resumeExternalID = strings.TrimSpace(sess.ExternalSessionID)
 	}
 	res, execErr := w.deps.Executor.Execute(runCtx, sbx, agent.ExecuteRequest{
 		SandboxID:          inst.ID,
@@ -224,6 +224,7 @@ func (w *Worker) runDevelop(ctx context.Context, job domain.Job) {
 		Description:        reqDet.Requirement.Description,
 		ClarifiedPRD:       clarifiedPRD,
 		AttachmentsSummary: attachmentsSummary,
+		Attachments:        reqDet.Attachments,
 		WorkspaceTreeIndex: workspaceTreeIdx,
 		ProjectType:        projDet.Project.ProjectType,
 		Instruction:        instruction,
@@ -239,6 +240,7 @@ func (w *Worker) runDevelop(ctx context.Context, job domain.Job) {
 		Timeout:            w.orgTaskTimeout(ctx, job.OrganizationID),
 		PromptCacheKey:     "pine:dev:" + sess.ID,
 		ResumeMessages:     resumeMsgs,
+		ResumeExternalID:   resumeExternalID,
 		LastActivityAt:     sess.UpdatedAt,
 		OrganizationID:     job.OrganizationID,
 		ProjectID:          job.ProjectID,
@@ -293,6 +295,10 @@ func (w *Worker) runDevelop(ctx context.Context, job domain.Job) {
 			if raw, merr := json.Marshal(res.Messages); merr == nil {
 				sess.MessagesJSON = raw
 			}
+			if extID := strings.TrimSpace(res.ExternalSessionID); extID != "" {
+				sess.ExternalSessionID = extID
+				sess.ExternalEngine = engineCfg.EffectiveType()
+			}
 			sess.TotalInputTokens = baseSessIn + res.TokenInput
 			sess.TotalOutputTokens = baseSessOut + res.TokenOutput
 			sess.LastInputTokens = res.LastInputTokens
@@ -322,6 +328,10 @@ func (w *Worker) runDevelop(ctx context.Context, job domain.Job) {
 	sessMu.Lock()
 	if raw, merr := json.Marshal(res.Messages); merr == nil {
 		sess.MessagesJSON = raw
+	}
+	if extID := strings.TrimSpace(res.ExternalSessionID); extID != "" {
+		sess.ExternalSessionID = extID
+		sess.ExternalEngine = engineCfg.EffectiveType()
 	}
 	sess.TotalInputTokens = baseSessIn + res.TokenInput
 	sess.TotalOutputTokens = baseSessOut + res.TokenOutput
@@ -522,12 +532,7 @@ func (w *Worker) runAnalyze(ctx context.Context, job domain.Job) {
 		return
 	}
 
-	envMap := make(map[string]string, len(projDet.EnvVars))
-	for _, ev := range projDet.EnvVars {
-		if !ev.IsSecret {
-			envMap[ev.Key] = ev.Value
-		}
-	}
+	envMap, _ := w.resolveProjectRuntimeEnv(ctx, job.OrganizationID, job.ProjectID, projDet.EnvVars)
 	inst, _, err := w.ensureRequirementSandbox(analyzeRunCtx, sbx, job, &projDet.Project, projDet.Resources, envMap, reqDet.Requirement, logFn)
 	if err != nil {
 		if isCanceled() {
@@ -609,7 +614,7 @@ func (w *Worker) runAnalyze(ctx context.Context, job domain.Job) {
 		}
 		styleSpecMD = strings.Join(specParts, "\n\n")
 	}
-	analyzeMemIndex := agent.BuildMemoryIndex(ctx, w.deps.Repo, job.OrganizationID, job.ProjectID, "analyze")
+	analyzeMemIndex := builtin.BuildMemoryIndex(ctx, w.deps.Repo, job.OrganizationID, job.ProjectID, "analyze")
 	treeIdx := buildWorkspaceTreeIndex(analyzeRunCtx, sbx, inst.ID, inst.WorkDir)
 
 	baseIn, baseOut, _ := w.deps.Repo.GetRequirementTokenTotal(ctx, job.OrganizationID, job.RequirementID)

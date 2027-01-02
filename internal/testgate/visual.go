@@ -2,6 +2,7 @@ package testgate
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net"
 	"net/http"
@@ -13,7 +14,9 @@ import (
 	"sync"
 	"time"
 
+	"github.com/chromedp/cdproto/cdp"
 	"github.com/chromedp/cdproto/network"
+	"github.com/chromedp/cdproto/page"
 	"github.com/chromedp/cdproto/runtime"
 	"github.com/chromedp/chromedp"
 	"pine/internal/domain"
@@ -273,6 +276,26 @@ func execAllocatorOptions() []chromedp.ExecAllocatorOption {
 	return opts
 }
 
+// PageCaptureAction 描述页面就绪后按序执行的单步通用交互动作。
+type PageCaptureAction struct {
+	Type     string `json:"type"`               // click | fill | wait | scroll | eval
+	Selector string `json:"selector,omitempty"` // click / fill / scroll 目标 CSS 选择器
+	Value    string `json:"value,omitempty"`    // fill 填充值
+	Script   string `json:"script,omitempty"`   // eval 执行的 JS 表达式
+	WaitMS   int    `json:"wait_ms,omitempty"`  // wait 等待毫秒数（或动作后额外等待）
+	ScrollY  int    `json:"scroll_y,omitempty"` // scroll 纵向像素偏移（未指定 selector 时生效）
+}
+
+// PageCaptureOptions 描述一次无头浏览器页面渲染与交互取证的完整配置。
+type PageCaptureOptions struct {
+	URL        string
+	Width      int
+	Height     int
+	WaitMS     int
+	InitScript string              // 页面脚本执行前注入的初始化脚本（如预置状态、Mock 浏览器能力等）
+	Actions    []PageCaptureAction // 页面就绪后按序执行的交互动作（最多 12 步）
+}
+
 // PageCaptureResult 保存单次页面渲染截图与运行时诊断摘要，供 AI 编码与独立验收按需查看真实画面。
 type PageCaptureResult struct {
 	PNG           []byte
@@ -284,24 +307,31 @@ type PageCaptureResult struct {
 	VisualMedia   int
 	ScrollWidth   int
 	InnerWidth    int
+	ActionLogs    []string
 	JSErrors      []string
 	ConsoleErrors []string
 	HTTPErrors    []string
 	NetErrors     []string
 }
 
-// CapturePageScreenshot 使用 chromedp 打开目标页面并采集指定视口的真实 PNG 截图与控制台/网络异常。
-func CapturePageScreenshot(ctx context.Context, targetURL string, width, height, waitMS int) (*PageCaptureResult, error) {
-	urlToVisit := strings.TrimSpace(targetURL)
+const maxCaptureActions = 12
+
+// CapturePageScreenshot 使用 chromedp 打开目标页面，支持可选前置初始化脚本与多步通用交互动作，
+// 随后采集指定视口的真实 PNG 截图与控制台/网络异常。
+func CapturePageScreenshot(ctx context.Context, opts PageCaptureOptions) (*PageCaptureResult, error) {
+	urlToVisit := strings.TrimSpace(opts.URL)
 	if urlToVisit == "" {
 		return nil, fmt.Errorf("未提供可访问的页面 URL")
 	}
+	width := opts.Width
 	if width <= 0 {
 		width = 1280
 	}
+	height := opts.Height
 	if height <= 0 {
 		height = 800
 	}
+	waitMS := opts.WaitMS
 	if waitMS <= 0 {
 		waitMS = 500
 	}
@@ -309,7 +339,11 @@ func CapturePageScreenshot(ctx context.Context, targetURL string, width, height,
 		waitMS = 5000
 	}
 
-	runCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
+	timeout := 25 * time.Second
+	if len(opts.Actions) > 0 {
+		timeout = 35 * time.Second
+	}
+	runCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
 	allocCtx, allocCancel := chromedp.NewExecAllocator(runCtx, execAllocatorOptions()...)
@@ -321,14 +355,42 @@ func CapturePageScreenshot(ctx context.Context, targetURL string, width, height,
 	diag := newVisualDiagnostics()
 	_ = chromedp.Listen(browserCtx, diag.handleEvent)
 
-	var metrics visualContentMetrics
-	var pngBuf []byte
-	err := chromedp.Do(browserCtx,
+	initActions := []chromedp.Action[chromedp.Void]{
 		chromedp.EmulateViewport(int64(width), int64(height)),
+	}
+	if initScript := strings.TrimSpace(opts.InitScript); initScript != "" {
+		initActions = append(initActions, chromedp.Func(func(actCtx context.Context, t *chromedp.Target) error {
+			_, err := cdp.Call(actCtx, t, page.AddScriptToEvaluateOnNewDocument, page.AddScriptToEvaluateOnNewDocumentParams{
+				Source: initScript,
+			})
+			return err
+		}))
+	}
+	initActions = append(initActions,
 		chromedp.Navigate(urlToVisit),
 		chromedp.WaitReady("body"),
 		chromedp.Sleep(time.Duration(waitMS)*time.Millisecond),
 	)
+
+	var metrics visualContentMetrics
+	var pngBuf []byte
+	var actionLogs []string
+
+	err := chromedp.Do(browserCtx, initActions...)
+	if err == nil && len(opts.Actions) > 0 {
+		limit := min(len(opts.Actions), maxCaptureActions)
+		for idx := range limit {
+			act := opts.Actions[idx]
+			stepLog, stepErr := runPageCaptureAction(browserCtx, idx+1, act)
+			if stepLog != "" {
+				actionLogs = append(actionLogs, stepLog)
+			}
+			if stepErr != nil {
+				actionLogs = append(actionLogs, fmt.Sprintf("第 %d 步(%s)失败: %v", idx+1, act.Type, stepErr))
+				break
+			}
+		}
+	}
 	if err == nil {
 		metrics, err = chromedp.Run(browserCtx, chromedp.Evaluate[visualContentMetrics](visualMetricsJS))
 	}
@@ -349,11 +411,138 @@ func CapturePageScreenshot(ctx context.Context, targetURL string, width, height,
 		VisualMedia:   metrics.VisualMedia,
 		ScrollWidth:   metrics.ScrollWidth,
 		InnerWidth:    metrics.InnerWidth,
+		ActionLogs:    actionLogs,
 		JSErrors:      snap.jsErrors,
 		ConsoleErrors: snap.consoleErrors,
 		HTTPErrors:    snap.httpErrors,
 		NetErrors:     snap.netErrors,
 	}, nil
+}
+
+// runPageCaptureAction 在当前无头浏览器上下文中执行单步通用页面交互，兼容原生 HTML 与主流前端框架事件监听。
+func runPageCaptureAction(ctx context.Context, step int, act PageCaptureAction) (string, error) {
+	actType := strings.ToLower(strings.TrimSpace(act.Type))
+	switch actType {
+	case "wait":
+		ms := max(50, min(5000, act.WaitMS))
+		if err := chromedp.Do(ctx, chromedp.Sleep(time.Duration(ms)*time.Millisecond)); err != nil {
+			return "", err
+		}
+		return fmt.Sprintf("#%d wait %dms", step, ms), nil
+	case "click":
+		sel := strings.TrimSpace(act.Selector)
+		if sel == "" {
+			return "", fmt.Errorf("click 动作缺少 selector")
+		}
+		selJSON, _ := json.Marshal(sel)
+		js := fmt.Sprintf(`(() => {
+			const el = document.querySelector(%s);
+			if (!el) return { ok: false, msg: '未找到元素' };
+			el.scrollIntoView({ block: 'center', inline: 'nearest' });
+			el.click();
+			return { ok: true, msg: (el.innerText || el.getAttribute('aria-label') || el.tagName || '').trim().slice(0, 60) };
+		})()`, string(selJSON))
+		res, err := chromedp.Run(ctx, chromedp.Evaluate[struct {
+			OK  bool   `json:"ok"`
+			Msg string `json:"msg"`
+		}](js))
+		if err != nil {
+			return "", err
+		}
+		if !res.OK {
+			return "", fmt.Errorf("选择器 %q %s", sel, res.Msg)
+		}
+		if act.WaitMS > 0 {
+			_ = chromedp.Do(ctx, chromedp.Sleep(time.Duration(min(act.WaitMS, 5000))*time.Millisecond))
+		} else {
+			_ = chromedp.Do(ctx, chromedp.Sleep(150*time.Millisecond))
+		}
+		return fmt.Sprintf("#%d click %q -> %s", step, sel, res.Msg), nil
+	case "fill":
+		sel := strings.TrimSpace(act.Selector)
+		if sel == "" {
+			return "", fmt.Errorf("fill 动作缺少 selector")
+		}
+		selJSON, _ := json.Marshal(sel)
+		valJSON, _ := json.Marshal(act.Value)
+		js := fmt.Sprintf(`(() => {
+			const el = document.querySelector(%s);
+			if (!el) return { ok: false, msg: '未找到输入元素' };
+			el.scrollIntoView({ block: 'center', inline: 'nearest' });
+			el.focus();
+			const proto = Object.getPrototypeOf(el);
+			const desc = proto && Object.getOwnPropertyDescriptor(proto, 'value');
+			if (desc && typeof desc.set === 'function') { desc.set.call(el, %s); } else { el.value = %s; }
+			el.dispatchEvent(new Event('input', { bubbles: true }));
+			el.dispatchEvent(new Event('change', { bubbles: true }));
+			return { ok: true, msg: 'filled' };
+		})()`, string(selJSON), string(valJSON), string(valJSON))
+		res, err := chromedp.Run(ctx, chromedp.Evaluate[struct {
+			OK  bool   `json:"ok"`
+			Msg string `json:"msg"`
+		}](js))
+		if err != nil {
+			return "", err
+		}
+		if !res.OK {
+			return "", fmt.Errorf("选择器 %q %s", sel, res.Msg)
+		}
+		if act.WaitMS > 0 {
+			_ = chromedp.Do(ctx, chromedp.Sleep(time.Duration(min(act.WaitMS, 5000))*time.Millisecond))
+		} else {
+			_ = chromedp.Do(ctx, chromedp.Sleep(120*time.Millisecond))
+		}
+		return fmt.Sprintf("#%d fill %q", step, sel), nil
+	case "scroll":
+		sel := strings.TrimSpace(act.Selector)
+		if sel != "" {
+			selJSON, _ := json.Marshal(sel)
+			js := fmt.Sprintf(`(() => {
+				const el = document.querySelector(%s);
+				if (!el) return false;
+				el.scrollIntoView({ block: 'center', inline: 'nearest' });
+				return true;
+			})()`, string(selJSON))
+			ok, err := chromedp.Run(ctx, chromedp.Evaluate[bool](js))
+			if err != nil {
+				return "", err
+			}
+			if !ok {
+				return "", fmt.Errorf("未找到滚动目标 %q", sel)
+			}
+			return fmt.Sprintf("#%d scroll -> %q", step, sel), nil
+		}
+		js := fmt.Sprintf(`(() => { window.scrollTo(0, %d); return true; })()`, act.ScrollY)
+		if _, err := chromedp.Run(ctx, chromedp.Evaluate[bool](js)); err != nil {
+			return "", err
+		}
+		return fmt.Sprintf("#%d scroll y=%d", step, act.ScrollY), nil
+	case "eval":
+		script := strings.TrimSpace(act.Script)
+		if script == "" {
+			return "", fmt.Errorf("eval 动作缺少 script")
+		}
+		wrapped := fmt.Sprintf(`(() => {
+			try {
+				const r = (function(){ %s })();
+				if (r === undefined) return 'undefined';
+				if (typeof r === 'string') return r.slice(0, 300);
+				return JSON.stringify(r).slice(0, 300);
+			} catch (e) {
+				return 'ERR: ' + String(e && e.message || e);
+			}
+		})()`, script)
+		out, err := chromedp.Run(ctx, chromedp.Evaluate[string](wrapped))
+		if err != nil {
+			return "", err
+		}
+		if act.WaitMS > 0 {
+			_ = chromedp.Do(ctx, chromedp.Sleep(time.Duration(min(act.WaitMS, 5000))*time.Millisecond))
+		}
+		return fmt.Sprintf("#%d eval -> %s", step, out), nil
+	default:
+		return "", fmt.Errorf("不支持的动作类型 %q（支持 click | fill | wait | scroll | eval）", act.Type)
+	}
 }
 
 // RunVisualSmokeCheck 使用官方 chromedp 对静态站点目录或目标预览地址执行真实无头浏览器体检：

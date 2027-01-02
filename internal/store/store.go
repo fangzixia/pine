@@ -98,6 +98,7 @@ type Repository interface {
 
 	CreateResource(ctx context.Context, r domain.ProjectResource) (domain.ProjectResource, error)
 	CreateEnvVar(ctx context.Context, v domain.ProjectEnvVar) (domain.ProjectEnvVar, error)
+	DeleteEnvVar(ctx context.Context, orgID, projectID, envID string) error
 	GetProjectEnvVarRaw(ctx context.Context, orgID, projectID, key string) (plainValue string, secretID string, err error)
 	UpdateDeployTarget(ctx context.Context, orgID, projectID, provider string) error
 
@@ -142,6 +143,8 @@ type Repository interface {
 	UpdateLLMProviderWebSearch(ctx context.Context, orgID, providerID string, enabled bool) (domain.OrgLLMProvider, error)
 	DeleteLLMProvider(ctx context.Context, orgID, providerID string) error
 	UpdateEncryptedSecret(ctx context.Context, orgID, secretID string, ciphertext, nonce []byte, expiresAt *time.Time) error
+	TouchSecretUsed(ctx context.Context, orgID, secretID string) error
+	DeleteSecret(ctx context.Context, orgID, secretID string) error
 	DeleteSecretsByKind(ctx context.Context, orgID, kind string) error
 	GetOrgSettings(ctx context.Context, orgID string) (map[string]any, error)
 	UpdateOrgSettings(ctx context.Context, orgID string, settings map[string]any) error

@@ -258,6 +258,13 @@ export class PineDevicePreview extends LitElement {
               ${this.url || '预览环境等待生成'}
             </span>
             <span class="env-pill">${this.envBadge}</span>
+            ${iframeSrc && !crossOrigin
+              ? html`<span
+                  class="env-pill"
+                  title="当前为同源安全沙箱预览，麦克风、摄像头与本地存储等能力受限，请点击右侧新窗口打开"
+                  >受限沙箱</span
+                >`
+              : null}
           </div>
 
           <div class="seg">

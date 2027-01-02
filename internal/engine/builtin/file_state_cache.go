@@ -1,4 +1,4 @@
-package agent
+package builtin
 
 import (
 	"context"
@@ -13,7 +13,7 @@ import (
 	"sync"
 	"time"
 
-	"pine/internal/agent/harness"
+	"pine/internal/engine/builtin/harness"
 	"pine/internal/sandbox"
 )
 
@@ -286,7 +286,8 @@ func (c *fileStateCache) evictLocked() {
 
 // buildSandboxToolResultPersister 构造将超大工具输出写入沙箱 /tmp/pine-tool-results/ 的落盘回调，
 // 避免污染工作区 git 状态，同时允许模型通过 read_file 或 run_command 按需精准回查任意片段。
-func buildSandboxToolResultPersister(sbx sandbox.Provider, sandboxID string) harness.ToolResultPersister {
+// BuildSandboxToolResultPersister 返回将超大工具输出写入沙箱 /tmp/pine-tool-results/ 的持久化函数。
+func BuildSandboxToolResultPersister(sbx sandbox.Provider, sandboxID string) harness.ToolResultPersister {
 	if sbx == nil || strings.TrimSpace(sandboxID) == "" || isFileOnlyWorkspace(sbx) {
 		return nil
 	}

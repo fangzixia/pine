@@ -5,11 +5,12 @@ import (
 	"context"
 	"fmt"
 	"strings"
-	"sync"
 	"time"
 
-	"pine/internal/agent/harness"
 	"pine/internal/domain"
+	"pine/internal/engine"
+	"pine/internal/engine/builtin"
+	"pine/internal/engine/builtin/harness"
 	"pine/internal/llm"
 	"pine/internal/mcp"
 	"pine/internal/sandbox"
@@ -28,11 +29,12 @@ type Event struct {
 // ExecuteRequest 描述一次需求开发、追改或会话续跑请求。
 type ExecuteRequest struct {
 	SandboxID            string
-	Engine               EngineConfig // 系统 AI 引擎配置（builtin | codex | antigravity，三者平级可互相替换）
+	Engine               engine.Config // 系统 AI 引擎配置（builtin | codex | antigravity | codebuddy | cursor）
 	Title                string
 	Description          string
 	ClarifiedPRD         string // 已确认的需求说明（放入首条 User 消息，避免污染稳定 System 前缀缓存）
 	AttachmentsSummary   string // 参考附件与原型摘要（放入首条 User 消息）
+	Attachments          []domain.RequirementAttachment
 	WorkspaceTreeIndex   string // 预扫描的工作区目录树索引（放入首条 User 消息）
 	ProjectType          string // web | backend | desktop | cli
 	Instruction          string
@@ -49,6 +51,7 @@ type ExecuteRequest struct {
 	MaxTotalTokens       int64         // 可选财务/Token 预算熔断上限，<=0 时默认 4,000,000
 	PromptCacheKey       string        // 可选稳定缓存路由键（如会话 ID）
 	ResumeMessages       []llm.Message // 若从历史 AgentSession 恢复，传入完整检查点消息
+	ResumeExternalID     string        // 若外部引擎续跑同一需求，传入上一轮持久化的原生会话/线程 ID
 	LastActivityAt       time.Time     // 可选：会话检查点上次活跃时间，用于冷缓存恢复微压缩
 	SteerProvider        harness.SteerProvider
 	OnTodosUpdate        func([]domain.AgentTodo)
@@ -60,7 +63,7 @@ type ExecuteRequest struct {
 	ProjectID            string
 	RequirementID        string
 	MemoryIndex          string
-	MemoryStore          MemoryStore
+	MemoryStore          builtin.MemoryStore
 	MCPServers           []domain.MCPServer
 	MCPCreds             map[string]mcp.Credentials
 	OnEvent              func(Event)
@@ -80,102 +83,24 @@ type ExecuteResult struct {
 	TokenOutput        int64
 	LastInputTokens    int64
 	StopReason         string // completed | suspended | canceled | timeout
+	ExternalSessionID  string // 外部系统引擎原生会话/线程 ID，供后续轮次持久化续跑
 	SuspendKind        string // approval | question
 	SuspendData        map[string]any
 	FileChanges        []domain.FileChange
 }
 
-// DualExecutor 依据项目或需求配置调度 Built-in Thin Harness 或外部官方 Coding CLI（Antigravity / Codex）。
+// DualExecutor 通过统一五引擎注册表调度 Pine 自研内置 Harness 与四大外部官方引擎（Codex / Antigravity / CodeBuddy / Cursor）。
 type DualExecutor struct {
-	runner  *harness.Runner
 	gateway *llm.Gateway
 }
 
-// NewDualExecutor 创建双模式执行器。
+// NewDualExecutor 创建统一系统引擎执行器。
 func NewDualExecutor(gateway *llm.Gateway) *DualExecutor {
-	return &DualExecutor{
-		runner:  harness.NewRunner(gateway),
-		gateway: gateway,
-	}
+	return &DualExecutor{gateway: gateway}
 }
 
-// Execute 在隔离沙箱内按当前系统 AI 引擎（builtin | codex | antigravity）执行编码与自主验证任务。
+// Execute 在隔离沙箱内按当前系统 AI 引擎（builtin | codex | antigravity | codebuddy | cursor）执行编码与自主验证任务。
 func (d *DualExecutor) Execute(ctx context.Context, sbx sandbox.Provider, req ExecuteRequest) (*ExecuteResult, error) {
-	if req.Engine.IsExternal() {
-		return d.executeWithEngine(ctx, sbx, req)
-	}
-
-	state := newCodingToolState()
-	tools := buildCodingToolRegistry(sbx, req.SandboxID, state)
-	if req.MemoryStore != nil {
-		RegisterMemoryTools(tools, req.MemoryStore, MemoryToolOptions{
-			OrganizationID: req.OrganizationID,
-			ProjectID:      req.ProjectID,
-			RequirementID:  req.RequirementID,
-			ReadOnly:       false,
-			AllowOrgWrite:  false,
-		})
-	}
-	if len(req.MCPServers) > 0 {
-		pool := mcp.NewClient().OpenPool(ctx, req.MCPServers, req.MCPCreds)
-		defer pool.Close()
-		pool.RegisterIntoHarness(tools)
-	}
-
-	sysPrompt := buildCodingSystemPrompt(req)
-	mainLLM := req.LLMRequest
-	if strings.TrimSpace(req.PromptCacheKey) != "" && strings.TrimSpace(mainLLM.PromptCacheKey) == "" {
-		mainLLM.PromptCacheKey = strings.TrimSpace(req.PromptCacheKey)
-	}
-	compactLLM := req.CompactionLLMRequest
-	if compactLLM == nil {
-		compactLLM = req.ReadOnlyLLMRequest
-	}
-	maxTokens := req.MaxTotalTokens
-	if maxTokens <= 0 {
-		maxTokens = 4_000_000
-	}
-
-	var todosMu sync.Mutex
-	var latestTodos []domain.AgentTodo
-	harness.RegisterCollabTools(tools, harness.CollabOptions{
-		Runner:               d.runner,
-		ParentAgentID:        "main",
-		CurrentDepth:         0,
-		BaseLLMRequest:       mainLLM,
-		ReadOnlyLLMRequest:   req.ReadOnlyLLMRequest,
-		CompactionLLMRequest: compactLLM,
-		ParentMaxTokens:      maxTokens,
-		BaseSystemHint:       buildCodingEnvSummary(req),
-		OnTodosUpdate: func(todos []domain.AgentTodo) {
-			todosMu.Lock()
-			latestTodos = append([]domain.AgentTodo(nil), todos...)
-			todosMu.Unlock()
-			if req.OnTodosUpdate != nil {
-				req.OnTodosUpdate(todos)
-			}
-		},
-	})
-
-	stateAnchorProvider := func() string {
-		todosMu.Lock()
-		todosSnap := append([]domain.AgentTodo(nil), latestTodos...)
-		todosMu.Unlock()
-		if len(todosSnap) == 0 {
-			return ""
-		}
-		var sb strings.Builder
-		sb.WriteString("当前任务清单（TodoList）：\n")
-		for _, td := range todosSnap {
-			fmt.Fprintf(&sb, "- [%s] %s", td.Status, td.Title)
-			if td.Note != "" {
-				fmt.Fprintf(&sb, "（%s）", td.Note)
-			}
-			sb.WriteByte('\n')
-		}
-		return strings.TrimSpace(sb.String())
-	}
-
 	var initialMsgs []llm.Message
 	if len(req.ResumeMessages) > 0 {
 		initialMsgs = append(initialMsgs, req.ResumeMessages...)
@@ -188,118 +113,117 @@ func (d *DualExecutor) Execute(ctx context.Context, sbx sandbox.Provider, req Ex
 		}, req.LLMRequest.Messages...)
 	}
 
-	runRes, err := d.runner.Run(ctx, harness.RunRequest{
-		AgentID:              "main",
-		ContextWindowTokens:  llm.ResolveContextWindowTokens(mainLLM.Model),
-		LLMRequest:           mainLLM,
-		CompactionLLMRequest: compactLLM,
-		SystemPrompt:         sysPrompt,
-		Messages:             initialMsgs,
-		LastActivityAt:       req.LastActivityAt,
-		Tools:                tools,
-		CanUseTool:           MainFlowMemoryReadOnlyGate(),
-		Timeout:              req.Timeout,
-		MaxTotalTokens:       maxTokens,
-		SteerProvider:        req.SteerProvider,
-		StateAnchorProvider:  stateAnchorProvider,
-		PostCompactRestoreProvider: func() string {
-			return state.fileCache.buildPostCompactRestore(ctx, sbx, req.SandboxID)
-		},
-		ToolResultPersister: buildSandboxToolResultPersister(sbx, req.SandboxID),
-		OnTurnComplete: func(turn int, toolCalls int, msgs []llm.Message, totalIn, totalOut, lastIn int64) {
-			if req.OnTurnComplete != nil {
-				req.OnTurnComplete(turn, toolCalls, msgs, totalIn, totalOut, lastIn)
-			}
-			if req.OnEvent != nil {
-				snap := state.snapshot()
-				var curAdds, curDels int
-				for _, fc := range snap {
-					curAdds += fc.Additions
-					curDels += fc.Deletions
-				}
-				req.OnEvent(Event{
-					Kind: "stats",
-					Text: fmt.Sprintf("实时统计：第 %d 轮推理 · %d 次工具调用 · +%d / -%d 行", turn, toolCalls, curAdds, curDels),
-					Meta: map[string]any{
-						"turns":         turn,
-						"tool_calls":    toolCalls,
-						"additions":     curAdds,
-						"deletions":     curDels,
-						"files_changed": len(snap),
-					},
-				})
-			}
-		},
-		OnEvent: func(ev harness.Event) {
-			if req.OnEvent != nil {
-				req.OnEvent(Event{
-					Kind:          ev.Kind,
-					Text:          ev.Text,
-					AgentID:       ev.AgentID,
-					ParentAgentID: ev.ParentAgentID,
-					ToolName:      ev.ToolName,
-					Meta:          ev.Meta,
-				})
-			}
+	var engineAtts []engine.AttachmentFile
+	for _, a := range req.Attachments {
+		if strings.TrimSpace(a.ContentBase64) == "" {
+			continue
+		}
+		engineAtts = append(engineAtts, engine.AttachmentFile{
+			Name:          a.Name,
+			MimeType:      a.MimeType,
+			Kind:          a.Kind,
+			ContentBase64: a.ContentBase64,
+		})
+	}
+	cliPrompt := buildCLITaskPrompt(req)
+	resumeExternalID := strings.TrimSpace(req.ResumeExternalID)
+	if resumeExternalID != "" && strings.TrimSpace(req.Instruction) != "" {
+		cliPrompt = fmt.Sprintf("## 本轮追改/补充指令\n\n%s\n\n请基于已有会话上下文与当前工作区完成上述变更及必要验证，并用简洁中文汇报结果。\n", strings.TrimSpace(req.Instruction))
+	}
+
+	runRes, err := runSystemEngine(ctx, d.gateway, sbx, req.SandboxID, req.Engine, systemEngineRunOpts{
+		Prompt:          cliPrompt,
+		ReadOnly:        false,
+		Timeout:         req.Timeout,
+		SteerProvider:   req.SteerProvider,
+		OnEvent:         req.OnEvent,
+		OnTodosUpdate:   req.OnTodosUpdate,
+		ResumeSessionID: resumeExternalID,
+		SystemAppendix:  strings.TrimSpace(req.CodingGuidelines),
+		Attachments:     engineAtts,
+		Builtin: &builtin.RunSpec{
+			AgentID:              "main",
+			LLMRequest:           req.LLMRequest,
+			ReadOnlyLLMRequest:   req.ReadOnlyLLMRequest,
+			CompactionLLMRequest: req.CompactionLLMRequest,
+			SystemPrompt:         buildCodingSystemPrompt(req),
+			Messages:             initialMsgs,
+			PromptCacheKey:       req.PromptCacheKey,
+			LastActivityAt:       req.LastActivityAt,
+			MaxTotalTokens:       req.MaxTotalTokens,
+			AllowCollab:          true,
+			CollabSystemHint:     buildCodingEnvSummary(req),
+			MemoryStore:          req.MemoryStore,
+			MemoryOrgID:          req.OrganizationID,
+			MemoryProjectID:      req.ProjectID,
+			MemoryRequirementID:  req.RequirementID,
+			MemoryReadOnly:       false,
+			CanUseTool:           builtin.MainFlowMemoryReadOnlyGate(),
+			MCPServers:           req.MCPServers,
+			MCPCreds:             req.MCPCreds,
+			EnableStatsEvent:     true,
+			CaptureMemoryFork:    true,
+			OnTurnComplete:       req.OnTurnComplete,
 		},
 	})
 
-	changes := state.snapshot()
-	var adds, dels int
-	for _, fc := range changes {
-		adds += fc.Additions
-		dels += fc.Deletions
+	var meta *builtin.RunMeta
+	if runRes != nil {
+		meta, _ = runRes.BuiltinMeta.(*builtin.RunMeta)
 	}
 	if err != nil {
 		if runRes != nil {
-			return &ExecuteResult{
-				Messages:         runRes.Messages,
-				CompactedSummary: runRes.CompactedSummary,
-				Turns:            runRes.Turns,
-				ToolCalls:        runRes.ToolCalls,
-				Additions:        adds,
-				Deletions:        dels,
-				TokenInput:       runRes.TokenInput,
-				TokenOutput:      runRes.TokenOutput,
-				LastInputTokens:  runRes.LastInputTokens,
-				StopReason:       runRes.StopReason,
-				FileChanges:      changes,
-			}, err
+			out := &ExecuteResult{
+				Turns:             runRes.Turns,
+				ToolCalls:         runRes.ToolCalls,
+				TokenInput:        runRes.TokenInput,
+				TokenOutput:       runRes.TokenOutput,
+				LastInputTokens:   runRes.LastInputTokens,
+				StopReason:        runRes.StopReason,
+				ExternalSessionID: runRes.SessionID,
+				FileChanges:       runRes.FileChanges,
+			}
+			if meta != nil {
+				out.Messages = meta.Messages
+				out.CompactedSummary = meta.CompactedSummary
+				out.Additions = meta.Additions
+				out.Deletions = meta.Deletions
+			}
+			return out, err
 		}
 		return nil, err
 	}
 
-	summary := runRes.Summary
+	summary := strings.TrimSpace(runRes.Output)
 	if summary == "" {
-		summary = fmt.Sprintf("已完成 %d 轮推理、%d 次工具调用，变更 %d 个文件", runRes.Turns, runRes.ToolCalls, len(changes))
+		if req.Engine.IsExternal() {
+			summary = req.Engine.DisplayLabel() + " 已完成编码与自检任务。"
+		} else {
+			summary = fmt.Sprintf("已完成 %d 轮推理、%d 次工具调用，变更 %d 个文件", runRes.Turns, runRes.ToolCalls, len(runRes.FileChanges))
+		}
 	}
 
-	var memForkSnap *harness.ForkSnapshot
-	if req.MemoryStore != nil &&
-		runRes.CacheSnapshot != nil &&
-		runRes.StopReason != "suspended" &&
-		runRes.StopReason != "canceled" &&
-		(runRes.Turns >= 2 || runRes.ToolCalls > 0) {
-		memForkSnap = runRes.CacheSnapshot
+	out := &ExecuteResult{
+		Summary:           summary,
+		Turns:             max(1, runRes.Turns),
+		ToolCalls:         runRes.ToolCalls,
+		TokenInput:        runRes.TokenInput,
+		TokenOutput:       runRes.TokenOutput,
+		LastInputTokens:   runRes.LastInputTokens,
+		StopReason:        runRes.StopReason,
+		ExternalSessionID: runRes.SessionID,
+		FileChanges:       runRes.FileChanges,
 	}
-
-	return &ExecuteResult{
-		Summary:            summary,
-		CompactedSummary:   runRes.CompactedSummary,
-		Messages:           runRes.Messages,
-		MemoryForkSnapshot: memForkSnap,
-		Turns:              runRes.Turns,
-		ToolCalls:          runRes.ToolCalls,
-		Additions:          adds,
-		Deletions:          dels,
-		TokenInput:         runRes.TokenInput,
-		TokenOutput:        runRes.TokenOutput,
-		LastInputTokens:    runRes.LastInputTokens,
-		StopReason:         runRes.StopReason,
-		SuspendKind:        runRes.SuspendKind,
-		SuspendData:        runRes.SuspendData,
-		FileChanges:        changes,
-	}, nil
+	if meta != nil {
+		out.CompactedSummary = meta.CompactedSummary
+		out.Messages = meta.Messages
+		out.MemoryForkSnapshot = meta.MemoryForkSnapshot
+		out.Additions = meta.Additions
+		out.Deletions = meta.Deletions
+		out.SuspendKind = meta.SuspendKind
+		out.SuspendData = meta.SuspendData
+	}
+	return out, nil
 }
 
 func buildCodingEnvSummary(req ExecuteRequest) string {
@@ -366,7 +290,7 @@ func buildCodingSystemPrompt(req ExecuteRequest) string {
 		sb.WriteString("\n")
 	}
 	if req.MemoryStore != nil || strings.TrimSpace(req.MemoryIndex) != "" {
-		sb.WriteString(FormatMemoryPromptSection(req.MemoryIndex))
+		sb.WriteString(builtin.FormatMemoryPromptSection(req.MemoryIndex))
 	}
 	return sb.String()
 }

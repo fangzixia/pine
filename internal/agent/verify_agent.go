@@ -15,8 +15,10 @@ import (
 	"sync/atomic"
 	"time"
 
-	"pine/internal/agent/harness"
 	"pine/internal/domain"
+	"pine/internal/engine"
+	"pine/internal/engine/builtin"
+	"pine/internal/engine/builtin/harness"
 	"pine/internal/llm"
 	"pine/internal/sandbox"
 	"pine/internal/timeutil"
@@ -55,8 +57,8 @@ type VerifyRequest struct {
 	ProjectID              string
 	RequirementID          string
 	MemoryIndex            string
-	MemoryStore            MemoryStore
-	Engine                 EngineConfig
+	MemoryStore            builtin.MemoryStore
+	Engine                 engine.Config
 	LLMRequest             llm.ChatRequest
 	Timeout                time.Duration
 	OnEvent                func(Event)
@@ -65,7 +67,7 @@ type VerifyRequest struct {
 // VerifyReportSummary 表示持久化在验收报告中的独立验收核验摘要（不维护逐条结构化状态）。
 type VerifyReportSummary struct {
 	Passed             bool     `json:"passed"`
-	Status             string   `json:"status,omitempty"` // passed | failed | timed_out | error | mock
+	Status             string   `json:"status,omitempty"` // passed | failed | timed_out | budget_exceeded | error | mock
 	Tier               string   `json:"tier,omitempty"`   // quick_review | deep_verify
 	Summary            string   `json:"summary"`
 	VerificationMethod string   `json:"verification_method"` // unit_test | api_probe | cli_check | web_preview | mixed
@@ -185,33 +187,15 @@ func (v *VerifyAgent) Execute(ctx context.Context, req VerifyRequest) (*VerifyRe
 	remaining := max(totalTimeout-time.Since(start), 60*time.Second)
 	softLead := min(40*time.Second, remaining/4)
 
-	restoreWorkspace := snapshotVerifyWorkspaceGuard(ctx, req.Sandbox, req.SandboxID)
+	var verifyToolState *builtin.CodingToolState
+	if req.Sandbox != nil && strings.TrimSpace(req.SandboxID) != "" {
+		verifyToolState = builtin.NewCodingToolState()
+	}
+
+	restoreWorkspace := snapshotVerifyWorkspaceGuard(ctx, req.Sandbox, req.SandboxID, verifyToolState)
 	defer restoreWorkspace()
 
-	tools := harness.NewRegistry()
-	var verifyToolState *codingToolState
-	if req.Sandbox != nil && strings.TrimSpace(req.SandboxID) != "" {
-		// 角色职责隔离：移除文件写入工具，保留代码读取与命令执行能力供智能体自主验证。
-		verifyToolState = newCodingToolState()
-		baseTools := buildCodingToolRegistry(req.Sandbox, req.SandboxID, verifyToolState)
-		tools = baseTools.CloneExcluding("edit_file", "write_file", "apply_patch")
-		if strings.EqualFold(strings.TrimSpace(req.ProjectType), "web") {
-			registerVisualScreenshotTool(tools, req.Sandbox, req.SandboxID, req.PreviewServiceURL, verifyToolState)
-		}
-	}
-
 	var submitted atomic.Pointer[verifySubmissionPayload]
-	registerVerifySubmitTool(tools, &submitted, false)
-	if req.MemoryStore != nil {
-		RegisterMemoryTools(tools, req.MemoryStore, MemoryToolOptions{
-			OrganizationID: req.OrganizationID,
-			ProjectID:      req.ProjectID,
-			RequirementID:  req.RequirementID,
-			ReadOnly:       false,
-			AllowOrgWrite:  false,
-		})
-	}
-
 	verifyLLM := req.LLMRequest
 	if strings.TrimSpace(verifyLLM.PromptCacheKey) == "" && strings.TrimSpace(req.RequirementID) != "" {
 		verifyLLM.PromptCacheKey = "pine:verify:" + strings.TrimSpace(req.RequirementID)
@@ -223,43 +207,51 @@ func (v *VerifyAgent) Execute(ctx context.Context, req VerifyRequest) (*VerifyRe
 		Text: fmt.Sprintf("独立验收测试智能体已启动深度核验（模型：%s，只读隔离环境），开始核验需求产出...", verifyLLM.Model),
 	})
 
-	runWithImages := func(imgs []llm.ImagePart) (*harness.RunResult, error) {
+	runWithImages := func(imgs []llm.ImagePart) (*engine.RunResult, error) {
 		userPrompt := buildVerifyUserPrompt(req, len(imgs) > 0, deepFocus)
-		var restoreFn func() string
-		if verifyToolState != nil {
-			restoreFn = func() string {
-				return verifyToolState.fileCache.buildPostCompactRestore(ctx, req.Sandbox, req.SandboxID)
-			}
-		}
-		return v.runner.Run(ctx, harness.RunRequest{
-			AgentID:                    "verifier",
-			ContextWindowTokens:        llm.ResolveContextWindowTokens(verifyLLM.Model),
-			LLMRequest:                 verifyLLM,
-			SystemPrompt:               sysPrompt,
-			Messages:                   []llm.Message{{Role: "user", Content: userPrompt, Images: imgs}},
-			Tools:                      tools,
-			CanUseTool:                 MainFlowMemoryReadOnlyGate(),
-			Timeout:                    remaining,
-			SoftDeadlineLead:           softLead,
-			MaxTotalTokens:             800_000,
-			RequireToolStop:            true,
-			PostCompactRestoreProvider: restoreFn,
-			ToolResultPersister:        buildSandboxToolResultPersister(req.Sandbox, req.SandboxID),
-			OnEvent: func(ev harness.Event) {
-				emit(Event{
-					Kind:          ev.Kind,
-					Text:          ev.Text,
-					AgentID:       ev.AgentID,
-					ParentAgentID: ev.ParentAgentID,
-					ToolName:      ev.ToolName,
-					Meta:          ev.Meta,
-				})
+		return runSystemEngine(ctx, v.gateway, req.Sandbox, req.SandboxID, req.Engine, systemEngineRunOpts{
+			ReadOnly: true,
+			Timeout:  remaining,
+			OnEvent:  emit,
+			Builtin: &builtin.RunSpec{
+				AgentID:          "verifier",
+				LLMRequest:       verifyLLM,
+				SystemPrompt:     sysPrompt,
+				Messages:         []llm.Message{{Role: "user", Content: userPrompt, Images: imgs}},
+				ExcludeTools:     []string{"edit_file", "write_file", "apply_patch"},
+				SoftDeadlineLead: softLead,
+				MaxTotalTokens:   800_000,
+				RequireToolStop:  true,
+				ToolState:        verifyToolState,
+				RegisterExtraTools: func(reg *harness.Registry, st *builtin.CodingToolState) {
+					if req.Sandbox != nil && strings.TrimSpace(req.SandboxID) != "" && strings.EqualFold(strings.TrimSpace(req.ProjectType), "web") {
+						builtin.RegisterVisualScreenshotTool(reg, req.Sandbox, req.SandboxID, req.PreviewServiceURL, st)
+					}
+					registerVerifySubmitTool(reg, &submitted, false)
+				},
+				MemoryStore:         req.MemoryStore,
+				MemoryOrgID:         req.OrganizationID,
+				MemoryProjectID:     req.ProjectID,
+				MemoryRequirementID: req.RequirementID,
+				MemoryReadOnly:      false,
+				CanUseTool:          builtin.MainFlowMemoryReadOnlyGate(),
+				CaptureMemoryFork:   true,
 			},
 		})
 	}
 
+	accumulateEngineRun := func(rr *engine.RunResult) {
+		if rr == nil {
+			return
+		}
+		res.Rounds += rr.Turns
+		res.ToolCalls += rr.ToolCalls
+		res.TokenInput += rr.TokenInput
+		res.TokenOutput += rr.TokenOutput
+	}
+
 	runRes, err := runWithImages(images)
-	accumulateRun(runRes)
+	accumulateEngineRun(runRes)
 	// 仅在底层明确报告不支持多模态图片且首轮尚未产出工具调用时，降级纯文本重试。
 	shouldFallbackText := err != nil &&
 		len(images) > 0 &&
@@ -270,14 +262,14 @@ func (v *VerifyAgent) Execute(ctx context.Context, req VerifyRequest) (*VerifyRe
 	if shouldFallbackText {
 		emit(Event{Kind: "info", Text: "当前模型不支持图片输入，已降级为代码与门禁证据核验..."})
 		runRes, err = runWithImages(nil)
-		accumulateRun(runRes)
+		accumulateEngineRun(runRes)
 	}
 	res.DurationMS = time.Since(start).Milliseconds()
 
 	payload := submitted.Load()
-	if payload == nil && runRes != nil && strings.TrimSpace(runRes.Summary) != "" {
+	if payload == nil && runRes != nil && strings.TrimSpace(runRes.Output) != "" {
 		var fallback verifySubmissionPayload
-		if decodeVerifyJSON(runRes.Summary, &fallback) == nil {
+		if decodeVerifyJSON(runRes.Output, &fallback) == nil {
 			payload = &fallback
 		}
 	}
@@ -290,12 +282,10 @@ func (v *VerifyAgent) Execute(ctx context.Context, req VerifyRequest) (*VerifyRe
 		return res, nil
 	}
 
-	if req.MemoryStore != nil &&
-		runRes != nil &&
-		runRes.CacheSnapshot != nil &&
-		runRes.StopReason != "canceled" &&
-		(runRes.Turns >= 2 || runRes.ToolCalls > 0) {
-		res.MemoryForkSnapshot = runRes.CacheSnapshot
+	if runRes != nil {
+		if meta, ok := runRes.BuiltinMeta.(*builtin.RunMeta); ok && meta != nil && meta.MemoryForkSnapshot != nil {
+			res.MemoryForkSnapshot = meta.MemoryForkSnapshot
+		}
 	}
 
 	populateVerifyResult(res, req, payload, "deep_verify")
@@ -493,7 +483,7 @@ func buildQuickVerifySystemPrompt(req VerifyRequest) string {
 	}
 	if strings.TrimSpace(req.MemoryIndex) != "" {
 		sb.WriteString("\n")
-		sb.WriteString(FormatMemoryPromptSection(req.MemoryIndex))
+		sb.WriteString(builtin.FormatMemoryPromptSection(req.MemoryIndex))
 	}
 	return sb.String()
 }
@@ -517,7 +507,7 @@ func buildVerifySystemPrompt(req VerifyRequest) string {
 	}
 	if req.MemoryStore != nil || strings.TrimSpace(req.MemoryIndex) != "" {
 		sb.WriteString("\n")
-		sb.WriteString(FormatMemoryPromptSection(req.MemoryIndex))
+		sb.WriteString(builtin.FormatMemoryPromptSection(req.MemoryIndex))
 	}
 	return sb.String()
 }
@@ -714,9 +704,11 @@ func truncateVerifyRunes(s string, maxLen int) string {
 	return string(rs[:maxLen]) + "..."
 }
 
-// snapshotVerifyWorkspaceGuard 在独立验收进入 Tier 2 深度核验前记录沙箱内各 Git 仓库的干净基线，
-// 并在验收结束时自动回滚核验期间 run_command 意外改动的追踪文件与新产生的未跟踪脏文件，守住只读隔离底线。
-func snapshotVerifyWorkspaceGuard(ctx context.Context, sbx sandbox.Provider, sandboxID string) func() {
+// snapshotVerifyWorkspaceGuard 在独立验收进入 Tier 2 深度核验前记录沙箱内各 Git 仓库干净基线与既有进程快照，
+// 并在验收结束时自动：
+// 1）终止核验期间由 VerifyAgent 派生的托管后台任务与新启动的孤立监听/临时进程，防止污染后续复用沙箱；
+// 2）回滚核验期间 run_command 意外改动的追踪文件与新产生的未跟踪脏文件，守住只读隔离底线。
+func snapshotVerifyWorkspaceGuard(ctx context.Context, sbx sandbox.Provider, sandboxID string, state *builtin.CodingToolState) func() {
 	if sbx == nil || strings.TrimSpace(sandboxID) == "" {
 		return func() {}
 	}
@@ -727,16 +719,45 @@ func snapshotVerifyWorkspaceGuard(ctx context.Context, sbx sandbox.Provider, san
 		Command: `for d in . */; do if [ -d "${d}.git" ]; then echo "===REPO:${d}==="; git -C "$d" status --porcelain 2>/dev/null || true; fi; done`,
 		Timeout: 8 * time.Second,
 	}, nil)
-	if err != nil || res == nil {
-		return func() {}
+	var baselineDirty map[string]map[string]string
+	if err == nil && res != nil {
+		baselineDirty = parseRepoPorcelainPaths(res.Stdout)
 	}
-	baselineDirty := parseRepoPorcelainPaths(res.Stdout)
-	if len(baselineDirty) == 0 {
-		return func() {}
-	}
+	// 快照核验前沙箱中已存在的 PID 集合，避免退出清理时误杀原本运行的预览/业务服务进程。
+	baselinePIDs := snapshotSandboxPIDs(scanCtx, sbx, sandboxID)
+
 	return func() {
-		cleanCtx, cleanCancel := context.WithTimeout(context.Background(), 10*time.Second)
+		cleanCtx, cleanCancel := context.WithTimeout(context.Background(), 12*time.Second)
 		defer cleanCancel()
+
+		// 1. 清理核验期间通过 background=true 登记的托管后台任务。
+		state.StopBGTasks(cleanCtx, sbx, sandboxID)
+
+		// 2. 清理核验期间通过 nohup/& 等方式遗留的新增后台监听进程（排除 PID 1 与核验前已存在的进程）。
+		if len(baselinePIDs) > 0 {
+			afterPIDs := snapshotSandboxPIDs(cleanCtx, sbx, sandboxID)
+			var orphanPIDs []string
+			for pid := range afterPIDs {
+				if pid == "1" {
+					continue
+				}
+				if _, existed := baselinePIDs[pid]; !existed {
+					orphanPIDs = append(orphanPIDs, pid)
+				}
+			}
+			if len(orphanPIDs) > 0 {
+				// 仅向仍在运行且非当前清理命令自身的残留进程发送温和 SIGTERM。
+				_, _ = sbx.Exec(cleanCtx, sandboxID, sandbox.ExecCmd{
+					Command: fmt.Sprintf("for p in %s; do [ \"$p\" != \"$$\" ] && [ -d \"/proc/$p\" ] && kill -TERM \"$p\" 2>/dev/null || true; done", strings.Join(orphanPIDs, " ")),
+					Timeout: 4 * time.Second,
+				}, nil)
+			}
+		}
+
+		// 3. 回滚核验期间意外写入的 Git 仓库脏文件。
+		if len(baselineDirty) == 0 {
+			return
+		}
 		afterRes, aerr := sbx.Exec(cleanCtx, sandboxID, sandbox.ExecCmd{
 			Command: `for d in . */; do if [ -d "${d}.git" ]; then echo "===REPO:${d}==="; git -C "$d" status --porcelain 2>/dev/null || true; fi; done`,
 			Timeout: 8 * time.Second,
@@ -762,25 +783,43 @@ func snapshotVerifyWorkspaceGuard(ctx context.Context, sbx sandbox.Provider, san
 			if len(restoreTracked) > 0 {
 				var qPaths []string
 				for _, p := range restoreTracked {
-					qPaths = append(qPaths, shellSingleQuote(p))
+					qPaths = append(qPaths, engine.ShellQuote(p))
 				}
 				_, _ = sbx.Exec(cleanCtx, sandboxID, sandbox.ExecCmd{
-					Command: fmt.Sprintf("git -C %s checkout -- %s", shellSingleQuote(repoDir), strings.Join(qPaths, " ")),
+					Command: fmt.Sprintf("git -C %s checkout -- %s", engine.ShellQuote(repoDir), strings.Join(qPaths, " ")),
 					Timeout: 5 * time.Second,
 				}, nil)
 			}
 			if len(removeUntracked) > 0 {
 				var qPaths []string
 				for _, p := range removeUntracked {
-					qPaths = append(qPaths, shellSingleQuote(p))
+					qPaths = append(qPaths, engine.ShellQuote(p))
 				}
 				_, _ = sbx.Exec(cleanCtx, sandboxID, sandbox.ExecCmd{
-					Command: fmt.Sprintf("git -C %s clean -fd -- %s", shellSingleQuote(repoDir), strings.Join(qPaths, " ")),
+					Command: fmt.Sprintf("git -C %s clean -fd -- %s", engine.ShellQuote(repoDir), strings.Join(qPaths, " ")),
 					Timeout: 5 * time.Second,
 				}, nil)
 			}
 		}
 	}
+}
+
+// snapshotSandboxPIDs 采集沙箱内当前监听或后台常驻的进程 PID 集合，供验收结束时精准回收新增残留进程。
+func snapshotSandboxPIDs(ctx context.Context, sbx sandbox.Provider, sandboxID string) map[string]struct{} {
+	res, err := sbx.Exec(ctx, sandboxID, sandbox.ExecCmd{
+		Command: `for p in /proc/[0-9]*; do pid=${p#/proc/}; [ "$pid" = "$$" ] && continue; [ -r "$p/stat" ] && echo "$pid"; done`,
+		Timeout: 4 * time.Second,
+	}, nil)
+	if err != nil || res == nil {
+		return nil
+	}
+	out := make(map[string]struct{})
+	for line := range strings.SplitSeq(res.Stdout, "\n") {
+		if pid := strings.TrimSpace(line); pid != "" {
+			out[pid] = struct{}{}
+		}
+	}
+	return out
 }
 
 func parseRepoPorcelainPaths(raw string) map[string]map[string]string {
@@ -842,7 +881,7 @@ func (v *VerifyAgent) executeWithExternalEngine(ctx context.Context, req VerifyR
 		sb.WriteString("## 客观门禁摘要\n\n" + gs + "\n\n")
 	}
 	if ge := strings.TrimSpace(req.GateEvidence); ge != "" {
-		sb.WriteString("## 客观门禁证据\n\n" + truncateCLIText(ge, 4000) + "\n\n")
+		sb.WriteString("## 客观门禁证据\n\n" + engine.TruncateText(ge, 4000) + "\n\n")
 	}
 	if diff := strings.TrimSpace(req.CodeDiff); diff != "" {
 		sb.WriteString("## 本轮代码 Diff\n\n```diff\n" + diff + "\n```\n\n")
@@ -863,7 +902,7 @@ func (v *VerifyAgent) executeWithExternalEngine(ctx context.Context, req VerifyR
 	if timeout <= 0 {
 		timeout = 3 * time.Minute
 	}
-	runRes, err := runSandboxEngine(ctx, v.gateway, req.Sandbox, req.SandboxID, req.Engine, sandboxEngineRunOpts{
+	runRes, err := runSystemEngine(ctx, v.gateway, req.Sandbox, req.SandboxID, req.Engine, systemEngineRunOpts{
 		Prompt:   sb.String(),
 		ReadOnly: true,
 		Timeout:  timeout,

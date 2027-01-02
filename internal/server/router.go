@@ -17,13 +17,14 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
-	"pine/internal/agent"
 	"pine/internal/apperr"
 	"pine/internal/auth"
 	"pine/internal/authz"
 	"pine/internal/config"
 	"pine/internal/crypto"
 	"pine/internal/domain"
+	"pine/internal/engine"
+	"pine/internal/engine/antigravity"
 	"pine/internal/eventbus"
 	"pine/internal/gitops"
 	"pine/internal/llm"
@@ -62,7 +63,8 @@ type Server struct {
 	mailer         mail.Sender
 	orgLimiter     *orgRateLimiter
 	codexRefresher *llm.CodexTokenRefresher
-	agOAuth        *agent.AntigravityOAuthManager
+	agOAuth        *antigravity.OAuthManager
+	engineProber   *engine.VersionProber
 	monitor        *monitor.Service
 	controlHost    string
 	domainMu       sync.RWMutex
@@ -101,7 +103,8 @@ func New(
 		mailer:         mail.New(cfg, logger),
 		orgLimiter:     newOrgRateLimiter(),
 		codexRefresher: llm.NewCodexTokenRefresher(),
-		agOAuth:        agent.NewAntigravityOAuthManager(),
+		agOAuth:        antigravity.NewOAuthManager(),
+		engineProber:   engine.NewVersionProber(cfg.SandboxDriver),
 		controlHost:    controlHost,
 		domainCache:    make(map[string]cachedDomainEntry),
 	}
@@ -204,6 +207,7 @@ func (s *Server) registerRoutes() {
 	s.api("PUT /api/v1/projects/{id}/deploy-script", authz.PermProjectManage, s.handleUpsertDeployScript)
 	s.api("DELETE /api/v1/projects/{id}/deploy-script", authz.PermProjectManage, s.handleDeleteDeployScript)
 	s.api("POST /api/v1/projects/{id}/env-vars", authz.PermProjectManage, s.handleCreateEnvVar)
+	s.api("DELETE /api/v1/projects/{id}/env-vars/{envId}", authz.PermProjectManage, s.handleDeleteEnvVar)
 	s.api("PUT /api/v1/projects/{id}/deploy-target", authz.PermProjectManage, s.handleUpdateDeployTarget)
 
 	// 需求与验收
@@ -239,8 +243,10 @@ func (s *Server) registerRoutes() {
 	s.api("POST /api/v1/org/llm-providers", authz.PermOrgManage, s.handleCreateLLMProvider)
 	s.api("PATCH /api/v1/org/llm-providers/{id}", authz.PermOrgManage, s.handleUpdateLLMProvider)
 	s.api("POST /api/v1/org/llm-providers/test", authz.PermOrgManage, s.handleTestLLMProvider)
+	s.api("POST /api/v1/org/llm-providers/models", authz.PermOrgManage, s.handleListLLMProviderModels)
 	s.api("DELETE /api/v1/org/llm-providers/{id}", authz.PermOrgManage, s.handleDeleteLLMProvider)
 	s.api("GET /api/v1/org/ai-engines/status", authz.PermMemberRead, s.handleGetAIEnginesStatus)
+	s.api("POST /api/v1/org/ai-engines/{engine}/install", authz.PermOrgManage, s.handleInstallAIEngineCLI)
 	s.api("POST /api/v1/org/ai-engines/codex/device/start", authz.PermOrgManage, s.handleCodexEngineDeviceStart)
 	s.api("POST /api/v1/org/ai-engines/codex/device/poll", authz.PermOrgManage, s.handleCodexEngineDevicePoll)
 	s.api("POST /api/v1/org/ai-engines/codex/credentials", authz.PermOrgManage, s.handleSaveCodexEngineCredentials)
@@ -248,9 +254,13 @@ func (s *Server) registerRoutes() {
 	s.api("POST /api/v1/org/ai-engines/antigravity/oauth/complete", authz.PermOrgManage, s.handleAntigravityOAuthComplete)
 	s.api("POST /api/v1/org/ai-engines/antigravity/oauth/cancel", authz.PermOrgManage, s.handleAntigravityOAuthCancel)
 	s.api("POST /api/v1/org/ai-engines/antigravity/credentials", authz.PermOrgManage, s.handleSaveAntigravityEngineCredentials)
+	s.api("POST /api/v1/org/ai-engines/codebuddy/credentials", authz.PermOrgManage, s.handleSaveCodeBuddyEngineCredentials)
+	s.api("POST /api/v1/org/ai-engines/cursor/credentials", authz.PermOrgManage, s.handleSaveCursorEngineCredentials)
 	s.api("DELETE /api/v1/org/ai-engines/{engine}/credentials", authz.PermOrgManage, s.handleDeleteAIEngineCredentials)
 	s.api("GET /api/v1/org/secrets", authz.PermSecretManage, s.handleListSecrets)
+	s.api("GET /api/v1/org/secrets/shared", authz.PermProjectManage, s.handleListSharedOrgSecrets)
 	s.api("POST /api/v1/org/secrets", authz.PermSecretManage, s.handleCreateSecret)
+	s.api("DELETE /api/v1/org/secrets/{id}", authz.PermSecretManage, s.handleDeleteSecret)
 	s.api("GET /api/v1/org/members", authz.PermMemberRead, s.handleListMembers)
 	s.api("GET /api/v1/tokens/summary", authz.PermTokenStatsRead, s.handleGetTokenSummary)
 

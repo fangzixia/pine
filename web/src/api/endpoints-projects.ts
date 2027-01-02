@@ -130,12 +130,17 @@ export const projectsApi = {
     }),
   upsertEnvVar: (
     projectId: string,
-    payload: { environment_id?: string; key: string; value: string; is_secret: boolean }
+    payload: { environment_id?: string; key: string; value?: string; is_secret?: boolean; secret_id?: string }
   ) =>
     request<ProjectEnvVar>(`/api/v1/projects/${encodeURIComponent(projectId)}/env-vars`, {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
+  deleteEnvVar: (projectId: string, envId: string) =>
+    request<{ deleted: boolean }>(
+      `/api/v1/projects/${encodeURIComponent(projectId)}/env-vars/${encodeURIComponent(envId)}`,
+      { method: 'DELETE' }
+    ),
   setDeployTarget: (projectId: string, provider: 'docker_local' | 'docker_ssh') =>
     request<{ provider: string }>(`/api/v1/projects/${encodeURIComponent(projectId)}/deploy-target`, {
       method: 'PUT',

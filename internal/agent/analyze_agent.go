@@ -10,8 +10,10 @@ import (
 	"sync/atomic"
 	"time"
 
-	"pine/internal/agent/harness"
 	"pine/internal/domain"
+	"pine/internal/engine"
+	"pine/internal/engine/builtin"
+	"pine/internal/engine/builtin/harness"
 	"pine/internal/llm"
 	"pine/internal/sandbox"
 )
@@ -29,7 +31,7 @@ type AnalyzeRequest struct {
 	ProjectID                string
 	RequirementID            string
 	MemoryIndex              string
-	MemoryStore              MemoryStore
+	MemoryStore              builtin.MemoryStore
 	RequirementTitle         string
 	RequirementDescription   string
 	ExistingClarifiedPRD     string
@@ -40,7 +42,7 @@ type AnalyzeRequest struct {
 	WorkspaceTreeIndex       string // 预扫描的工作区目录树索引
 	Sandbox                  sandbox.Provider
 	SandboxID                string
-	Engine                   EngineConfig
+	Engine                   engine.Config
 	LLMRequest               llm.ChatRequest
 	Timeout                  time.Duration
 	MaxTotalTokens           int64 // 可选分析阶段 Token 预算上限，<=0 时默认 800,000
@@ -63,22 +65,17 @@ type AnalyzeResult struct {
 	DurationMS         int64
 }
 
-// AnalyzeAgent 封装只读深度需求分析智能体（Analyze Profile）：
-// 支持 builtin（Thin Harness）、codex 与 antigravity 三个平级系统 AI 引擎。
+// AnalyzeAgent 封装基于统一五引擎注册表的只读深度需求分析智能体（Analyze Profile）。
 type AnalyzeAgent struct {
-	runner  *harness.Runner
 	gateway *llm.Gateway
 }
 
 // NewAnalyzeAgent 创建只读深度需求分析智能体。
 func NewAnalyzeAgent(gw *llm.Gateway) *AnalyzeAgent {
-	return &AnalyzeAgent{
-		runner:  harness.NewRunner(gw),
-		gateway: gw,
-	}
+	return &AnalyzeAgent{gateway: gw}
 }
 
-// Execute 启动只读代码感知分析会话，返回经结构化校验的优化方案、只读验收标准与待确认问题。
+// Execute 启动只读代码感知分析会话，通过统一五引擎注册表执行并返回经结构化校验的优化方案、验收标准与待确认问题。
 func (a *AnalyzeAgent) Execute(ctx context.Context, req AnalyzeRequest) (*AnalyzeResult, error) {
 	if req.Engine.IsExternal() {
 		return a.executeWithExternalEngine(ctx, req)
@@ -94,24 +91,7 @@ func (a *AnalyzeAgent) Execute(ctx context.Context, req AnalyzeRequest) (*Analyz
 		}
 	}
 
-	tools := harness.NewRegistry()
-	if req.Sandbox != nil && strings.TrimSpace(req.SandboxID) != "" {
-		// 角色职责隔离：只授予只读代码探索工具，严禁编辑文件或执行会产生副作用的命令。
-		baseTools := buildCodingToolRegistry(req.Sandbox, req.SandboxID, newCodingToolState())
-		tools = baseTools.CloneExcluding("edit_file", "write_file", "apply_patch", "run_command", "task_output", "task_stop")
-	}
-
 	var submitted atomic.Pointer[analyzeSubmissionPayload]
-	registerAnalyzeSubmitTool(tools, &submitted)
-	if req.MemoryStore != nil {
-		RegisterMemoryTools(tools, req.MemoryStore, MemoryToolOptions{
-			OrganizationID: req.OrganizationID,
-			ProjectID:      req.ProjectID,
-			RequirementID:  req.RequirementID,
-			ReadOnly:       true,
-		})
-	}
-
 	sysPrompt := buildAnalyzeSystemPrompt(req)
 	images := collectAttachmentImages(req.Attachments, 4)
 
@@ -133,37 +113,34 @@ func (a *AnalyzeAgent) Execute(ctx context.Context, req AnalyzeRequest) (*Analyz
 		Text: fmt.Sprintf("深度需求分析智能体已启动（模型：%s，只读代码环境），开始结合代码库分析需求...", analyzeLLM.Model),
 	})
 
-	runWithImages := func(imgs []llm.ImagePart) (*harness.RunResult, error) {
+	runWithImages := func(imgs []llm.ImagePart) (*engine.RunResult, error) {
 		userPrompt := buildAnalyzeUserPrompt(req, len(imgs) > 0)
-		return a.runner.Run(ctx, harness.RunRequest{
-			AgentID:             "analyzer",
-			ContextWindowTokens: llm.ResolveContextWindowTokens(analyzeLLM.Model),
-			LLMRequest:          analyzeLLM,
-			SystemPrompt:        sysPrompt,
-			Messages: []llm.Message{
-				{Role: "user", Content: userPrompt, Images: imgs},
-			},
-			Tools:               tools,
-			Timeout:             timeout,
-			MaxTotalTokens:      maxTokens,
-			RequireToolStop:     true,
-			SteerProvider:       req.SteerProvider,
-			ToolResultPersister: buildSandboxToolResultPersister(req.Sandbox, req.SandboxID),
-			OnEvent: func(ev harness.Event) {
-				emit(Event{
-					Kind:          ev.Kind,
-					Text:          ev.Text,
-					AgentID:       ev.AgentID,
-					ParentAgentID: ev.ParentAgentID,
-					ToolName:      ev.ToolName,
-					Meta:          ev.Meta,
-				})
+		return runSystemEngine(ctx, a.gateway, req.Sandbox, req.SandboxID, req.Engine, systemEngineRunOpts{
+			ReadOnly:      true,
+			Timeout:       timeout,
+			SteerProvider: req.SteerProvider,
+			OnEvent:       emit,
+			Builtin: &builtin.RunSpec{
+				AgentID:         "analyzer",
+				LLMRequest:      analyzeLLM,
+				SystemPrompt:    sysPrompt,
+				Messages:        []llm.Message{{Role: "user", Content: userPrompt, Images: imgs}},
+				MaxTotalTokens:  maxTokens,
+				RequireToolStop: true,
+				RegisterExtraTools: func(reg *harness.Registry, _ *builtin.CodingToolState) {
+					registerAnalyzeSubmitTool(reg, &submitted)
+				},
+				MemoryStore:         req.MemoryStore,
+				MemoryOrgID:         req.OrganizationID,
+				MemoryProjectID:     req.ProjectID,
+				MemoryRequirementID: req.RequirementID,
+				MemoryReadOnly:      true,
 			},
 		})
 	}
 
 	res := &AnalyzeResult{}
-	accumulate := func(rr *harness.RunResult) {
+	accumulate := func(rr *engine.RunResult) {
 		if rr == nil {
 			return
 		}
@@ -341,7 +318,7 @@ func buildAnalyzeSystemPrompt(req AnalyzeRequest) string {
 		sb.WriteString("\n【项目约束与设计规范】\n" + truncateAnalyzeRunes(s, 2500) + "\n")
 	}
 	if req.MemoryStore != nil || strings.TrimSpace(req.MemoryIndex) != "" {
-		sb.WriteString(FormatMemoryPromptSection(req.MemoryIndex))
+		sb.WriteString(builtin.FormatMemoryPromptSection(req.MemoryIndex))
 	}
 	return sb.String()
 }
@@ -516,11 +493,12 @@ func (a *AnalyzeAgent) executeWithExternalEngine(ctx context.Context, req Analyz
 	if timeout <= 0 {
 		timeout = 3 * time.Minute
 	}
-	runRes, err := runSandboxEngine(ctx, a.gateway, req.Sandbox, req.SandboxID, req.Engine, sandboxEngineRunOpts{
-		Prompt:   prompt,
-		ReadOnly: true,
-		Timeout:  timeout,
-		OnEvent:  req.OnEvent,
+	runRes, err := runSystemEngine(ctx, a.gateway, req.Sandbox, req.SandboxID, req.Engine, systemEngineRunOpts{
+		Prompt:        prompt,
+		ReadOnly:      true,
+		Timeout:       timeout,
+		SteerProvider: req.SteerProvider,
+		OnEvent:       req.OnEvent,
 	})
 	if err != nil {
 		return nil, err

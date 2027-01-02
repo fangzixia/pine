@@ -1,4 +1,4 @@
-package agent
+package builtin
 
 import (
 	"context"
@@ -14,12 +14,15 @@ import (
 	"time"
 
 	"go.yaml.in/yaml/v3"
-	"pine/internal/agent/harness"
 	"pine/internal/domain"
+	"pine/internal/engine/builtin/harness"
 	"pine/internal/llm"
 	"pine/internal/sandbox"
 	"pine/internal/timeutil"
 )
+
+// FileOnlyWorkspaceDriverName 标识纯文件工作区适配器（不支持 Exec）。
+const FileOnlyWorkspaceDriverName = "deploy-workspace-fs"
 
 func shellSingleQuote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
@@ -28,7 +31,7 @@ func shellSingleQuote(s string) string {
 // isFileOnlyWorkspace 判断当前工作区是否为 DeployAgent 使用的纯文件适配器（不支持 Exec），
 // 此类场景自动走纯 Go 遍历/检索并跳过依赖容器 Exec 的静态诊断。
 func isFileOnlyWorkspace(sbx sandbox.Provider) bool {
-	return sbx != nil && sbx.Name() == deployWorkspaceFSName
+	return sbx != nil && sbx.Name() == FileOnlyWorkspaceDriverName
 }
 
 // formatEditMismatchHint 在 edit_file / apply_patch 未找到精确匹配时，按首非空行与空白归一化扫描候选位置，
@@ -440,7 +443,7 @@ func smartClipCommandOutput(raw string, exitCode int) string {
 
 // registerApplyPatchTool 注册跨多文件原子精确补丁工具（对标 Codex CLI apply_patch），
 // 单次工具调用即可完成多个文件、多个区块的修改并统一返回即时语法诊断，大幅减少串行往返轮次。
-func registerApplyPatchTool(reg *harness.Registry, sbx sandbox.Provider, sandboxID string, state *codingToolState) {
+func registerApplyPatchTool(reg *harness.Registry, sbx sandbox.Provider, sandboxID string, state *CodingToolState) {
 	reg.Register(harness.Tool{
 		ReadOnly: false,
 		Def: llm.ToolDef{
@@ -586,7 +589,7 @@ func registerApplyPatchTool(reg *harness.Registry, sbx sandbox.Provider, sandbox
 }
 
 // startSandboxBackgroundTask 在隔离沙箱内托管启动后台进程，记录 PID 与独立日志路径，避免孤儿进程与阻塞等待。
-func startSandboxBackgroundTask(ctx context.Context, sbx sandbox.Provider, sandboxID string, state *codingToolState, command, workDir string, emit func(harness.Event)) harness.ToolResult {
+func startSandboxBackgroundTask(ctx context.Context, sbx sandbox.Provider, sandboxID string, state *CodingToolState, command, workDir string, emit func(harness.Event)) harness.ToolResult {
 	if state == nil {
 		return harness.ToolResult{Output: "error: 后台任务状态未初始化", IsError: true}
 	}
@@ -624,7 +627,7 @@ func startSandboxBackgroundTask(ctx context.Context, sbx sandbox.Provider, sandb
 	return harness.ToolResult{Output: sb.String()}
 }
 
-func registerBackgroundTaskTools(reg *harness.Registry, sbx sandbox.Provider, sandboxID string, state *codingToolState) {
+func registerBackgroundTaskTools(reg *harness.Registry, sbx sandbox.Provider, sandboxID string, state *CodingToolState) {
 	reg.Register(harness.Tool{
 		ReadOnly: true,
 		Def: llm.ToolDef{

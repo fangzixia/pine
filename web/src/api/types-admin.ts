@@ -174,7 +174,7 @@ export type LoginResult = OrgContext | LoginOrgSelection;
 export interface AdminAuthzSavePayload {
   version: number;
   direct: Record<string, string[]>;
-  reason: string;
+  reason?: string;
   confirm?: boolean;
 }
 
@@ -182,12 +182,15 @@ export type OrgSettingsMap = Record<string, unknown>;
 
 export type LLMProviderType = 'openai_compat' | 'openai_chat' | 'anthropic' | 'gemini';
 
-/** 系统级 AI 引擎类型（三者平级，可互相替换） */
-export type SystemAIEngine = 'builtin' | 'codex' | 'antigravity';
+/** 系统级 AI 引擎类型（五者平级，可互相替换） */
+export type SystemAIEngine = 'builtin' | 'codex' | 'antigravity' | 'codebuddy' | 'cursor';
 
 export type CodexAuthMode = 'oauth' | 'api_key' | 'azure';
 export type AntigravityAuthMode = 'oauth_bundle' | 'adc' | 'api_key';
 export type AntigravityGCPLocation = 'global' | 'us' | 'eu';
+export type CodeBuddyAuthMode = 'api_key' | 'auth_token';
+export type CodeBuddyInternetEnv = 'internal' | 'global' | 'cloudhosted' | 'selfhosted' | 'ioa';
+export type CursorAuthMode = 'api_key';
 
 export interface CodexDeviceStartResponse {
   device_auth_id: string;
@@ -201,6 +204,12 @@ export interface AntigravityOAuthStartResponse {
   session_id: string;
   auth_url: string;
   expires_in: number;
+}
+
+export interface EngineModelOption {
+  id: string;
+  label: string;
+  description?: string;
 }
 
 export interface BuiltinEngineStatus {
@@ -217,10 +226,16 @@ export interface CodexEngineStatus {
   expires_at: string;
   updated_at: string;
   model: string;
+  reasoning_effort?: string;
   base_url?: string;
   openai_org?: string;
   openai_project?: string;
   azure_api_version?: string;
+  installed?: boolean;
+  cli_version?: string;
+  version_checked_at?: string;
+  available_models?: EngineModelOption[];
+  models_source?: 'live' | 'catalog';
 }
 
 export interface AntigravityEngineStatus {
@@ -228,12 +243,47 @@ export interface AntigravityEngineStatus {
   auth_mode: AntigravityAuthMode;
   source: string;
   model: string;
+  reasoning_effort?: string;
   updated_at: string;
   has_gemini_api_key: boolean;
   gcp_project?: string;
   gcp_location?: AntigravityGCPLocation;
   adc_type?: string;
   adc_account?: string;
+  installed?: boolean;
+  cli_version?: string;
+  version_checked_at?: string;
+  available_models?: EngineModelOption[];
+  models_source?: 'live' | 'catalog';
+}
+
+export interface CodeBuddyEngineStatus {
+  ready: boolean;
+  auth_mode: CodeBuddyAuthMode;
+  internet_env: CodeBuddyInternetEnv;
+  base_url?: string;
+  model: string;
+  reasoning_effort?: string;
+  updated_at: string;
+  installed?: boolean;
+  cli_version?: string;
+  version_checked_at?: string;
+  available_models?: EngineModelOption[];
+  models_source?: 'live' | 'catalog';
+  available_models_by_env?: Record<string, EngineModelOption[]>;
+}
+
+export interface CursorEngineStatus {
+  ready: boolean;
+  auth_mode: CursorAuthMode;
+  model: string;
+  reasoning_effort?: string;
+  updated_at: string;
+  installed?: boolean;
+  cli_version?: string;
+  version_checked_at?: string;
+  available_models?: EngineModelOption[];
+  models_source?: 'live' | 'catalog';
 }
 
 export interface AIEnginesStatus {
@@ -241,6 +291,8 @@ export interface AIEnginesStatus {
   builtin: BuiltinEngineStatus;
   codex: CodexEngineStatus;
   antigravity: AntigravityEngineStatus;
+  codebuddy: CodeBuddyEngineStatus;
+  cursor: CursorEngineStatus;
 }
 
 export interface CodexDevicePollResponse {

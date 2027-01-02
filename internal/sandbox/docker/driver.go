@@ -22,6 +22,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/docker/docker/api/types"
 	"github.com/docker/docker/api/types/container"
 	"github.com/docker/docker/api/types/filters"
 	imagetypes "github.com/docker/docker/api/types/image"
@@ -293,31 +294,21 @@ func (d *Driver) Create(ctx context.Context, spec sandbox.CreateSpec) (*sandbox.
 		{Type: mount.TypeVolume, Source: "pine-cache-apt-" + cacheSuffix, Target: "/var/cache/apt/archives"},
 		{Type: mount.TypeVolume, Source: "pine-cache-cli-" + cacheSuffix, Target: "/opt/pine-cli"},
 	}
-	// 为每个项目挂载专属持久化系统引擎实例卷（Antigravity + Codex）：
+	// 为每个项目挂载专属持久化系统引擎实例卷：
 	// 不同项目彼此物理隔离（独立配置、会话与缓存），同项目并发多个需求时自动复用同一个实例卷。
 	if projID := strings.TrimSpace(spec.ProjectID); projID != "" {
-		agyVol, verr := ensureProjectAntigravityVolume(ctx, cli, spec.OrganizationID, projID)
-		if verr != nil {
-			_ = d.Destroy(ctx, spec.SandboxID)
-			return nil, fmt.Errorf("准备项目 Antigravity 实例卷失败: %w", verr)
-		}
-		codexVol, cerr := ensureProjectCodexVolume(ctx, cli, spec.OrganizationID, projID)
-		if cerr != nil {
-			_ = d.Destroy(ctx, spec.SandboxID)
-			return nil, fmt.Errorf("准备项目 Codex 实例卷失败: %w", cerr)
-		}
-		mounts = append(mounts,
-			mount.Mount{
+		for _, specMount := range sandbox.ProjectEngineMounts() {
+			volName, verr := ensureProjectEngineVolume(ctx, cli, spec.OrganizationID, projID, specMount)
+			if verr != nil {
+				_ = d.Destroy(ctx, spec.SandboxID)
+				return nil, fmt.Errorf("准备项目 %s 实例卷失败: %w", specMount.Engine, verr)
+			}
+			mounts = append(mounts, mount.Mount{
 				Type:   mount.TypeVolume,
-				Source: agyVol,
-				Target: sandbox.ProjectAntigravityHomeDir,
-			},
-			mount.Mount{
-				Type:   mount.TypeVolume,
-				Source: codexVol,
-				Target: sandbox.ProjectCodexHomeDir,
-			},
-		)
+				Source: volName,
+				Target: specMount.MountDir,
+			})
+		}
 	}
 	// 当控制面直接运行在宿主机（如 Windows/macOS Docker Desktop）时，容器桥接 IP 在宿主机不可直连；
 	// 仅绑定 127.0.0.1 随机宿主端口，既保证预览代理与后端体检可达，又绝不对局域网/外网暴露。
@@ -494,6 +485,158 @@ func (d *Driver) Exec(ctx context.Context, id string, cmdSpec sandbox.ExecCmd, o
 		Stderr:   stderr.String(),
 		Duration: time.Since(start),
 	}, nil
+}
+
+// dockerInteractiveExec 封装基于官方 Docker SDK 的双向 stdin/stdout/stderr 流式执行会话。
+type dockerInteractiveExec struct {
+	ctx        context.Context
+	cancel     context.CancelFunc
+	cli        *client.Client
+	execID     string
+	attach     types.HijackedResponse
+	start      time.Time
+	writeMu    sync.Mutex
+	closeOnce  sync.Once
+	doneCh     chan struct{}
+	stdoutBuf  bytes.Buffer
+	stderrBuf  bytes.Buffer
+	resultOnce sync.Once
+	result     *sandbox.ExecResult
+}
+
+func (e *dockerInteractiveExec) WriteStdin(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	e.writeMu.Lock()
+	defer e.writeMu.Unlock()
+	if e.attach.Conn == nil {
+		return 0, fmt.Errorf("沙箱 stdin 连接未就绪")
+	}
+	return e.attach.Conn.Write(p)
+}
+
+func (e *dockerInteractiveExec) CloseStdin() error {
+	e.writeMu.Lock()
+	defer e.writeMu.Unlock()
+	return e.attach.CloseWrite()
+}
+
+func (e *dockerInteractiveExec) Close() error {
+	e.closeOnce.Do(func() {
+		if e.cancel != nil {
+			e.cancel()
+		}
+		e.attach.Close()
+	})
+	return nil
+}
+
+func (e *dockerInteractiveExec) Wait() (*sandbox.ExecResult, error) {
+	<-e.doneCh
+	e.resultOnce.Do(func() {
+		inspectCtx, inspectCancel := context.WithTimeout(context.WithoutCancel(e.ctx), 5*time.Second)
+		defer inspectCancel()
+		inspect, ierr := e.cli.ContainerExecInspect(inspectCtx, e.execID)
+		code := 0
+		if ierr == nil {
+			code = inspect.ExitCode
+		}
+		if e.ctx.Err() != nil && code == 0 {
+			code = 130
+		}
+		e.result = &sandbox.ExecResult{
+			ExitCode: code,
+			Stdout:   e.stdoutBuf.String(),
+			Stderr:   e.stderrBuf.String(),
+			Duration: time.Since(e.start),
+		}
+		_ = e.Close()
+	})
+	return e.result, nil
+}
+
+// ExecInteractive 在运行中的容器内启动支持可写 stdin 的双向流式进程，供外部引擎实时注入 Steer 或双向 stream-json 消息。
+func (d *Driver) ExecInteractive(ctx context.Context, id string, cmdSpec sandbox.ExecCmd, onOutput func(stream, chunk string)) (sandbox.InteractiveExec, error) {
+	cli, err := d.getClient()
+	if err != nil {
+		return nil, err
+	}
+	containerName, _ := sandboxResourceNames(id)
+	start := time.Now()
+
+	var execCtx context.Context
+	var cancel context.CancelFunc
+	if cmdSpec.Timeout > 0 {
+		execCtx, cancel = context.WithTimeout(ctx, cmdSpec.Timeout)
+	} else {
+		execCtx, cancel = context.WithCancel(ctx)
+	}
+
+	workDir := "/workspace"
+	if wd := strings.TrimSpace(cmdSpec.WorkDir); wd != "" {
+		clean := path.Clean(wd)
+		if strings.HasPrefix(clean, "/") && !strings.Contains(clean, "..") {
+			workDir = clean
+		} else if !strings.Contains(clean, "..") {
+			workDir = path.Join("/workspace", clean)
+		}
+	}
+	envSlice := make([]string, 0, len(cmdSpec.Env))
+	for k, v := range cmdSpec.Env {
+		envSlice = append(envSlice, k+"="+v)
+	}
+
+	execResp, err := cli.ContainerExecCreate(execCtx, containerName, container.ExecOptions{
+		Cmd:          []string{"sh", "-c", cmdSpec.Command},
+		AttachStdin:  true,
+		AttachStdout: true,
+		AttachStderr: true,
+		WorkingDir:   workDir,
+		Env:          envSlice,
+	})
+	if err != nil {
+		cancel()
+		return nil, err
+	}
+	attach, err := cli.ContainerExecAttach(execCtx, execResp.ID, container.ExecAttachOptions{})
+	if err != nil {
+		cancel()
+		return nil, err
+	}
+
+	sess := &dockerInteractiveExec{
+		ctx:    execCtx,
+		cancel: cancel,
+		cli:    cli,
+		execID: execResp.ID,
+		attach: attach,
+		start:  start,
+		doneCh: make(chan struct{}),
+	}
+
+	var outMu sync.Mutex
+	var outWriter io.Writer = &sess.stdoutBuf
+	var errWriter io.Writer = &sess.stderrBuf
+	if onOutput != nil {
+		outWriter = &streamCaptureWriter{buf: &sess.stdoutBuf, mu: &outMu, stream: "stdout", onOutput: onOutput}
+		errWriter = &streamCaptureWriter{buf: &sess.stderrBuf, mu: &outMu, stream: "stderr", onOutput: onOutput}
+	}
+
+	go func() {
+		defer close(sess.doneCh)
+		_, _ = stdcopy.StdCopy(outWriter, errWriter, attach.Reader)
+	}()
+
+	go func() {
+		select {
+		case <-execCtx.Done():
+			_ = sess.Close()
+		case <-sess.doneCh:
+		}
+	}()
+
+	return sess, nil
 }
 
 // streamCaptureWriter 在累积完整输出的同时，将每个字节块实时推送给 onOutput 回调，
@@ -951,11 +1094,11 @@ func (d *Driver) CleanupOrgContainers(ctx context.Context, orgID string, include
 		}
 	}
 	if includePersistent {
-		for _, resKind := range []string{"antigravity_home", "codex_home"} {
+		for _, specMount := range sandbox.ProjectEngineMounts() {
 			volArgs := filters.NewArgs(
 				filters.Arg("label", "pine.managed=true"),
 				filters.Arg("label", "pine.organization_id="+orgID),
-				filters.Arg("label", "pine.resource="+resKind),
+				filters.Arg("label", "pine.resource="+specMount.ResourceKind),
 			)
 			if vlist, verr := cli.VolumeList(ctx, volume.ListOptions{Filters: volArgs}); verr == nil {
 				for _, v := range vlist.Volumes {
@@ -967,14 +1110,14 @@ func (d *Driver) CleanupOrgContainers(ctx context.Context, orgID string, include
 	return nil
 }
 
-// projectAntigravityVolumeName 基于组织 ID 与项目 ID 生成全局唯一的项目级 Antigravity 实例卷名。
-func projectAntigravityVolumeName(orgID, projectID string) string {
+// projectEngineVolumeName 基于组织 ID、项目 ID 与引擎卷前缀生成全局唯一的项目级引擎实例卷名。
+func projectEngineVolumeName(orgID, projectID, prefix string) string {
 	key := strings.TrimSpace(orgID) + ":" + strings.TrimSpace(projectID)
-	return "pine-agy-proj-" + stableShortHash(key, 16)
+	return prefix + stableShortHash(key, 16)
 }
 
-func ensureProjectAntigravityVolume(ctx context.Context, cli *client.Client, orgID, projectID string) (string, error) {
-	volName := projectAntigravityVolumeName(orgID, projectID)
+func ensureProjectEngineVolume(ctx context.Context, cli *client.Client, orgID, projectID string, spec sandbox.ProjectEngineMount) (string, error) {
+	volName := projectEngineVolumeName(orgID, projectID, spec.VolumePrefix)
 	if _, err := cli.VolumeInspect(ctx, volName); err == nil {
 		return volName, nil
 	}
@@ -984,17 +1127,17 @@ func ensureProjectAntigravityVolume(ctx context.Context, cli *client.Client, org
 			"pine.managed":         "true",
 			"pine.organization_id": strings.TrimSpace(orgID),
 			"pine.project_id":      strings.TrimSpace(projectID),
-			"pine.resource":        "antigravity_home",
+			"pine.resource":        spec.ResourceKind,
 		},
 	})
 	if err != nil {
-		return "", fmt.Errorf("创建项目 Antigravity 实例卷 %s 失败: %w", volName, err)
+		return "", fmt.Errorf("创建项目 %s 实例卷 %s 失败: %w", spec.Engine, volName, err)
 	}
 	return volName, nil
 }
 
-// CleanupProjectAntigravityVolume 清理指定项目的持久化 Antigravity 实例卷（项目删除或重置时调用）。
-func (d *Driver) CleanupProjectAntigravityVolume(ctx context.Context, orgID, projectID string) error {
+// CleanupProjectEngineVolumes 清理指定项目的全部外部引擎持久化实例卷（项目删除或重置时调用）。
+func (d *Driver) CleanupProjectEngineVolumes(ctx context.Context, orgID, projectID string) error {
 	if strings.TrimSpace(projectID) == "" {
 		return nil
 	}
@@ -1002,45 +1145,13 @@ func (d *Driver) CleanupProjectAntigravityVolume(ctx context.Context, orgID, pro
 	if err != nil {
 		return nil
 	}
-	return cli.VolumeRemove(ctx, projectAntigravityVolumeName(orgID, projectID), true)
-}
-
-// projectCodexVolumeName 基于组织 ID 与项目 ID 生成全局唯一的项目级 OpenAI Codex 实例卷名。
-func projectCodexVolumeName(orgID, projectID string) string {
-	key := strings.TrimSpace(orgID) + ":" + strings.TrimSpace(projectID)
-	return "pine-codex-proj-" + stableShortHash(key, 16)
-}
-
-func ensureProjectCodexVolume(ctx context.Context, cli *client.Client, orgID, projectID string) (string, error) {
-	volName := projectCodexVolumeName(orgID, projectID)
-	if _, err := cli.VolumeInspect(ctx, volName); err == nil {
-		return volName, nil
+	var firstErr error
+	for _, spec := range sandbox.ProjectEngineMounts() {
+		if rerr := cli.VolumeRemove(ctx, projectEngineVolumeName(orgID, projectID, spec.VolumePrefix), true); rerr != nil && firstErr == nil {
+			firstErr = rerr
+		}
 	}
-	_, err := cli.VolumeCreate(ctx, volume.CreateOptions{
-		Name: volName,
-		Labels: map[string]string{
-			"pine.managed":         "true",
-			"pine.organization_id": strings.TrimSpace(orgID),
-			"pine.project_id":      strings.TrimSpace(projectID),
-			"pine.resource":        "codex_home",
-		},
-	})
-	if err != nil {
-		return "", fmt.Errorf("创建项目 Codex 实例卷 %s 失败: %w", volName, err)
-	}
-	return volName, nil
-}
-
-// CleanupProjectCodexVolume 清理指定项目的持久化 OpenAI Codex 实例卷（项目删除或重置时调用）。
-func (d *Driver) CleanupProjectCodexVolume(ctx context.Context, orgID, projectID string) error {
-	if strings.TrimSpace(projectID) == "" {
-		return nil
-	}
-	cli, err := d.getClient()
-	if err != nil {
-		return nil
-	}
-	return cli.VolumeRemove(ctx, projectCodexVolumeName(orgID, projectID), true)
+	return firstErr
 }
 
 // TailOrgContainerLogs 使用官方 Docker SDK 校验容器 pine.organization_id 标签归属当前组织后再拉取最近 N 行日志，

@@ -25,8 +25,10 @@ const (
 
 	keepRecentMessagesMin            = 4
 	keepRecentColdToolResults        = 4
+	minCompactionMiddleMessages      = 6
 	tailKeepTokenBudget              = 24_000
-	maxHistoryImages                 = 12
+	maxHistoryImages                 = 8
+	keepRecentHistoryImages          = 4
 	estimatedTokensPerImage          = 1500
 	coldClearToolMinBytes            = 1600
 	compactionChunkMaxBytes          = 24_000
@@ -34,7 +36,8 @@ const (
 	maxCompactPTLRetries             = 3
 	maxConsecutiveCompactionFailures = 3
 
-	coldClearedToolPrefix = "[已清理过期历史工具输出："
+	coldClearedToolPrefix     = "[已清理过期历史工具输出："
+	prunedHistoryImageComment = "[更早页面截图已折叠以控制多模态上下文体积，文字诊断记录已保留]"
 )
 
 var (
@@ -57,19 +60,67 @@ func effectiveCompactionThreshold(windowTokens int64, model string) int64 {
 	return max(threshold, 24_000)
 }
 
-// shouldCompact 判断当前上下文是否已逼近有效工作水位或历史多模态截图上限。
+// shouldCompact 判断当前上下文是否已逼近有效工作水位且具备足够的早期可压缩消息，
+// 避免在历史图片已独立裁剪或可压缩区间过短时反复触发空转语义压缩。
 func shouldCompact(msgs []llm.Message, toolDefs []llm.ToolDef, lastInputTokens int64, windowTokens int64, model string) bool {
-	if len(msgs) <= keepRecentMessagesMin+2 {
+	if len(msgs) <= keepRecentMessagesMin+minCompactionMiddleMessages {
 		return false
 	}
-	if countMessageImages(msgs) >= maxHistoryImages {
-		return true
-	}
 	threshold := effectiveCompactionThreshold(windowTokens, model)
-	if lastInputTokens >= threshold {
-		return true
+	overThreshold := lastInputTokens >= threshold || estimateRequestTokens(msgs, toolDefs) >= threshold
+	if !overThreshold {
+		return false
 	}
-	return estimateRequestTokens(msgs, toolDefs) >= threshold
+	headEnd, tailStart := findCompactionWindow(msgs)
+	return tailStart-headEnd >= minCompactionMiddleMessages
+}
+
+// pruneOldHistoryImages 在历史多模态图片累计超过上限时执行零 LLM 成本滚动折叠：
+// 仅保留最新 keepRecentHistoryImages 张原始图片，将更早消息的图片载荷替换为轻文本占位，
+// 彻底消除多张截图反复触发整段 LLM 语义压缩死循环的问题。
+func pruneOldHistoryImages(msgs []llm.Message) ([]llm.Message, int) {
+	if countMessageImages(msgs) <= maxHistoryImages {
+		return msgs, 0
+	}
+	out := slicesCloneMessages(msgs)
+	kept := 0
+	pruned := 0
+	for i := len(out) - 1; i >= 0; i-- {
+		imgCnt := len(out[i].Images)
+		if imgCnt == 0 {
+			continue
+		}
+		if kept < keepRecentHistoryImages {
+			remain := keepRecentHistoryImages - kept
+			if imgCnt <= remain {
+				kept += imgCnt
+				continue
+			}
+			// 单条消息携带多张图且跨越保留边界时，保留末尾最新图片。
+			drop := imgCnt - remain
+			out[i].Images = append([]llm.ImagePart(nil), out[i].Images[drop:]...)
+			kept += remain
+			pruned += drop
+			if !strings.Contains(out[i].Content, prunedHistoryImageComment) {
+				if strings.TrimSpace(out[i].Content) == "" {
+					out[i].Content = prunedHistoryImageComment
+				} else {
+					out[i].Content += "\n" + prunedHistoryImageComment
+				}
+			}
+			continue
+		}
+		out[i].Images = nil
+		pruned += imgCnt
+		if !strings.Contains(out[i].Content, prunedHistoryImageComment) {
+			if strings.TrimSpace(out[i].Content) == "" {
+				out[i].Content = prunedHistoryImageComment
+			} else {
+				out[i].Content += "\n" + prunedHistoryImageComment
+			}
+		}
+	}
+	return out, pruned
 }
 
 // maybeTimeBasedMicrocompact 仅在会话冷缓存恢复（距上轮活动超过 coldCacheTTL，确认服务端缓存已失效）时执行：

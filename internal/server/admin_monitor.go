@@ -84,9 +84,6 @@ func (s *Server) handleAdminMonitorContainerAction(w http.ResponseWriter, r *htt
 	}
 	action := strings.ToLower(strings.TrimSpace(body.Action))
 	reason := strings.TrimSpace(body.Reason)
-	if reason == "" {
-		return apperr.Validation("请填写操作原因，将记入平台审计日志", map[string]string{"reason": "必填"})
-	}
 	target, err := s.monitor.ContainerAction(r.Context(), containerID, action)
 	if err != nil {
 		return err
@@ -95,10 +92,14 @@ func (s *Server) handleAdminMonitorContainerAction(w http.ResponseWriter, r *htt
 	if action == "remove" {
 		actionText = "删除"
 	}
+	summary := fmt.Sprintf("系统管理员%s受管容器 %s（类型：%s）", actionText, target.Name, target.Category)
+	if reason != "" {
+		summary += "：" + reason
+	}
 	s.recordPlatformAudit(
 		r.Context(), actor,
 		"monitor.container."+action, "container", target.ShortID,
-		fmt.Sprintf("系统管理员%s受管容器 %s（类型：%s）：%s", actionText, target.Name, target.Category, reason),
+		summary,
 		map[string]any{
 			"container_id":    target.ID,
 			"container_name":  target.Name,
@@ -128,9 +129,6 @@ func (s *Server) handleAdminMonitorCleanup(w http.ResponseWriter, r *http.Reques
 		return err
 	}
 	reason := strings.TrimSpace(body.Reason)
-	if reason == "" {
-		return apperr.Validation("请填写清理原因，将记入平台审计日志", map[string]string{"reason": "必填"})
-	}
 	res, err := s.monitor.Cleanup(r.Context(), body.Action)
 	if err != nil {
 		return err
@@ -139,10 +137,14 @@ func (s *Server) handleAdminMonitorCleanup(w http.ResponseWriter, r *http.Reques
 	if res.Action == "dangling_images" {
 		label = "悬空 Docker 镜像"
 	}
+	summary := fmt.Sprintf("系统管理员清理%s（共 %d 项，回收 %d 字节）", label, res.RemovedCount, res.ReclaimedBytes)
+	if reason != "" {
+		summary += "：" + reason
+	}
 	s.recordPlatformAudit(
 		r.Context(), actor,
 		"monitor.cleanup."+res.Action, "server", res.Action,
-		fmt.Sprintf("系统管理员清理%s（共 %d 项，回收 %d 字节）：%s", label, res.RemovedCount, res.ReclaimedBytes, reason),
+		summary,
 		map[string]any{
 			"action":          res.Action,
 			"removed_count":   res.RemovedCount,

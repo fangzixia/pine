@@ -15,6 +15,7 @@ import (
 
 	"pine/internal/agent"
 	"pine/internal/domain"
+	"pine/internal/engine/builtin"
 	"pine/internal/gitops"
 	"pine/internal/llm"
 	"pine/internal/sandbox"
@@ -230,12 +231,7 @@ func (w *Worker) runMerge(ctx context.Context, job domain.Job) {
 		return
 	}
 
-	envMap := make(map[string]string, len(projDet.EnvVars))
-	for _, ev := range projDet.EnvVars {
-		if !ev.IsSecret {
-			envMap[ev.Key] = ev.Value
-		}
-	}
+	envMap, _ := w.resolveProjectRuntimeEnv(ctx, job.OrganizationID, job.ProjectID, projDet.EnvVars)
 	inst, _, err := w.ensureRequirementSandbox(ctx, sbx, job, &projDet.Project, projDet.Resources, envMap, reqDet.Requirement, logFn)
 	if err != nil {
 		failMerge("创建或复用冲突解决沙箱失败: " + err.Error())
@@ -281,7 +277,7 @@ func (w *Worker) runMerge(ctx context.Context, job domain.Job) {
 	if stdLLM := w.resolveLLMRequestTier(ctx, job.OrganizationID, projDet.Project, "standard"); stdLLM.ProviderType != "" && stdLLM.ProviderType != "mock" {
 		readOnlyLLM = &stdLLM
 	}
-	memIndex := agent.BuildMemoryIndex(ctx, w.deps.Repo, job.OrganizationID, job.ProjectID, "develop")
+	memIndex := builtin.BuildMemoryIndex(ctx, w.deps.Repo, job.OrganizationID, job.ProjectID, "develop")
 
 	var lastFeedback string
 	var activeConflicts = initialConflicts
@@ -713,12 +709,98 @@ git merge --no-ff --no-edit %s`, shellQuote(mp), shellQuote("refs/remotes/origin
 	if statusRes != nil {
 		gitStatus = strings.TrimSpace(statusRes.Stdout)
 	}
+	excerpts := extractSandboxConflictExcerpts(ctx, sbx, sandboxID, mp, conflictFiles)
 	return false, &agent.RepoConflictContext{
-		RepoName:        target.Name,
-		MountPath:       mp,
-		ConflictedFiles: conflictFiles,
-		GitStatus:       gitStatus,
+		RepoName:         target.Name,
+		MountPath:        mp,
+		ConflictedFiles:  conflictFiles,
+		GitStatus:        gitStatus,
+		ConflictExcerpts: excerpts,
 	}, nil
+}
+
+// extractSandboxConflictExcerpts 用纯 Go 确定性扫描各冲突文件的 Git 冲突标记区间，
+// 预提取精确行号与前后文片段供 MergeConflictAgent 首轮直接定位修改，减少多轮 shell 侦查。
+func extractSandboxConflictExcerpts(ctx context.Context, sbx sandbox.Provider, sandboxID, mountPath string, conflictFiles []string) string {
+	const (
+		maxFiles          = 12
+		maxFileBytes      = 192 * 1024
+		maxTotalRunes     = 12_000
+		contextRadius     = 3
+		maxHunkLines      = 60
+		maxHunksPerFile   = 6
+	)
+	var sb strings.Builder
+	usedRunes := 0
+	for idx, f := range conflictFiles {
+		if idx >= maxFiles || usedRunes >= maxTotalRunes {
+			fmt.Fprintf(&sb, "... 其余 %d 个冲突文件已省略，可按需读取。\n", len(conflictFiles)-idx)
+			break
+		}
+		rel := strings.TrimPrefix(strings.ReplaceAll(filepath.Join(mountPath, f), "\\", "/"), "./")
+		if isGeneratedOrLockFile(f, "", 0) {
+			line := fmt.Sprintf("  - `%s`：锁文件或构建生成物，建议按项目构建/依赖命令重建或按需检视。\n", rel)
+			sb.WriteString(line)
+			usedRunes += len([]rune(line))
+			continue
+		}
+		raw, err := sbx.ReadFile(ctx, sandboxID, rel)
+		if err != nil {
+			continue
+		}
+		if len(raw) > maxFileBytes {
+			line := fmt.Sprintf("  - `%s`：文件较大（%d 字节），已跳过全文预提取，请用 read_file/rg 精准定位冲突行。\n", rel, len(raw))
+			sb.WriteString(line)
+			usedRunes += len([]rune(line))
+			continue
+		}
+		lines := strings.Split(string(raw), "\n")
+		type hunkRange struct{ start, end int }
+		var hunks []hunkRange
+		inHunk := false
+		curStart := 0
+		for i, l := range lines {
+			if strings.HasPrefix(l, "<<<<<<<") {
+				inHunk = true
+				curStart = i
+			} else if inHunk && strings.HasPrefix(l, ">>>>>>>") {
+				hunks = append(hunks, hunkRange{start: curStart, end: i})
+				inHunk = false
+				if len(hunks) >= maxHunksPerFile {
+					break
+				}
+			}
+		}
+		if len(hunks) == 0 {
+			continue
+		}
+		var fileSB strings.Builder
+		fmt.Fprintf(&fileSB, "  #### `%s`（共 %d 行，提取 %d 处冲突块）\n", rel, len(lines), len(hunks))
+		for _, hk := range hunks {
+			from := max(0, hk.start-contextRadius)
+			to := min(len(lines)-1, hk.end+contextRadius)
+			fmt.Fprintf(&fileSB, "  ```text\n")
+			printed := 0
+			for i := from; i <= to; i++ {
+				if printed >= maxHunkLines {
+					fmt.Fprintf(&fileSB, "  ...（该冲突块后续 %d 行已省略，请 read_file L%d-L%d 查看）\n", to-i+1, i+1, to+1)
+					break
+				}
+				fmt.Fprintf(&fileSB, "  %d: %s\n", i+1, strings.TrimRight(lines[i], "\r"))
+				printed++
+			}
+			fileSB.WriteString("  ```\n")
+		}
+		chunk := fileSB.String()
+		chunkRunes := len([]rune(chunk))
+		if usedRunes+chunkRunes > maxTotalRunes {
+			fmt.Fprintf(&sb, "  - `%s`：冲突上下文超出预提取预算，请用 read_file 定位（首个冲突始于 L%d）。\n", rel, hunks[0].start+1)
+			break
+		}
+		sb.WriteString(chunk)
+		usedRunes += chunkRunes
+	}
+	return strings.TrimSpace(sb.String())
 }
 
 // verifyAndFinalizeSandboxMerge 客观校验智能体是否彻底解决了全部合并冲突并完成合并提交。

@@ -10,6 +10,24 @@ import (
 	"pine/internal/domain"
 )
 
+// ProjectEngineMount 描述单个外部系统 AI 引擎在沙箱内挂载项目级持久化实例卷的规格。
+type ProjectEngineMount struct {
+	Engine       string // 引擎标识（antigravity / codex / codebuddy / cursor）
+	VolumePrefix string // Docker 卷名前缀
+	ResourceKind string // Docker 卷标签 pine.resource 值
+	MountDir     string // 容器内挂载路径
+}
+
+// ProjectEngineMounts 返回全部需要项目级持久化实例卷的外部系统 AI 引擎挂载规格。
+func ProjectEngineMounts() []ProjectEngineMount {
+	return []ProjectEngineMount{
+		{Engine: domain.SystemEngineAntigravity, VolumePrefix: "pine-agy-proj-", ResourceKind: "antigravity_home", MountDir: ProjectAntigravityHomeDir},
+		{Engine: domain.SystemEngineCodex, VolumePrefix: "pine-codex-proj-", ResourceKind: "codex_home", MountDir: ProjectCodexHomeDir},
+		{Engine: domain.SystemEngineCodeBuddy, VolumePrefix: "pine-codebuddy-proj-", ResourceKind: "codebuddy_home", MountDir: ProjectCodeBuddyHomeDir},
+		{Engine: domain.SystemEngineCursor, VolumePrefix: "pine-cursor-proj-", ResourceKind: "cursor_home", MountDir: ProjectCursorHomeDir},
+	}
+}
+
 // ProjectAntigravityHomeDir 是沙箱容器内挂载项目级持久化 Antigravity 实例卷的标准路径：
 // 不同项目挂载各自独立的 Docker 卷实现物理隔离；同一项目同时运行多个需求时复用同一个实例卷。
 const ProjectAntigravityHomeDir = "/opt/pine-agy-home"
@@ -17,6 +35,14 @@ const ProjectAntigravityHomeDir = "/opt/pine-agy-home"
 // ProjectCodexHomeDir 是沙箱容器内挂载项目级持久化 OpenAI Codex 实例卷的标准路径：
 // 不同项目挂载各自独立的 Docker 卷实现物理隔离；同一项目同时运行多个需求时复用同一个实例卷。
 const ProjectCodexHomeDir = "/opt/pine-codex-home"
+
+// ProjectCodeBuddyHomeDir 是沙箱容器内挂载项目级持久化 CodeBuddy Code 实例卷的标准路径：
+// 不同项目挂载各自独立的 Docker 卷实现物理隔离；同一项目同时运行多个需求时复用同一个实例卷。
+const ProjectCodeBuddyHomeDir = "/opt/pine-codebuddy-home"
+
+// ProjectCursorHomeDir 是沙箱容器内挂载项目级持久化 Cursor CLI 实例卷的标准路径：
+// 不同项目挂载各自独立的 Docker 卷实现物理隔离；同一项目同时运行多个需求时复用同一个实例卷。
+const ProjectCursorHomeDir = "/opt/pine-cursor-home"
 
 // CreateSpec 描述创建一个隔离沙箱所需的配置与资源依赖。
 type CreateSpec struct {
@@ -92,6 +118,19 @@ type Provider interface {
 // EndpointResolver 为可选能力接口：将沙箱内监听端口解析为控制面可直接访问的 HTTP 基地址，供无头浏览器截图与预览代理使用。
 type EndpointResolver interface {
 	ResolveEndpoint(ctx context.Context, id string, port int) (string, error)
+}
+
+// InteractiveExec 表示沙箱内带有可写 stdin 的双向流式执行会话（用于实时 Steer 与双向流式 CLI 协议）。
+type InteractiveExec interface {
+	WriteStdin(p []byte) (int, error)
+	CloseStdin() error
+	Wait() (*ExecResult, error)
+	Close() error
+}
+
+// InteractiveExecProvider 为可选能力接口：支持以可写 stdin 方式在沙箱中启动长连接进程并实时收发流式数据。
+type InteractiveExecProvider interface {
+	ExecInteractive(ctx context.Context, id string, cmd ExecCmd, onOutput func(stream, chunk string)) (InteractiveExec, error)
 }
 
 // Manager 封装沙箱驱动注册与统一生命周期调度。

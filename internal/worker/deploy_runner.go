@@ -422,7 +422,7 @@ func (w *Worker) runDeploy(ctx context.Context, job domain.Job) {
 		}
 	}
 
-	runtimeEnvVars, redactSecrets := w.collectDeployRuntimeEnv(ctx, job.OrganizationID, projDet.EnvVars, managedDeploySvc.EnvVars)
+	runtimeEnvVars, redactSecrets := w.collectDeployRuntimeEnv(ctx, job.OrganizationID, job.ProjectID, projDet.EnvVars, managedDeploySvc.EnvVars)
 	if strings.TrimSpace(sshKey) != "" {
 		redactSecrets = append(redactSecrets, sshKey)
 	}
@@ -807,28 +807,9 @@ func resolveActiveDeployTargetID(projDet *store.ProjectDetail, depID string) str
 }
 
 // collectDeployRuntimeEnv 汇聚部署脚本运行所需的应用环境变量（排除控制面 SSH/说明保留键），
-// 密文字段在内存中解密后仅注入执行进程并收集为日志脱敏集合，不写入脚本文本。
-func (w *Worker) collectDeployRuntimeEnv(ctx context.Context, orgID string, projectVars []domain.ProjectEnvVar, managedVars map[string]string) (map[string]string, []string) {
-	out := make(map[string]string, len(projectVars)+len(managedVars))
-	var secrets []string
-	for _, ev := range projectVars {
-		key := strings.TrimSpace(ev.Key)
-		if key == "" || strings.HasPrefix(key, "DEPLOY_SSH_") || key == "DEPLOY_NOTES" || strings.HasPrefix(key, "PINE_") {
-			continue
-		}
-		val := ev.Value
-		if ev.IsSecret && ev.SecretID != "" && w.deps.Cipher != nil {
-			if ct, nonce, err := w.deps.Repo.GetEncryptedSecret(ctx, orgID, ev.SecretID); err == nil {
-				if raw, derr := w.deps.Cipher.DecryptSecret(ct, nonce); derr == nil {
-					val = raw
-				}
-			}
-		}
-		out[key] = val
-		if ev.IsSecret && len(strings.TrimSpace(val)) >= 6 {
-			secrets = append(secrets, val)
-		}
-	}
+// 密文字段（含引用的组织共享密钥）在内存中解密后仅注入执行进程并收集为日志脱敏集合，不写入脚本文本。
+func (w *Worker) collectDeployRuntimeEnv(ctx context.Context, orgID, projectID string, projectVars []domain.ProjectEnvVar, managedVars map[string]string) (map[string]string, []string) {
+	out, secrets := w.resolveProjectRuntimeEnv(ctx, orgID, projectID, projectVars)
 	for k, v := range managedVars {
 		key := strings.TrimSpace(k)
 		if key == "" || strings.HasPrefix(key, "PINE_") {

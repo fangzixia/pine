@@ -16,12 +16,16 @@ import type {
   AntigravityOAuthStartResponse,
   AuthzMatrix,
   AuthzRevision,
+  CodeBuddyAuthMode,
+  CodeBuddyInternetEnv,
   CodexAuthMode,
   CodexDevicePollResponse,
   CodexDeviceStartResponse,
+  CursorAuthMode,
   CreateAdminOrgPayload,
   CreateAdminUserPayload,
   CreateOrgMemberAccountPayload,
+  EngineModelOption,
   LoginResult,
   LLMProviderType,
   OrgContext,
@@ -145,8 +149,25 @@ export const authAndAdminApi = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
-  /** 查询三个平级系统 AI 引擎（builtin / codex / antigravity）的激活与就绪状态 */
-  getAIEnginesStatus: () => request<AIEnginesStatus>('/api/v1/org/ai-engines/status'),
+  /** 实时自动拉取指定模型渠道端点可用的对话/编程模型列表 */
+  listLLMProviderModels: (payload: {
+    provider_type: LLMProviderType;
+    base_url?: string;
+    api_key?: string;
+  }) =>
+    request<{ ok: boolean; models: EngineModelOption[]; error?: string }>('/api/v1/org/llm-providers/models', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  /** 查询五个平级系统 AI 引擎（builtin / codex / antigravity / codebuddy / cursor）的激活态、CLI 版本与可选模型 */
+  getAIEnginesStatus: (refresh = false) =>
+    request<AIEnginesStatus>(`/api/v1/org/ai-engines/status${refresh ? '?refresh=1' : ''}`),
+  /** 在组织共享缓存卷内一键预安装或升级指定外部系统引擎 CLI 至最新版本 */
+  installAIEngineCLI: (engine: 'codex' | 'antigravity' | 'codebuddy' | 'cursor') =>
+    request<AIEnginesStatus>(`/api/v1/org/ai-engines/${encodeURIComponent(engine)}/install`, {
+      method: 'POST',
+      body: JSON.stringify({}),
+    }),
   /** 启动 OpenAI Codex 系统引擎的设备码 OAuth 授权 */
   startCodexEngineDeviceAuth: () =>
     request<CodexDeviceStartResponse>('/api/v1/org/ai-engines/codex/device/start', {
@@ -215,16 +236,47 @@ export const authAndAdminApi = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
-  /** 解绑并删除指定系统 AI 引擎（codex / antigravity）的托管凭据 */
-  deleteAIEngineCredentials: (engine: 'codex' | 'antigravity') =>
+  /** 加密保存 CodeBuddy Code 系统引擎凭据（API Key / OAuth Bearer Token） */
+  saveCodeBuddyEngineCredentials: (payload: {
+    auth_mode: CodeBuddyAuthMode;
+    credentials: string;
+    internet_env?: CodeBuddyInternetEnv;
+    base_url?: string;
+    model?: string;
+    activate?: boolean;
+  }) =>
+    request<AIEnginesStatus>('/api/v1/org/ai-engines/codebuddy/credentials', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  /** 加密保存 Cursor CLI 系统引擎凭据（CURSOR_API_KEY） */
+  saveCursorEngineCredentials: (payload: {
+    auth_mode?: CursorAuthMode;
+    credentials: string;
+    model?: string;
+    activate?: boolean;
+  }) =>
+    request<AIEnginesStatus>('/api/v1/org/ai-engines/cursor/credentials', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  /** 解绑并删除指定系统 AI 引擎（codex / antigravity / codebuddy / cursor）的托管凭据 */
+  deleteAIEngineCredentials: (engine: 'codex' | 'antigravity' | 'codebuddy' | 'cursor') =>
     request<AIEnginesStatus>(`/api/v1/org/ai-engines/${encodeURIComponent(engine)}/credentials`, {
       method: 'DELETE',
     }),
   listSecrets: () => request<SecretMeta[]>('/api/v1/org/secrets'),
+  /** 获取组织共享密钥池元数据（scope=org, kind=env_secret），供项目环境变量引用选择 */
+  listSharedOrgSecrets: () => request<SecretMeta[]>('/api/v1/org/secrets/shared'),
   upsertSecret: (payload: { scope: string; kind?: string; name: string; value: string }) =>
     request<SecretMeta>('/api/v1/org/secrets', {
       method: 'POST',
       body: JSON.stringify(payload),
+    }),
+  /** 删除组织共享密钥池中的通用密钥（kind=env_secret） */
+  deleteSecret: (id: string) =>
+    request<{ deleted: boolean }>(`/api/v1/org/secrets/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
     }),
   listMembers: () => request<OrgMember[]>('/api/v1/org/members'),
   /** 组织管理员为未注册邮箱开户并建立成员关系（账号待激活，密码由本人在激活邮件中设置） */
@@ -308,10 +360,15 @@ export const authAndAdminApi = {
       method: 'PATCH',
       body: JSON.stringify(payload),
     }),
-  adminDeleteOrg: (id: string, reason: string) =>
-    request<void>(`/api/v1/admin/orgs/${encodeURIComponent(id)}?reason=${encodeURIComponent(reason)}`, {
-      method: 'DELETE',
-    }),
+  adminDeleteOrg: (id: string, reason = '') =>
+    request<void>(
+      reason
+        ? `/api/v1/admin/orgs/${encodeURIComponent(id)}?reason=${encodeURIComponent(reason)}`
+        : `/api/v1/admin/orgs/${encodeURIComponent(id)}`,
+      {
+        method: 'DELETE',
+      }
+    ),
   adminListUsers: (q = '') =>
     request<AdminUser[]>(q ? `/api/v1/admin/users?q=${encodeURIComponent(q)}` : '/api/v1/admin/users'),
   adminCreateUser: (payload: CreateAdminUserPayload) =>
@@ -324,11 +381,16 @@ export const authAndAdminApi = {
       method: 'PATCH',
       body: JSON.stringify(payload),
     }),
-  adminDeleteUser: (id: string, reason: string) =>
-    request<void>(`/api/v1/admin/users/${encodeURIComponent(id)}?reason=${encodeURIComponent(reason)}`, {
-      method: 'DELETE',
-    }),
-  adminSendUserPasswordReset: (id: string, reason: string) =>
+  adminDeleteUser: (id: string, reason = '') =>
+    request<void>(
+      reason
+        ? `/api/v1/admin/users/${encodeURIComponent(id)}?reason=${encodeURIComponent(reason)}`
+        : `/api/v1/admin/users/${encodeURIComponent(id)}`,
+      {
+        method: 'DELETE',
+      }
+    ),
+  adminSendUserPasswordReset: (id: string, reason = '') =>
     request<{ ok: boolean }>(`/api/v1/admin/users/${encodeURIComponent(id)}/password-reset`, {
       method: 'POST',
       body: JSON.stringify({ reason }),
@@ -340,7 +402,7 @@ export const authAndAdminApi = {
       body: JSON.stringify(payload),
     }),
   adminListAuthzRevisions: () => request<AuthzRevision[]>('/api/v1/admin/authz/revisions'),
-  adminRollbackAuthz: (revisionId: string, reason: string) =>
+  adminRollbackAuthz: (revisionId: string, reason = '') =>
     request<AuthzMatrix>(`/api/v1/admin/authz/revisions/${encodeURIComponent(revisionId)}/rollback`, {
       method: 'POST',
       body: JSON.stringify({ reason }),

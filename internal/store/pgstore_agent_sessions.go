@@ -68,13 +68,13 @@ func (p *PGStore) UpsertAgentSession(ctx context.Context, sess domain.AgentSessi
 		INSERT INTO agent_sessions (
 			id, organization_id, project_id, scope_type, scope_id, profile,
 			sandbox_id, job_id, status, plan_markdown, pending_interaction,
-			todos_json, messages_json, summary_markdown,
+			todos_json, messages_json, external_session_id, external_engine, summary_markdown,
 			last_input_tokens, total_input_tokens, total_output_tokens
 		) VALUES (
 			$1::uuid, $2::uuid, $3::uuid, $4, $5::uuid, $6,
 			$7, NULLIF($8, '')::uuid, $9, $10, $11::jsonb,
-			$12::jsonb, $13::jsonb, $14,
-			$15, $16, $17
+			$12::jsonb, $13::jsonb, $14, $15, $16,
+			$17, $18, $19
 		)
 		ON CONFLICT (organization_id, scope_type, scope_id) DO UPDATE SET
 			profile = EXCLUDED.profile,
@@ -85,6 +85,8 @@ func (p *PGStore) UpsertAgentSession(ctx context.Context, sess domain.AgentSessi
 			pending_interaction = EXCLUDED.pending_interaction,
 			todos_json = EXCLUDED.todos_json,
 			messages_json = EXCLUDED.messages_json,
+			external_session_id = CASE WHEN EXCLUDED.external_session_id <> '' THEN EXCLUDED.external_session_id ELSE agent_sessions.external_session_id END,
+			external_engine = CASE WHEN EXCLUDED.external_engine <> '' THEN EXCLUDED.external_engine ELSE agent_sessions.external_engine END,
 			summary_markdown = CASE WHEN EXCLUDED.summary_markdown <> '' THEN EXCLUDED.summary_markdown ELSE agent_sessions.summary_markdown END,
 			last_input_tokens = EXCLUDED.last_input_tokens,
 			total_input_tokens = EXCLUDED.total_input_tokens,
@@ -93,7 +95,7 @@ func (p *PGStore) UpsertAgentSession(ctx context.Context, sess domain.AgentSessi
 		RETURNING id::text, created_at, updated_at
 	`, sess.ID, sess.OrganizationID, sess.ProjectID, sess.ScopeType, sess.ScopeID, sess.Profile,
 		sess.SandboxID, sess.JobID, sess.Status, sess.PlanMarkdown, interBytes,
-		todosBytes, msgsBytes, sess.SummaryMarkdown,
+		todosBytes, msgsBytes, sess.ExternalSessionID, sess.ExternalEngine, sess.SummaryMarkdown,
 		sess.LastInputTokens, sess.TotalInputTokens, sess.TotalOutputTokens,
 	).Scan(&outID, &createdAt, &updatedAt)
 	if err != nil {
@@ -128,7 +130,7 @@ func (p *PGStore) GetAgentSessionByID(ctx context.Context, orgID, sessionID stri
 	return p.queryAgentSession(ctx, `
 		SELECT id::text, organization_id::text, project_id::text, scope_type, scope_id::text, profile,
 		       sandbox_id, COALESCE(job_id::text, ''), status, plan_markdown, pending_interaction,
-		       todos_json, messages_json, summary_markdown,
+		       todos_json, messages_json, external_session_id, external_engine, summary_markdown,
 		       last_input_tokens, total_input_tokens, total_output_tokens, created_at, updated_at
 		FROM agent_sessions
 		WHERE id = $1::uuid AND organization_id = $2::uuid
@@ -140,7 +142,7 @@ func (p *PGStore) GetAgentSessionByScope(ctx context.Context, orgID, scopeType, 
 	return p.queryAgentSession(ctx, `
 		SELECT id::text, organization_id::text, project_id::text, scope_type, scope_id::text, profile,
 		       sandbox_id, COALESCE(job_id::text, ''), status, plan_markdown, pending_interaction,
-		       todos_json, messages_json, summary_markdown,
+		       todos_json, messages_json, external_session_id, external_engine, summary_markdown,
 		       last_input_tokens, total_input_tokens, total_output_tokens, created_at, updated_at
 		FROM agent_sessions
 		WHERE organization_id = $1::uuid AND scope_type = $2 AND scope_id = $3::uuid
@@ -153,7 +155,7 @@ func (p *PGStore) queryAgentSession(ctx context.Context, sql string, args ...any
 	err := p.pool.QueryRow(ctx, sql, args...).Scan(
 		&sess.ID, &sess.OrganizationID, &sess.ProjectID, &sess.ScopeType, &sess.ScopeID, &sess.Profile,
 		&sess.SandboxID, &sess.JobID, &sess.Status, &sess.PlanMarkdown, &interRaw,
-		&todosRaw, &msgsRaw, &sess.SummaryMarkdown,
+		&todosRaw, &msgsRaw, &sess.ExternalSessionID, &sess.ExternalEngine, &sess.SummaryMarkdown,
 		&sess.LastInputTokens, &sess.TotalInputTokens, &sess.TotalOutputTokens, &sess.CreatedAt, &sess.UpdatedAt,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {

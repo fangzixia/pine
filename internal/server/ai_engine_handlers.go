@@ -7,19 +7,25 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
-	"pine/internal/agent"
 	"pine/internal/apperr"
 	"pine/internal/auth"
 	"pine/internal/domain"
+	"pine/internal/engine"
+	"pine/internal/engine/antigravity"
+	"pine/internal/engine/codebuddy"
+	"pine/internal/engine/codex"
 	"pine/internal/llm"
 	"pine/internal/timeutil"
 )
 
-// handleGetAIEnginesStatus 返回当前组织三个平级系统 AI 引擎（builtin / codex / antigravity）的激活状态与脱敏就绪信息。
+// handleGetAIEnginesStatus 返回当前组织五个平级系统 AI 引擎（builtin / codex / antigravity / codebuddy / cursor）的激活状态、真实 CLI 版本与可选模型列表。
 func (s *Server) handleGetAIEnginesStatus(w http.ResponseWriter, r *http.Request, org *auth.OrgContext, reqID string) error {
-	status, err := s.buildAIEnginesStatus(r.Context(), org.OrganizationID)
+	rawRefresh := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("refresh")))
+	forceRefresh := rawRefresh == "1" || rawRefresh == "true"
+	status, err := s.buildAIEnginesStatus(r.Context(), org.OrganizationID, forceRefresh)
 	if err != nil {
 		return err
 	}
@@ -27,7 +33,18 @@ func (s *Server) handleGetAIEnginesStatus(w http.ResponseWriter, r *http.Request
 	return nil
 }
 
-func (s *Server) buildAIEnginesStatus(ctx context.Context, orgID string) (map[string]any, error) {
+func (s *Server) buildAIEnginesStatus(ctx context.Context, orgID string, forceRefresh ...bool) (map[string]any, error) {
+	refresh := len(forceRefresh) > 0 && forceRefresh[0]
+	var verSnap engine.OrgVersionsSnapshot
+	if s.engineProber != nil {
+		verSnap = s.engineProber.Probe(ctx, orgID, refresh)
+	}
+	verOf := func(key string) engine.EngineVersionInfo {
+		if verSnap.Engines == nil {
+			return engine.EngineVersionInfo{}
+		}
+		return verSnap.Engines[key]
+	}
 	settings, _ := s.repo.GetOrgSettings(ctx, orgID)
 	secrets, _ := s.repo.ListSecrets(ctx, orgID)
 	providers, _ := s.repo.ListLLMProviders(ctx, orgID)
@@ -79,8 +96,8 @@ func (s *Server) buildAIEnginesStatus(ctx context.Context, orgID string) (map[st
 		}
 	}
 
-	// 2. OpenAI Codex 与 Google Antigravity 独立系统引擎托管凭据状态
-	var codexSecret, agSecret *domain.SecretMeta
+	// 2. 独立系统 AI 引擎（Codex / Antigravity / CodeBuddy / Cursor）托管凭据状态
+	var codexSecret, agSecret, codebuddySecret, cursorSecret *domain.SecretMeta
 	for i := range secrets {
 		switch secrets[i].Kind {
 		case "engine_codex_creds":
@@ -91,6 +108,14 @@ func (s *Server) buildAIEnginesStatus(ctx context.Context, orgID string) (map[st
 			if agSecret == nil {
 				agSecret = &secrets[i]
 			}
+		case "engine_codebuddy_creds":
+			if codebuddySecret == nil {
+				codebuddySecret = &secrets[i]
+			}
+		case "engine_cursor_creds":
+			if cursorSecret == nil {
+				cursorSecret = &secrets[i]
+			}
 		}
 	}
 
@@ -99,6 +124,8 @@ func (s *Server) buildAIEnginesStatus(ctx context.Context, orgID string) (map[st
 		codexAuthMode = "oauth"
 	}
 	codexModel, _ := settings["codex_model"].(string)
+	codexEffortRaw, _ := settings["codex_reasoning_effort"].(string)
+	codexEffort := engine.NormalizeReasoningEffort(domain.SystemEngineCodex, codexEffortRaw)
 	codexBaseURL, _ := settings["codex_base_url"].(string)
 	codexOpenAIOrg, _ := settings["codex_openai_org"].(string)
 	codexOpenAIProject, _ := settings["codex_openai_project"].(string)
@@ -106,18 +133,22 @@ func (s *Server) buildAIEnginesStatus(ctx context.Context, orgID string) (map[st
 	codexEmail := ""
 	codexExpiresAt := ""
 	codexUpdatedAt := ""
+	codexPlainCred := ""
 	if codexSecret != nil {
 		codexUpdatedAt = timeutil.InLocal(codexSecret.CreatedAt).Format(time.RFC3339)
 		if codexSecret.ExpiresAt != nil {
 			codexExpiresAt = timeutil.InLocal(*codexSecret.ExpiresAt).Format(time.RFC3339)
 		}
-		if codexAuthMode == "oauth" && s.cipher != nil {
+		if s.cipher != nil {
 			if ct, nonce, gerr := s.repo.GetEncryptedSecret(ctx, orgID, codexSecret.ID); gerr == nil {
 				if raw, derr := s.cipher.DecryptSecret(ct, nonce); derr == nil {
-					if parsed, perr := llm.ParseCodexCredential(raw); perr == nil {
-						codexEmail = parsed.Email
-						if !parsed.ExpiresAt.IsZero() {
-							codexExpiresAt = timeutil.InLocal(parsed.ExpiresAt).Format(time.RFC3339)
+					codexPlainCred = strings.TrimSpace(raw)
+					if codexAuthMode == "oauth" {
+						if parsed, perr := llm.ParseCodexCredential(raw); perr == nil {
+							codexEmail = parsed.Email
+							if !parsed.ExpiresAt.IsZero() {
+								codexExpiresAt = timeutil.InLocal(parsed.ExpiresAt).Format(time.RFC3339)
+							}
 						}
 					}
 				}
@@ -130,10 +161,12 @@ func (s *Server) buildAIEnginesStatus(ctx context.Context, orgID string) (map[st
 		agAuthMode = "oauth_bundle"
 	}
 	agModel, _ := settings["antigravity_model"].(string)
+	agEffortRaw, _ := settings["antigravity_reasoning_effort"].(string)
+	agEffort := engine.NormalizeReasoningEffort(domain.SystemEngineAntigravity, agEffortRaw)
 	agGCPProject, _ := settings["antigravity_gcp_project"].(string)
 	agGCPProject = strings.TrimSpace(agGCPProject)
 	agGCPLocationRaw, _ := settings["antigravity_gcp_location"].(string)
-	agGCPLocation := agent.NormalizeAntigravityGCPLocation(agGCPLocationRaw)
+	agGCPLocation := antigravity.NormalizeGCPLocation(agGCPLocationRaw)
 	if agGCPLocation == "" {
 		agGCPLocation = "global"
 	}
@@ -142,17 +175,21 @@ func (s *Server) buildAIEnginesStatus(ctx context.Context, orgID string) (map[st
 	agReady := agSecret != nil || (agAuthMode == "api_key" && hasGeminiProvider)
 	agSource := ""
 	agUpdatedAt := ""
+	agPlainCred := ""
 	if agSecret != nil {
 		agSource = agAuthMode
 		agUpdatedAt = timeutil.InLocal(agSecret.CreatedAt).Format(time.RFC3339)
-		if agAuthMode == "adc" && s.cipher != nil {
+		if s.cipher != nil {
 			if ct, nonce, gerr := s.repo.GetEncryptedSecret(ctx, orgID, agSecret.ID); gerr == nil {
 				if raw, derr := s.cipher.DecryptSecret(ct, nonce); derr == nil {
-					if meta, _, verr := agent.ValidateAntigravityADC(raw, agGCPProject); verr == nil {
-						agADCType = meta.Type
-						agADCAccount = meta.ClientEmail
-						if agGCPProject == "" {
-							agGCPProject = meta.ProjectID
+					agPlainCred = strings.TrimSpace(raw)
+					if agAuthMode == "adc" {
+						if meta, _, verr := antigravity.ValidateADC(raw, agGCPProject); verr == nil {
+							agADCType = meta.Type
+							agADCAccount = meta.ClientEmail
+							if agGCPProject == "" {
+								agGCPProject = meta.ProjectID
+							}
 						}
 					}
 				}
@@ -160,6 +197,107 @@ func (s *Server) buildAIEnginesStatus(ctx context.Context, orgID string) (map[st
 		}
 	} else if agAuthMode == "api_key" && hasGeminiProvider {
 		agSource = "reused_gemini_provider"
+		if s.cipher != nil {
+			for i := range providers {
+				p := providers[i]
+				if p.Enabled && strings.EqualFold(p.ProviderType, "gemini") && p.SecretID != "" {
+					if ct, nonce, gerr := s.repo.GetEncryptedSecret(ctx, orgID, p.SecretID); gerr == nil {
+						if raw, derr := s.cipher.DecryptSecret(ct, nonce); derr == nil && strings.TrimSpace(raw) != "" {
+							agPlainCred = strings.TrimSpace(raw)
+							break
+						}
+					}
+				}
+			}
+		}
+	}
+
+	cbAuthMode, _ := settings["codebuddy_auth_mode"].(string)
+	if cbAuthMode == "" {
+		cbAuthMode = "api_key"
+	}
+	cbModel, _ := settings["codebuddy_model"].(string)
+	cbEffortRaw, _ := settings["codebuddy_reasoning_effort"].(string)
+	cbEffort := engine.NormalizeReasoningEffort(domain.SystemEngineCodeBuddy, cbEffortRaw)
+	cbInternetEnvRaw, _ := settings["codebuddy_internet_env"].(string)
+	cbInternetEnv := codebuddy.NormalizeInternetEnv(cbInternetEnvRaw)
+	if cbInternetEnv == "" {
+		cbInternetEnv = "internal"
+	}
+	cbBaseURL, _ := settings["codebuddy_base_url"].(string)
+	cbUpdatedAt := ""
+	if codebuddySecret != nil {
+		cbUpdatedAt = timeutil.InLocal(codebuddySecret.CreatedAt).Format(time.RFC3339)
+	}
+
+	cursorAuthMode, _ := settings["cursor_auth_mode"].(string)
+	if cursorAuthMode == "" {
+		cursorAuthMode = "api_key"
+	}
+	cursorModel, _ := settings["cursor_model"].(string)
+	cursorEffortRaw, _ := settings["cursor_reasoning_effort"].(string)
+	cursorEffort := engine.NormalizeReasoningEffort(domain.SystemEngineCursor, cursorEffortRaw)
+	cursorUpdatedAt := ""
+	cursorPlainCred := ""
+	if cursorSecret != nil {
+		cursorUpdatedAt = timeutil.InLocal(cursorSecret.CreatedAt).Format(time.RFC3339)
+		if s.cipher != nil {
+			if ct, nonce, gerr := s.repo.GetEncryptedSecret(ctx, orgID, cursorSecret.ID); gerr == nil {
+				if raw, derr := s.cipher.DecryptSecret(ct, nonce); derr == nil {
+					cursorPlainCred = strings.TrimSpace(raw)
+				}
+			}
+		}
+	}
+
+	codexVer := verOf(domain.SystemEngineCodex)
+	agVer := verOf(domain.SystemEngineAntigravity)
+	cbVer := verOf(domain.SystemEngineCodeBuddy)
+	curVer := verOf(domain.SystemEngineCursor)
+
+	// 并发自动拉取已就绪外部引擎的真实可用模型列表（命中缓存零开销，不可达时静默降级推荐目录）。
+	codexModels := engine.ModelsForEngine(domain.SystemEngineCodex, codexAuthMode)
+	codexModelsSource := "catalog"
+	agModels := engine.ModelsForEngine(domain.SystemEngineAntigravity, agAuthMode)
+	agModelsSource := "catalog"
+	cursorModels := engine.ModelsForEngine(domain.SystemEngineCursor, cursorAuthMode)
+	cursorModelsSource := "catalog"
+	if s.engineProber != nil {
+		var wg sync.WaitGroup
+		wg.Go(func() {
+			codexModels, codexModelsSource = s.engineProber.DiscoverModels(ctx, engine.LiveModelQuery{
+				OrgID:        orgID,
+				EngineType:   domain.SystemEngineCodex,
+				AuthMode:     codexAuthMode,
+				BaseURL:      strings.TrimSpace(codexBaseURL),
+				Credentials:  codexPlainCred,
+				Installed:    codexVer.Installed,
+				ForceRefresh: refresh,
+			}, codexAuthMode)
+		})
+		wg.Go(func() {
+			agModels, agModelsSource = s.engineProber.DiscoverModels(ctx, engine.LiveModelQuery{
+				OrgID:        orgID,
+				EngineType:   domain.SystemEngineAntigravity,
+				AuthMode:     agAuthMode,
+				Credentials:  agPlainCred,
+				GCPProject:   agGCPProject,
+				GCPLocation:  agGCPLocation,
+				Installed:    agVer.Installed,
+				ForceRefresh: refresh,
+			}, agAuthMode)
+		})
+		wg.Go(func() {
+			cursorModels, cursorModelsSource = s.engineProber.DiscoverModels(ctx, engine.LiveModelQuery{
+				OrgID:        orgID,
+				EngineType:   domain.SystemEngineCursor,
+				AuthMode:     cursorAuthMode,
+				Credentials:  cursorPlainCred,
+				Installed:    curVer.Installed,
+				ForceRefresh: refresh,
+			}, cursorAuthMode)
+		})
+		wg.Wait()
 	}
 
 	return map[string]any{
@@ -171,28 +309,70 @@ func (s *Server) buildAIEnginesStatus(ctx context.Context, orgID string) (map[st
 			"provider_count": enabledProviders,
 		},
 		"codex": map[string]any{
-			"ready":             codexSecret != nil,
-			"auth_mode":         codexAuthMode,
-			"account_email":     codexEmail,
-			"expires_at":        codexExpiresAt,
-			"updated_at":        codexUpdatedAt,
-			"model":             codexModel,
-			"base_url":          strings.TrimSpace(codexBaseURL),
-			"openai_org":        strings.TrimSpace(codexOpenAIOrg),
-			"openai_project":    strings.TrimSpace(codexOpenAIProject),
-			"azure_api_version": strings.TrimSpace(codexAzureAPIVersion),
+			"ready":              codexSecret != nil,
+			"auth_mode":          codexAuthMode,
+			"account_email":      codexEmail,
+			"expires_at":         codexExpiresAt,
+			"updated_at":         codexUpdatedAt,
+			"model":              codexModel,
+			"reasoning_effort":   codexEffort,
+			"base_url":           strings.TrimSpace(codexBaseURL),
+			"openai_org":         strings.TrimSpace(codexOpenAIOrg),
+			"openai_project":     strings.TrimSpace(codexOpenAIProject),
+			"azure_api_version":  strings.TrimSpace(codexAzureAPIVersion),
+			"installed":          codexVer.Installed,
+			"cli_version":        codexVer.Version,
+			"version_checked_at": codexVer.CheckedAt,
+			"available_models":   codexModels,
+			"models_source":      codexModelsSource,
 		},
 		"antigravity": map[string]any{
 			"ready":              agReady,
 			"auth_mode":          agAuthMode,
 			"source":             agSource,
 			"model":              agModel,
+			"reasoning_effort":   agEffort,
 			"updated_at":         agUpdatedAt,
 			"has_gemini_api_key": hasGeminiProvider,
 			"gcp_project":        agGCPProject,
 			"gcp_location":       agGCPLocation,
 			"adc_type":           agADCType,
 			"adc_account":        agADCAccount,
+			"installed":          agVer.Installed,
+			"cli_version":        agVer.Version,
+			"version_checked_at": agVer.CheckedAt,
+			"available_models":   agModels,
+			"models_source":      agModelsSource,
+		},
+		"codebuddy": map[string]any{
+			"ready":                   codebuddySecret != nil,
+			"auth_mode":               cbAuthMode,
+			"internet_env":            cbInternetEnv,
+			"base_url":                strings.TrimSpace(cbBaseURL),
+			"model":                   strings.TrimSpace(cbModel),
+			"reasoning_effort":        cbEffort,
+			"updated_at":              cbUpdatedAt,
+			"installed":               cbVer.Installed,
+			"cli_version":             cbVer.Version,
+			"version_checked_at":      cbVer.CheckedAt,
+			"available_models":        engine.ModelsForEngine(domain.SystemEngineCodeBuddy, cbInternetEnv),
+			"models_source":           "catalog",
+			"available_models_by_env": map[string]any{
+				"internal": engine.ModelsForEngine(domain.SystemEngineCodeBuddy, "internal"),
+				"global":   engine.ModelsForEngine(domain.SystemEngineCodeBuddy, "global"),
+			},
+		},
+		"cursor": map[string]any{
+			"ready":              cursorSecret != nil,
+			"auth_mode":          cursorAuthMode,
+			"model":              strings.TrimSpace(cursorModel),
+			"reasoning_effort":   cursorEffort,
+			"updated_at":         cursorUpdatedAt,
+			"installed":          curVer.Installed,
+			"cli_version":        curVer.Version,
+			"version_checked_at": curVer.CheckedAt,
+			"available_models":   cursorModels,
+			"models_source":      cursorModelsSource,
 		},
 	}, nil
 }
@@ -331,15 +511,15 @@ func (s *Server) handleSaveCodexEngineCredentials(w http.ResponseWriter, r *http
 		if len(trimmed) < 10 {
 			return apperr.Validation("OpenAI API Key 长度无效", map[string]string{"credentials": "无效密钥"})
 		}
-		baseURL, berr := agent.NormalizeCodexBaseURL(body.BaseURL, false)
+		baseURL, berr := codex.NormalizeBaseURL(body.BaseURL, false)
 		if berr != nil {
 			return apperr.Validation(berr.Error(), map[string]string{"base_url": berr.Error()})
 		}
-		orgIDHeader, oerr := agent.ValidateCodexIdentifier(body.OpenAIOrg, "OpenAI Organization ID")
+		orgIDHeader, oerr := codex.ValidateIdentifier(body.OpenAIOrg, "OpenAI Organization ID")
 		if oerr != nil {
 			return apperr.Validation(oerr.Error(), map[string]string{"openai_org": oerr.Error()})
 		}
-		projIDHeader, perr := agent.ValidateCodexIdentifier(body.OpenAIProject, "OpenAI Project ID")
+		projIDHeader, perr := codex.ValidateIdentifier(body.OpenAIProject, "OpenAI Project ID")
 		if perr != nil {
 			return apperr.Validation(perr.Error(), map[string]string{"openai_project": perr.Error()})
 		}
@@ -360,7 +540,7 @@ func (s *Server) handleSaveCodexEngineCredentials(w http.ResponseWriter, r *http
 		if len(trimmed) < 10 {
 			return apperr.Validation("Azure OpenAI API Key 长度无效", map[string]string{"credentials": "无效密钥"})
 		}
-		baseURL, berr := agent.NormalizeCodexBaseURL(body.BaseURL, true)
+		baseURL, berr := codex.NormalizeBaseURL(body.BaseURL, true)
 		if berr != nil {
 			return apperr.Validation(berr.Error(), map[string]string{"base_url": berr.Error()})
 		}
@@ -370,7 +550,7 @@ func (s *Server) handleSaveCodexEngineCredentials(w http.ResponseWriter, r *http
 		if strings.TrimSpace(body.Model) == "" {
 			return apperr.Validation("Azure OpenAI 模式必须填写模型部署名（Deployment Name）", map[string]string{"model": "必填"})
 		}
-		apiVer, verr := agent.ValidateCodexIdentifier(body.AzureAPIVersion, "Azure API Version")
+		apiVer, verr := codex.ValidateIdentifier(body.AzureAPIVersion, "Azure API Version")
 		if verr != nil {
 			return apperr.Validation(verr.Error(), map[string]string{"azure_api_version": verr.Error()})
 		}
@@ -516,20 +696,20 @@ func (s *Server) handleSaveAntigravityEngineCredentials(w http.ResponseWriter, r
 
 	switch authMode {
 	case "oauth_bundle":
-		_, normalized, err := agent.ValidateAntigravityBundle(trimmed)
+		_, normalized, err := antigravity.ValidateBundle(trimmed)
 		if err != nil {
 			return apperr.Validation(err.Error(), map[string]string{"credentials": err.Error()})
 		}
 		toStore = normalized
 	case "adc":
-		adcMeta, normalizedADC, err := agent.ValidateAntigravityADC(trimmed, body.GCPProject)
+		adcMeta, normalizedADC, err := antigravity.ValidateADC(trimmed, body.GCPProject)
 		if err != nil {
 			return apperr.Validation(err.Error(), map[string]string{"credentials": err.Error()})
 		}
 		if adcMeta.ProjectID == "" {
 			return apperr.Validation("请填写 Google Cloud Project ID，或上传包含 project_id / quota_project_id 的 ADC JSON", map[string]string{"gcp_project": "必填"})
 		}
-		loc := agent.NormalizeAntigravityGCPLocation(body.GCPLocation)
+		loc := antigravity.NormalizeGCPLocation(body.GCPLocation)
 		if loc == "" {
 			return apperr.Validation("antigravity_gcp_location 仅支持 global | us | eu", map[string]string{"gcp_location": "无效值"})
 		}
@@ -571,7 +751,132 @@ func (s *Server) handleSaveAntigravityEngineCredentials(w http.ResponseWriter, r
 	return nil
 }
 
-// handleDeleteAIEngineCredentials 解绑并软删除指定系统 AI 引擎（codex / antigravity）的托管凭据。
+// handleSaveCodeBuddyEngineCredentials 校验并加密托管 CodeBuddy Code 系统引擎凭据（API Key / OAuth Bearer Token）。
+func (s *Server) handleSaveCodeBuddyEngineCredentials(w http.ResponseWriter, r *http.Request, org *auth.OrgContext, reqID string) error {
+	var body struct {
+		AuthMode    string `json:"auth_mode"`    // api_key | auth_token
+		Credentials string `json:"credentials"`
+		InternetEnv string `json:"internet_env"` // internal | global | cloudhosted | selfhosted | ioa
+		BaseURL     string `json:"base_url"`
+		Model       string `json:"model"`
+		Activate    bool   `json:"activate"`
+	}
+	if err := decodeJSON(r, &body); err != nil {
+		return err
+	}
+	authMode := strings.ToLower(strings.TrimSpace(body.AuthMode))
+	if authMode == "" {
+		authMode = "api_key"
+	}
+	switch authMode {
+	case "api_key", "auth_token":
+	default:
+		return apperr.Validation("不支持的 CodeBuddy Code 认证方式："+authMode, map[string]string{"auth_mode": "仅支持 api_key | auth_token"})
+	}
+	trimmed := strings.TrimSpace(body.Credentials)
+	if len(trimmed) < 8 {
+		return apperr.Validation("CodeBuddy Code 凭据内容无效", map[string]string{"credentials": "必填且长度不少于 8 位"})
+	}
+	internetEnv := codebuddy.NormalizeInternetEnv(body.InternetEnv)
+	if internetEnv == "" {
+		return apperr.Validation("codebuddy_internet_env 仅支持 internal | global | cloudhosted | selfhosted | ioa", map[string]string{"internet_env": "无效值"})
+	}
+	baseURL, berr := codebuddy.NormalizeBaseURL(body.BaseURL)
+	if berr != nil {
+		return apperr.Validation(berr.Error(), map[string]string{"base_url": berr.Error()})
+	}
+	if (internetEnv == "cloudhosted" || internetEnv == "selfhosted") && baseURL == "" {
+		return apperr.Validation("企业专属版或私有化部署必须填写企业服务端点地址", map[string]string{"base_url": "必填"})
+	}
+	if internetEnv != "cloudhosted" && internetEnv != "selfhosted" {
+		baseURL = ""
+	}
+
+	if _, err := s.authSvc.StoreSecret(r.Context(), org, "", "org", "engine_codebuddy_creds", "CodeBuddy Engine Credentials", trimmed, nil); err != nil {
+		return err
+	}
+	patch := map[string]any{
+		"codebuddy_auth_mode":    authMode,
+		"codebuddy_internet_env": internetEnv,
+		"codebuddy_base_url":     baseURL,
+	}
+	if strings.TrimSpace(body.Model) != "" {
+		patch["codebuddy_model"] = strings.TrimSpace(body.Model)
+	}
+	if body.Activate {
+		patch["ai_engine"] = domain.SystemEngineCodeBuddy
+	}
+	if err := s.repo.UpdateOrgSettings(r.Context(), org.OrganizationID, patch); err != nil {
+		return err
+	}
+	auditMeta := map[string]any{
+		"auth_mode":    authMode,
+		"internet_env": internetEnv,
+		"model":        strings.TrimSpace(body.Model),
+	}
+	if baseURL != "" {
+		auditMeta["base_url"] = baseURL
+	}
+	s.recordAudit(r.Context(), org, "ai_engine.codebuddy_credentials", "org", org.OrganizationID,
+		fmt.Sprintf("更新 CodeBuddy Code 系统引擎凭据（认证方式：%s，环境：%s）", authMode, internetEnv), auditMeta)
+
+	status, err := s.buildAIEnginesStatus(r.Context(), org.OrganizationID)
+	if err != nil {
+		return err
+	}
+	writeJSON(w, http.StatusOK, status, reqID)
+	return nil
+}
+
+// handleSaveCursorEngineCredentials 校验并加密托管 Cursor CLI 系统引擎凭据（CURSOR_API_KEY）。
+func (s *Server) handleSaveCursorEngineCredentials(w http.ResponseWriter, r *http.Request, org *auth.OrgContext, reqID string) error {
+	var body struct {
+		AuthMode    string `json:"auth_mode"` // api_key
+		Credentials string `json:"credentials"`
+		Model       string `json:"model"`
+		Activate    bool   `json:"activate"`
+	}
+	if err := decodeJSON(r, &body); err != nil {
+		return err
+	}
+	authMode := strings.ToLower(strings.TrimSpace(body.AuthMode))
+	if authMode == "" {
+		authMode = "api_key"
+	}
+	if authMode != "api_key" {
+		return apperr.Validation("不支持的 Cursor 认证方式："+authMode, map[string]string{"auth_mode": "仅支持 api_key"})
+	}
+	trimmed := strings.TrimSpace(body.Credentials)
+	if len(trimmed) < 10 {
+		return apperr.Validation("Grok Build API Key 长度无效", map[string]string{"credentials": "无效密钥"})
+	}
+
+	if _, err := s.authSvc.StoreSecret(r.Context(), org, "", "org", "engine_cursor_creds", "Grok Build Engine Credentials", trimmed, nil); err != nil {
+		return err
+	}
+	patch := map[string]any{"cursor_auth_mode": authMode}
+	if strings.TrimSpace(body.Model) != "" {
+		patch["cursor_model"] = strings.TrimSpace(body.Model)
+	}
+	if body.Activate {
+		patch["ai_engine"] = domain.SystemEngineCursor
+	}
+	if err := s.repo.UpdateOrgSettings(r.Context(), org.OrganizationID, patch); err != nil {
+		return err
+	}
+	s.recordAudit(r.Context(), org, "ai_engine.cursor_credentials", "org", org.OrganizationID,
+		"更新 Grok Build 系统引擎凭据（认证方式：api_key）",
+		map[string]any{"auth_mode": authMode, "model": strings.TrimSpace(body.Model)})
+
+	status, err := s.buildAIEnginesStatus(r.Context(), org.OrganizationID)
+	if err != nil {
+		return err
+	}
+	writeJSON(w, http.StatusOK, status, reqID)
+	return nil
+}
+
+// handleDeleteAIEngineCredentials 解绑并软删除指定系统 AI 引擎（codex / antigravity / codebuddy / cursor）的托管凭据。
 func (s *Server) handleDeleteAIEngineCredentials(w http.ResponseWriter, r *http.Request, org *auth.OrgContext, reqID string) error {
 	engine := strings.ToLower(strings.TrimSpace(r.PathValue("engine")))
 	var kind string
@@ -580,16 +885,50 @@ func (s *Server) handleDeleteAIEngineCredentials(w http.ResponseWriter, r *http.
 		kind = "engine_codex_creds"
 	case domain.SystemEngineAntigravity:
 		kind = "engine_antigravity_creds"
+	case domain.SystemEngineCodeBuddy:
+		kind = "engine_codebuddy_creds"
+	case domain.SystemEngineCursor:
+		kind = "engine_cursor_creds"
 	default:
-		return apperr.Validation("不支持解绑该引擎凭据："+engine, map[string]string{"engine": "仅支持 codex | antigravity"})
+		return apperr.Validation("不支持解绑该引擎凭据："+engine, map[string]string{"engine": "仅支持 codex | antigravity | codebuddy | cursor"})
 	}
 	if err := s.repo.DeleteSecretsByKind(r.Context(), org.OrganizationID, kind); err != nil {
 		return err
 	}
 	s.recordAudit(r.Context(), org, "ai_engine.delete_credentials", "org", org.OrganizationID,
 		"解绑 "+engine+" 系统引擎托管凭据", map[string]any{"engine": engine})
+	if s.engineProber != nil {
+		s.engineProber.InvalidateModels(org.OrganizationID, engine)
+	}
 
 	status, err := s.buildAIEnginesStatus(r.Context(), org.OrganizationID)
+	if err != nil {
+		return err
+	}
+	writeJSON(w, http.StatusOK, status, reqID)
+	return nil
+}
+
+// handleInstallAIEngineCLI 在隔离沙箱容器内为当前组织预安装或升级指定外部系统 AI 引擎 CLI 至最新版本，并刷新版本与可用模型。
+func (s *Server) handleInstallAIEngineCLI(w http.ResponseWriter, r *http.Request, org *auth.OrgContext, reqID string) error {
+	if s.engineProber == nil {
+		return apperr.New(http.StatusServiceUnavailable, "ENGINE_PROBER_UNAVAILABLE", "当前控制面未启用外部引擎 CLI 管理器")
+	}
+	eng := domain.NormalizeSystemEngine(r.PathValue("engine"))
+	switch eng {
+	case domain.SystemEngineCodex, domain.SystemEngineAntigravity, domain.SystemEngineCodeBuddy, domain.SystemEngineCursor:
+	default:
+		return apperr.Validation("不支持安装该引擎 CLI："+r.PathValue("engine"), map[string]string{"engine": "仅支持 codex | antigravity | codebuddy | cursor"})
+	}
+	ver, err := s.engineProber.InstallOrUpgradeCLI(r.Context(), org.OrganizationID, eng)
+	if err != nil {
+		return apperr.BadRequest("ENGINE_CLI_INSTALL_FAILED", err.Error())
+	}
+	s.recordAudit(r.Context(), org, "ai_engine.install_cli", "org", org.OrganizationID,
+		fmt.Sprintf("安装/升级 %s 系统引擎 CLI（版本：%s）", eng, ver.Version),
+		map[string]any{"engine": eng, "cli_version": ver.Version})
+
+	status, err := s.buildAIEnginesStatus(r.Context(), org.OrganizationID, true)
 	if err != nil {
 		return err
 	}

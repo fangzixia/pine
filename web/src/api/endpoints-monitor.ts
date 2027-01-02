@@ -26,8 +26,8 @@ export const monitorApi = {
   /** 获取容器实时资源明细与按组织资源聚合排行 */
   adminMonitorContainers: () => request<ServerContainersReport>('/api/v1/admin/monitor/containers'),
 
-  /** 对受管容器执行停止或删除操作（需附审计原因） */
-  adminMonitorContainerAction: (id: string, action: 'stop' | 'remove', reason: string) =>
+  /** 对受管容器执行停止或删除操作（原因可选，写入平台审计日志） */
+  adminMonitorContainerAction: (id: string, action: 'stop' | 'remove', reason = '') =>
     request<{ ok: boolean; container: ContainerMetric; action: string }>(
       `/api/v1/admin/monitor/containers/${encodeURIComponent(id)}/action`,
       {
@@ -36,8 +36,8 @@ export const monitorApi = {
       }
     ),
 
-  /** 执行安全资源清理（清理已退出沙箱容器或悬空镜像） */
-  adminMonitorCleanup: (action: 'exited_sandboxes' | 'dangling_images', reason: string) =>
+  /** 执行安全资源清理（清理已退出沙箱容器或悬空镜像，原因可选） */
+  adminMonitorCleanup: (action: 'exited_sandboxes' | 'dangling_images', reason = '') =>
     request<ServerCleanupResult>('/api/v1/admin/monitor/cleanup', {
       method: 'POST',
       body: JSON.stringify({ action, reason }),

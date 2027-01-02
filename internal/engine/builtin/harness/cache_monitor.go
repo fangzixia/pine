@@ -15,13 +15,16 @@ const (
 	cacheBreakMinDropTokens int64 = 2000
 )
 
-// promptCacheMonitor 追踪相邻轮次的 System Prompt 哈希、工具 Schema 哈希与模型名称，
+// promptCacheMonitor 追踪相邻轮次的 System Prompt、工具 Schema、模型名称、历史前缀哈希与用户轮次边界，
 // 结合服务端返回的 cached_input_tokens 检测非预期 Prompt Cache 击穿并定位具体原因。
 type promptCacheMonitor struct {
 	initialized         bool
 	prevSystemHash      string
 	prevToolsHash       string
 	prevModel           string
+	prevMsgCount        int
+	prevUserTurns       int
+	prevMsgHashes       []string
 	prevCachedTokens    int64
 	expectNextDrop      bool
 	pendingReason       string
@@ -56,12 +59,23 @@ func (m *promptCacheMonitor) recordBeforeCall(model string, msgs []llm.Message, 
 	sysHash := sha256HexString(sysBuf.String())
 	toolsRaw, _ := json.Marshal(toolDefs)
 	toolsHash := sha256HexString(string(toolsRaw))
+	msgHashes := make([]string, len(msgs))
+	userTurns := 0
+	for i, msg := range msgs {
+		if msg.Role == "user" {
+			userTurns++
+		}
+		msgHashes[i] = hashMessagePrefixItem(msg)
+	}
 
 	if !m.initialized {
 		m.initialized = true
 		m.prevSystemHash = sysHash
 		m.prevToolsHash = toolsHash
 		m.prevModel = model
+		m.prevMsgCount = len(msgs)
+		m.prevUserTurns = userTurns
+		m.prevMsgHashes = msgHashes
 		return
 	}
 
@@ -75,10 +89,49 @@ func (m *promptCacheMonitor) recordBeforeCall(model string, msgs []llm.Message, 
 	if model != m.prevModel {
 		reasons = append(reasons, fmt.Sprintf("model_changed(%s->%s)", m.prevModel, model))
 	}
+	prefixMutated := len(msgs) < m.prevMsgCount
+	if !prefixMutated {
+		for i := range m.prevMsgCount {
+			if msgHashes[i] != m.prevMsgHashes[i] {
+				prefixMutated = true
+				break
+			}
+		}
+	}
+	if prefixMutated {
+		reasons = append(reasons, "history_prefix_mutated")
+	}
+	if userTurns > m.prevUserTurns {
+		reasons = append(reasons, "new_user_turn_boundary")
+	}
 	m.pendingReason = strings.Join(reasons, ",")
 	m.prevSystemHash = sysHash
 	m.prevToolsHash = toolsHash
 	m.prevModel = model
+	m.prevMsgCount = len(msgs)
+	m.prevUserTurns = userTurns
+	m.prevMsgHashes = msgHashes
+}
+
+func hashMessagePrefixItem(msg llm.Message) string {
+	var sb strings.Builder
+	sb.WriteString(msg.Role)
+	sb.WriteByte('|')
+	sb.WriteString(msg.ToolCallID)
+	sb.WriteByte('|')
+	sb.WriteString(msg.ToolName)
+	sb.WriteByte('|')
+	sb.WriteString(msg.Content)
+	if len(msg.ToolCalls) > 0 {
+		if b, err := json.Marshal(msg.ToolCalls); err == nil {
+			sb.WriteByte('|')
+			sb.Write(b)
+		}
+	}
+	if len(msg.Images) > 0 {
+		fmt.Fprintf(&sb, "|imgs:%d", len(msg.Images))
+	}
+	return sha256HexString(sb.String())
 }
 
 // recordAfterCall 在收到本轮真实 Usage 后判断缓存命中是否发生非预期骤降。

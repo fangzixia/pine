@@ -4,7 +4,7 @@ import '../ui/pine-page-header';
 
 /**
  * 企业级标准列表管理模板：
- * 固化「页头 → 可选分栏 Tab → 可选 KPI 汇总条 → 筛选工具栏 → 数据主体（表格/卡片）→ 抽屉/弹窗浮层」纵向节奏。
+ * 固化「页头 → 可选分栏 Tab → 可选 KPI 汇总条 → 筛选工具栏 → 数据主体（表格/卡片）→ 弹窗浮层」纵向节奏。
  */
 @customElement('pine-list-layout')
 export class PineListLayout extends LitElement {

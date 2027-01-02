@@ -33,7 +33,7 @@
 ### 1.4 控件高度、圆角、层级与动效
 - **三档控件高度**：`--pine-control-sm`（`28px` 行内/表格紧凑动作）、`--pine-control-md`（`34px` 默认按钮/输入/分段控件）、`--pine-control-lg`（`40px` 登录/向导主操作）。同行控件必须保持同一高度档位。
 - **圆角**：`--pine-radius-xs`（`4px` 复选框）、`--pine-radius-sm`（`6px` 标签/分段项）、`--pine-radius-md`（`8px` 按钮/输入框/选项块）、`--pine-radius-lg`（`12px` 卡片/弹窗）、`--pine-radius-full`（`9999px` 徽章/开关）。
-- **Z-index 阶梯**：`--pine-z-base` (`0`) → `--pine-z-sticky` (`20`) → `--pine-z-sidebar` (`30`) → `--pine-z-popover` (`50`) → `--pine-z-drawer` (`60`) → `--pine-z-modal` (`70`) → `--pine-z-toast` (`80`)。
+- **Z-index 阶梯**：`--pine-z-base` (`0`) → `--pine-z-sticky` (`20`) → `--pine-z-sidebar` (`30`) → `--pine-z-popover` (`50`) → `--pine-z-modal` (`70`) → `--pine-z-toast` (`80`)。
 - **动效**：`--pine-ease`、`--pine-dur-fast` (`140ms`)、`--pine-dur-base` (`180ms`)、`--pine-dur-slow` (`240ms`)，并自动尊重 `prefers-reduced-motion: reduce`。
 
 ---
@@ -56,9 +56,8 @@
 - **铁律**：严禁使用 `.btn-primary` 冒充单选切换或 Tab；严禁把 2 个选项拉成占满整行的巨型卡片。
 
 ### 2.3 浮层与操作分层
-- **高危确认**（删除、停用、撤销、回滚、覆盖）：必须调用 `await appState.confirm({ ..., tone: 'danger' })`，禁止原生 `window.confirm` / `alert`。
-- **短新建 / 批量导入（≤5 字段）**：统一使用 `<pine-modal>`。
-- **列表项详情查看与复杂编辑**：统一使用右侧 `<pine-drawer>`（保留列表上下文，取代在表格上方展开大块内联表单的做法）。
+- **高危确认**（删除、停用、撤销、回滚、覆盖）：直接从列表行或按钮触发且无表单输入时调用 `await appState.confirm({ ..., tone: 'danger' })`，禁止原生 `window.confirm` / `alert`；若操作本身已处于 `<pine-modal>` 表单内，应在弹窗内呈现影响提示并一步确认提交，禁止在 Modal 之上再叠弹二次确认。
+- **表单、对象编辑、批量导入与运维操作**：全站统一使用居中 `<pine-modal>`（支持 `sm`/`md`/`lg` 宽度、`subheading` 与 `footer-left` 槽），本平台不使用右侧抽屉（Drawer）。
 - **操作按钮纪律**：每屏/每个页头最多 1 个 `.btn-primary`；表单与弹窗底栏（`.form-actions`）统一右对齐，次要操作在左、主操作在右；异步提交期间必须绑定 `?disabled` 并切换进行中文案。
 - **文案克制铁律**：页面禁止出现解释产品理念、教用户怎么用或重复标题含义的无意义副标题与宽慰提示，依靠结构、标签与真实数据自解释。
 
@@ -77,14 +76,13 @@
 | `<pine-form-field>` | 统一表单字段容器（标签、必填标、右侧辅助槽、错误提示、帮助提示、语义宽度） |
 | `<pine-switch>` | 统一开关控件（带标签、禁用态与完整 `role="switch"` 无障碍语义） |
 | `<pine-checkbox>` | 统一复选框控件（支持勾选、半选 `indeterminate` 与禁用态） |
-| `<pine-modal>` | 统一居中弹窗（Esc/遮罩关闭、标题栏、滚动内容区、底栏 `.form-actions` 槽） |
-| `<pine-drawer>` | 统一右侧抽屉（`sm`/`md`/`lg` 宽度档位、不打断列表上下文的详情与编辑容器） |
+| `<pine-modal>` | 统一居中弹窗（`sm`/`md`/`lg` 宽度档位、可选副标题、Esc/遮罩关闭、滚动内容区与左右底栏操作槽） |
 | `<pine-alert>` | 统一行内状态提示条（`info` / `success` / `warning` / `danger` / `ai`） |
 | `<pine-stat-card>` | 统一 KPI 指标卡片（标题、大号 `tnum` 数值、趋势/辅助元信息、可选点击态） |
 | `<pine-filter-bar>` | 统一列表筛选工具栏（搜索框 + 筛选槽 + 右侧工具槽 + 选中项批量操作条） |
 | `<pine-data-table>` | 统一企业级数据表格容器（骨架加载态、空态、行选与操作列右对齐规范） |
 | `<pine-pagination>` | 统一分页器（总条数、页码切换、上下页禁用控制） |
-| `<pine-kv-list>` | 统一键值对元信息列表（用于抽屉详情、向导配置清单与状态摘要） |
+| `<pine-kv-list>` | 统一键值对元信息列表（用于弹窗详情、向导配置清单与状态摘要） |
 | `<pine-markdown>` | 统一安全 Markdown 渲染组件（基于 `marked` + `DOMPurify`，支持完整 GFM、表格滚动、任务清单与代码块复制） |
 | `<pine-date-range-picker>` | 紧凑胶囊式日期范围选择浮层（点击日期胶囊展开单月日历，两次点击起止日期自动收起并派发变更事件） |
 
@@ -97,7 +95,7 @@
 | 模板 | 结构契约 | 适用页面 |
 | --- | --- | --- |
 | `<pine-dashboard-layout>` | 页头 + KPI 指标行 + 主次双栏可视化区 + 待办/动态区 | 工作台、项目总览、用量统计 |
-| `<pine-list-layout>` | 页头 + 可选 KPI 汇总条 + 筛选工具栏 + 数据表格/网格 + 分页 + 抽屉/弹窗槽 | 项目列表、需求列表、平台管理、上线发布、任务中心 |
+| `<pine-list-layout>` | 页头 + 可选 KPI 汇总条 + 筛选工具栏 + 数据表格/网格 + 分页 + 弹窗槽 | 项目列表、需求列表、平台管理、上线发布、任务中心 |
 | `<pine-settings-layout>` | 页头 + 左侧固定分组导航（`184px`）+ 右侧限宽（`840px`）单模块表单区 + 底部吸顶保存栏槽 | 项目高级设置、系统设置、账号中心 |
 | `<pine-wizard-layout>` | 左上返回 + 页头 + 步骤指示条 + 限宽主表单区 + 右侧实时摘要轨 + 底部吸顶步骤条 | 新建项目向导 |
 | `<pine-detail-layout>` | 左上返回 + 状态与操作抬头 + 主工作区/辅助轨（支持单栏或双栏切换） | 需求与真实验收详情 |

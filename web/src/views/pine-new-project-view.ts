@@ -118,8 +118,8 @@ export class PineNewProjectView extends LitElement {
     healthPath?: string;
   } = { tested: false, ok: false, msg: '' };
 
-  // Step 3: 数据存储（PostgreSQL 默认开启并指向平台托管，Redis / MinIO 默认关闭）
-  @state() private pg: StorageOptionState = { enabled: true, mode: 'platform', externalUrl: '' };
+  // Step 3: 数据存储（PostgreSQL / Redis / MinIO 均按需显式开启，避免不需要关系数据库的项目常驻空容器）
+  @state() private pg: StorageOptionState = { enabled: false, mode: 'platform', externalUrl: '' };
   @state() private redis: StorageOptionState = { enabled: false, mode: 'platform', externalUrl: '' };
   @state() private minio: StorageOptionState = { enabled: false, mode: 'platform', externalUrl: '' };
 

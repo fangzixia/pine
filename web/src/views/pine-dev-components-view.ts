@@ -85,7 +85,6 @@ export class PineDevComponentsView extends LitElement {
   @state() private tableLoading = false;
   @state() private selectedRows = 1;
   @state() private modalOpen = false;
-  @state() private drawerOpen = false;
 
   static override styles = [
     pineBaseStyles,
@@ -377,7 +376,7 @@ export class PineDevComponentsView extends LitElement {
     const rows = [
       { id: 'REQ-108', title: '统一企业级 UI 组件库落地', owner: 'yaoji', status: 'ok', label: '已通过', updated: '2 分钟前' },
       { id: 'REQ-109', title: '项目高级设置左侧导航分区', owner: 'linwei', status: 'ai', label: 'AI 开发中', updated: '18 分钟前' },
-      { id: 'REQ-110', title: '平台管理成员右侧抽屉编辑', owner: 'chenyu', status: 'warn', label: '待验收', updated: '1 小时前' },
+      { id: 'REQ-110', title: '平台管理成员弹窗编辑', owner: 'chenyu', status: 'warn', label: '待验收', updated: '1 小时前' },
     ].filter((r) => !this.tableSearch.trim() || r.title.includes(this.tableSearch) || r.id.includes(this.tableSearch));
 
     return html`
@@ -483,7 +482,7 @@ export class PineDevComponentsView extends LitElement {
   private renderOverlaysTab() {
     const templates = [
       { tag: '<pine-dashboard-layout>', name: '总览仪表盘模板', desc: '页头 + KPI 行 + 主次双栏可视化 + 动态区（工作台、项目总览、用量统计）' },
-      { tag: '<pine-list-layout>', name: '标准列表管理模板', desc: '页头 + 分栏 Tab + 汇总条 + 筛选工具栏 + 数据表格 + 分页 + 抽屉槽' },
+      { tag: '<pine-list-layout>', name: '标准列表管理模板', desc: '页头 + 分栏 Tab + 汇总条 + 筛选工具栏 + 数据表格 + 分页 + 弹窗槽' },
       { tag: '<pine-settings-layout>', name: '配置与表单中心模板', desc: '左侧 184px 分组目录 + 右侧限宽 840px 单模块表单区（高级设置、系统设置、账号中心）' },
       { tag: '<pine-wizard-layout>', name: '分步向导模板', desc: '左上返回 + 步骤条 + 限宽主表单区 + 右侧实时摘要轨 + 底部吸顶操作栏' },
       { tag: '<pine-detail-layout>', name: '详情工作区模板', desc: '左上返回 + 状态抬头 + 步骤条/Tab + 主工作区与辅助信息轨' },
@@ -492,10 +491,9 @@ export class PineDevComponentsView extends LitElement {
     return html`
       <div class="stack-lg">
         <section class="card card-pad stack-md">
-          <h2 class="section-title">三层浮层交互体验</h2>
+          <h2 class="section-title">浮层交互体验（统一 Modal + 二次确认）</h2>
           <div class="row-gap">
             <button class="btn btn-primary" @click=${() => (this.modalOpen = true)}>打开标准弹窗 Modal</button>
-            <button class="btn btn-outline" @click=${() => (this.drawerOpen = true)}>打开右侧抽屉 Drawer</button>
             <button class="btn btn-danger" @click=${this.triggerConfirmDemo}>触发高危二次确认</button>
           </div>
           <pine-status-stepper status="reviewing"></pine-status-stepper>
@@ -546,7 +544,8 @@ export class PineDevComponentsView extends LitElement {
         <div slot="overlays">
           <pine-modal
             ?open=${this.modalOpen}
-            heading="短新建弹窗示例"
+            heading="表单与详情弹窗示例"
+            subheading="全站统一使用居中 Modal 承载新建、编辑与对象管理"
             @close=${() => {
               this.modalOpen = false;
             }}
@@ -569,32 +568,6 @@ export class PineDevComponentsView extends LitElement {
               确认保存
             </button>
           </pine-modal>
-
-          <pine-drawer
-            ?open=${this.drawerOpen}
-            heading="对象详情抽屉示例"
-            subheading="右侧抽屉保留左侧列表上下文，适用于查看详情与复杂编辑"
-            @close=${() => {
-              this.drawerOpen = false;
-            }}
-          >
-            <pine-kv-list .items=${SAMPLE_KV} style="margin-bottom:20px;"></pine-kv-list>
-            <pine-form-field label="变更原因" required flush>
-              <textarea class="textarea" rows="3" placeholder="记录本次变更原因"></textarea>
-            </pine-form-field>
-            <button slot="footer-left" class="btn btn-danger btn-sm" @click=${this.triggerConfirmDemo}>停用</button>
-            <button slot="footer" class="btn btn-outline" @click=${() => (this.drawerOpen = false)}>关闭</button>
-            <button
-              slot="footer"
-              class="btn btn-primary"
-              @click=${() => {
-                this.drawerOpen = false;
-                appState.showToast('已保存抽屉修改', 'success');
-              }}
-            >
-              保存修改
-            </button>
-          </pine-drawer>
         </div>
       </pine-list-layout>
     `;

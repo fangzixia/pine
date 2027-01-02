@@ -30,6 +30,9 @@ export class PineOptionGroup extends LitElement {
   /** 尺寸档位：md(宽 216~264px / 高 54px) / sm(宽 116~160px / 高 38px) */
   @property({ type: String }) size: 'sm' | 'md' = 'md';
 
+  /** 可选固定列数网格布局（0 表示保持紧凑 flex 自适应换行，>0 时按等宽列对齐） */
+  @property({ type: Number }) columns = 0;
+
   /** 是否禁用 */
   @property({ type: Boolean }) disabled = false;
 
@@ -47,6 +50,20 @@ export class PineOptionGroup extends LitElement {
       display: flex;
       flex-wrap: wrap;
       gap: 10px;
+    }
+
+    .group.grid-layout {
+      display: grid;
+      grid-template-columns: repeat(var(--pine-option-cols, 3), minmax(0, 1fr));
+      gap: 10px;
+    }
+
+    .group.grid-layout .option {
+      min-width: 0;
+      max-width: none;
+      width: 100%;
+      padding: 9px 10px;
+      gap: 8px;
     }
 
     .option {
@@ -260,7 +277,16 @@ export class PineOptionGroup extends LitElement {
       display: none;
     }
 
+    @media (max-width: 720px) {
+      .group.grid-layout {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+      }
+    }
+
     @media (max-width: 560px) {
+      .group.grid-layout {
+        grid-template-columns: 1fr;
+      }
       .option {
         max-width: none;
         flex: 1 1 200px;
@@ -288,8 +314,14 @@ export class PineOptionGroup extends LitElement {
   }
 
   override render() {
+    const useGrid = this.columns > 0;
     return html`
-      <div class="group ${this.size}" role="radiogroup" aria-label=${this.ariaLabel}>
+      <div
+        class="group ${this.size} ${useGrid ? 'grid-layout' : ''}"
+        style=${useGrid ? `--pine-option-cols:${this.columns}` : ''}
+        role="radiogroup"
+        aria-label=${this.ariaLabel}
+      >
         ${this.options.map((opt) => {
           const selected = opt.value === this.value;
           return html`

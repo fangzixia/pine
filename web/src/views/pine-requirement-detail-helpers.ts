@@ -210,6 +210,8 @@ export function verifyStatusBadge(cv: {
   switch (cv.status) {
     case 'timed_out':
       return { cls: 'st-warn', label: '核验超时 · 需人工复核' };
+    case 'budget_exceeded':
+      return { cls: 'st-warn', label: '预算熔断 · 需人工复核' };
     case 'error':
       return { cls: 'st-err', label: '核验异常 · 需人工复核' };
     case 'mock':

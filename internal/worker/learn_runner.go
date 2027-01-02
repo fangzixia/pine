@@ -8,8 +8,9 @@ import (
 	"time"
 
 	"pine/internal/agent"
-	"pine/internal/agent/harness"
 	"pine/internal/domain"
+	"pine/internal/engine/builtin"
+	"pine/internal/engine/builtin/harness"
 	"pine/internal/llm"
 	"pine/internal/store"
 )
@@ -43,8 +44,8 @@ func (w *Worker) spawnMemoryExtract(ctx context.Context, orgID, projectID, requi
 				Phase:          "memory_extract",
 			})
 
-			extractor := agent.NewMemoryExtractor(w.deps.Gateway)
-			res, err := extractor.Extract(extCtx, agent.MemoryExtractRequest{
+			extractor := builtin.NewMemoryExtractor(w.deps.Gateway)
+			res, err := extractor.Extract(extCtx, builtin.MemoryExtractRequest{
 				SourcePhase: sourcePhase,
 				Snapshot:    snapshot,
 			})

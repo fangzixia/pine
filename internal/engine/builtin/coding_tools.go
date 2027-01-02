@@ -1,4 +1,4 @@
-package agent
+package builtin
 
 import (
 	"context"
@@ -7,28 +7,31 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	udiff "github.com/aymanbagabas/go-udiff"
-	"pine/internal/agent/harness"
 	"pine/internal/domain"
+	"pine/internal/engine/builtin/harness"
 	"pine/internal/llm"
 	"pine/internal/sandbox"
 	"pine/internal/testgate"
 )
 
 const (
-	defaultReadMaxLines   = 800
-	defaultFindMaxResults = 200
-	defaultGrepMaxResults = 80
-	defaultCmdTimeoutSec  = 300
-	maxCmdTimeoutSec      = 600
-	cmdOutputHeadLines    = 30
-	cmdOutputTailLines    = 90
+	defaultReadMaxLines      = 800
+	defaultFindMaxResults    = 200
+	defaultGrepMaxResults    = 80
+	defaultCmdTimeoutSec     = 300
+	defaultCmdIdleTimeoutSec = 90
+	maxCmdTimeoutSec         = 600
+	cmdOutputHeadLines       = 30
+	cmdOutputTailLines       = 90
+	maxCapturedIdleTailBytes = 8 * 1024
 )
 
-// codingToolState 记录编码会话中跨工具共享的变更、文件读取缓存、后台任务与截图追踪状态（线程安全）。
-type codingToolState struct {
+// CodingToolState 记录编码会话中跨工具共享的变更、文件读取缓存、后台任务与截图追踪状态（线程安全）。
+type CodingToolState struct {
 	mu                   sync.Mutex
 	fileChanges          map[string]domain.FileChange
 	fileCache            *fileStateCache
@@ -38,15 +41,16 @@ type codingToolState struct {
 	cleanScreenshotCount int
 }
 
-func newCodingToolState() *codingToolState {
-	return &codingToolState{
+// NewCodingToolState 创建内置引擎编码工具共享状态实例。
+func NewCodingToolState() *CodingToolState {
+	return &CodingToolState{
 		fileChanges: make(map[string]domain.FileChange),
 		fileCache:   newFileStateCache(),
 		bgTasks:     make(map[string]bgTaskRecord),
 	}
 }
 
-func (s *codingToolState) nextBGTask(command, workDir string) bgTaskRecord {
+func (s *CodingToolState) nextBGTask(command, workDir string) bgTaskRecord {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.bgTaskSeq++
@@ -63,14 +67,14 @@ func (s *codingToolState) nextBGTask(command, workDir string) bgTaskRecord {
 	return rec
 }
 
-func (s *codingToolState) getBGTask(id string) (bgTaskRecord, bool) {
+func (s *CodingToolState) getBGTask(id string) (bgTaskRecord, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	rec, ok := s.bgTasks[id]
 	return rec, ok
 }
 
-func (s *codingToolState) listBGTasks() []bgTaskRecord {
+func (s *CodingToolState) listBGTasks() []bgTaskRecord {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	out := make([]bgTaskRecord, 0, len(s.bgTasks))
@@ -83,7 +87,27 @@ func (s *codingToolState) listBGTasks() []bgTaskRecord {
 	return out
 }
 
-func (s *codingToolState) recordScreenshot(clean bool) (int, int) {
+// StopBGTasks 温和终止会话期间登记的全部托管后台任务。
+func (s *CodingToolState) StopBGTasks(ctx context.Context, sbx sandbox.Provider, sandboxID string) {
+	if s == nil || sbx == nil || strings.TrimSpace(sandboxID) == "" {
+		return
+	}
+	for _, task := range s.listBGTasks() {
+		cmd := fmt.Sprintf("if [ -f %s ]; then pid=$(cat %s 2>/dev/null); [ -n \"$pid\" ] && kill -TERM \"$pid\" 2>/dev/null || true; fi",
+			shellSingleQuote(task.PIDPath), shellSingleQuote(task.PIDPath))
+		_, _ = sbx.Exec(ctx, sandboxID, sandbox.ExecCmd{Command: cmd, Timeout: 4 * time.Second}, nil)
+	}
+}
+
+// BuildPostCompactRestore 在上下文压缩后从沙箱按最近访问顺序恢复 Top-N 活跃文件内容。
+func (s *CodingToolState) BuildPostCompactRestore(ctx context.Context, sbx sandbox.Provider, sandboxID string) string {
+	if s == nil || s.fileCache == nil {
+		return ""
+	}
+	return s.fileCache.buildPostCompactRestore(ctx, sbx, sandboxID)
+}
+
+func (s *CodingToolState) recordScreenshot(clean bool) (int, int) {
 	if s == nil {
 		if clean {
 			return 1, 1
@@ -99,7 +123,7 @@ func (s *codingToolState) recordScreenshot(clean bool) (int, int) {
 	return s.screenshotCount, s.cleanScreenshotCount
 }
 
-func (s *codingToolState) recordChange(fc domain.FileChange) {
+func (s *CodingToolState) recordChange(fc domain.FileChange) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if prev, ok := s.fileChanges[fc.Path]; ok && prev.ChangeType == "added" {
@@ -108,7 +132,8 @@ func (s *codingToolState) recordChange(fc domain.FileChange) {
 	s.fileChanges[fc.Path] = fc
 }
 
-func (s *codingToolState) snapshot() []domain.FileChange {
+// Snapshot 返回本次会话全部文件变更的有序快照。
+func (s *CodingToolState) Snapshot() []domain.FileChange {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	out := make([]domain.FileChange, 0, len(s.fileChanges))
@@ -121,9 +146,9 @@ func (s *codingToolState) snapshot() []domain.FileChange {
 	return out
 }
 
-// buildCodingToolRegistry 构建 Coding Profile 的 6 个正交沙箱原语：
-// read_file / edit_file / write_file / find_files / grep_search / run_command。
-func buildCodingToolRegistry(sbx sandbox.Provider, sandboxID string, state *codingToolState) *harness.Registry {
+// BuildCodingToolRegistry 构建内置引擎的沙箱编码工具集：
+// read_file / edit_file / write_file / apply_patch / find_files / grep_search / run_command / task_output / task_stop。
+func BuildCodingToolRegistry(sbx sandbox.Provider, sandboxID string, state *CodingToolState) *harness.Registry {
 	reg := harness.NewRegistry()
 
 	// 1. read_file：支持分段读取与行号输出。
@@ -484,10 +509,11 @@ func buildCodingToolRegistry(sbx sandbox.Provider, sandboxID string, state *codi
 				"type":     "object",
 				"required": []string{"command"},
 				"properties": map[string]any{
-					"command":     map[string]any{"type": "string", "description": "要执行的 Shell 命令"},
-					"work_dir":    map[string]any{"type": "string", "description": "可选相对工作目录"},
-					"timeout_sec": map[string]any{"type": "integer", "description": "可选超时秒数（默认 300，上限 600）"},
-					"background":  map[string]any{"type": "boolean", "description": "是否以后台托管进程方式启动（立即返回 task_id，用于开发服务器等常驻进程）"},
+					"command":          map[string]any{"type": "string", "description": "要执行的 Shell 命令"},
+					"work_dir":         map[string]any{"type": "string", "description": "可选相对工作目录"},
+					"timeout_sec":      map[string]any{"type": "integer", "description": "可选总超时秒数（默认 300，上限 600）"},
+					"idle_timeout_sec": map[string]any{"type": "integer", "description": "可选无输出静默超时秒数（默认 90，防止测试挂死或交互等待空耗；设为 0 可关闭静默检测）"},
+					"background":       map[string]any{"type": "boolean", "description": "是否以后台托管进程方式启动（立即返回 task_id，用于开发服务器等常驻进程）"},
 				},
 			},
 		},
@@ -510,8 +536,15 @@ func buildCodingToolRegistry(sbx sandbox.Provider, sandboxID string, state *codi
 			if timeoutSec > maxCmdTimeoutSec {
 				timeoutSec = maxCmdTimeoutSec
 			}
+			idleTimeoutSec := intArg(args, "idle_timeout_sec", defaultCmdIdleTimeoutSec)
+			if idleTimeoutSec < 0 {
+				idleTimeoutSec = 0
+			}
+			if idleTimeoutSec > timeoutSec {
+				idleTimeoutSec = timeoutSec
+			}
 
-			// 首次安装依赖或长构建期间实时节流推送增量输出；无新输出时每 30 秒发心跳区分「运行中」与「卡死」。
+			// 首次安装依赖或长构建期间实时节流推送增量输出；无新输出时每 28 秒发心跳，持续静默超阈值则主动终止挂死命令。
 			var emitMu sync.Mutex
 			emitSafe := func(ev harness.Event) {
 				emitMu.Lock()
@@ -523,6 +556,7 @@ func buildCodingToolRegistry(sbx sandbox.Provider, sandboxID string, state *codi
 			var (
 				streamMu       sync.Mutex
 				streamBuf      strings.Builder
+				capturedTail   strings.Builder
 				lastOutputTime = time.Now()
 				streamFlushes  int
 			)
@@ -551,6 +585,17 @@ func buildCodingToolRegistry(sbx sandbox.Provider, sandboxID string, state *codi
 				}
 				streamMu.Lock()
 				lastOutputTime = time.Now()
+				// 保留最近 8KB 原始输出用于静默超时提前终止时定位挂起位置。
+				if capturedTail.Len()+len(chunk) > maxCapturedIdleTailBytes {
+					combined := capturedTail.String() + chunk
+					if len(combined) > maxCapturedIdleTailBytes {
+						combined = combined[len(combined)-maxCapturedIdleTailBytes:]
+					}
+					capturedTail.Reset()
+					capturedTail.WriteString(combined)
+				} else {
+					capturedTail.WriteString(chunk)
+				}
 				if streamFlushes < maxStreamFlushes {
 					if streamBuf.Len() > 0 && !strings.HasSuffix(streamBuf.String(), "\n") {
 						streamBuf.WriteByte('\n')
@@ -564,6 +609,10 @@ func buildCodingToolRegistry(sbx sandbox.Provider, sandboxID string, state *codi
 				}
 			}
 
+			execCtx, cancelExec := context.WithCancel(ctx)
+			defer cancelExec()
+			var idleTimedOut atomic.Bool
+
 			heartbeatStop := make(chan struct{})
 			var heartbeat sync.WaitGroup
 			heartbeat.Go(func() {
@@ -571,6 +620,7 @@ func buildCodingToolRegistry(sbx sandbox.Provider, sandboxID string, state *codi
 				defer flushTicker.Stop()
 				started := time.Now()
 				lastBeat := started
+				idleLimit := time.Duration(idleTimeoutSec) * time.Second
 				for {
 					select {
 					case <-heartbeatStop:
@@ -580,17 +630,23 @@ func buildCodingToolRegistry(sbx sandbox.Provider, sandboxID string, state *codi
 						streamMu.Lock()
 						idle := now.Sub(lastOutputTime)
 						streamMu.Unlock()
+						if idleLimit > 0 && idle >= idleLimit {
+							idleTimedOut.Store(true)
+							cancelExec()
+							return
+						}
 						if idle >= 28*time.Second && now.Sub(lastBeat) >= 28*time.Second {
 							lastBeat = now
 							emitSafe(harness.Event{
 								Kind: "info",
-								Text: fmt.Sprintf("命令仍在执行中（已耗时 %ds，超时上限 %ds）", int(now.Sub(started).Seconds()), timeoutSec),
+								Text: fmt.Sprintf("命令仍在执行中（已耗时 %ds，静默 %ds / 上限 %ds）",
+									int(now.Sub(started).Seconds()), int(idle.Seconds()), timeoutSec),
 							})
 						}
 					}
 				}
 			})
-			res, err := sbx.Exec(ctx, sandboxID, sandbox.ExecCmd{
+			res, err := sbx.Exec(execCtx, sandboxID, sandbox.ExecCmd{
 				Command: command,
 				WorkDir: workDir,
 				Timeout: time.Duration(timeoutSec) * time.Second,
@@ -598,6 +654,17 @@ func buildCodingToolRegistry(sbx sandbox.Provider, sandboxID string, state *codi
 			close(heartbeatStop)
 			heartbeat.Wait()
 			flushStream(true)
+			if idleTimedOut.Load() {
+				streamMu.Lock()
+				tailOut := strings.TrimSpace(capturedTail.String())
+				streamMu.Unlock()
+				msg := fmt.Sprintf("命令已连续 %ds 无任何输出，已按静默超时提前终止（请检查是否存在挂起的测试定时器/常驻进程/交互输入等待或死锁；若确属静默长构建可传入更大的 idle_timeout_sec）", idleTimeoutSec)
+				emitSafe(harness.Event{Kind: "err", Text: msg})
+				if tailOut != "" {
+					msg += "\n\n中止前最后捕获的输出：\n" + harness.TruncateHeadTail(tailOut, 2400)
+				}
+				return harness.ToolResult{Output: "error: " + msg, IsError: true}
+			}
 			if err != nil {
 				emitSafe(harness.Event{Kind: "err", Text: "命令执行失败: " + err.Error()})
 				return harness.ToolResult{Output: "error: " + err.Error(), IsError: true}
@@ -753,9 +820,9 @@ func intArg(args map[string]any, key string, def int) int {
 	}
 }
 
-// registerVisualScreenshotTool 为 Web 项目的独立验收阶段注册基于控制面 chromedp 的真实无头截图工具。
+// RegisterVisualScreenshotTool 为 Web 项目的独立验收阶段注册基于控制面 chromedp 的真实无头截图工具。
 // 仅访问当前隔离沙箱内的运行服务端口，严禁访问外部任意主机；截图通过多模态图片载荷返回给模型（纯文本模型自动降级）。
-func registerVisualScreenshotTool(reg *harness.Registry, sbx sandbox.Provider, sandboxID, defaultBaseURL string, state *codingToolState) {
+func RegisterVisualScreenshotTool(reg *harness.Registry, sbx sandbox.Provider, sandboxID, defaultBaseURL string, state *CodingToolState) {
 	if reg == nil || sbx == nil || strings.TrimSpace(sandboxID) == "" {
 		return
 	}
@@ -763,15 +830,32 @@ func registerVisualScreenshotTool(reg *harness.Registry, sbx sandbox.Provider, s
 		ReadOnly: true,
 		Def: llm.ToolDef{
 			Name:        "capture_screenshot",
-			Description: "使用真实无头 Chromium 打开隔离沙箱内已启动的 Web 服务页面并截取 PNG 画面，同时返回视口尺寸、DOM 文本量与浏览器控制台/网络报错。仅接受相对路径（如 / 或 /index.html）与沙箱监听端口。",
+			Description: "使用真实无头 Chromium 打开隔离沙箱内已启动的 Web 服务页面，支持可选前置初始化脚本（init_script）与交互动作序列（actions：click/fill/wait/scroll/eval），截取 PNG 画面并返回视口尺寸、DOM 文本量与浏览器控制台/网络报错。仅接受相对路径与沙箱监听端口。",
 			Parameters: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"path":    map[string]any{"type": "string", "description": "页面相对路径，默认 /"},
-					"port":    map[string]any{"type": "integer", "description": "沙箱内应用监听端口（省略时优先使用已就绪预览服务地址，否则默认 8080）"},
-					"width":   map[string]any{"type": "integer", "description": "视口宽度像素（320-1920，默认 1280）"},
-					"height":  map[string]any{"type": "integer", "description": "视口高度像素（320-1600，默认 800）"},
-					"wait_ms": map[string]any{"type": "integer", "description": "页面就绪后额外等待毫秒数（100-5000，默认 600，可用于观察动画/异步渲染）"},
+					"path":        map[string]any{"type": "string", "description": "页面相对路径，默认 /"},
+					"port":        map[string]any{"type": "integer", "description": "沙箱内应用监听端口（省略时优先使用已就绪预览服务地址，否则默认 8080）"},
+					"width":       map[string]any{"type": "integer", "description": "视口宽度像素（320-1920，默认 1280）"},
+					"height":      map[string]any{"type": "integer", "description": "视口高度像素（320-1600，默认 800）"},
+					"wait_ms":     map[string]any{"type": "integer", "description": "页面就绪后额外等待毫秒数（100-5000，默认 600）"},
+					"init_script": map[string]any{"type": "string", "description": "可选：在页面自身脚本执行前注入的 JS（可用于预置 localStorage/登录态或 Mock 浏览器能力，无需另起临时代理页）"},
+					"actions": map[string]any{
+						"type":        "array",
+						"description": "可选：页面就绪后按序执行的交互动作列表（最多 12 步）",
+						"items": map[string]any{
+							"type":     "object",
+							"required": []string{"type"},
+							"properties": map[string]any{
+								"type":     map[string]any{"type": "string", "description": "动作类型：click | fill | wait | scroll | eval"},
+								"selector": map[string]any{"type": "string", "description": "click / fill / scroll 目标 CSS 选择器"},
+								"value":    map[string]any{"type": "string", "description": "fill 填充内容"},
+								"script":   map[string]any{"type": "string", "description": "eval 执行的 JS 函数体"},
+								"wait_ms":  map[string]any{"type": "integer", "description": "wait 等待毫秒数或动作后额外等待"},
+								"scroll_y": map[string]any{"type": "integer", "description": "scroll 纵向像素偏移（未指定 selector 时生效）"},
+							},
+						},
+					},
 				},
 			},
 		},
@@ -790,6 +874,8 @@ func registerVisualScreenshotTool(reg *harness.Registry, sbx sandbox.Provider, s
 			width := max(320, min(1920, intArg(args, "width", 1280)))
 			height := max(320, min(1600, intArg(args, "height", 800)))
 			waitMS := max(100, min(5000, intArg(args, "wait_ms", 600)))
+			initScript := strArg(args, "init_script")
+			actions := parseCaptureActions(args["actions"])
 
 			baseURL := strings.TrimRight(strings.TrimSpace(defaultBaseURL), "/")
 			if port > 0 || !strings.HasPrefix(strings.ToLower(baseURL), "http") {
@@ -809,7 +895,14 @@ func registerVisualScreenshotTool(reg *harness.Registry, sbx sandbox.Provider, s
 
 			targetURL := baseURL + relPath
 			emit(harness.Event{Kind: "read", ToolName: "capture_screenshot", Text: fmt.Sprintf("无头浏览器渲染截图 %s（%d×%d）", relPath, width, height)})
-			capRes, err := testgate.CapturePageScreenshot(ctx, targetURL, width, height, waitMS)
+			capRes, err := testgate.CapturePageScreenshot(ctx, testgate.PageCaptureOptions{
+				URL:        targetURL,
+				Width:      width,
+				Height:     height,
+				WaitMS:     waitMS,
+				InitScript: initScript,
+				Actions:    actions,
+			})
 			if err != nil {
 				emit(harness.Event{Kind: "err", ToolName: "capture_screenshot", Text: "页面截图失败: " + err.Error()})
 				return harness.ToolResult{Output: fmt.Sprintf("访问 %s 截图失败（请确认沙箱内服务已监听对应端口且绑定 0.0.0.0）: %v", relPath, err), IsError: true}
@@ -819,6 +912,9 @@ func registerVisualScreenshotTool(reg *harness.Registry, sbx sandbox.Provider, s
 			fmt.Fprintf(&sb, "已采集页面真实渲染截图：%s（视口 %d×%d，PNG %d 字节）\n", relPath, capRes.Width, capRes.Height, len(capRes.PNG))
 			fmt.Fprintf(&sb, "页面指标：可见文本 %d 字符 · 交互元素 %d 个 · 可视画布/图形元素 %d 个 · 滚动宽度 %dpx / 视口宽度 %dpx\n",
 				capRes.TextLen, capRes.Interactive, capRes.VisualMedia, capRes.ScrollWidth, capRes.InnerWidth)
+			if len(capRes.ActionLogs) > 0 {
+				fmt.Fprintf(&sb, "交互动作记录：%s\n", strings.Join(capRes.ActionLogs, " ; "))
+			}
 			if len(capRes.JSErrors) > 0 {
 				fmt.Fprintf(&sb, "JS 未捕获异常（%d）：%s\n", len(capRes.JSErrors), strings.Join(capRes.JSErrors, " | "))
 			}
@@ -852,4 +948,34 @@ func registerVisualScreenshotTool(reg *harness.Registry, sbx sandbox.Provider, s
 			}
 		},
 	})
+}
+
+func parseCaptureActions(raw any) []testgate.PageCaptureAction {
+	items, ok := raw.([]any)
+	if !ok || len(items) == 0 {
+		return nil
+	}
+	out := make([]testgate.PageCaptureAction, 0, min(len(items), 12))
+	for _, item := range items {
+		m, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		actType := strings.TrimSpace(strArg(m, "type"))
+		if actType == "" {
+			continue
+		}
+		out = append(out, testgate.PageCaptureAction{
+			Type:     actType,
+			Selector: strings.TrimSpace(strArg(m, "selector")),
+			Value:    strArg(m, "value"),
+			Script:   strArg(m, "script"),
+			WaitMS:   intArg(m, "wait_ms", 0),
+			ScrollY:  intArg(m, "scroll_y", 0),
+		})
+		if len(out) >= 12 {
+			break
+		}
+	}
+	return out
 }

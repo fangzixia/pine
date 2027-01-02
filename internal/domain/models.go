@@ -60,11 +60,13 @@ type SecretMeta struct {
 	CreatedAt      time.Time  `json:"created_at"`
 }
 
-// 系统 AI 引擎常量：内置 Thin Harness、OpenAI Codex 与 Google Antigravity 三者平级，可互相替换。
+// 系统 AI 引擎常量：内置 Thin Harness、OpenAI Codex、Google Antigravity、CodeBuddy Code 与 Cursor 五者平级，可互相替换。
 const (
 	SystemEngineBuiltin     = "builtin"
 	SystemEngineCodex       = "codex"
 	SystemEngineAntigravity = "antigravity"
+	SystemEngineCodeBuddy   = "codebuddy"
+	SystemEngineCursor      = "cursor"
 )
 
 // NormalizeSystemEngine 将引擎标识规范化为合法的系统 AI 引擎枚举（非法值返回空串）。
@@ -76,6 +78,10 @@ func NormalizeSystemEngine(raw string) string {
 		return SystemEngineCodex
 	case SystemEngineAntigravity:
 		return SystemEngineAntigravity
+	case SystemEngineCodeBuddy:
+		return SystemEngineCodeBuddy
+	case SystemEngineCursor, "grok", "grok_build", "grok-build":
+		return SystemEngineCursor
 	default:
 		return ""
 	}
@@ -295,6 +301,7 @@ type ProjectEnvVar struct {
 	IsSecret         bool      `json:"is_secret"`
 	Value            string    `json:"value"`
 	SecretID         string    `json:"secret_id,omitempty"`
+	SecretName       string    `json:"secret_name,omitempty"`
 	SourceResourceID string    `json:"source_resource_id,omitempty"`
 	CreatedAt        time.Time `json:"created_at"`
 }
@@ -529,6 +536,8 @@ type AgentSession struct {
 	PendingInteraction *AgentInteraction `json:"pending_interaction,omitempty"`
 	Todos              []AgentTodo       `json:"todos,omitempty"`
 	MessagesJSON       []byte            `json:"-"` // 持久化消息历史 JSON（不直接暴露给前端，避免大载荷）
+	ExternalSessionID  string            `json:"external_session_id,omitempty"`
+	ExternalEngine     string            `json:"external_engine,omitempty"`
 	SummaryMarkdown    string            `json:"summary_markdown,omitempty"`
 	LastInputTokens    int64             `json:"last_input_tokens"`
 	TotalInputTokens   int64             `json:"total_input_tokens"`

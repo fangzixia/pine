@@ -6,7 +6,6 @@ import './pine-form-field';
 import './pine-switch';
 import './pine-checkbox';
 import './pine-modal';
-import './pine-drawer';
 import './pine-alert';
 import './pine-stat-card';
 import './pine-filter-bar';

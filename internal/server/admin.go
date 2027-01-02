@@ -198,9 +198,6 @@ func (s *Server) handleAdminUpdateOrg(w http.ResponseWriter, r *http.Request, or
 		if st != "active" && st != "suspended" {
 			fields["status"] = "仅支持 active / suspended"
 		}
-		if st == "suspended" && reason == "" {
-			fields["reason"] = "停用组织必须填写原因"
-		}
 		*body.Status = st
 	}
 	if body.MaxProjects != nil && *body.MaxProjects < 0 {
@@ -266,13 +263,10 @@ func (s *Server) handleAdminUpdateOrg(w http.ResponseWriter, r *http.Request, or
 	return nil
 }
 
-// handleAdminDeleteOrg 删除（软删除）组织：必须填写原因，且不允许删除当前登录会话所在组织以防管理员自锁。
+// handleAdminDeleteOrg 删除（软删除）组织：原因可选，不允许删除当前登录会话所在组织以防管理员自锁。
 func (s *Server) handleAdminDeleteOrg(w http.ResponseWriter, r *http.Request, actor *auth.OrgContext, _ string) error {
 	orgID := r.PathValue("id")
 	reason := strings.TrimSpace(r.URL.Query().Get("reason"))
-	if reason == "" {
-		return apperr.Validation("删除组织必须填写原因", map[string]string{"reason": "必填"})
-	}
 	current, err := s.repo.GetAdminOrg(r.Context(), orgID)
 	if err != nil {
 		return err
@@ -293,8 +287,12 @@ func (s *Server) handleAdminDeleteOrg(w http.ResponseWriter, r *http.Request, ac
 	if s.worker != nil {
 		s.worker.CleanupOrgRuntime(r.Context(), orgID, true)
 	}
+	summary := fmt.Sprintf("平台管理员删除组织 %s（%s）", current.Name, current.Slug)
+	if reason != "" {
+		summary += "：" + reason
+	}
 	s.recordPlatformAudit(r.Context(), actor, "org.delete", "organization", orgID,
-		fmt.Sprintf("平台管理员删除组织 %s（%s）：%s", current.Name, current.Slug, reason),
+		summary,
 		map[string]any{
 			"reason": reason, "name": current.Name, "slug": current.Slug,
 			"member_count": current.MemberCount, "project_count": current.ProjectCount,
@@ -466,7 +464,7 @@ func (s *Server) handleAdminUpdateUser(w http.ResponseWriter, r *http.Request, o
 	return nil
 }
 
-// handleAdminSendPasswordReset 平台管理员为管理员账号发送一次性重置密码邮件（不直接设定密码，原因必填并写平台审计）。
+// handleAdminSendPasswordReset 平台管理员为管理员账号发送一次性重置密码邮件（不直接设定密码，原因可选并写平台审计）。
 func (s *Server) handleAdminSendPasswordReset(w http.ResponseWriter, r *http.Request, org *auth.OrgContext, reqID string) error {
 	userID := r.PathValue("id")
 	var body struct {
@@ -476,9 +474,6 @@ func (s *Server) handleAdminSendPasswordReset(w http.ResponseWriter, r *http.Req
 		return err
 	}
 	reason := strings.TrimSpace(body.Reason)
-	if reason == "" {
-		return apperr.Validation("发送重置密码邮件必须填写原因", map[string]string{"reason": "必填"})
-	}
 	target, err := s.repo.GetAdminUser(r.Context(), userID)
 	if err != nil {
 		return err
@@ -493,21 +488,22 @@ func (s *Server) handleAdminSendPasswordReset(w http.ResponseWriter, r *http.Req
 	if err := s.sendPasswordResetEmail(r.Context(), target.Email, target.DisplayName, rawToken); err != nil {
 		return apperr.New(http.StatusBadGateway, "MAIL_SEND_FAILED", "重置密码邮件发送失败，请稍后重试或检查邮件服务配置")
 	}
+	summary := fmt.Sprintf("平台管理员向 %s（%s）发送重置密码邮件", target.DisplayName, target.Email)
+	if reason != "" {
+		summary += "：" + reason
+	}
 	s.recordPlatformAudit(r.Context(), org, "user.password_reset_send", "user", userID,
-		fmt.Sprintf("平台管理员向 %s（%s）发送重置密码邮件：%s", target.DisplayName, target.Email, reason),
+		summary,
 		map[string]any{"reason": reason, "email": target.Email})
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true}, reqID)
 	return nil
 }
 
-// handleAdminDeleteUser 删除（软删除）管理员账号或无组织账号：必须填写原因；不允许删除当前会话用户，
+// handleAdminDeleteUser 删除（软删除）管理员账号或无组织账号：原因可选；不允许删除当前会话用户，
 // 且最后一名系统管理员、仍有其他成员组织的唯一所有者会受到保护；普通成员账号请由组织管理员删除。
 func (s *Server) handleAdminDeleteUser(w http.ResponseWriter, r *http.Request, actor *auth.OrgContext, _ string) error {
 	userID := r.PathValue("id")
 	reason := strings.TrimSpace(r.URL.Query().Get("reason"))
-	if reason == "" {
-		return apperr.Validation("删除用户必须填写原因", map[string]string{"reason": "必填"})
-	}
 	if userID == actor.UserID {
 		return apperr.New(http.StatusUnprocessableEntity, "CANNOT_DELETE_SELF", "不能删除当前登录会话对应的用户")
 	}
@@ -524,8 +520,11 @@ func (s *Server) handleAdminDeleteUser(w http.ResponseWriter, r *http.Request, a
 		label = "无组织账号"
 		meta["orgless"] = true
 	}
-	s.recordPlatformAudit(r.Context(), actor, "user.delete", "user", userID,
-		fmt.Sprintf("平台管理员删除%s %s（%s）：%s", label, deleted.DisplayName, deleted.Email, reason), meta)
+	summary := fmt.Sprintf("平台管理员删除%s %s（%s）", label, deleted.DisplayName, deleted.Email)
+	if reason != "" {
+		summary += "：" + reason
+	}
+	s.recordPlatformAudit(r.Context(), actor, "user.delete", "user", userID, summary, meta)
 	w.WriteHeader(http.StatusNoContent)
 	return nil
 }

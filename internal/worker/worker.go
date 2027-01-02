@@ -11,11 +11,11 @@ import (
 	"time"
 
 	"pine/internal/agent"
-	"pine/internal/agent/harness"
 	"pine/internal/crypto"
 	"pine/internal/db"
 	"pine/internal/deploy"
 	"pine/internal/domain"
+	"pine/internal/engine/builtin/harness"
 	"pine/internal/gitops"
 	"pine/internal/llm"
 	"pine/internal/notify"

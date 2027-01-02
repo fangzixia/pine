@@ -185,15 +185,21 @@ func (p *PGStore) GetProjectDetail(ctx context.Context, orgID, projectID string)
 	}
 
 	evRows, err := p.pool.Query(ctx, `
-		SELECT id::text, organization_id::text, project_id::text, COALESCE(environment_id::text, ''), key, is_secret, COALESCE(plain_value, ''), COALESCE(secret_id::text, ''), COALESCE(source_resource_id::text, ''), created_at
-		FROM project_env_vars WHERE project_id = $1::uuid AND organization_id = $2::uuid AND deleted_at IS NULL ORDER BY key, created_at DESC
+		SELECT e.id::text, e.organization_id::text, e.project_id::text, COALESCE(e.environment_id::text, ''),
+		       e.key, e.is_secret, COALESCE(e.plain_value, ''), COALESCE(e.secret_id::text, ''),
+		       COALESCE(s.name, ''), COALESCE(e.source_resource_id::text, ''), e.created_at
+		FROM project_env_vars e
+		LEFT JOIN secrets s ON s.id = e.secret_id AND s.organization_id = e.organization_id AND s.deleted_at IS NULL
+		WHERE e.project_id = $1::uuid AND e.organization_id = $2::uuid AND e.deleted_at IS NULL
+		ORDER BY e.key, e.created_at DESC
 	`, projectID, orgID)
 	if err == nil {
 		defer evRows.Close()
 		for evRows.Next() {
 			var v domain.ProjectEnvVar
-			if evRows.Scan(&v.ID, &v.OrganizationID, &v.ProjectID, &v.EnvironmentID, &v.Key, &v.IsSecret, &v.Value, &v.SecretID, &v.SourceResourceID, &v.CreatedAt) == nil {
-				if v.IsSecret {
+			if evRows.Scan(&v.ID, &v.OrganizationID, &v.ProjectID, &v.EnvironmentID, &v.Key, &v.IsSecret, &v.Value, &v.SecretID, &v.SecretName, &v.SourceResourceID, &v.CreatedAt) == nil {
+				if v.IsSecret || v.SecretID != "" {
+					v.IsSecret = true
 					v.Value = "••••••••"
 				}
 				det.EnvVars = append(det.EnvVars, v)
@@ -417,16 +423,23 @@ func (p *PGStore) CreateResource(ctx context.Context, r domain.ProjectResource) 
 	return r, err
 }
 
-// CreateEnvVar 创建或更新项目环境变量，并在标记为密钥时自动加密落库。
+// CreateEnvVar 创建或更新项目环境变量，并在标记为密钥或引用组织共享密钥时自动加密/关联落库。
 func (p *PGStore) CreateEnvVar(ctx context.Context, v domain.ProjectEnvVar) (domain.ProjectEnvVar, error) {
 	if v.ID == "" {
 		v.ID = db.NewUUIDv7()
 	}
 	v.CreatedAt = time.Now()
-	v = encryptEnvVarSecret(p.cipher, v)
+	v.SecretID = strings.TrimSpace(v.SecretID)
+	if v.SecretID != "" {
+		// 引用组织共享密钥池时不在项目表冗余保存明文，仅关联 secret_id 并强制标记为密文。
+		v.IsSecret = true
+		v.Value = ""
+	} else {
+		v = encryptEnvVarSecret(p.cipher, v)
+	}
 	err := p.pool.QueryRow(ctx, `
-		INSERT INTO project_env_vars (id, organization_id, project_id, environment_id, key, is_secret, plain_value)
-		VALUES ($1, $2::uuid, $3::uuid, NULLIF($4, '')::uuid, $5, $6, $7)
+		INSERT INTO project_env_vars (id, organization_id, project_id, environment_id, key, is_secret, plain_value, secret_id)
+		VALUES ($1, $2::uuid, $3::uuid, NULLIF($4, '')::uuid, $5, $6, $7, NULLIF($8, '')::uuid)
 		ON CONFLICT (
 			organization_id,
 			project_id,
@@ -436,10 +449,26 @@ func (p *PGStore) CreateEnvVar(ctx context.Context, v domain.ProjectEnvVar) (dom
 		DO UPDATE SET
 			is_secret = EXCLUDED.is_secret,
 			plain_value = EXCLUDED.plain_value,
+			secret_id = EXCLUDED.secret_id,
 			updated_at = NOW()
 		RETURNING id::text, created_at
-	`, v.ID, v.OrganizationID, v.ProjectID, v.EnvironmentID, v.Key, v.IsSecret, v.Value).Scan(&v.ID, &v.CreatedAt)
+	`, v.ID, v.OrganizationID, v.ProjectID, v.EnvironmentID, v.Key, v.IsSecret, v.Value, v.SecretID).Scan(&v.ID, &v.CreatedAt)
 	return maskEnvVarSecret(v), err
+}
+
+// DeleteEnvVar 软删除指定项目下的自定义环境变量。
+func (p *PGStore) DeleteEnvVar(ctx context.Context, orgID, projectID, envID string) error {
+	tag, err := p.pool.Exec(ctx, `
+		UPDATE project_env_vars SET deleted_at = NOW(), updated_at = NOW()
+		WHERE id = $1::uuid AND organization_id = $2::uuid AND project_id = $3::uuid AND deleted_at IS NULL
+	`, envID, orgID, projectID)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return apperr.NotFound("环境变量不存在")
+	}
+	return nil
 }
 
 // ensureHostedDeployProject 校验项目形态是否支持部署到服务器：仅 web 与 backend 可配置部署目标并触发部署，

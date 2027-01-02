@@ -10,9 +10,12 @@ import (
 	"strings"
 	"time"
 
-	"pine/internal/agent"
 	"pine/internal/domain"
+	"pine/internal/engine"
+	"pine/internal/engine/antigravity"
+	"pine/internal/engine/codebuddy"
 	"pine/internal/llm"
+	"pine/internal/mcp"
 	"pine/internal/sandbox"
 	"pine/internal/store"
 	"pine/internal/testgate"
@@ -111,9 +114,9 @@ func (w *Worker) refreshCodexSecret(ctx context.Context, orgID, secretID, rawCre
 	return w.codexRefresher.EnsureFresh(ctx, orgID+":"+secretID, rawCred, persist)
 }
 
-// resolveSystemEngine 解析当前组织与项目生效的系统级 AI 引擎配置（builtin | codex | antigravity 三者平级可互相替换）。
+// resolveSystemEngine 解析当前组织与项目生效的系统级 AI 引擎配置（builtin | codex | antigravity | codebuddy | cursor）。
 // 项目显式指定了非 builtin 引擎时优先使用项目覆盖，否则使用组织默认系统引擎 ai_engine。
-func (w *Worker) resolveSystemEngine(ctx context.Context, orgID string, proj domain.Project) agent.EngineConfig {
+func (w *Worker) resolveSystemEngine(ctx context.Context, orgID string, proj domain.Project) engine.Config {
 	settings, _ := w.deps.Repo.GetOrgSettings(ctx, orgID)
 
 	engineType := domain.NormalizeSystemEngine(proj.AgentMode)
@@ -131,7 +134,7 @@ func (w *Worker) resolveSystemEngine(ctx context.Context, orgID string, proj dom
 		engineType = domain.SystemEngineBuiltin
 	}
 
-	cfg := agent.EngineConfig{Type: engineType}
+	cfg := engine.Config{Type: engineType}
 	switch engineType {
 	case domain.SystemEngineCodex:
 		if am, ok := settings["codex_auth_mode"].(string); ok && strings.TrimSpace(am) != "" {
@@ -156,6 +159,9 @@ func (w *Worker) resolveSystemEngine(ctx context.Context, orgID string, proj dom
 		}
 		if v, ok := settings["codex_azure_api_version"].(string); ok {
 			cfg.AzureAPIVersion = strings.TrimSpace(v)
+		}
+		if eff, ok := settings["codex_reasoning_effort"].(string); ok {
+			cfg.ReasoningEffort = engine.NormalizeReasoningEffort(domain.SystemEngineCodex, eff)
 		}
 		secretID, raw := w.resolveLatestSecretWithIDByKind(ctx, orgID, "engine_codex_creds")
 		if raw != "" {
@@ -186,7 +192,10 @@ func (w *Worker) resolveSystemEngine(ctx context.Context, orgID string, proj dom
 			cfg.GCPProject = strings.TrimSpace(p)
 		}
 		if loc, ok := settings["antigravity_gcp_location"].(string); ok {
-			cfg.GCPLocation = agent.NormalizeAntigravityGCPLocation(loc)
+			cfg.GCPLocation = antigravity.NormalizeGCPLocation(loc)
+		}
+		if eff, ok := settings["antigravity_reasoning_effort"].(string); ok {
+			cfg.ReasoningEffort = engine.NormalizeReasoningEffort(domain.SystemEngineAntigravity, eff)
 		}
 		if proj.LLMModelOverride != "" {
 			cfg.Model = proj.LLMModelOverride
@@ -207,21 +216,109 @@ func (w *Worker) resolveSystemEngine(ctx context.Context, orgID string, proj dom
 				}
 			}
 		}
+	case domain.SystemEngineCodeBuddy:
+		if am, ok := settings["codebuddy_auth_mode"].(string); ok && strings.TrimSpace(am) != "" {
+			cfg.AuthMode = strings.ToLower(strings.TrimSpace(am))
+		} else {
+			cfg.AuthMode = "api_key"
+		}
+		if m, ok := settings["codebuddy_model"].(string); ok {
+			cfg.Model = strings.TrimSpace(m)
+		}
+		if env, ok := settings["codebuddy_internet_env"].(string); ok {
+			cfg.CodeBuddyInternetEnv = codebuddy.NormalizeInternetEnv(env)
+		}
+		if cfg.CodeBuddyInternetEnv == "" {
+			cfg.CodeBuddyInternetEnv = "internal"
+		}
+		if u, ok := settings["codebuddy_base_url"].(string); ok {
+			cfg.BaseURL = strings.TrimSpace(u)
+		}
+		if eff, ok := settings["codebuddy_reasoning_effort"].(string); ok {
+			cfg.ReasoningEffort = engine.NormalizeReasoningEffort(domain.SystemEngineCodeBuddy, eff)
+		}
+		if proj.LLMModelOverride != "" {
+			cfg.Model = proj.LLMModelOverride
+		}
+		_, cfg.CredentialsPayload = w.resolveLatestSecretWithIDByKind(ctx, orgID, "engine_codebuddy_creds")
+	case domain.SystemEngineCursor:
+		if am, ok := settings["cursor_auth_mode"].(string); ok && strings.TrimSpace(am) != "" {
+			cfg.AuthMode = strings.ToLower(strings.TrimSpace(am))
+		} else {
+			cfg.AuthMode = "api_key"
+		}
+		if m, ok := settings["cursor_model"].(string); ok {
+			cfg.Model = strings.TrimSpace(m)
+		}
+		if eff, ok := settings["cursor_reasoning_effort"].(string); ok {
+			cfg.ReasoningEffort = engine.NormalizeReasoningEffort(domain.SystemEngineCursor, eff)
+		}
+		if proj.LLMModelOverride != "" {
+			cfg.Model = proj.LLMModelOverride
+		}
+		_, cfg.CredentialsPayload = w.resolveLatestSecretWithIDByKind(ctx, orgID, "engine_cursor_creds")
+	}
+
+	// 外部系统引擎同步注入当前组织与项目启用的 MCP 外部工具（凭据实时解密，仅在隔离沙箱内使用）。
+	if cfg.IsExternal() {
+		cfg.MCPServers = w.resolveEngineMCPServers(ctx, orgID, proj.ID)
 	}
 	return cfg
 }
 
+// resolveEngineMCPServers 加载并解密当前组织与项目启用的 MCP 外部工具配置，供外部系统引擎统一挂载。
+func (w *Worker) resolveEngineMCPServers(ctx context.Context, orgID, projectID string) []engine.MCPServerConfig {
+	servers, err := w.deps.Repo.ListMCPServers(ctx, orgID, projectID)
+	if err != nil || len(servers) == 0 {
+		return nil
+	}
+	out := make([]engine.MCPServerConfig, 0, len(servers))
+	for _, srv := range servers {
+		if !srv.Enabled {
+			continue
+		}
+		var creds mcp.Credentials
+		if srv.SecretID != "" && w.deps.Cipher != nil {
+			if ct, nonce, serr := w.deps.Repo.GetEncryptedSecret(ctx, orgID, srv.SecretID); serr == nil {
+				if plain, derr := w.deps.Cipher.DecryptSecret(ct, nonce); derr == nil {
+					creds = mcp.ParseCredentials(plain)
+				}
+			}
+		}
+		authRaw := creds.AuthHeader
+		if authRaw == "" {
+			authRaw = srv.AuthHeader
+		}
+		hdrName, hdrVal := engine.SplitAuthHeader(authRaw)
+		endpoint := strings.TrimSpace(srv.EndpointURL)
+		if endpoint != "" {
+			endpoint = llm.RewriteLocalEndpointForContainer(endpoint)
+		}
+		out = append(out, engine.MCPServerConfig{
+			Name:           srv.Name,
+			Transport:      srv.Transport,
+			EndpointURL:    endpoint,
+			AuthHeaderName: hdrName,
+			AuthHeaderVal:  hdrVal,
+			Command:        srv.Command,
+			Args:           srv.Args,
+			Env:            creds.Env,
+		})
+	}
+	return out
+}
+
 // resolveLLMRequestForEngine 为需要直接调用 LLM 网关的阶段（内置引擎、控制面部署/记忆整理等）解析模型请求：
 // 当当前系统引擎为 codex（OAuth / API Key）或 antigravity（API Key）时自动派生可用网关请求，否则走标准模型渠道解析。
-func (w *Worker) resolveLLMRequestForEngine(ctx context.Context, orgID string, proj domain.Project, engine agent.EngineConfig, preferTier string) llm.ChatRequest {
-	switch engine.EffectiveType() {
+func (w *Worker) resolveLLMRequestForEngine(ctx context.Context, orgID string, proj domain.Project, cfg engine.Config, preferTier string) llm.ChatRequest {
+	switch cfg.EffectiveType() {
 	case domain.SystemEngineCodex:
-		if cred := strings.TrimSpace(engine.CredentialsPayload); cred != "" {
-			model := strings.TrimSpace(engine.Model)
+		if cred := strings.TrimSpace(cfg.CredentialsPayload); cred != "" {
+			model := strings.TrimSpace(cfg.Model)
 			if model == "" {
 				model = "gpt-5.3-codex"
 			}
-			if engine.AuthMode == "api_key" {
+			if cfg.AuthMode == "api_key" {
 				return llm.ChatRequest{
 					ProviderType: "openai_compat",
 					Model:        model,
@@ -239,15 +336,15 @@ func (w *Worker) resolveLLMRequestForEngine(ctx context.Context, orgID string, p
 			}
 		}
 	case domain.SystemEngineAntigravity:
-		if engine.AuthMode == "api_key" && strings.TrimSpace(engine.CredentialsPayload) != "" {
-			model := strings.TrimSpace(engine.Model)
+		if cfg.AuthMode == "api_key" && strings.TrimSpace(cfg.CredentialsPayload) != "" {
+			model := strings.TrimSpace(cfg.Model)
 			if model == "" {
 				model = "gemini-2.5-pro"
 			}
 			return llm.ChatRequest{
 				ProviderType: "gemini",
 				Model:        model,
-				APIKey:       strings.TrimSpace(engine.CredentialsPayload),
+				APIKey:       strings.TrimSpace(cfg.CredentialsPayload),
 			}
 		}
 	}
@@ -287,6 +384,61 @@ func (w *Worker) resolveSandboxDriver(_ context.Context, _ string) string {
 		return "docker"
 	}
 	return driver
+}
+
+// resolveProjectRuntimeEnv 统一解析项目运行时所需的应用环境变量（排除控制面保留键 DEPLOY_SSH_* / DEPLOY_NOTES / PINE_* / GIT_TOKEN）：
+// - 明文变量直接使用；
+// - 引用组织共享密钥池（SecretID 非空）时实时从加密密钥库解密并刷新 last_used_at；
+// - 项目本地加密密文通过 GetProjectEnvVarRaw 解密还原。
+// 返回注入进程的环境变量映射以及需要做日志脱敏的敏感值清单。
+func (w *Worker) resolveProjectRuntimeEnv(ctx context.Context, orgID, projectID string, projectVars []domain.ProjectEnvVar) (map[string]string, []string) {
+	out := make(map[string]string, len(projectVars))
+	var secrets []string
+	for _, ev := range projectVars {
+		key := strings.TrimSpace(ev.Key)
+		if key == "" || strings.HasPrefix(key, "DEPLOY_SSH_") || key == "DEPLOY_NOTES" || strings.HasPrefix(key, "PINE_") || key == "GIT_TOKEN" {
+			continue
+		}
+		var val string
+		isSec := ev.IsSecret || ev.SecretID != ""
+		switch {
+		case ev.SecretID != "":
+			if w.deps.Cipher == nil {
+				continue
+			}
+			ct, nonce, err := w.deps.Repo.GetEncryptedSecret(ctx, orgID, ev.SecretID)
+			if err != nil {
+				continue
+			}
+			raw, derr := w.deps.Cipher.DecryptSecret(ct, nonce)
+			if derr != nil {
+				continue
+			}
+			val = raw
+			_ = w.deps.Repo.TouchSecretUsed(ctx, orgID, ev.SecretID)
+		case ev.IsSecret:
+			plain, secID, err := w.deps.Repo.GetProjectEnvVarRaw(ctx, orgID, projectID, key)
+			if err != nil {
+				continue
+			}
+			if secID != "" && w.deps.Cipher != nil {
+				if ct, nonce, serr := w.deps.Repo.GetEncryptedSecret(ctx, orgID, secID); serr == nil {
+					if raw, derr := w.deps.Cipher.DecryptSecret(ct, nonce); derr == nil {
+						plain = raw
+						_ = w.deps.Repo.TouchSecretUsed(ctx, orgID, secID)
+					}
+				}
+			}
+			val = plain
+		default:
+			val = ev.Value
+		}
+		out[key] = val
+		if isSec && len(strings.TrimSpace(val)) >= 6 {
+			secrets = append(secrets, val)
+		}
+	}
+	return out, secrets
 }
 
 func (w *Worker) resolveProjectSecretOrPlain(ctx context.Context, orgID, projectID, key string) string {
@@ -683,6 +835,8 @@ func autoFixLimitMessage(detail string) string {
 
 // buildVerifyDiffContext 从当前开发轮次的 FileChanges 提取变更文件清单、内联 Unified Diff 与风险特征，
 // 供独立验收智能体直接审阅（避免重复跑 git diff）并决定走 Tier 1 快速审阅或 Tier 2 深度核验。
+// 对各语言生态通用的依赖锁文件与大体积构建/压缩生成物执行路径保留但 Diff 折叠，
+// 防止非手写变更误触发 Diff 截断或行数超限而绕过 Tier 1 快速审阅。
 func buildVerifyDiffContext(fileChanges []domain.FileChange, runID string, maxRunes int) ([]string, string, bool, int, bool) {
 	selected := make([]domain.FileChange, 0, len(fileChanges))
 	if runID != "" {
@@ -705,11 +859,20 @@ func buildVerifyDiffContext(fileChanges []domain.FileChange, runID string, maxRu
 
 	for _, fc := range selected {
 		changedPaths = append(changedPaths, fmt.Sprintf("%s (+%d/-%d)", fc.Path, fc.Additions, fc.Deletions))
-		changedLines += fc.Additions + fc.Deletions
 		if fc.IsCorePath {
 			hasCorePath = true
 		}
 		patch := strings.TrimSpace(fc.Patch)
+		if isGeneratedOrLockFile(fc.Path, patch, fc.Additions+fc.Deletions) {
+			foldNote := fmt.Sprintf("=== %s (%s, +%d/-%d，锁文件或大体积生成物已折叠) ===\n\n", fc.Path, fc.ChangeType, fc.Additions, fc.Deletions)
+			foldRunes := len([]rune(foldNote))
+			if maxRunes <= 0 || usedRunes+foldRunes <= maxRunes {
+				diffSB.WriteString(foldNote)
+				usedRunes += foldRunes
+			}
+			continue
+		}
+		changedLines += fc.Additions + fc.Deletions
 		if patch == "" || truncated {
 			if patch != "" && truncated {
 				truncated = true
@@ -732,6 +895,42 @@ func buildVerifyDiffContext(fileChanges []domain.FileChange, runID string, maxRu
 		usedRunes += len(blockRunes)
 	}
 	return changedPaths, strings.TrimSpace(diffSB.String()), truncated, changedLines, hasCorePath
+}
+
+// isGeneratedOrLockFile 按跨语言通用特征识别依赖锁文件、编译/打包生成物与超长压缩单行文件，
+// 避免此类非手写内容占据验证上下文预算或误触发深度核验。
+func isGeneratedOrLockFile(relPath, patch string, totalLines int) bool {
+	norm := strings.ToLower(strings.TrimPrefix(strings.ReplaceAll(strings.TrimSpace(relPath), "\\", "/"), "./"))
+	base := filepath.Base(norm)
+	switch base {
+	case "package-lock.json", "pnpm-lock.yaml", "yarn.lock", "bun.lock", "bun.lockb",
+		"go.sum", "cargo.lock", "poetry.lock", "pipfile.lock", "uv.lock",
+		"composer.lock", "gemfile.lock", "pubspec.lock", "podfile.lock", "flake.lock":
+		return true
+	}
+	for _, suffix := range []string{".min.js", ".min.css", ".map", ".pb.go", "_generated.go", ".snap", ".wasm"} {
+		if strings.HasSuffix(base, suffix) {
+			return true
+		}
+	}
+	for seg := range strings.SplitSeq(norm, "/") {
+		switch seg {
+		case "dist", "build", "vendor", "node_modules", ".next", "target":
+			return true
+		}
+	}
+	// 大体积压缩或内联生成物（单份补丁超过 16KB 且包含超长压缩单行或大段机器生成内容）自动折叠。
+	if len(patch) > 16*1024 {
+		for line := range strings.SplitSeq(patch, "\n") {
+			if len(line) > 1500 {
+				return true
+			}
+		}
+		if totalLines > 1000 && (strings.HasSuffix(base, ".html") || strings.HasSuffix(base, ".svg") || strings.HasSuffix(base, ".json")) {
+			return true
+		}
+	}
+	return false
 }
 
 // buildVerifyGateSummary 汇总自动化门禁已执行的客观检查项，供独立验收智能体快速了解已验证事实、避免重复执行相同测试。

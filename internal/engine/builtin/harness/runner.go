@@ -22,9 +22,9 @@ import (
 
 const (
 	defaultRunTimeout        = 30 * time.Minute
-	maxBatchImages           = 4   // 单轮最多附带 4 张工具截图，超限时显式告知模型避免静默丢图
-	streamFlushLineLength    = 600 // 合并流式思考/正文输出，降低 job_logs 数据库写放大 60%-80%
-	streamFlushMinNewlineLen = 180
+	maxBatchImages           = 4    // 单轮最多附带 4 张工具截图，超限时显式告知模型避免静默丢图
+	streamFlushLineLength    = 1800 // 合并流式思考/正文输出，降低 job_logs 数据库写放大 70%+（工具调用前与回合结束立即落盘）
+	streamFlushMinNewlineLen = 600
 	maxTruncationContinues   = 3 // 输出被 max_tokens/incomplete 截断时自动续跑的最大连续次数
 	maxToolStopNudges        = 2 // RequireToolStop 模式下模型忘记调用提交工具时的最大挽回次数
 	softBudgetWarnRatio      = 85
@@ -595,7 +595,17 @@ func (r *Runner) Run(ctx context.Context, req RunRequest) (*RunResult, error) {
 			toolDefs = req.Tools.Defs()
 		}
 
-		// 热缓存循环中绝不原地破坏历史前缀；仅在逼近模型有效工作水位或历史截图上限时执行高质量同前缀语义压缩。
+		// 1）历史多模态图片独立执行零 LLM 成本滚动折叠，避免多张截图反复触发整段 LLM 语义压缩死循环；
+		if prunedMsgs, prunedCnt := pruneOldHistoryImages(messages); prunedCnt > 0 {
+			messages = prunedMsgs
+			cacheMon.notifyExpectedDrop()
+			emit(Event{
+				Kind: "info",
+				Text: fmt.Sprintf("历史页面截图已达上限，已自动折叠更早的 %d 张截图原图（保留最新 %d 张及全部文字诊断）", prunedCnt, keepRecentHistoryImages),
+			})
+		}
+
+		// 2）热缓存循环中绝不原地破坏文本前缀；仅在逼近模型有效工作水位且具备足够早期历史时执行同前缀语义压缩。
 		if shouldCompact(messages, toolDefs, result.LastInputTokens, req.ContextWindowTokens, req.LLMRequest.Model) {
 			applyCompaction(toolDefs, false)
 		}
@@ -904,7 +914,8 @@ func (r *Runner) Run(ctx context.Context, req RunRequest) (*RunResult, error) {
 			return result, nil
 		}
 
-		// Append-Only 客观状态反馈（单轮最多注入 1 条，绝不修改历史消息，绝不强杀循环）：
+		// Append-Only 客观状态反馈（单轮最多注入 1 条，优先附着在当轮末尾 tool/user 消息内，
+		// 绝不在连续工具调用链中插入独立 Role:"user" 消息切开用户回合边界导致 Prompt Cache 整段失效）：
 		// 0) 软截止/预算收口提示（最高优先级）；1) 重复/连续报错复盘；2) 单文件高频返工提醒；3) 连续无编辑空转提醒；4) 全局进度脉冲；5) 重复读文件提醒。
 		elapsed := time.Since(startedAt).Round(time.Second)
 		remaining := time.Until(deadline).Round(time.Second)
@@ -913,6 +924,11 @@ func (r *Runner) Run(ctx context.Context, req RunRequest) (*RunResult, error) {
 			totalTok = budget.Total()
 		}
 		churnPath, churnCount := detectFileEditChurn(turnEditedPaths, fileEditCount)
+		noEditInterval := 7
+		if !hasEditedAnyFile {
+			// 初期代码探索与冲突侦查允许更宽裕轮次，减少过早打断。
+			noEditInterval = 10
+		}
 		if !softDeadlineWarned && softLead > 0 && remaining > 0 && remaining <= softLead {
 			softDeadlineWarned = true
 			var notice string
@@ -921,34 +937,34 @@ func (r *Runner) Run(ctx context.Context, req RunRequest) (*RunResult, error) {
 			} else {
 				notice = fmt.Sprintf("<system_notice>状态同步：本轮只读分析/核验距离时间上限仅剩约 %s（当前第 %d 轮，已耗时 %s）。请停止继续探索，立即基于已掌握的客观证据调用提交工具输出最终结论。</system_notice>", remaining, turn, elapsed)
 			}
-			messages = append(messages, llm.Message{Role: "user", Content: notice})
+			messages = appendSystemNoticePreservingTurn(messages, notice)
 			emit(Event{Kind: "info", Text: fmt.Sprintf("接近运行时间上限（剩余约 %s），已注入收口提示", remaining)})
 		} else if !softBudgetWarned && req.MaxTotalTokens > 0 && totalTok >= req.MaxTotalTokens*softBudgetWarnRatio/100 {
 			softBudgetWarned = true
 			notice := fmt.Sprintf("<system_notice>状态同步：本轮累计 Token 用量已达单次预算的 %d%%（%d / %d）。请尽快完成收尾验证并输出结果，避免触及预算上限而中断。</system_notice>",
 				totalTok*100/req.MaxTotalTokens, totalTok, req.MaxTotalTokens)
-			messages = append(messages, llm.Message{Role: "user", Content: notice})
+			messages = appendSystemNoticePreservingTurn(messages, notice)
 			emit(Event{Kind: "info", Text: fmt.Sprintf("接近 Token 预算上限（%d / %d），已注入收口提示", totalTok, req.MaxTotalTokens)})
 		} else if repeatErrCount > 0 && repeatErrCount%3 == 0 {
 			notice := fmt.Sprintf("<system_notice>你已连续 %d 次收到相同或高度相似的工具报错。请停下来重新审视根因，考虑换一种排查路径、读取更多相关上下文，或在确实缺少外部条件时向用户说明情况。</system_notice>", repeatErrCount)
-			messages = append(messages, llm.Message{Role: "user", Content: notice})
+			messages = appendSystemNoticePreservingTurn(messages, notice)
 			emit(Event{Kind: "info", Text: fmt.Sprintf("检测到连续 %d 次重复报错，已向模型注入策略复盘提示", repeatErrCount)})
 		} else if anyErrStreak > 0 && anyErrStreak%4 == 0 {
 			notice := fmt.Sprintf("<system_notice>你已连续 %d 次工具调用报错。请先核实当前环境条件、源码或脚本现状，避免在局部修补中反复试错；优先使用更直接可靠的验证手段。</system_notice>", anyErrStreak)
-			messages = append(messages, llm.Message{Role: "user", Content: notice})
+			messages = appendSystemNoticePreservingTurn(messages, notice)
 			emit(Event{Kind: "info", Text: fmt.Sprintf("检测到连续 %d 次工具报错，已向模型注入策略复盘提示", anyErrStreak)})
 		} else if hasWriteTools && churnPath != "" {
 			notice := fmt.Sprintf("<system_notice>状态同步：文件 %s 在本会话已累计修改 %d 次（当前第 %d 轮，已耗时 %s）。若全部验收标准与自动化测试已通过，请清理临时文件并完成交付总结；若仍有真实缺陷未解决，请直击根因一次改到位，避免反复局部微调。</system_notice>", churnPath, churnCount, turn, elapsed)
-			messages = append(messages, llm.Message{Role: "user", Content: notice})
+			messages = appendSystemNoticePreservingTurn(messages, notice)
 			emit(Event{Kind: "info", Text: fmt.Sprintf("检测到 %s 累计修改 %d 次，已注入客观收敛状态同步", churnPath, churnCount)})
-		} else if hasWriteTools && noEditStreak > 0 && noEditStreak%7 == 0 {
+		} else if hasWriteTools && noEditStreak > 0 && noEditStreak%noEditInterval == 0 {
 			var notice string
 			if !hasEditedAnyFile {
 				notice = fmt.Sprintf("<system_notice>状态同步：当前已连续 %d 轮探索/执行命令且尚未落地代码改动（第 %d 轮，已耗时 %s）。如已掌握足够事实，可直接落地代码修改，避免过度前置推演或反复编写试探脚本。</system_notice>", noEditStreak, turn, elapsed)
 			} else {
 				notice = fmt.Sprintf("<system_notice>状态同步：距上次代码修改已连续 %d 轮未产生新改动（第 %d 轮，已耗时 %s）。如全部验收标准与测试已通过，请清理临时文件并完成交付总结；若仍有待修缺陷，请直接落地修改。</system_notice>", noEditStreak, turn, elapsed)
 			}
-			messages = append(messages, llm.Message{Role: "user", Content: notice})
+			messages = appendSystemNoticePreservingTurn(messages, notice)
 			emit(Event{Kind: "info", Text: fmt.Sprintf("检测到连续 %d 轮无新代码改动，已注入收敛状态同步提示", noEditStreak)})
 		} else if isProgressPulseTurn(hasWriteTools, turn) {
 			var notice string
@@ -957,14 +973,14 @@ func (r *Runner) Run(ctx context.Context, req RunRequest) (*RunResult, error) {
 			} else {
 				notice = fmt.Sprintf("<system_notice>进度同步：当前只读分析/核验已进行第 %d 轮（已耗时 %s · 命令 %d 次 · 截图 %d 次）。如已掌握足以得出客观结论的事实依据，请直接提交结构化结论。</system_notice>", turn, elapsed, totalCmds, totalScreenshots)
 			}
-			messages = append(messages, llm.Message{Role: "user", Content: notice})
+			messages = appendSystemNoticePreservingTurn(messages, notice)
 			emit(Event{Kind: "info", Text: fmt.Sprintf("进度同步：第 %d 轮（已耗时 %s）", turn, elapsed)})
 		} else if !readThrashWarned {
 			for p, cnt := range readRepeatCount {
 				if cnt >= 6 {
 					readThrashWarned = true
 					notice := fmt.Sprintf("<system_notice>你已连续多次重复读取 %s（%d 次）而尚未开始改动。文件内容已在当前对话历史中，请直接基于已掌握的上下文推进修改与验证，避免继续重复读取。</system_notice>", p, cnt)
-					messages = append(messages, llm.Message{Role: "user", Content: notice})
+					messages = appendSystemNoticePreservingTurn(messages, notice)
 					emit(Event{Kind: "info", Text: fmt.Sprintf("检测到重复读取 %s（%d 次），已提醒模型直接推进执行", p, cnt)})
 					break
 				}
@@ -1035,6 +1051,29 @@ func (r *Runner) RunForked(ctx context.Context, req ForkRunRequest) (*RunResult,
 		OnEvent:             req.OnEvent,
 		isForkChild:         true,
 	})
+}
+
+// appendSystemNoticePreservingTurn 将运行期系统状态同步提示附着在本轮末尾 tool/user 消息的文本后，
+// 避免在连续工具调用链中插入新的 Role:"user" 消息切开用户回合边界而击穿服务端 Prompt Cache。
+// 注意：由于本轮最后一条消息尚未发送给模型，原地追加到其末尾对下一轮请求仍保持严格 Append-Only。
+func appendSystemNoticePreservingTurn(messages []llm.Message, notice string) []llm.Message {
+	notice = strings.TrimSpace(notice)
+	if notice == "" {
+		return messages
+	}
+	if n := len(messages); n > 0 {
+		last := messages[n-1]
+		if last.Role == "tool" || last.Role == "user" {
+			if strings.TrimSpace(last.Content) == "" {
+				last.Content = notice
+			} else {
+				last.Content = last.Content + "\n\n" + notice
+			}
+			messages[n-1] = last
+			return messages
+		}
+	}
+	return append(messages, llm.Message{Role: "user", Content: notice})
 }
 
 func isTruncatedFinishReason(reason string) bool {

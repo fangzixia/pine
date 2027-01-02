@@ -4,7 +4,8 @@ import { pineIcon } from '../pine-icons';
 
 /**
  * 统一企业级居中弹窗组件：
- * 适用于短新建表单（≤5 字段）、批量导入与轻量配置；支持 Esc 关闭、遮罩点击关闭与右对齐底栏操作槽。
+ * 平台唯一表单与详情浮层载体，适用于新建、编辑、对象详情管理、批量导入与运维操作；
+ * 支持 sm/md/lg 宽度档位、副标题、Esc/遮罩关闭，以及左右分栏底栏操作槽。
  */
 @customElement('pine-modal')
 export class PineModal extends LitElement {
@@ -13,6 +14,9 @@ export class PineModal extends LitElement {
 
   /** 弹窗标题 */
   @property({ type: String }) heading = '';
+
+  /** 副标题或对象标识（可选） */
+  @property({ type: String }) subheading = '';
 
   /** 宽度档位：sm(440px) / md(540px) / lg(680px) */
   @property({ type: String }) size: 'sm' | 'md' | 'lg' = 'md';
@@ -86,7 +90,7 @@ export class PineModal extends LitElement {
 
     .head {
       display: flex;
-      align-items: center;
+      align-items: flex-start;
       justify-content: space-between;
       gap: 12px;
       padding: 14px 20px;
@@ -94,10 +98,18 @@ export class PineModal extends LitElement {
       flex-shrink: 0;
     }
 
+    .head-main {
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+      min-width: 0;
+    }
+
     .head-left {
       display: flex;
       align-items: center;
       gap: 8px;
+      flex-wrap: wrap;
       min-width: 0;
     }
 
@@ -107,6 +119,11 @@ export class PineModal extends LitElement {
       font-weight: 600;
       color: var(--pine-text);
       line-height: 1.35;
+    }
+
+    .sub {
+      font-size: var(--pine-text-sm);
+      color: var(--pine-text-muted);
     }
 
     .close-btn {
@@ -137,12 +154,25 @@ export class PineModal extends LitElement {
     .foot {
       display: flex;
       align-items: center;
-      justify-content: flex-end;
-      gap: 8px;
+      justify-content: space-between;
+      gap: 10px;
       padding: 12px 20px;
       border-top: 1px solid var(--pine-border-subtle);
       background: var(--pine-surface-subtle);
       flex-shrink: 0;
+    }
+
+    .foot-left {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .foot-right {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      margin-left: auto;
     }
 
     @keyframes pineFadeIn {
@@ -182,9 +212,12 @@ export class PineModal extends LitElement {
       <div class="backdrop" role="dialog" aria-modal="true" aria-label=${this.heading || '弹窗'} @click=${this.onBackdropClick}>
         <div class="dialog ${this.size}">
           <div class="head">
-            <div class="head-left">
-              <h2>${this.heading}</h2>
-              <slot name="header-extra"></slot>
+            <div class="head-main">
+              <div class="head-left">
+                <h2>${this.heading}</h2>
+                <slot name="header-extra"></slot>
+              </div>
+              ${this.subheading ? html`<div class="sub">${this.subheading}</div>` : null}
             </div>
             <button type="button" class="close-btn" aria-label="关闭" @click=${this.requestClose}>
               ${pineIcon('x', 16)}
@@ -197,7 +230,8 @@ export class PineModal extends LitElement {
             ? null
             : html`
                 <div class="foot">
-                  <slot name="footer"></slot>
+                  <div class="foot-left"><slot name="footer-left"></slot></div>
+                  <div class="foot-right"><slot name="footer"></slot></div>
                 </div>
               `}
         </div>

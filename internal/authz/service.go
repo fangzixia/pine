@@ -405,9 +405,6 @@ func toSet(list []string) map[string]bool {
 // SavePolicy 原子保存完整权限矩阵：校验版本、锁定权限、高风险确认，写入修订与审计后热更新决策器。
 func (s *Service) SavePolicy(ctx context.Context, expectedVersion int, input map[string][]string, actorID, actorEmail, reason string, confirm bool) (domain.AuthzMatrix, error) {
 	reason = strings.TrimSpace(reason)
-	if reason == "" {
-		return domain.AuthzMatrix{}, apperr.Validation("请填写权限变更原因", map[string]string{"reason": "必填"})
-	}
 	normalized, err := s.normalizeDirect(input)
 	if err != nil {
 		return domain.AuthzMatrix{}, err
@@ -438,9 +435,6 @@ func (s *Service) SavePolicy(ctx context.Context, expectedVersion int, input map
 // SaveOrgPolicy 为指定组织保存独立的角色权限矩阵覆写（不影响其他租户），并热更新内存决策器。
 func (s *Service) SaveOrgPolicy(ctx context.Context, orgID string, input map[string][]string, actorID, actorEmail, reason string, confirm bool) (domain.AuthzMatrix, error) {
 	reason = strings.TrimSpace(reason)
-	if reason == "" {
-		return domain.AuthzMatrix{}, apperr.Validation("请填写权限变更原因", map[string]string{"reason": "必填"})
-	}
 	normalized, err := s.normalizeDirect(input)
 	if err != nil {
 		return domain.AuthzMatrix{}, err
@@ -462,7 +456,10 @@ func (s *Service) SaveOrgPolicy(ctx context.Context, orgID string, input map[str
 	if _, _, err := buildEnforcer(curRoles, normalized, strings.TrimSpace(orgID)); err != nil {
 		return domain.AuthzMatrix{}, apperr.Validation("权限策略无效："+err.Error(), map[string]string{"permissions": "策略校验失败"})
 	}
-	fullSummary := fmt.Sprintf("更新组织 %s 自定义权限矩阵（%s）：%s", orgID, summary, reason)
+	fullSummary := fmt.Sprintf("更新组织 %s 自定义权限矩阵（%s）", orgID, summary)
+	if reason != "" {
+		fullSummary += "：" + reason
+	}
 	if err := s.repo.SaveOrgAuthzPolicy(ctx, strings.TrimSpace(orgID), normalized, actorID, actorEmail, reason, fullSummary); err != nil {
 		return domain.AuthzMatrix{}, err
 	}
@@ -492,9 +489,6 @@ func (s *Service) DeleteOrgPolicy(ctx context.Context, orgID, actorID, actorEmai
 // Rollback 将权限策略恢复到指定修订版本，生成新的版本并记录审计。
 func (s *Service) Rollback(ctx context.Context, revisionID, actorID, actorEmail, reason string) (domain.AuthzMatrix, error) {
 	reason = strings.TrimSpace(reason)
-	if reason == "" {
-		return domain.AuthzMatrix{}, apperr.Validation("请填写回滚原因", map[string]string{"reason": "必填"})
-	}
 	rev, err := s.repo.GetAuthzRevision(ctx, strings.TrimSpace(revisionID))
 	if err != nil {
 		return domain.AuthzMatrix{}, err
@@ -516,7 +510,10 @@ func (s *Service) Rollback(ctx context.Context, revisionID, actorID, actorEmail,
 	if _, _, err := buildEnforcer(curRoles, normalized, "*"); err != nil {
 		return domain.AuthzMatrix{}, apperr.Validation("历史策略无效："+err.Error(), map[string]string{"revision_id": "策略校验失败"})
 	}
-	summary := fmt.Sprintf("恢复权限策略到版本 v%d：%s", rev.Version, reason)
+	summary := fmt.Sprintf("恢复权限策略到版本 v%d", rev.Version)
+	if reason != "" {
+		summary += "：" + reason
+	}
 	if _, err := s.repo.SaveAuthzPolicy(ctx, currentVersion, normalized, actorID, actorEmail, reason, "authz.policy_rollback", summary); err != nil {
 		return domain.AuthzMatrix{}, err
 	}

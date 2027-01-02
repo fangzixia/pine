@@ -599,14 +599,14 @@ func (s *Server) handleUpdateProject(w http.ResponseWriter, r *http.Request, org
 	if am, ok := patch["agent_mode"].(string); ok {
 		normalized := domain.NormalizeSystemEngine(am)
 		if normalized == "" {
-			return apperr.Validation("无效的系统 AI 引擎，仅支持 builtin | codex | antigravity", map[string]string{"agent_mode": "无效值"})
+			return apperr.Validation("无效的系统 AI 引擎，仅支持 builtin | codex | antigravity | codebuddy | cursor", map[string]string{"agent_mode": "无效值"})
 		}
 		patch["agent_mode"] = normalized
 	}
 	if drv, ok := patch["agent_cli_driver"].(string); ok {
 		normalized := domain.NormalizeSystemEngine(drv)
 		if strings.TrimSpace(drv) != "" && normalized == "" {
-			return apperr.Validation("无效的系统 AI 引擎标识，仅支持 builtin | codex | antigravity", map[string]string{"agent_cli_driver": "无效值"})
+			return apperr.Validation("无效的系统 AI 引擎标识，仅支持 builtin | codex | antigravity | codebuddy | cursor", map[string]string{"agent_cli_driver": "无效值"})
 		}
 		patch["agent_cli_driver"] = normalized
 	}
@@ -918,8 +918,32 @@ func (s *Server) handleCreateEnvVar(w http.ResponseWriter, r *http.Request, org 
 		return err
 	}
 	body.EnvironmentID = strings.TrimSpace(body.EnvironmentID)
+	body.Key = strings.TrimSpace(body.Key)
+	body.SecretID = strings.TrimSpace(body.SecretID)
+	if body.Key == "" {
+		return apperr.Validation("环境变量名不能为空", map[string]string{"key": "必填"})
+	}
 	if body.EnvironmentID != "" && !projectHasEnvironment(det, body.EnvironmentID) {
 		return apperr.Validation("指定的运行环境不存在或不属于当前项目", map[string]string{"environment_id": "无效环境"})
+	}
+	if body.SecretID != "" {
+		secrets, serr := s.repo.ListSecrets(r.Context(), org.OrganizationID)
+		if serr != nil {
+			return serr
+		}
+		var matched *domain.SecretMeta
+		for i := range secrets {
+			if secrets[i].ID == body.SecretID && secrets[i].Scope == "org" && secrets[i].Kind == "env_secret" {
+				matched = &secrets[i]
+				break
+			}
+		}
+		if matched == nil {
+			return apperr.Validation("所引用的组织共享密钥不存在或不可用于项目环境变量", map[string]string{"secret_id": "无效密钥"})
+		}
+		body.IsSecret = true
+		body.Value = ""
+		body.SecretName = matched.Name
 	}
 	body.OrganizationID = org.OrganizationID
 	body.ProjectID = projectID
@@ -927,10 +951,27 @@ func (s *Server) handleCreateEnvVar(w http.ResponseWriter, r *http.Request, org 
 	if err != nil {
 		return err
 	}
-	// 审计仅记录变量名与是否加密，不记录任何明文值。
+	// 审计仅记录变量名、是否加密与引用的组织密钥 ID，绝不记录任何明文值。
 	s.recordAudit(r.Context(), org, "env_var.create", "project_env_var", ev.ID,
-		fmt.Sprintf("新增项目环境变量 %s", ev.Key), map[string]any{"key": ev.Key, "is_secret": ev.IsSecret, "project_id": ev.ProjectID})
+		fmt.Sprintf("保存项目环境变量 %s", ev.Key), map[string]any{
+			"key":        ev.Key,
+			"is_secret":  ev.IsSecret,
+			"secret_id":  ev.SecretID,
+			"project_id": ev.ProjectID,
+		})
 	writeJSON(w, http.StatusCreated, ev, reqID)
+	return nil
+}
+
+func (s *Server) handleDeleteEnvVar(w http.ResponseWriter, r *http.Request, org *auth.OrgContext, reqID string) error {
+	projectID := strings.TrimSpace(r.PathValue("id"))
+	envID := strings.TrimSpace(r.PathValue("envId"))
+	if err := s.repo.DeleteEnvVar(r.Context(), org.OrganizationID, projectID, envID); err != nil {
+		return err
+	}
+	s.recordAudit(r.Context(), org, "env_var.delete", "project_env_var", envID,
+		"删除项目环境变量", map[string]any{"project_id": projectID})
+	writeJSON(w, http.StatusOK, map[string]bool{"deleted": true}, reqID)
 	return nil
 }
 

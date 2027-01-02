@@ -100,7 +100,7 @@ export interface Project {
   managed_mode?: boolean;
   template_id?: string;
   detected_summary?: string;
-  agent_mode: 'builtin' | 'codex' | 'antigravity' | 'cli';
+  agent_mode: 'builtin' | 'codex' | 'antigravity' | 'codebuddy' | 'cursor' | 'cli';
   agent_cli_driver?: string;
   llm_provider_id?: string;
   llm_model_override?: string;
@@ -169,6 +169,7 @@ export interface ProjectEnvVar {
   is_secret: boolean;
   value: string;
   secret_id?: string;
+  secret_name?: string;
   source_resource_id?: string;
   created_at: string;
 }

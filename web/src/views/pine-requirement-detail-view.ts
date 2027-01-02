@@ -108,9 +108,27 @@ export class PineRequirementDetailView extends LitElement {
   private pollTimer: number | null = null;
   private loadSeq = 0;
 
+  /** 计算当前验收预览地址的源站，供跨源预览 iframe 的元素标注 postMessage 校验使用。 */
+  private activePreviewOrigin(): string {
+    const raw = this.detail?.reports?.[0]?.preview_url?.trim() || '';
+    if (!raw) return '';
+    try {
+      return new URL(raw, window.location.origin).origin;
+    } catch {
+      return '';
+    }
+  }
+
   private readonly onInspectorMessage = (e: MessageEvent): void => {
-    // 预览 iframe 开启 sandbox（不含 allow-same-origin）时其 origin 为 'null'，允许同源或 sandbox 帧发来的点选事件。
-    if (e.origin !== window.location.origin && e.origin !== 'null') return;
+    // 允许同源、同源 sandbox（origin='null'）以及当前需求对应的跨源预览子域发来的点选事件。
+    const previewOrigin = this.activePreviewOrigin();
+    if (
+      e.origin !== window.location.origin &&
+      e.origin !== 'null' &&
+      (!previewOrigin || e.origin !== previewOrigin)
+    ) {
+      return;
+    }
     if (!e.source) return;
     const data = e.data as {
       type?: string;
@@ -1796,6 +1814,7 @@ export class PineRequirementDetailView extends LitElement {
                         </div>
                         ${criteriaVerification.verification_method &&
                         criteriaVerification.status !== 'timed_out' &&
+                        criteriaVerification.status !== 'budget_exceeded' &&
                         criteriaVerification.status !== 'error'
                           ? html`<span class="badge st-info">${verificationMethodLabel(criteriaVerification.verification_method)}</span>`
                           : null}

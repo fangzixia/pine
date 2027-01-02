@@ -7,7 +7,9 @@ import (
 	"sync/atomic"
 	"time"
 
-	"pine/internal/agent/harness"
+	"pine/internal/engine"
+	"pine/internal/engine/builtin"
+	"pine/internal/engine/builtin/harness"
 	"pine/internal/llm"
 )
 
@@ -33,7 +35,7 @@ type LearnRequest struct {
 	TriggerReason          string // verify_completed | develop_failed | review_rejected
 	ExecutionDigest        string // 由控制面从真实 jobs / job_logs / acceptance_reports / file_changes 提炼的客观事实摘要
 	UserFeedback           string // 若由人工驳回/追改触发，携带原始反馈文本
-	MemoryStore            MemoryStore
+	MemoryStore            builtin.MemoryStore
 	OnBackfillRuntimeFacts func(ctx context.Context, facts ProjectRuntimeFacts) (applied []string, err error)
 	LLMRequest             llm.ChatRequest
 	Timeout                time.Duration
@@ -79,7 +81,7 @@ func (l *LearnAgent) Execute(ctx context.Context, req LearnRequest) (*LearnResul
 	}
 
 	tools := harness.NewRegistry()
-	RegisterMemoryTools(tools, req.MemoryStore, MemoryToolOptions{
+	builtin.RegisterMemoryTools(tools, req.MemoryStore, builtin.MemoryToolOptions{
 		OrganizationID: req.OrganizationID,
 		ProjectID:      req.ProjectID,
 		RequirementID:  req.RequirementID,
@@ -152,7 +154,7 @@ func (l *LearnAgent) Execute(ctx context.Context, req LearnRequest) (*LearnResul
 		},
 	})
 
-	existingIndex := BuildMemoryIndex(ctx, req.MemoryStore, req.OrganizationID, req.ProjectID, "")
+	existingIndex := builtin.BuildMemoryIndex(ctx, req.MemoryStore, req.OrganizationID, req.ProjectID, "")
 	currentDate := time.Now().Format("2006-01-02")
 	sysPrompt := buildLearnSystemPrompt(currentDate)
 	userPrompt := buildLearnUserPrompt(req, existingIndex, currentDate)
@@ -237,11 +239,11 @@ func buildLearnUserPrompt(req LearnRequest, existingIndex, currentDate string) s
 	}
 
 	if fb := strings.TrimSpace(req.UserFeedback); fb != "" {
-		fmt.Fprintf(&sb, "【用户验收退回/追改反馈】\n%s\n\n", truncateMemoryRunes(fb, 2000))
+		fmt.Fprintf(&sb, "【用户验收退回/追改反馈】\n%s\n\n", engine.TruncateText(fb, 2000))
 	}
 
 	sb.WriteString("【本次执行过程客观摘要】\n")
-	sb.WriteString(truncateMemoryRunes(strings.TrimSpace(req.ExecutionDigest), 12000))
+	sb.WriteString(engine.TruncateText(strings.TrimSpace(req.ExecutionDigest), 12000))
 	sb.WriteByte('\n')
 	return sb.String()
 }

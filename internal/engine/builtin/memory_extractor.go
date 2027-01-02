@@ -1,4 +1,4 @@
-package agent
+package builtin
 
 import (
 	"context"
@@ -6,7 +6,8 @@ import (
 	"strings"
 	"time"
 
-	"pine/internal/agent/harness"
+	"pine/internal/engine"
+	"pine/internal/engine/builtin/harness"
 	"pine/internal/llm"
 )
 
@@ -22,7 +23,7 @@ type MemoryExtractRequest struct {
 	Snapshot    *harness.ForkSnapshot // 父会话结束瞬间冻结的字节级缓存安全快照
 	MaxTurns    int
 	Timeout     time.Duration
-	OnEvent     func(Event)
+	OnEvent     func(engine.Event)
 }
 
 // MemoryExtractResult 记录单次热缓存后台记忆提取的执行结果与缓存命中统计。
@@ -81,7 +82,7 @@ func (e *MemoryExtractor) Extract(ctx context.Context, req MemoryExtractRequest)
 		MaxTotalTokens: defaultMemoryExtractMaxTokens,
 		OnEvent: func(ev harness.Event) {
 			if req.OnEvent != nil && strings.TrimSpace(ev.Text) != "" {
-				req.OnEvent(Event{
+				req.OnEvent(engine.Event{
 					Kind:          ev.Kind,
 					Text:          ev.Text,
 					AgentID:       ev.AgentID,

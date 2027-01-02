@@ -15,11 +15,18 @@ import (
 	"sync/atomic"
 	"time"
 
-	"pine/internal/agent/harness"
 	"pine/internal/deploy"
 	"pine/internal/domain"
+	"pine/internal/engine/builtin"
+	"pine/internal/engine/builtin/harness"
 	"pine/internal/llm"
 	"pine/internal/timeutil"
+)
+
+const (
+	deployMaxCmdTimeoutSec   = 600
+	deployCmdOutputHeadLines = 30
+	deployCmdOutputTailLines = 90
 )
 
 // DeployScriptStore 定义部署代理读写项目级部署脚本（部署经验）所需的最小存储契约。
@@ -136,8 +143,8 @@ func (d *DeployAgent) Execute(ctx context.Context, req DeployAgentRequest) (*Dep
 	// 将待发布工作区包装为严格只读适配器，仅复用只读查看原语（read_file/find_files/grep_search），
 	// 明确收回业务代码编辑与写入权限（排除 edit_file/write_file/apply_patch/run_command）。
 	wsSbx := newDeployWorkspaceFS(req.WorkDir)
-	wsState := newCodingToolState()
-	baseTools := buildCodingToolRegistry(wsSbx, deployWorkspaceFSName, wsState)
+	wsState := builtin.NewCodingToolState()
+	baseTools := builtin.BuildCodingToolRegistry(wsSbx, deployWorkspaceFSName, wsState)
 	tools := baseTools.CloneExcluding("run_command", "edit_file", "write_file", "apply_patch")
 
 	// 注册 Deploy Profile 专属原语：read_deploy_script / run_deploy_script / save_deploy_script / run_target_cmd / finish_deploy。
@@ -223,7 +230,7 @@ func (d *DeployAgent) Execute(ctx context.Context, req DeployAgentRequest) (*Dep
 		SteerProvider:        req.SteerProvider,
 		StateAnchorProvider:  stateAnchorProvider,
 		PostCompactRestoreProvider: func() string {
-			return wsState.fileCache.buildPostCompactRestore(ctx, wsSbx, deployWorkspaceFSName)
+			return wsState.BuildPostCompactRestore(ctx, wsSbx, deployWorkspaceFSName)
 		},
 		OnTurnComplete: req.OnTurnComplete,
 		OnEvent: func(ev harness.Event) {
@@ -411,7 +418,7 @@ func registerDeployTools(
 			if timeoutSec <= 0 {
 				timeoutSec = 300
 			}
-			timeoutSec = min(timeoutSec, maxCmdTimeoutSec)
+			timeoutSec = min(timeoutSec, deployMaxCmdTimeoutSec)
 
 			emit(harness.Event{Kind: "cmd", Text: fmt.Sprintf("$ run_deploy_script (%d 字节，%s)", len(script), req.Provider)})
 			res, err := deploy.RunDeployScript(ctx, deploy.ScriptRunRequest{
@@ -432,7 +439,7 @@ func registerDeployTools(
 			if err != nil {
 				out := ""
 				if res != nil {
-					out = harness.TruncateLinesHeadTail(res.Output, cmdOutputHeadLines, cmdOutputTailLines)
+					out = harness.TruncateLinesHeadTail(res.Output, deployCmdOutputHeadLines, deployCmdOutputTailLines)
 				}
 				emit(harness.Event{Kind: "err", Text: "部署脚本执行失败：" + harness.TruncateHeadTail(err.Error()+"\n"+out, 500)})
 				return harness.ToolResult{
@@ -451,7 +458,7 @@ func registerDeployTools(
 			}
 			scriptState.mu.Unlock()
 
-			clipped := harness.TruncateLinesHeadTail(res.Output, cmdOutputHeadLines, cmdOutputTailLines)
+			clipped := harness.TruncateLinesHeadTail(res.Output, deployCmdOutputHeadLines, deployCmdOutputTailLines)
 			emit(harness.Event{Kind: "ok", Text: fmt.Sprintf("✓ 部署脚本执行成功（耗时 %dms，容器 %s）", res.DurationMS, res.ContainerName)})
 			var sb strings.Builder
 			fmt.Fprintf(&sb, "exit_code=0\ncontainer_name=%s\nimage_ref=%s\nduration_ms=%d\n", res.ContainerName, res.ImageRef, res.DurationMS)
@@ -554,7 +561,7 @@ func registerDeployTools(
 			if timeoutSec <= 0 {
 				timeoutSec = 120
 			}
-			timeoutSec = min(timeoutSec, maxCmdTimeoutSec)
+			timeoutSec = min(timeoutSec, deployMaxCmdTimeoutSec)
 
 			emit(harness.Event{Kind: "cmd", Text: "$ " + redactSecrets(command, allSecrets)})
 			cmdCtx, cancel := context.WithTimeout(ctx, time.Duration(timeoutSec)*time.Second)
@@ -580,7 +587,7 @@ func registerDeployTools(
 			}
 
 			cleanOut := redactSecrets(out, allSecrets)
-			clipped := harness.TruncateLinesHeadTail(cleanOut, cmdOutputHeadLines, cmdOutputTailLines)
+			clipped := harness.TruncateLinesHeadTail(cleanOut, deployCmdOutputHeadLines, deployCmdOutputTailLines)
 			if err != nil {
 				emit(harness.Event{Kind: "info", Text: fmt.Sprintf("命令退出异常 (%v)：%s", err, harness.TruncateHeadTail(cleanOut, 500))})
 				return harness.ToolResult{

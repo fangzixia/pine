@@ -186,8 +186,8 @@ export class PineMonitorView extends LitElement {
   @state() private orgQuery = '';
   @state() private busyId = '';
 
-  // 容器或清理操作原因抽屉
-  @state() private actionDrawerOpen = false;
+  // 容器或清理操作确认弹窗
+  @state() private actionModalOpen = false;
   @state() private actionKind: 'container_stop' | 'container_remove' | 'cleanup_sandboxes' | 'cleanup_images' =
     'cleanup_sandboxes';
   @state() private actionTargetId = '';
@@ -196,8 +196,8 @@ export class PineMonitorView extends LitElement {
   @state() private actionReason = '';
   @state() private actionSubmitting = false;
 
-  // 告警规则新增/编辑抽屉
-  @state() private ruleDrawerOpen = false;
+  // 告警规则新增/编辑弹窗
+  @state() private ruleModalOpen = false;
   @state() private editingRuleId = '';
   @state() private ruleName = '';
   @state() private ruleMetric: AlertMetricKey = 'cpu_percent';
@@ -359,12 +359,6 @@ export class PineMonitorView extends LitElement {
         grid-template-columns: repeat(2, minmax(0, 1fr));
         gap: 12px;
       }
-      .drawer-footer-actions {
-        display: flex;
-        justify-content: flex-end;
-        gap: 8px;
-        width: 100%;
-      }
       .table-section-title {
         font-size: 14px;
         font-weight: 600;
@@ -435,7 +429,7 @@ export class PineMonitorView extends LitElement {
     this.clearRefreshTimer();
     if (this.autoRefreshSec <= 0 || !appState.isSystemAdmin()) return;
     this.refreshTimer = window.setInterval(() => {
-      if (document.hidden || this.actionDrawerOpen || this.ruleDrawerOpen) return;
+      if (document.hidden || this.actionModalOpen || this.ruleModalOpen) return;
       void this.loadAll(false);
     }, this.autoRefreshSec * 1000);
   }
@@ -511,7 +505,7 @@ export class PineMonitorView extends LitElement {
     }
   }
 
-  private openActionDrawer(
+  private openActionModal(
     kind: 'container_stop' | 'container_remove' | 'cleanup_sandboxes' | 'cleanup_images',
     targetId = '',
     targetLabel = '',
@@ -522,47 +516,11 @@ export class PineMonitorView extends LitElement {
     this.actionTargetLabel = targetLabel;
     this.actionTargetHint = targetHint;
     this.actionReason = '';
-    this.actionDrawerOpen = true;
+    this.actionModalOpen = true;
   }
 
-  private async submitActionDrawer(): Promise<void> {
+  private async submitActionModal(): Promise<void> {
     const reason = this.actionReason.trim();
-    if (!reason) {
-      appState.showToast('请填写操作原因', 'warning');
-      return;
-    }
-
-    const confirmMap: Record<typeof this.actionKind, { title: string; message: string; confirmText: string }> = {
-      container_stop: {
-        title: '确认停止容器',
-        message: `即将停止受管容器 ${this.actionTargetLabel}，关联任务或服务将中断。`,
-        confirmText: '确认停止',
-      },
-      container_remove: {
-        title: '确认删除容器',
-        message: `即将强制删除受管容器 ${this.actionTargetLabel}（不删除持久化数据卷）。`,
-        confirmText: '确认删除',
-      },
-      cleanup_sandboxes: {
-        title: '确认清理已退出沙箱',
-        message: '将移除全部已退出状态的 Pine AI 沙箱容器，不影响运行中任务。',
-        confirmText: '确认清理',
-      },
-      cleanup_images: {
-        title: '确认清理悬空镜像',
-        message: '将回收未被标签引用的悬空 Docker 镜像层以释放磁盘空间。',
-        confirmText: '确认回收',
-      },
-    };
-    const cfg = confirmMap[this.actionKind];
-    const ok = await appState.confirm({
-      title: cfg.title,
-      message: cfg.message,
-      confirmText: cfg.confirmText,
-      tone: 'danger',
-    });
-    if (!ok) return;
-
     this.actionSubmitting = true;
     try {
       if (this.actionKind === 'container_stop') {
@@ -581,7 +539,7 @@ export class PineMonitorView extends LitElement {
           'success'
         );
       }
-      this.actionDrawerOpen = false;
+      this.actionModalOpen = false;
       await this.loadAll(false);
     } catch (err) {
       appState.showToast(this.errMsg(err, '执行运维操作失败'), 'danger');
@@ -590,7 +548,7 @@ export class PineMonitorView extends LitElement {
     }
   }
 
-  private openCreateRuleDrawer(): void {
+  private openCreateRuleModal(): void {
     this.editingRuleId = '';
     this.ruleName = '';
     this.ruleMetric = 'cpu_percent';
@@ -604,10 +562,10 @@ export class PineMonitorView extends LitElement {
     this.ruleClearWebhook = false;
     this.ruleCooldown = 15;
     this.ruleReason = '';
-    this.ruleDrawerOpen = true;
+    this.ruleModalOpen = true;
   }
 
-  private openEditRuleDrawer(rule: ServerAlertRule): void {
+  private openEditRuleModal(rule: ServerAlertRule): void {
     this.editingRuleId = rule.id;
     this.ruleName = rule.name;
     this.ruleMetric = rule.metric;
@@ -621,7 +579,7 @@ export class PineMonitorView extends LitElement {
     this.ruleClearWebhook = false;
     this.ruleCooldown = rule.cooldown_minutes;
     this.ruleReason = '';
-    this.ruleDrawerOpen = true;
+    this.ruleModalOpen = true;
   }
 
   private async saveRule(): Promise<void> {
@@ -651,7 +609,7 @@ export class PineMonitorView extends LitElement {
         await api.adminMonitorCreateAlertRule(payload);
         appState.showToast('告警规则已创建', 'success');
       }
-      this.ruleDrawerOpen = false;
+      this.ruleModalOpen = false;
       this.alertsPayload = await api.adminMonitorAlerts(50);
     } catch (err) {
       appState.showToast(this.errMsg(err, '保存告警规则失败'), 'danger');
@@ -1108,7 +1066,7 @@ export class PineMonitorView extends LitElement {
               type="button"
               class="btn btn-outline btn-sm"
               ?disabled=${stoppedSandboxes === 0}
-              @click=${() => this.openActionDrawer('cleanup_sandboxes')}
+              @click=${() => this.openActionModal('cleanup_sandboxes')}
             >
               ${pineIcon('trash', 14)}清理已退出沙箱 (${stoppedSandboxes})
             </button>
@@ -1116,7 +1074,7 @@ export class PineMonitorView extends LitElement {
               type="button"
               class="btn btn-outline btn-sm"
               ?disabled=${danglingImages === 0}
-              @click=${() => this.openActionDrawer('cleanup_images')}
+              @click=${() => this.openActionModal('cleanup_images')}
             >
               ${pineIcon('hard-drive', 14)}清理悬空镜像 (${danglingImages})
             </button>
@@ -1195,7 +1153,7 @@ export class PineMonitorView extends LitElement {
                             <button
                               type="button"
                               class="btn btn-outline btn-sm"
-                              @click=${() => this.openActionDrawer('container_stop', c.id, c.name, riskHint)}
+                              @click=${() => this.openActionModal('container_stop', c.id, c.name, riskHint)}
                             >
                               停止
                             </button>
@@ -1206,7 +1164,7 @@ export class PineMonitorView extends LitElement {
                             <button
                               type="button"
                               class="btn btn-danger btn-sm"
-                              @click=${() => this.openActionDrawer('container_remove', c.id, c.name, riskHint)}
+                              @click=${() => this.openActionModal('container_remove', c.id, c.name, riskHint)}
                             >
                               删除
                             </button>
@@ -1330,14 +1288,14 @@ export class PineMonitorView extends LitElement {
         emptyIcon="bell"
         emptyTitle="暂无告警规则"
         emptyActionLabel="新建规则"
-        @empty-action=${() => this.openCreateRuleDrawer()}
+        @empty-action=${() => this.openCreateRuleModal()}
       >
         <div slot="header" class="toolbar-row">
           <div class="toolbar-left">
             <span class="table-section-title">资源阈值告警规则</span>
           </div>
           <div class="toolbar-right">
-            <button type="button" class="btn btn-primary btn-sm" @click=${() => this.openCreateRuleDrawer()}>
+            <button type="button" class="btn btn-primary btn-sm" @click=${() => this.openCreateRuleModal()}>
               ${pineIcon('plus', 14)}新建规则
             </button>
           </div>
@@ -1394,7 +1352,7 @@ export class PineMonitorView extends LitElement {
                       <button
                         type="button"
                         class="btn btn-outline btn-sm"
-                        @click=${() => this.openEditRuleDrawer(r)}
+                        @click=${() => this.openEditRuleModal(r)}
                       >
                         编辑
                       </button>
@@ -1486,75 +1444,118 @@ export class PineMonitorView extends LitElement {
     `;
   }
 
-  private renderActionDrawer() {
-    const titleMap: Record<typeof this.actionKind, string> = {
-      container_stop: '停止受管容器',
-      container_remove: '删除受管容器',
-      cleanup_sandboxes: '清理已退出沙箱容器',
-      cleanup_images: '清理悬空 Docker 镜像',
+  private renderActionModal() {
+    const metaMap: Record<
+      typeof this.actionKind,
+      { title: string; impact: string; confirmText: string; tone: 'warning' | 'info' }
+    > = {
+      container_stop: {
+        title: '停止受管容器',
+        impact: '即将停止该受管容器，关联任务或服务将中断。',
+        confirmText: '确认停止',
+        tone: 'warning',
+      },
+      container_remove: {
+        title: '删除受管容器',
+        impact: '即将强制删除该受管容器（不删除持久化数据卷）。',
+        confirmText: '确认删除',
+        tone: 'warning',
+      },
+      cleanup_sandboxes: {
+        title: '清理已退出沙箱容器',
+        impact: '将移除全部已退出状态的 Pine AI 沙箱容器，不影响运行中任务。',
+        confirmText: '确认清理',
+        tone: 'info',
+      },
+      cleanup_images: {
+        title: '清理悬空 Docker 镜像',
+        impact: '将回收未被标签引用的悬空 Docker 镜像层以释放磁盘空间。',
+        confirmText: '确认回收',
+        tone: 'info',
+      },
     };
+    const meta = metaMap[this.actionKind];
+    const alertTone = this.actionTargetHint ? 'warning' : meta.tone;
     return html`
-      <pine-drawer
-        .open=${this.actionDrawerOpen}
-        heading=${titleMap[this.actionKind]}
-        subheading=${this.actionTargetLabel || '该操作将写入平台不可变审计日志'}
+      <pine-modal
+        ?open=${this.actionModalOpen}
+        heading=${meta.title}
+        subheading=${this.actionTargetLabel}
         size="sm"
+        ?closeOnBackdrop=${!this.actionSubmitting}
         @close=${() => {
-          this.actionDrawerOpen = false;
+          if (!this.actionSubmitting) this.actionModalOpen = false;
         }}
       >
-        <div class="form-stack">
-          ${this.actionTargetHint
-            ? html`<pine-alert tone="warning" compact>${this.actionTargetHint}</pine-alert>`
-            : null}
-          <pine-form-field label="操作原因" required>
+        <form
+          id="monitor-action-form"
+          class="form-stack"
+          @submit=${(e: Event) => {
+            e.preventDefault();
+            void this.submitActionModal();
+          }}
+        >
+          <pine-alert tone=${alertTone} compact>
+            <div>${meta.impact}</div>
+            ${this.actionTargetHint ? html`<div style="margin-top:4px;">${this.actionTargetHint}</div>` : null}
+          </pine-alert>
+          <pine-form-field label="操作原因（可选）" hint="该操作将写入平台不可变审计日志" flush>
             <textarea
               class="textarea"
-              rows="4"
-              placeholder="请填写执行本次运维操作的原因..."
+              rows="3"
+              placeholder="可选：填写执行本次运维操作的原因..."
               .value=${this.actionReason}
               @input=${(e: Event) => {
                 this.actionReason = (e.target as HTMLTextAreaElement).value;
               }}
             ></textarea>
           </pine-form-field>
-        </div>
-        <div slot="footer" class="drawer-footer-actions">
-          <button
-            type="button"
-            class="btn btn-outline"
-            @click=${() => {
-              this.actionDrawerOpen = false;
-            }}
-          >
-            取消
-          </button>
-          <button
-            type="button"
-            class="btn btn-danger"
-            ?disabled=${this.actionSubmitting}
-            @click=${() => void this.submitActionDrawer()}
-          >
-            ${this.actionSubmitting ? '执行中…' : '继续确认'}
-          </button>
-        </div>
-      </pine-drawer>
+        </form>
+        <button
+          slot="footer"
+          type="button"
+          class="btn btn-outline"
+          ?disabled=${this.actionSubmitting}
+          @click=${() => {
+            this.actionModalOpen = false;
+          }}
+        >
+          取消
+        </button>
+        <button
+          slot="footer"
+          type="submit"
+          form="monitor-action-form"
+          class="btn btn-danger"
+          ?disabled=${this.actionSubmitting}
+        >
+          ${this.actionSubmitting ? '执行中…' : meta.confirmText}
+        </button>
+      </pine-modal>
     `;
   }
 
-  private renderRuleDrawer() {
+  private renderRuleModal() {
     const unit = METRIC_LABELS[this.ruleMetric]?.unit ?? '';
     return html`
-      <pine-drawer
-        .open=${this.ruleDrawerOpen}
+      <pine-modal
+        ?open=${this.ruleModalOpen}
         heading=${this.editingRuleId ? '编辑告警规则' : '新建告警规则'}
         size="md"
+        ?closeOnBackdrop=${!this.ruleSaving}
         @close=${() => {
-          this.ruleDrawerOpen = false;
+          if (!this.ruleSaving) this.ruleModalOpen = false;
         }}
       >
-        <div class="form-stack">
-          <pine-form-field label="规则名称" required>
+        <form
+          id="monitor-rule-form"
+          class="form-stack"
+          @submit=${(e: Event) => {
+            e.preventDefault();
+            void this.saveRule();
+          }}
+        >
+          <pine-form-field label="规则名称" required flush>
             <input
               type="text"
               class="input"
@@ -1568,7 +1569,7 @@ export class PineMonitorView extends LitElement {
           </pine-form-field>
 
           <div class="form-grid-2">
-            <pine-form-field label="监控指标" required>
+            <pine-form-field label="监控指标" required flush>
               <select
                 class="select"
                 .value=${this.ruleMetric}
@@ -1582,7 +1583,7 @@ export class PineMonitorView extends LitElement {
               </select>
             </pine-form-field>
 
-            <pine-form-field label=${`触发阈值 (${unit})`} required>
+            <pine-form-field label=${`触发阈值 (${unit})`} required flush>
               <input
                 type="number"
                 class="input"
@@ -1598,7 +1599,7 @@ export class PineMonitorView extends LitElement {
           </div>
 
           <div class="form-grid-2">
-            <pine-form-field label="持续时长（秒）" required>
+            <pine-form-field label="持续时长（秒）" required flush>
               <input
                 type="number"
                 class="input"
@@ -1611,7 +1612,7 @@ export class PineMonitorView extends LitElement {
               />
             </pine-form-field>
 
-            <pine-form-field label="重复通知冷却（分钟）" required>
+            <pine-form-field label="重复通知冷却（分钟）" required flush>
               <input
                 type="number"
                 class="input"
@@ -1625,7 +1626,7 @@ export class PineMonitorView extends LitElement {
             </pine-form-field>
           </div>
 
-          <pine-form-field label="告警级别">
+          <pine-form-field label="告警级别" flush>
             <pine-segmented
               ariaLabel="选择告警级别"
               .options=${[
@@ -1659,6 +1660,7 @@ export class PineMonitorView extends LitElement {
           <pine-form-field
             label="告警 Webhook 地址（可选，加密保存）"
             hint=${this.ruleWebhookMasked ? `当前已配置：${this.ruleWebhookMasked}（留空保持不变）` : ''}
+            flush
           >
             <input
               type="url"
@@ -1686,7 +1688,7 @@ export class PineMonitorView extends LitElement {
               `
             : null}
 
-          <pine-form-field label="变更备注（可选）">
+          <pine-form-field label="变更备注（可选）" flush>
             <textarea
               class="textarea"
               rows="2"
@@ -1697,28 +1699,29 @@ export class PineMonitorView extends LitElement {
               }}
             ></textarea>
           </pine-form-field>
-        </div>
+        </form>
 
-        <div slot="footer" class="drawer-footer-actions">
-          <button
-            type="button"
-            class="btn btn-outline"
-            @click=${() => {
-              this.ruleDrawerOpen = false;
-            }}
-          >
-            取消
-          </button>
-          <button
-            type="button"
-            class="btn btn-primary"
-            ?disabled=${this.ruleSaving}
-            @click=${() => void this.saveRule()}
-          >
-            ${this.ruleSaving ? '保存中…' : '保存规则'}
-          </button>
-        </div>
-      </pine-drawer>
+        <button
+          slot="footer"
+          type="button"
+          class="btn btn-outline"
+          ?disabled=${this.ruleSaving}
+          @click=${() => {
+            this.ruleModalOpen = false;
+          }}
+        >
+          取消
+        </button>
+        <button
+          slot="footer"
+          type="submit"
+          form="monitor-rule-form"
+          class="btn btn-primary"
+          ?disabled=${this.ruleSaving}
+        >
+          ${this.ruleSaving ? '保存中…' : '保存规则'}
+        </button>
+      </pine-modal>
     `;
   }
 
@@ -1816,8 +1819,8 @@ export class PineMonitorView extends LitElement {
         ${this.tab === 'alerts' ? this.renderAlertsTab() : null}
 
         <div slot="overlays">
-          ${this.renderActionDrawer()}
-          ${this.renderRuleDrawer()}
+          ${this.renderActionModal()}
+          ${this.renderRuleModal()}
         </div>
       </pine-dashboard-layout>
     `;

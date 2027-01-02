@@ -16,6 +16,7 @@ import (
 
 	"pine/internal/agent"
 	"pine/internal/domain"
+	"pine/internal/engine/builtin"
 	"pine/internal/llm"
 	"pine/internal/sandbox"
 	"pine/internal/storage"
@@ -202,12 +203,7 @@ func (w *Worker) runTest(ctx context.Context, job domain.Job) {
 	if autoPreview && staticRoot == "" && sbx != nil && sbxID != "" && (profile.SupportsWebPreview || profile.Type == "backend") {
 		startCmd, appPort, healthPath := detectRuntimeStartSpec(ctx, sbx, sbxID, projDet, profile)
 		if startCmd != "" {
-			envMap := make(map[string]string)
-			for _, ev := range projDet.EnvVars {
-				if !ev.IsSecret {
-					envMap[ev.Key] = ev.Value
-				}
-			}
+			envMap, _ := w.resolveProjectRuntimeEnv(ctx, job.OrganizationID, job.ProjectID, projDet.EnvVars)
 			runCtx, cancelRun := context.WithTimeout(ctx, 45*time.Second)
 			internalURL, serr := sbx.StartApp(runCtx, sbxID, sandbox.StartAppSpec{
 				StartCmd:   startCmd,
@@ -386,7 +382,7 @@ func (w *Worker) runTest(ctx context.Context, job domain.Job) {
 				if strings.TrimSpace(reqDesc) == "" {
 					reqDesc = reqDet.Requirement.Description
 				}
-				verifyMemIndex := agent.BuildMemoryIndex(ctx, w.deps.Repo, job.OrganizationID, job.ProjectID, "verify")
+				verifyMemIndex := builtin.BuildMemoryIndex(ctx, w.deps.Repo, job.OrganizationID, job.ProjectID, "verify")
 				var verr error
 				verifyRes, verr = agent.NewVerifyAgent(w.deps.Gateway).Execute(verifyCtx, agent.VerifyRequest{
 					ProjectName:            projDet.Project.Name,
@@ -429,7 +425,7 @@ func (w *Worker) runTest(ctx context.Context, job domain.Job) {
 					w.spawnMemoryExtract(ctx, job.OrganizationID, job.ProjectID, job.RequirementID, job.ID, "verify", verifyRes.MemoryForkSnapshot)
 				}
 				if verr != nil {
-					logFn("info", fmt.Sprintf("独立验收智能体执行遇到异常（已保留客观门禁结果）：%v", verr))
+					logFn("err", fmt.Sprintf("⚠ 独立验收智能体未能完成核验（已保留客观门禁结果，请重点人工复核）：%v", verr))
 				}
 				if engineReady {
 					if verifyRes != nil && verifyRes.Report != nil {
@@ -441,6 +437,9 @@ func (w *Worker) runTest(ctx context.Context, job domain.Job) {
 						if errors.Is(verr, context.DeadlineExceeded) {
 							status = "timed_out"
 							failSummary = "独立验收智能体在时限内未完成结论提交（已超时）；本次已保留客观门禁结果，请在验收台重点人工复核。"
+						} else if verr != nil && strings.Contains(verr.Error(), "预算上限") {
+							status = "budget_exceeded"
+							failSummary = "独立验收智能体触及单次 Token 预算上限自动熔断，未完成全部核验；本次已保留客观门禁结果，请在验收台重点人工复核。"
 						} else if verr != nil {
 							failSummary = fmt.Sprintf("独立验收智能体执行异常（%s）；本次已保留客观门禁结果，请在验收台人工复核。", truncateLogText(verr.Error(), 240))
 						}

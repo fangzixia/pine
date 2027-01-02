@@ -1,4 +1,4 @@
-package agent
+package builtin
 
 import (
 	"context"
@@ -7,8 +7,8 @@ import (
 	"slices"
 	"strings"
 
-	"pine/internal/agent/harness"
 	"pine/internal/domain"
+	"pine/internal/engine/builtin/harness"
 	"pine/internal/llm"
 )
 

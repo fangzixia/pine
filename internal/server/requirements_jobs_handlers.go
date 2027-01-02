@@ -117,9 +117,20 @@ func deriveRequirementTitle(title, description, firstAttachmentName string) stri
 }
 
 func (s *Server) handleGetRequirement(w http.ResponseWriter, r *http.Request, org *auth.OrgContext, reqID string) error {
-	det, err := s.repo.GetRequirementDetail(r.Context(), org.OrganizationID, r.PathValue("id"))
+	id := r.PathValue("id")
+	det, err := s.repo.GetRequirementDetail(r.Context(), org.OrganizationID, id)
 	if err != nil {
 		return err
+	}
+	// 当控制台支持独立跨源预览子域（如 <id>.preview.localhost 或配置的 PINE_PREVIEW_BASE_DOMAIN）时，
+	// 直接为最新验收预览签发带短时 HMAC 令牌的跨源地址，使内嵌预览解除同源 CSP sandbox 对麦克风/摄像头/本地存储等能力的限制。
+	if len(det.Reports) > 0 && strings.HasPrefix(det.Reports[0].PreviewURL, "/preview/") &&
+		s.preview != nil && s.cipher != nil {
+		if isolatedURL := s.buildIsolatedPreviewURL(r, org.OrganizationID, id, ""); isolatedURL != "" {
+			if s.preview.HasRoute(r.Context(), id) || s.hydrateStaticPreview(r.Context(), r, id) {
+				det.Reports[0].PreviewURL = isolatedURL
+			}
+		}
 	}
 	writeJSON(w, http.StatusOK, det, reqID)
 	return nil

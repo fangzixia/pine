@@ -11,7 +11,7 @@ export interface PineKvItem {
 
 /**
  * 统一键值对元信息列表组件：
- * 用于抽屉详情摘要、向导配置清单与资源元信息展示，避免各处手写 .ai-kv / .meta-row。
+ * 用于弹窗详情摘要、向导配置清单与资源元信息展示，避免各处手写 .ai-kv / .meta-row。
  */
 @customElement('pine-kv-list')
 export class PineKvList extends LitElement {

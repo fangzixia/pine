@@ -10,33 +10,46 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
-	"pine/internal/agent"
 	"pine/internal/apperr"
 	"pine/internal/auth"
 	"pine/internal/domain"
+	"pine/internal/engine"
+	"pine/internal/engine/antigravity"
+	"pine/internal/engine/codebuddy"
+	"pine/internal/engine/codex"
 	"pine/internal/llm"
 	"pine/internal/tokens"
 )
 
 // allowedOrgSettingKeys 定义租户管理员可自行修改且在执行链路真实生效的组织设置白名单。
 // 沙箱隔离级别（sandbox_mode）等平台级安全配置只能由部署环境变量 PINE_SANDBOX_DRIVER 决定；
-// 系统 AI 引擎（ai_engine）支持 builtin（内置 Harness）、codex（OpenAI Codex）与 antigravity（Google Antigravity）三者平级互换。
+// 系统 AI 引擎（ai_engine）支持 builtin / codex / antigravity / codebuddy / cursor 五者平级互换。
 var allowedOrgSettingKeys = map[string]struct{}{
-	"auto_fix_tests":        {},
-	"auto_preview":          {},
-	"task_timeout_min":      {},
-	"max_concurrency":       {},
-	"ai_engine":             {},
-	"codex_auth_mode":          {},
-	"codex_model":              {},
-	"codex_base_url":           {},
-	"codex_openai_org":         {},
-	"codex_openai_project":     {},
-	"codex_azure_api_version":  {},
-	"antigravity_auth_mode":    {},
-	"antigravity_model":        {},
-	"antigravity_gcp_project":  {},
-	"antigravity_gcp_location": {},
+	"auto_fix_tests":           {},
+	"auto_preview":             {},
+	"task_timeout_min":         {},
+	"max_concurrency":          {},
+	"ai_engine":                {},
+	"codex_auth_mode":              {},
+	"codex_model":                  {},
+	"codex_reasoning_effort":       {},
+	"codex_base_url":               {},
+	"codex_openai_org":             {},
+	"codex_openai_project":         {},
+	"codex_azure_api_version":      {},
+	"antigravity_auth_mode":        {},
+	"antigravity_model":            {},
+	"antigravity_reasoning_effort": {},
+	"antigravity_gcp_project":      {},
+	"antigravity_gcp_location":     {},
+	"codebuddy_auth_mode":          {},
+	"codebuddy_model":              {},
+	"codebuddy_reasoning_effort":   {},
+	"codebuddy_internet_env":       {},
+	"codebuddy_base_url":           {},
+	"cursor_auth_mode":             {},
+	"cursor_model":                 {},
+	"cursor_reasoning_effort":      {},
 }
 
 // filterOrgSettings 仅保留白名单内的设置项（GET 返回时剔除历史遗留的 sandbox_mode / ai_engine 等字段）。
@@ -76,7 +89,7 @@ func validateOrgSettings(in map[string]any) (map[string]any, error) {
 			s, ok := v.(string)
 			norm := domain.NormalizeSystemEngine(s)
 			if !ok || norm == "" {
-				return nil, apperr.Validation("ai_engine 仅支持 builtin | codex | antigravity", map[string]string{k: "无效值"})
+				return nil, apperr.Validation("ai_engine 仅支持 builtin | codex | antigravity | codebuddy | cursor", map[string]string{k: "无效值"})
 			}
 			v = norm
 		case "codex_auth_mode":
@@ -95,7 +108,7 @@ func validateOrgSettings(in map[string]any) (map[string]any, error) {
 			if am, ok := in["codex_auth_mode"].(string); ok && strings.EqualFold(strings.TrimSpace(am), "azure") {
 				isAzure = true
 			}
-			norm, err := agent.NormalizeCodexBaseURL(s, isAzure)
+			norm, err := codex.NormalizeBaseURL(s, isAzure)
 			if err != nil {
 				return nil, apperr.Validation(err.Error(), map[string]string{k: err.Error()})
 			}
@@ -105,7 +118,7 @@ func validateOrgSettings(in map[string]any) (map[string]any, error) {
 			if !ok {
 				return nil, apperr.Validation(k+" 必须为字符串", map[string]string{k: "格式不合法"})
 			}
-			norm, err := agent.ValidateCodexIdentifier(s, k)
+			norm, err := codex.ValidateIdentifier(s, k)
 			if err != nil {
 				return nil, apperr.Validation(err.Error(), map[string]string{k: err.Error()})
 			}
@@ -117,12 +130,90 @@ func validateOrgSettings(in map[string]any) (map[string]any, error) {
 				return nil, apperr.Validation("antigravity_auth_mode 仅支持 oauth_bundle | adc | api_key", map[string]string{k: "无效值"})
 			}
 			v = s
-		case "antigravity_model", "codex_model":
+		case "antigravity_model", "codex_model", "codebuddy_model", "cursor_model":
 			s, ok := v.(string)
 			if !ok || len(strings.TrimSpace(s)) > 120 {
 				return nil, apperr.Validation(k+" 必须为长度不超过 120 的字符串", map[string]string{k: "格式不合法"})
 			}
 			v = strings.TrimSpace(s)
+		case "codex_reasoning_effort":
+			s, ok := v.(string)
+			if !ok {
+				return nil, apperr.Validation("codex_reasoning_effort 必须为字符串", map[string]string{k: "格式不合法"})
+			}
+			raw := strings.TrimSpace(s)
+			norm := engine.NormalizeReasoningEffort(domain.SystemEngineCodex, raw)
+			if raw != "" && !strings.EqualFold(raw, "default") && !strings.EqualFold(raw, "auto") && norm == "" {
+				return nil, apperr.Validation("codex_reasoning_effort 仅支持留空 | low | medium | high", map[string]string{k: "无效值"})
+			}
+			v = norm
+		case "antigravity_reasoning_effort":
+			s, ok := v.(string)
+			if !ok {
+				return nil, apperr.Validation("antigravity_reasoning_effort 必须为字符串", map[string]string{k: "格式不合法"})
+			}
+			raw := strings.TrimSpace(s)
+			norm := engine.NormalizeReasoningEffort(domain.SystemEngineAntigravity, raw)
+			if raw != "" && !strings.EqualFold(raw, "default") && !strings.EqualFold(raw, "auto") && norm == "" {
+				return nil, apperr.Validation("antigravity_reasoning_effort 仅支持留空 | low | medium | high | max", map[string]string{k: "无效值"})
+			}
+			v = norm
+		case "codebuddy_reasoning_effort":
+			s, ok := v.(string)
+			if !ok {
+				return nil, apperr.Validation("codebuddy_reasoning_effort 必须为字符串", map[string]string{k: "格式不合法"})
+			}
+			raw := strings.TrimSpace(s)
+			norm := engine.NormalizeReasoningEffort(domain.SystemEngineCodeBuddy, raw)
+			if raw != "" && !strings.EqualFold(raw, "default") && !strings.EqualFold(raw, "auto") && norm == "" {
+				return nil, apperr.Validation("codebuddy_reasoning_effort 仅支持留空 | low | medium | high", map[string]string{k: "无效值"})
+			}
+			v = norm
+		case "codebuddy_auth_mode":
+			s, ok := v.(string)
+			s = strings.ToLower(strings.TrimSpace(s))
+			if !ok || (s != "api_key" && s != "auth_token") {
+				return nil, apperr.Validation("codebuddy_auth_mode 仅支持 api_key | auth_token", map[string]string{k: "无效值"})
+			}
+			v = s
+		case "codebuddy_internet_env":
+			s, ok := v.(string)
+			if !ok {
+				return nil, apperr.Validation("codebuddy_internet_env 必须为字符串", map[string]string{k: "格式不合法"})
+			}
+			norm := codebuddy.NormalizeInternetEnv(s)
+			if norm == "" {
+				return nil, apperr.Validation("codebuddy_internet_env 仅支持 internal | global | cloudhosted | selfhosted | ioa", map[string]string{k: "无效值"})
+			}
+			v = norm
+		case "codebuddy_base_url":
+			s, ok := v.(string)
+			if !ok {
+				return nil, apperr.Validation("codebuddy_base_url 必须为字符串", map[string]string{k: "格式不合法"})
+			}
+			norm, err := codebuddy.NormalizeBaseURL(s)
+			if err != nil {
+				return nil, apperr.Validation(err.Error(), map[string]string{k: err.Error()})
+			}
+			v = norm
+		case "cursor_auth_mode":
+			s, ok := v.(string)
+			s = strings.ToLower(strings.TrimSpace(s))
+			if !ok || s != "api_key" {
+				return nil, apperr.Validation("cursor_auth_mode 仅支持 api_key", map[string]string{k: "无效值"})
+			}
+			v = s
+		case "cursor_reasoning_effort":
+			s, ok := v.(string)
+			if !ok {
+				return nil, apperr.Validation("cursor_reasoning_effort 必须为字符串", map[string]string{k: "格式不合法"})
+			}
+			raw := strings.TrimSpace(s)
+			norm := engine.NormalizeReasoningEffort(domain.SystemEngineCursor, raw)
+			if raw != "" && !strings.EqualFold(raw, "default") && !strings.EqualFold(raw, "auto") && norm == "" {
+				return nil, apperr.Validation("cursor_reasoning_effort 仅支持留空 | low | medium | high | xhigh | max", map[string]string{k: "无效值"})
+			}
+			v = norm
 		case "antigravity_gcp_project":
 			s, ok := v.(string)
 			if !ok {
@@ -145,7 +236,7 @@ func validateOrgSettings(in map[string]any) (map[string]any, error) {
 			if !ok {
 				return nil, apperr.Validation("antigravity_gcp_location 必须为字符串", map[string]string{k: "格式不合法"})
 			}
-			norm := agent.NormalizeAntigravityGCPLocation(s)
+			norm := antigravity.NormalizeGCPLocation(s)
 			if norm == "" {
 				return nil, apperr.Validation("antigravity_gcp_location 仅支持 global | us | eu", map[string]string{k: "无效值"})
 			}
@@ -288,6 +379,32 @@ func (s *Server) handleDeleteLLMProvider(w http.ResponseWriter, r *http.Request,
 	return nil
 }
 
+// handleListLLMProviderModels 实时查询指定模型渠道端点当前可用的对话/编程模型列表（供内置 Harness 添加渠道自动拉取）。
+func (s *Server) handleListLLMProviderModels(w http.ResponseWriter, r *http.Request, _ *auth.OrgContext, reqID string) error {
+	var body struct {
+		ProviderType string `json:"provider_type"`
+		BaseURL      string `json:"base_url"`
+		APIKey       string `json:"api_key"`
+	}
+	if err := decodeJSON(r, &body); err != nil {
+		return err
+	}
+	models, err := llm.ListProviderModels(r.Context(), body.ProviderType, body.BaseURL, body.APIKey)
+	if err != nil {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":     false,
+			"models": []llm.DiscoveredModel{},
+			"error":  err.Error(),
+		}, reqID)
+		return nil
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":     true,
+		"models": models,
+	}, reqID)
+	return nil
+}
+
 func (s *Server) handleTestLLMProvider(w http.ResponseWriter, r *http.Request, org *auth.OrgContext, reqID string) error {
 	var body struct {
 		ProviderID      string `json:"provider_id"`
@@ -415,6 +532,37 @@ func (s *Server) handleListSecrets(w http.ResponseWriter, r *http.Request, org *
 		return err
 	}
 	writeJSON(w, http.StatusOK, items, reqID)
+	return nil
+}
+
+// handleListSharedOrgSecrets 返回组织级共享密钥池（scope=org, kind=env_secret）的脱敏元数据，
+// 供具备项目配置权限的成员在「项目设置 → 环境变量」中按需引用（绝不回显明文）。
+func (s *Server) handleListSharedOrgSecrets(w http.ResponseWriter, r *http.Request, org *auth.OrgContext, reqID string) error {
+	items, err := s.repo.ListSecrets(r.Context(), org.OrganizationID)
+	if err != nil {
+		return err
+	}
+	shared := make([]domain.SecretMeta, 0)
+	for _, it := range items {
+		if it.Scope == "org" && it.Kind == "env_secret" {
+			shared = append(shared, it)
+		}
+	}
+	writeJSON(w, http.StatusOK, shared, reqID)
+	return nil
+}
+
+// handleDeleteSecret 软删除指定组织级通用密钥（kind=env_secret）并写入审计日志。
+func (s *Server) handleDeleteSecret(w http.ResponseWriter, r *http.Request, org *auth.OrgContext, reqID string) error {
+	secretID := strings.TrimSpace(r.PathValue("id"))
+	if secretID == "" {
+		return apperr.Validation("缺少密钥 ID", map[string]string{"id": "必填"})
+	}
+	if err := s.repo.DeleteSecret(r.Context(), org.OrganizationID, secretID); err != nil {
+		return err
+	}
+	s.recordAudit(r.Context(), org, "secret.delete", "secret", secretID, "删除组织共享密钥", nil)
+	writeJSON(w, http.StatusOK, map[string]bool{"deleted": true}, reqID)
 	return nil
 }
 

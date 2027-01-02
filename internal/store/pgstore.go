@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net"
 	"sync"
 	"time"
@@ -211,6 +212,38 @@ func (p *PGStore) UpdateEncryptedSecret(ctx context.Context, orgID, secretID str
 		SET ciphertext = $3, nonce = $4, expires_at = $5, last_used_at = NOW(), updated_at = NOW()
 		WHERE id = $1::uuid AND organization_id = $2::uuid AND deleted_at IS NULL
 	`, secretID, orgID, ciphertext, nonce, expiresAt)
+	return err
+}
+
+// TouchSecretUsed 记录组织密钥被沙箱或部署运行时引用的最近使用时间。
+func (p *PGStore) TouchSecretUsed(ctx context.Context, orgID, secretID string) error {
+	_, err := p.pool.Exec(ctx, `
+		UPDATE secrets SET last_used_at = NOW()
+		WHERE id = $1::uuid AND organization_id = $2::uuid AND deleted_at IS NULL
+	`, secretID, orgID)
+	return err
+}
+
+// DeleteSecret 软删除指定组织下用户自定义的通用密钥（仅允许删除 kind='env_secret'，避免误删引擎/模型/Git 托管凭据）。
+func (p *PGStore) DeleteSecret(ctx context.Context, orgID, secretID string) error {
+	var kind string
+	err := p.pool.QueryRow(ctx, `
+		SELECT kind FROM secrets
+		WHERE id = $1::uuid AND organization_id = $2::uuid AND deleted_at IS NULL
+	`, secretID, orgID).Scan(&kind)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return apperr.NotFound("密钥不存在")
+		}
+		return err
+	}
+	if kind != "env_secret" {
+		return apperr.Validation("该凭据由对应业务模块自动托管，请前往所属设置页解绑或删除", map[string]string{"kind": kind})
+	}
+	_, err = p.pool.Exec(ctx, `
+		UPDATE secrets SET deleted_at = NOW(), updated_at = NOW()
+		WHERE id = $1::uuid AND organization_id = $2::uuid AND kind = 'env_secret' AND deleted_at IS NULL
+	`, secretID, orgID)
 	return err
 }
 

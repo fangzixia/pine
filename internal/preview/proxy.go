@@ -640,13 +640,18 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		isHTTPS := r.TLS != nil || strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")), "https")
+		sameSite := http.SameSiteLaxMode
+		if isHTTPS {
+			// HTTPS 跨源子域内嵌 iframe 场景下使用 SameSite=None; Secure，兼容控制台与预览域名跨站部署。
+			sameSite = http.SameSiteNoneMode
+		}
 		http.SetCookie(w, &http.Cookie{
 			Name:     previewCookieName,
 			Value:    pt,
 			Path:     "/",
 			HttpOnly: true,
 			Secure:   isHTTPS,
-			SameSite: http.SameSiteLaxMode,
+			SameSite: sameSite,
 			MaxAge:   int((30 * time.Minute).Seconds()),
 		})
 		q := r.URL.Query()

@@ -219,7 +219,11 @@ export class PineProjectsView extends LitElement {
                                 ? 'Codex'
                                 : p.agent_mode === 'antigravity'
                                   ? 'Antigravity'
-                                  : 'Pine 内置'}
+                                  : p.agent_mode === 'codebuddy'
+                                    ? 'CodeBuddy'
+                                    : p.agent_mode === 'cursor'
+                                      ? 'Grok Build'
+                                      : 'Pine 内置'}
                             </span>
                           </td>
                           <td class="muted tnum" style="text-align:right;">${formatRelativeTime(p.updated_at)}</td>

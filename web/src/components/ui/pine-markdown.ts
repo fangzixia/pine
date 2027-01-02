@@ -127,7 +127,7 @@ function renderSafeMarkdown(src: string): string {
 export class PineMarkdown extends LitElement {
   /** 待渲染的 Markdown 原文 */
   @property({ type: String }) content = '';
-  /** 紧凑模式（适用于气泡、抽屉或侧栏卡片） */
+  /** 紧凑模式（适用于气泡、弹窗或侧栏卡片） */
   @property({ type: Boolean }) compact = false;
 
   private lastSource = '';

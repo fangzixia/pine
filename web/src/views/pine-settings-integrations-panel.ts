@@ -15,12 +15,13 @@ import {
   pineCardStyles,
   pineFormStyles,
 } from '../styles/primitives';
+import { pineIcon } from '../components/pine-icons';
 import '../components/pine-empty-state';
-import '../components/ui/pine-alert';
+import '../components/ui';
 
 /**
  * 组织级设置扩展面板（对齐 Studio Light/Dark 设计系统）：
- * 支持外部通知渠道、组织操作审计日志、以及基于官方 MCP SDK 的外部数据源连接。
+ * 支持全引擎共享的 MCP 外部工具连接、外部异步通知渠道与组织操作审计日志。
  */
 @customElement('pine-settings-integrations-panel')
 export class PineSettingsIntegrationsPanel extends LitElement {
@@ -35,6 +36,7 @@ export class PineSettingsIntegrationsPanel extends LitElement {
   @state() private auditLogs: AuditLogItem[] = [];
 
   @state() private mcpServers: MCPServer[] = [];
+  @state() private showMCPModal = false;
   @state() private mcpName = '';
   @state() private mcpTransport: 'streamable_http' | 'sse' | 'stdio' = 'streamable_http';
   @state() private mcpURL = '';
@@ -77,14 +79,6 @@ export class PineSettingsIntegrationsPanel extends LitElement {
         color: var(--pine-text-muted);
         margin-top: 2px;
       }
-      .empty-box {
-        padding: 24px 16px;
-        text-align: center;
-        border: 1px dashed var(--pine-border-strong, var(--pine-border));
-        border-radius: 10px;
-        color: var(--pine-text-muted);
-        font-size: 12.5px;
-      }
     `,
   ];
 
@@ -99,6 +93,17 @@ export class PineSettingsIntegrationsPanel extends LitElement {
     }
   }
 
+  private emitMCPChanged(): void {
+    this.dispatchEvent(
+      new CustomEvent<number>('mcp-count-change', {
+        detail: this.mcpServers.length,
+        bubbles: true,
+        composed: true,
+      })
+    );
+    this.dispatchEvent(new CustomEvent('secrets-change', { bubbles: true, composed: true }));
+  }
+
   private async loadData(): Promise<void> {
     try {
       if (this.mode === 'notifications') {
@@ -109,7 +114,14 @@ export class PineSettingsIntegrationsPanel extends LitElement {
           ? await api.listAuditLogs().catch(() => [] as AuditLogItem[])
           : ([] as AuditLogItem[]);
       } else if (this.mode === 'mcp') {
-        this.mcpServers = await api.listMCPServers().catch(() => []);
+        this.mcpServers = (await api.listMCPServers().catch(() => [] as MCPServer[])) ?? [];
+        this.dispatchEvent(
+          new CustomEvent<number>('mcp-count-change', {
+            detail: this.mcpServers.length,
+            bubbles: true,
+            composed: true,
+          })
+        );
       }
     } catch {
       // 忽略权限差异导致的静默失败
@@ -151,6 +163,16 @@ export class PineSettingsIntegrationsPanel extends LitElement {
     }
   }
 
+  private openAddMCPModal(): void {
+    this.mcpName = '';
+    this.mcpTransport = 'streamable_http';
+    this.mcpURL = '';
+    this.mcpCommand = '';
+    this.mcpArgs = '';
+    this.mcpAuth = '';
+    this.showMCPModal = true;
+  }
+
   private async handleCreateMCP(): Promise<void> {
     if (!appState.can('org:manage')) {
       appState.showToast('当前角色无权管理 MCP 外部连接', 'warning');
@@ -160,9 +182,18 @@ export class PineSettingsIntegrationsPanel extends LitElement {
       appState.showToast('当前角色无权配置 stdio 本地命令模式 MCP', 'warning');
       return;
     }
-    if (!this.mcpName.trim()) return;
-    if (this.mcpTransport === 'stdio' && !this.mcpCommand.trim()) return;
-    if (this.mcpTransport !== 'stdio' && !this.mcpURL.trim()) return;
+    if (!this.mcpName.trim()) {
+      appState.showToast('请填写连接名称', 'warning');
+      return;
+    }
+    if (this.mcpTransport === 'stdio' && !this.mcpCommand.trim()) {
+      appState.showToast('请填写可执行命令', 'warning');
+      return;
+    }
+    if (this.mcpTransport !== 'stdio' && !this.mcpURL.trim()) {
+      appState.showToast('请填写服务地址（Endpoint URL）', 'warning');
+      return;
+    }
     this.busy = true;
     try {
       const parsedArgs = this.mcpArgs
@@ -177,13 +208,10 @@ export class PineSettingsIntegrationsPanel extends LitElement {
         args: this.mcpTransport === 'stdio' ? parsedArgs : [],
         auth_header: this.mcpAuth.trim(),
       });
-      this.mcpName = '';
-      this.mcpURL = '';
-      this.mcpCommand = '';
-      this.mcpArgs = '';
-      this.mcpAuth = '';
-      appState.showToast('已添加外部数据源（敏感凭据已加密入库）', 'success');
+      this.showMCPModal = false;
+      appState.showToast('已添加 MCP 外部连接（凭据已加密入库）', 'success');
       await this.loadData();
+      this.emitMCPChanged();
     } catch (e) {
       appState.showToast(e instanceof ApiClientError ? e.message : '添加 MCP 服务失败', 'danger');
     } finally {
@@ -213,6 +241,7 @@ export class PineSettingsIntegrationsPanel extends LitElement {
     const canOrgManage = appState.can('org:manage');
     const canAudit = appState.can('audit:read');
     const canMCPStdio = appState.can('mcp:stdio');
+
     if (this.mode === 'notifications') {
       return html`
         <div class="card section-card">
@@ -331,106 +360,70 @@ export class PineSettingsIntegrationsPanel extends LitElement {
           ${!canAudit
             ? html`<pine-alert tone="warning" compact>当前角色缺少 <code class="mono">audit:read</code> 权限，无法查看组织操作审计日志。</pine-alert>`
             : this.auditLogs.length === 0
-            ? html`<pine-empty-state compact icon="file-text" title="暂无操作审计记录"></pine-empty-state>`
-            : this.auditLogs.slice(0, 20).map(
-                (log) => html`
-                  <div class="item-row">
-                    <div>
-                      <span class="badge st-muted">${log.action}</span>
-                      <strong style="margin-left:6px;">${log.summary}</strong>
-                      <div class="sub">${log.actor_email} · ${log.created_at}</div>
+              ? html`<pine-empty-state compact icon="file-text" title="暂无操作审计记录"></pine-empty-state>`
+              : this.auditLogs.slice(0, 20).map(
+                  (log) => html`
+                    <div class="item-row">
+                      <div>
+                        <span class="badge st-muted">${log.action}</span>
+                        <strong style="margin-left:6px;">${log.summary}</strong>
+                        <div class="sub">${log.actor_email} · ${log.created_at}</div>
+                      </div>
                     </div>
-                  </div>
-                `
-              )}
+                  `
+                )}
         </div>
       `;
     }
 
     return html`
       <div class="card section-card">
-        <h3 style="margin:0 0 14px;">外部工具与数据源连接（MCP）</h3>
-        ${canOrgManage
+        <div class="section-head">
+          <div class="row-gap">
+            <h2>MCP 外部工具</h2>
+            <span class="badge st-ai">全引擎共享</span>
+          </div>
+          ${canOrgManage
+            ? html`
+                <button type="button" class="btn btn-primary btn-sm" @click=${this.openAddMCPModal}>
+                  ${pineIcon('plus', 13)} 添加外部连接
+                </button>
+              `
+            : null}
+        </div>
+        ${!canOrgManage
           ? html`
-              <div class="grid">
-                <input
-                  class="input"
-                  placeholder="连接名称，例如：Figma 设计稿"
-                  .value=${this.mcpName}
-                  @input=${(e: Event) => {
-                    this.mcpName = (e.target as HTMLInputElement).value;
-                  }}
-                />
-                <select
-                  class="select"
-                  .value=${this.mcpTransport}
-                  @change=${(e: Event) => {
-                    this.mcpTransport = (e.target as HTMLSelectElement).value as 'streamable_http' | 'sse' | 'stdio';
-                  }}
-                >
-                  <option value="streamable_http">远程连接 · 标准 HTTP</option>
-                  <option value="sse">远程连接 · 旧版 SSE</option>
-                  ${canMCPStdio ? html`<option value="stdio">本地命令 · Stdio</option>` : null}
-                </select>
-                ${this.mcpTransport === 'stdio' && canMCPStdio
-                  ? html`
-                      <input
-                        class="input mono"
-                        placeholder="可执行命令，例如：npx"
-                        .value=${this.mcpCommand}
-                        @input=${(e: Event) => {
-                          this.mcpCommand = (e.target as HTMLInputElement).value;
-                        }}
-                      />
-                      <input
-                        class="input mono"
-                        placeholder="命令参数"
-                        .value=${this.mcpArgs}
-                        @input=${(e: Event) => {
-                          this.mcpArgs = (e.target as HTMLInputElement).value;
-                        }}
-                      />
-                    `
-                  : html`
-                      <input
-                        class="input"
-                        placeholder="服务地址（Endpoint URL）"
-                        .value=${this.mcpURL}
-                        @input=${(e: Event) => {
-                          this.mcpURL = (e.target as HTMLInputElement).value;
-                        }}
-                      />
-                      <input
-                        class="input"
-                        type="password"
-                        placeholder="认证令牌（可选）"
-                        .value=${this.mcpAuth}
-                        @input=${(e: Event) => {
-                          this.mcpAuth = (e.target as HTMLInputElement).value;
-                        }}
-                      />
-                    `}
-              </div>
-              <button class="btn btn-primary btn-sm" ?disabled=${this.busy} @click=${this.handleCreateMCP}>
-                添加外部连接
-              </button>
-            `
-          : html`
               <pine-alert tone="warning" compact style="margin-bottom:12px;">
                 当前角色缺少 <code class="mono">org:manage</code> 权限，仅可查看已接入的 MCP 外部连接。
               </pine-alert>
-            `}
-        <div style="margin-top:14px;">
+            `
+          : null}
+        <div>
           ${this.mcpServers.length === 0
-            ? html`<pine-empty-state compact icon="zap" title="暂未接入外部 MCP 服务"></pine-empty-state>`
+            ? html`
+                <pine-empty-state compact icon="globe" title="暂未接入外部 MCP 服务">
+                  ${canOrgManage
+                    ? html`
+                        <button
+                          slot="action"
+                          type="button"
+                          class="btn btn-primary btn-sm"
+                          @click=${this.openAddMCPModal}
+                        >
+                          ${pineIcon('plus', 13)} 添加外部连接
+                        </button>
+                      `
+                    : null}
+                </pine-empty-state>
+              `
             : this.mcpServers.map(
                 (srv) => html`
                   <div class="item-row">
                     <div>
                       <strong>${srv.name}</strong>
                       <span class="badge st-info" style="margin-left:6px;">${srv.transport}</span>
-                      <span class="badge st-ai" style="margin-left:4px;">${srv.cached_tools?.length ?? 0} 工具</span>
-                      <span class="badge st-ok" style="margin-left:4px;">${srv.cached_resources?.length ?? 0} 资源</span>
+                      <span class="badge st-ai tnum" style="margin-left:4px;">${srv.cached_tools?.length ?? 0} 工具</span>
+                      <span class="badge st-ok tnum" style="margin-left:4px;">${srv.cached_resources?.length ?? 0} 资源</span>
                       ${srv.has_secret ? html`<span class="badge st-muted" style="margin-left:4px;">凭证已加密</span>` : null}
                       <div class="sub mono">
                         ${srv.transport === 'stdio'
@@ -444,7 +437,7 @@ export class PineSettingsIntegrationsPanel extends LitElement {
                         ?disabled=${this.busy || !canOrgManage}
                         @click=${() => this.handleDiscoverMCP(srv.id)}
                       >
-                        测试并同步能力
+                        测试并同步
                       </button>
                       <button
                         class="btn btn-ghost btn-sm"
@@ -453,7 +446,7 @@ export class PineSettingsIntegrationsPanel extends LitElement {
                           if (!appState.can('org:manage')) return;
                           const ok = await appState.confirm({
                             title: `删除外部连接「${srv.name}」？`,
-                            message: '删除后 AI 将无法再调用该 MCP 外部工具或数据源。',
+                            message: '删除后全部系统引擎将不再挂载该 MCP 外部工具或数据源。',
                             confirmText: '确认删除',
                             tone: 'danger',
                           });
@@ -462,6 +455,7 @@ export class PineSettingsIntegrationsPanel extends LitElement {
                             await api.deleteMCPServer(srv.id);
                             appState.showToast('已删除外部连接', 'success');
                             await this.loadData();
+                            this.emitMCPChanged();
                           } catch (e) {
                             appState.showToast(e instanceof ApiClientError ? e.message : '删除外部连接失败', 'danger');
                           }
@@ -475,6 +469,109 @@ export class PineSettingsIntegrationsPanel extends LitElement {
               )}
         </div>
       </div>
+
+      <pine-modal
+        ?open=${this.showMCPModal}
+        heading="添加 MCP 外部连接"
+        size="md"
+        @close=${() => {
+          this.showMCPModal = false;
+        }}
+      >
+        <div class="stack-md">
+          <pine-form-field label="连接名称" required flush>
+            <input
+              class="input"
+              placeholder="例如：Figma 设计稿"
+              .value=${this.mcpName}
+              @input=${(e: Event) => {
+                this.mcpName = (e.target as HTMLInputElement).value;
+              }}
+            />
+          </pine-form-field>
+
+          <pine-form-field label="传输协议" flush>
+            <select
+              class="select"
+              .value=${this.mcpTransport}
+              @change=${(e: Event) => {
+                this.mcpTransport = (e.target as HTMLSelectElement).value as 'streamable_http' | 'sse' | 'stdio';
+              }}
+            >
+              <option value="streamable_http">远程连接 · 标准 HTTP</option>
+              <option value="sse">远程连接 · 旧版 SSE</option>
+              ${canMCPStdio ? html`<option value="stdio">本地命令 · Stdio</option>` : null}
+            </select>
+          </pine-form-field>
+
+          ${this.mcpTransport === 'stdio' && canMCPStdio
+            ? html`
+                <pine-form-field label="可执行命令" required flush>
+                  <input
+                    class="input mono"
+                    placeholder="例如：npx"
+                    .value=${this.mcpCommand}
+                    @input=${(e: Event) => {
+                      this.mcpCommand = (e.target as HTMLInputElement).value;
+                    }}
+                  />
+                </pine-form-field>
+                <pine-form-field label="命令参数" flush>
+                  <input
+                    class="input mono"
+                    placeholder="空格分隔参数"
+                    .value=${this.mcpArgs}
+                    @input=${(e: Event) => {
+                      this.mcpArgs = (e.target as HTMLInputElement).value;
+                    }}
+                  />
+                </pine-form-field>
+              `
+            : html`
+                <pine-form-field label="服务地址（Endpoint URL）" required flush>
+                  <input
+                    class="input mono"
+                    placeholder="https://..."
+                    .value=${this.mcpURL}
+                    @input=${(e: Event) => {
+                      this.mcpURL = (e.target as HTMLInputElement).value;
+                    }}
+                  />
+                </pine-form-field>
+                <pine-form-field label="认证令牌（可选）" flush>
+                  <input
+                    class="input mono"
+                    type="password"
+                    placeholder="Bearer ..."
+                    .value=${this.mcpAuth}
+                    @input=${(e: Event) => {
+                      this.mcpAuth = (e.target as HTMLInputElement).value;
+                    }}
+                  />
+                </pine-form-field>
+              `}
+        </div>
+
+        <button
+          slot="footer"
+          type="button"
+          class="btn btn-outline"
+          @click=${() => {
+            this.showMCPModal = false;
+          }}
+        >
+          取消
+        </button>
+        <button
+          slot="footer"
+          type="button"
+          class="btn btn-primary"
+          ?disabled=${this.busy || !canOrgManage}
+          @click=${this.handleCreateMCP}
+        >
+          ${this.busy ? '保存中...' : '添加连接'}
+        </button>
+      </pine-modal>
     `;
   }
 }

@@ -5,27 +5,29 @@ import (
 	"context"
 	"fmt"
 	"strings"
-	"sync"
 	"time"
 
-	"pine/internal/agent/harness"
 	"pine/internal/domain"
+	"pine/internal/engine"
+	"pine/internal/engine/builtin"
+	"pine/internal/engine/builtin/harness"
 	"pine/internal/llm"
 	"pine/internal/sandbox"
 )
 
 // RepoConflictContext 描述单个受管或外部仓库在沙箱中的冲突现状。
 type RepoConflictContext struct {
-	RepoName        string   `json:"repo_name"`
-	MountPath       string   `json:"mount_path"`
-	ConflictedFiles []string `json:"conflicted_files"`
-	GitStatus       string   `json:"git_status,omitempty"`
+	RepoName         string   `json:"repo_name"`
+	MountPath        string   `json:"mount_path"`
+	ConflictedFiles  []string `json:"conflicted_files"`
+	GitStatus        string   `json:"git_status,omitempty"`
+	ConflictExcerpts string   `json:"conflict_excerpts,omitempty"`
 }
 
 // MergeConflictRequest 描述一次由 AI 解决 Git 合并冲突并完成提交的任务上下文。
 type MergeConflictRequest struct {
 	SandboxID            string
-	Engine               EngineConfig
+	Engine               engine.Config
 	ProjectName          string
 	ProjectType          string
 	TechStack            []string
@@ -50,7 +52,7 @@ type MergeConflictRequest struct {
 	ProjectID            string
 	RequirementID        string
 	MemoryIndex          string
-	MemoryStore          MemoryStore
+	MemoryStore          builtin.MemoryStore
 	SteerProvider        harness.SteerProvider
 	OnTodosUpdate        func([]domain.AgentTodo)
 	OnTurnComplete       func(turn int, toolCalls int, msgs []llm.Message, totalIn, totalOut, lastIn int64)
@@ -75,46 +77,18 @@ type MergeConflictResult struct {
 	FileChanges     []domain.FileChange
 }
 
-// MergeConflictAgent 负责在多需求并发合入主分支遇到冲突时，于隔离沙箱内自主解决冲突、验证工程完整性并提交。
+// MergeConflictAgent 负责在多需求并发合入主分支遇到冲突时，于隔离沙箱内通过统一五引擎注册表解决冲突并提交。
 type MergeConflictAgent struct {
-	runner  *harness.Runner
 	gateway *llm.Gateway
 }
 
 // NewMergeConflictAgent 创建合并冲突解决智能体实例。
 func NewMergeConflictAgent(gateway *llm.Gateway) *MergeConflictAgent {
-	return &MergeConflictAgent{
-		runner:  harness.NewRunner(gateway),
-		gateway: gateway,
-	}
+	return &MergeConflictAgent{gateway: gateway}
 }
 
-// Execute 按当前系统 AI 引擎（builtin | codex | antigravity）在沙箱内解决全部 Git 合并冲突并完成提交。
+// Execute 按当前系统 AI 引擎（builtin | codex | antigravity | codebuddy | cursor）在沙箱内解决全部 Git 合并冲突并完成提交。
 func (a *MergeConflictAgent) Execute(ctx context.Context, sbx sandbox.Provider, req MergeConflictRequest) (*MergeConflictResult, error) {
-	if req.Engine.IsExternal() {
-		return a.executeWithExternalEngine(ctx, sbx, req)
-	}
-
-	state := newCodingToolState()
-	tools := buildCodingToolRegistry(sbx, req.SandboxID, state)
-	if req.MemoryStore != nil {
-		RegisterMemoryTools(tools, req.MemoryStore, MemoryToolOptions{
-			OrganizationID: req.OrganizationID,
-			ProjectID:      req.ProjectID,
-			RequirementID:  req.RequirementID,
-			ReadOnly:       true,
-			AllowOrgWrite:  false,
-		})
-	}
-
-	mainLLM := req.LLMRequest
-	if strings.TrimSpace(req.PromptCacheKey) != "" && strings.TrimSpace(mainLLM.PromptCacheKey) == "" {
-		mainLLM.PromptCacheKey = strings.TrimSpace(req.PromptCacheKey)
-	}
-	compactLLM := req.CompactionLLMRequest
-	if compactLLM == nil {
-		compactLLM = req.ReadOnlyLLMRequest
-	}
 	maxTokens := req.MaxTotalTokens
 	if maxTokens <= 0 {
 		maxTokens = 2_000_000
@@ -123,141 +97,85 @@ func (a *MergeConflictAgent) Execute(ctx context.Context, sbx sandbox.Provider, 
 	if timeout <= 0 {
 		timeout = 10 * time.Minute
 	}
+	sysPrompt := buildMergeConflictSystemPrompt(req)
+	userPrompt := buildMergeConflictUserPrompt(req)
 
-	var todosMu sync.Mutex
-	var latestTodos []domain.AgentTodo
-	harness.RegisterCollabTools(tools, harness.CollabOptions{
-		Runner:               a.runner,
-		ParentAgentID:        "merge-resolver",
-		CurrentDepth:         0,
-		BaseLLMRequest:       mainLLM,
-		ReadOnlyLLMRequest:   req.ReadOnlyLLMRequest,
-		CompactionLLMRequest: compactLLM,
-		ParentMaxTokens:      maxTokens,
-		BaseSystemHint:       buildMergeConflictEnvSummary(req),
-		OnTodosUpdate: func(todos []domain.AgentTodo) {
-			todosMu.Lock()
-			latestTodos = append([]domain.AgentTodo(nil), todos...)
-			todosMu.Unlock()
-			if req.OnTodosUpdate != nil {
-				req.OnTodosUpdate(todos)
-			}
+	runRes, err := runSystemEngine(ctx, a.gateway, sbx, req.SandboxID, req.Engine, systemEngineRunOpts{
+		Prompt:        sysPrompt + "\n\n" + userPrompt,
+		ReadOnly:      false,
+		Timeout:       timeout,
+		SteerProvider: req.SteerProvider,
+		OnEvent:       req.OnEvent,
+		OnTodosUpdate: req.OnTodosUpdate,
+		Builtin: &builtin.RunSpec{
+			AgentID:              "merge-resolver",
+			LLMRequest:           req.LLMRequest,
+			ReadOnlyLLMRequest:   req.ReadOnlyLLMRequest,
+			CompactionLLMRequest: req.CompactionLLMRequest,
+			SystemPrompt:         sysPrompt,
+			Messages:             []llm.Message{{Role: "user", Content: userPrompt}},
+			PromptCacheKey:       req.PromptCacheKey,
+			MaxTotalTokens:       maxTokens,
+			AllowCollab:          true,
+			CollabSystemHint:     buildMergeConflictEnvSummary(req),
+			MemoryStore:          req.MemoryStore,
+			MemoryOrgID:          req.OrganizationID,
+			MemoryProjectID:      req.ProjectID,
+			MemoryRequirementID:  req.RequirementID,
+			MemoryReadOnly:       true,
+			OnTurnComplete:       req.OnTurnComplete,
 		},
 	})
 
-	stateAnchorProvider := func() string {
-		todosMu.Lock()
-		todosSnap := append([]domain.AgentTodo(nil), latestTodos...)
-		todosMu.Unlock()
-		if len(todosSnap) == 0 {
-			return ""
-		}
-		var sb strings.Builder
-		sb.WriteString("当前任务清单：\n")
-		for _, td := range todosSnap {
-			fmt.Fprintf(&sb, "- [%s] %s\n", td.Status, td.Title)
-		}
-		return strings.TrimSpace(sb.String())
-	}
-
-	runRes, err := a.runner.Run(ctx, harness.RunRequest{
-		AgentID:              "merge-resolver",
-		ContextWindowTokens:  llm.ResolveContextWindowTokens(mainLLM.Model),
-		LLMRequest:           mainLLM,
-		CompactionLLMRequest: compactLLM,
-		SystemPrompt:         buildMergeConflictSystemPrompt(req),
-		Messages:             []llm.Message{{Role: "user", Content: buildMergeConflictUserPrompt(req)}},
-		Tools:                tools,
-		Timeout:              timeout,
-		MaxTotalTokens:       maxTokens,
-		SteerProvider:        req.SteerProvider,
-		StateAnchorProvider:  stateAnchorProvider,
-		PostCompactRestoreProvider: func() string {
-			return state.fileCache.buildPostCompactRestore(ctx, sbx, req.SandboxID)
-		},
-		ToolResultPersister: buildSandboxToolResultPersister(sbx, req.SandboxID),
-		OnTurnComplete:      req.OnTurnComplete,
-		OnEvent: func(ev harness.Event) {
-			if req.OnEvent != nil {
-				req.OnEvent(Event{
-					Kind:          ev.Kind,
-					Text:          ev.Text,
-					AgentID:       ev.AgentID,
-					ParentAgentID: ev.ParentAgentID,
-					ToolName:      ev.ToolName,
-					Meta:          ev.Meta,
-				})
-			}
-		},
-	})
-
-	changes := state.snapshot()
-	var adds, dels int
-	for _, fc := range changes {
-		adds += fc.Additions
-		dels += fc.Deletions
+	var meta *builtin.RunMeta
+	if runRes != nil {
+		meta, _ = runRes.BuiltinMeta.(*builtin.RunMeta)
 	}
 	if err != nil {
 		if runRes != nil {
-			return &MergeConflictResult{
-				Messages:        runRes.Messages,
+			out := &MergeConflictResult{
 				Turns:           runRes.Turns,
 				ToolCalls:       runRes.ToolCalls,
-				Additions:       adds,
-				Deletions:       dels,
 				TokenInput:      runRes.TokenInput,
 				TokenOutput:     runRes.TokenOutput,
 				LastInputTokens: runRes.LastInputTokens,
 				StopReason:      runRes.StopReason,
-				FileChanges:     changes,
-			}, err
+				FileChanges:     runRes.FileChanges,
+			}
+			if meta != nil {
+				out.Messages = meta.Messages
+				out.Additions = meta.Additions
+				out.Deletions = meta.Deletions
+			}
+			return out, err
 		}
 		return nil, err
 	}
 
-	summary := strings.TrimSpace(runRes.Summary)
+	summary := strings.TrimSpace(runRes.Output)
 	if summary == "" {
-		summary = fmt.Sprintf("已完成冲突解决与提交（%d 轮推理 · %d 次工具调用）", runRes.Turns, runRes.ToolCalls)
+		if req.Engine.IsExternal() {
+			summary = req.Engine.DisplayLabel() + " 已完成合并冲突解决与提交。"
+		} else {
+			summary = fmt.Sprintf("已完成冲突解决与提交（%d 轮推理 · %d 次工具调用）", runRes.Turns, runRes.ToolCalls)
+		}
 	}
-	return &MergeConflictResult{
+	out := &MergeConflictResult{
 		Summary:         summary,
-		Messages:        runRes.Messages,
-		Turns:           runRes.Turns,
+		Turns:           max(1, runRes.Turns),
 		ToolCalls:       runRes.ToolCalls,
-		Additions:       adds,
-		Deletions:       dels,
 		TokenInput:      runRes.TokenInput,
 		TokenOutput:     runRes.TokenOutput,
 		LastInputTokens: runRes.LastInputTokens,
 		StopReason:      runRes.StopReason,
-		FileChanges:     changes,
-	}, nil
-}
-
-func (a *MergeConflictAgent) executeWithExternalEngine(ctx context.Context, sbx sandbox.Provider, req MergeConflictRequest) (*MergeConflictResult, error) {
-	prompt := buildMergeConflictSystemPrompt(req) + "\n\n" + buildMergeConflictUserPrompt(req)
-	runRes, err := runSandboxEngine(ctx, a.gateway, sbx, req.SandboxID, req.Engine, sandboxEngineRunOpts{
-		Prompt:        prompt,
-		ReadOnly:      false,
-		Timeout:       req.Timeout,
-		OnEvent:       req.OnEvent,
-		OnTodosUpdate: req.OnTodosUpdate,
-	})
-	if err != nil {
-		return nil, err
+		FileChanges:     runRes.FileChanges,
 	}
-	summary := strings.TrimSpace(runRes.Output)
-	if summary == "" {
-		summary = req.Engine.DisplayLabel() + " 已完成合并冲突解决与提交。"
+	if meta != nil {
+		out.Messages = meta.Messages
+		out.Additions = meta.Additions
+		out.Deletions = meta.Deletions
 	}
-	return &MergeConflictResult{
-		Summary:     summary,
-		Turns:       max(1, runRes.Turns),
-		ToolCalls:   runRes.ToolCalls,
-		TokenInput:  runRes.TokenInput,
-		TokenOutput: runRes.TokenOutput,
-		StopReason:  runRes.StopReason,
-	}, nil
+	return out, nil
 }
 
 func buildMergeConflictEnvSummary(req MergeConflictRequest) string {
@@ -309,7 +227,7 @@ func buildMergeConflictSystemPrompt(req MergeConflictRequest) string {
 		sb.WriteString("\n")
 	}
 	if req.MemoryStore != nil || strings.TrimSpace(req.MemoryIndex) != "" {
-		sb.WriteString(FormatMemoryPromptSection(req.MemoryIndex))
+		sb.WriteString(builtin.FormatMemoryPromptSection(req.MemoryIndex))
 	}
 	return sb.String()
 }
@@ -337,6 +255,9 @@ func buildMergeConflictUserPrompt(req MergeConflictRequest) string {
 		}
 		if st := strings.TrimSpace(c.GitStatus); st != "" {
 			fmt.Fprintf(&sb, "  git status:\n```\n%s\n```\n", st)
+		}
+		if ex := strings.TrimSpace(c.ConflictExcerpts); ex != "" {
+			fmt.Fprintf(&sb, "  冲突块预提取（含精确行号与前后文，可直接据此编辑）：\n%s\n", ex)
 		}
 	}
 

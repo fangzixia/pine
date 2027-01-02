@@ -120,7 +120,7 @@ export class PineAdminView extends LitElement {
         align-items: center;
         flex-wrap: wrap;
       }
-      .drawer-section {
+      .modal-section {
         margin-top: 18px;
         padding-top: 16px;
         border-top: 1px dashed var(--pine-border);
@@ -291,10 +291,6 @@ export class PineAdminView extends LitElement {
 
   private async saveOrgEdit(org: AdminOrg): Promise<void> {
     const reason = this.orgEditReason.trim();
-    if (!reason) {
-      appState.showToast('请填写变更原因', 'warning');
-      return;
-    }
     const name = this.orgEditName.trim();
     const slug = this.orgEditSlug.trim();
     if (!name) {
@@ -305,7 +301,7 @@ export class PineAdminView extends LitElement {
       appState.showToast('组织标识 slug 仅支持字母、数字与连字符，长度 2-40，且首尾必须为字母或数字', 'warning');
       return;
     }
-    const patch: AdminOrgPatch = { reason };
+    const patch: AdminOrgPatch = reason ? { reason } : {};
     if (name !== org.name) {
       patch.name = name;
     }
@@ -314,25 +310,12 @@ export class PineAdminView extends LitElement {
     }
     if (this.orgEditStatus !== org.status) {
       patch.status = this.orgEditStatus;
-      if (this.orgEditStatus === 'suspended' && !reason) {
-        appState.showToast('停用组织必须填写原因', 'warning');
-        return;
-      }
     }
     if (!patch.name && !patch.slug && !patch.status) {
       appState.showToast('未检测到需要保存的变更', 'info');
       return;
     }
     const suspending = patch.status === 'suspended';
-    const ok = await appState.confirm({
-      title: suspending ? `停用组织「${org.name}」？` : `保存对组织「${org.name}」的调整？`,
-      message: suspending
-        ? `停用后该组织所有租户接口将返回 ORG_SUSPENDED（原因：${reason}），但成员仍可登录查看停用提示。`
-        : `变更将立即生效，原因：${reason}`,
-      confirmText: suspending ? '确认停用' : '确认保存',
-      tone: suspending ? 'danger' : 'primary',
-    });
-    if (!ok) return;
     this.busyId = org.id;
     try {
       const updated = await api.adminUpdateOrg(org.id, patch);
@@ -349,17 +332,6 @@ export class PineAdminView extends LitElement {
 
   private async deleteOrg(org: AdminOrg): Promise<void> {
     const reason = this.orgDeleteReason.trim();
-    if (!reason) {
-      appState.showToast('删除组织必须填写原因', 'warning');
-      return;
-    }
-    const ok = await appState.confirm({
-      title: `删除组织「${org.name}」？`,
-      message: `删除后该组织将从平台列表隐藏，${org.member_count} 名成员与 ${org.project_count} 个项目将无法继续通过租户端访问；slug「${org.slug}」可被重新使用。原因：${reason}`,
-      confirmText: '确认删除',
-      tone: 'danger',
-    });
-    if (!ok) return;
     this.busyId = org.id;
     try {
       await api.adminDeleteOrg(org.id, reason);
@@ -457,18 +429,7 @@ export class PineAdminView extends LitElement {
       return;
     }
     const reason = this.userEditReason.trim();
-    if (!reason) {
-      appState.showToast('请填写变更原因', 'warning');
-      return;
-    }
-    const patch: AdminUserPatch = { platform_role: nextRole, reason };
-    const ok = await appState.confirm({
-      title: `保存对管理员账号「${u.email}」的调整？`,
-      message: `平台角色变更为「${nextRole === 'system_admin' ? '系统管理员' : '非系统管理员'}」。原因：${reason}`,
-      confirmText: '确认保存',
-      tone: nextRole === '' ? 'danger' : 'primary',
-    });
-    if (!ok) return;
+    const patch: AdminUserPatch = reason ? { platform_role: nextRole, reason } : { platform_role: nextRole };
     this.busyId = u.id;
     try {
       const updated = await api.adminUpdateUser(u.id, patch);
@@ -493,17 +454,6 @@ export class PineAdminView extends LitElement {
 
   private async sendUserPasswordReset(u: AdminUser): Promise<void> {
     const reason = this.userResetReason.trim();
-    if (!reason) {
-      appState.showToast('发送重置密码邮件必须填写原因', 'warning');
-      return;
-    }
-    const ok = await appState.confirm({
-      title: `向「${u.email}」发送重置密码邮件？`,
-      message: `系统将向该账号邮箱发送一次性重置链接（30 分钟内有效）；密码只能由本人通过链接重设，平台管理员无法代改。原因：${reason}`,
-      confirmText: '确认发送',
-      tone: 'primary',
-    });
-    if (!ok) return;
     this.busyId = u.id;
     try {
       await api.adminSendUserPasswordReset(u.id, reason);
@@ -524,20 +474,7 @@ export class PineAdminView extends LitElement {
       return;
     }
     const reason = this.userDeleteReason.trim();
-    if (!reason) {
-      appState.showToast('删除账号必须填写原因', 'warning');
-      return;
-    }
     const orgless = !u.admin_account && u.org_count === 0;
-    const ok = await appState.confirm({
-      title: orgless ? `删除无组织账号「${u.email}」？` : `删除管理员账号「${u.email}」？`,
-      message: orgless
-        ? `该账号当前不属于任何组织。删除后将无法登录，所有登录会话立即失效，邮箱可被重新使用。原因：${reason}`
-        : `删除后该管理员账号将无法登录，所有登录会话立即失效，并从其所属组织成员中移除；若其仅剩个人工作区（无其他成员），该工作区会一并从平台隐藏；若其是仍有其他成员组织的唯一所有者，需先在组织内指定其他所有者。普通成员账号请由组织管理员在组织设置中删除。原因：${reason}`,
-      confirmText: '确认删除',
-      tone: 'danger',
-    });
-    if (!ok) return;
     this.busyId = u.id;
     try {
       await api.adminDeleteUser(u.id, reason);
@@ -644,10 +581,6 @@ export class PineAdminView extends LitElement {
   private async saveAuthz(): Promise<void> {
     if (!this.matrix || this.saving) return;
     const reason = this.reason.trim();
-    if (!reason) {
-      appState.showToast('请填写权限变更原因', 'warning');
-      return;
-    }
     if (!this.isDirtyAuthz()) {
       appState.showToast('权限矩阵没有实际变化', 'info');
       return;
@@ -686,15 +619,13 @@ export class PineAdminView extends LitElement {
   }
 
   private async rollbackTo(rev: AuthzRevision): Promise<void> {
-    const reason = this.rollbackReason.trim();
-    if (!reason) {
-      appState.showToast('请先填写回滚原因', 'warning');
-      return;
-    }
     if (this.saving) return;
+    const reason = this.rollbackReason.trim();
     const ok = await appState.confirm({
       title: `恢复权限策略到 v${rev.version}？`,
-      message: `回滚会生成一个新的策略版本并立即对所有组织生效。回滚原因：${reason}`,
+      message: reason
+        ? `回滚会生成一个新的策略版本并立即对所有组织生效。回滚原因：${reason}`
+        : '回滚会生成一个新的策略版本并立即对所有组织生效。',
       confirmText: '确认回滚',
       tone: 'danger',
     });
@@ -801,9 +732,10 @@ export class PineAdminView extends LitElement {
     `;
   }
 
-  private renderOrgEditDrawer() {
+  private renderOrgEditModal() {
     const org = this.orgs.find((o) => o.id === this.orgEditId);
-    const suspending = this.orgEditStatus === 'suspended';
+    const suspending = Boolean(org && org.status !== 'suspended' && this.orgEditStatus === 'suspended');
+    const busy = Boolean(org && (this.busyId === org.id || this.saving));
     const kvItems: PineKvItem[] = org
       ? [
           { label: '组织 ID', value: org.id, mono: true },
@@ -814,13 +746,14 @@ export class PineAdminView extends LitElement {
       : [];
 
     return html`
-      <pine-drawer
+      <pine-modal
         ?open=${Boolean(org)}
         heading=${org ? `调整组织 · ${org.name}` : '调整组织'}
         subheading=${org ? org.slug : ''}
         size="md"
+        ?closeOnBackdrop=${!busy}
         @close=${() => {
-          this.orgEditId = '';
+          if (!busy) this.orgEditId = '';
         }}
       >
         ${org
@@ -860,10 +793,18 @@ export class PineAdminView extends LitElement {
                 </select>
               </pine-form-field>
 
-              <pine-form-field label="变更原因" required flush>
+              ${suspending
+                ? html`
+                    <pine-alert tone="warning" compact style="margin-bottom:14px;">
+                      停用后该组织所有租户接口将返回 ORG_SUSPENDED，但成员仍可登录查看停用提示。
+                    </pine-alert>
+                  `
+                : null}
+
+              <pine-form-field label="变更原因（可选）" flush>
                 <textarea
                   class="textarea"
-                  rows="3"
+                  rows="2"
                   placeholder=${suspending ? '例如：安全合规核查' : '例如：组织信息调整'}
                   .value=${this.orgEditReason}
                   @input=${(e: Event) => {
@@ -874,11 +815,11 @@ export class PineAdminView extends LitElement {
 
               ${this.orgDeleteMode
                 ? html`
-                    <div class="drawer-section">
+                    <div class="modal-section">
                       <pine-alert tone="danger" compact style="margin-bottom:12px;">
-                        删除组织不可恢复，请填写审计原因后确认。
+                        删除后该组织将从平台列表隐藏，${org.member_count} 名成员与 ${org.project_count} 个项目将无法继续通过租户端访问；slug「${org.slug}」可被重新使用，且不可恢复。
                       </pine-alert>
-                      <pine-form-field label="删除原因" required flush>
+                      <pine-form-field label="删除原因（可选）" flush>
                         <textarea
                           class="textarea"
                           rows="2"
@@ -929,21 +870,27 @@ export class PineAdminView extends LitElement {
                     </button>
                   `
                 : null}
-              <button slot="footer" type="button" class="btn btn-outline" @click=${() => (this.orgEditId = '')}>
+              <button
+                slot="footer"
+                type="button"
+                class="btn btn-outline"
+                ?disabled=${busy}
+                @click=${() => (this.orgEditId = '')}
+              >
                 关闭
               </button>
               <button
                 slot="footer"
                 type="button"
-                class="btn btn-primary"
-                ?disabled=${this.busyId === org.id || this.saving}
+                class="btn ${suspending ? 'btn-danger' : 'btn-primary'}"
+                ?disabled=${busy}
                 @click=${() => this.saveOrgEdit(org)}
               >
-                ${this.busyId === org.id ? '保存中...' : '保存变更'}
+                ${this.busyId === org.id ? '保存中...' : suspending ? '确认停用' : '保存变更'}
               </button>
             `
           : null}
-      </pine-drawer>
+      </pine-modal>
     `;
   }
 
@@ -1126,11 +1073,12 @@ export class PineAdminView extends LitElement {
     `;
   }
 
-  private renderUserEditDrawer() {
+  private renderUserEditModal() {
     const u = this.users.find((x) => x.id === this.userEditId);
     const isSelf = Boolean(u && u.id === appState.user?.user_id);
     const demoting = Boolean(u && u.platform_role === 'system_admin' && this.userEditPlatformRole === 'none');
     const orgless = Boolean(u && !u.admin_account);
+    const busy = Boolean(u && (this.busyId === u.id || this.saving));
     const kvItems: PineKvItem[] = u
       ? [
           { label: '邮箱', value: u.email, mono: true },
@@ -1141,13 +1089,14 @@ export class PineAdminView extends LitElement {
       : [];
 
     return html`
-      <pine-drawer
+      <pine-modal
         ?open=${Boolean(u)}
         heading=${u ? (orgless ? '清理无组织账号' : '调整管理员账号') : '调整账号'}
         subheading=${u ? u.email : ''}
         size="md"
+        ?closeOnBackdrop=${!busy}
         @close=${() => {
-          this.userEditId = '';
+          if (!busy) this.userEditId = '';
         }}
       >
         ${u
@@ -1171,13 +1120,19 @@ export class PineAdminView extends LitElement {
                       </select>
                     </pine-form-field>
 
-                    <pine-form-field label="变更原因" required flush>
+                    ${demoting
+                      ? html`
+                          <pine-alert tone="warning" compact style="margin-bottom:14px;">
+                            回收后该账号将立即失去平台管理入口与接口权限。
+                          </pine-alert>
+                        `
+                      : null}
+
+                    <pine-form-field label="变更原因（可选）" flush>
                       <textarea
                         class="textarea"
-                        rows="3"
-                        placeholder=${demoting
-                          ? '回收系统管理员必须填写原因，例如：岗位调整'
-                          : '例如：岗位调整 / 客户管理员授权'}
+                        rows="2"
+                        placeholder="例如：岗位调整 / 客户管理员授权"
                         .value=${this.userEditReason}
                         @input=${(e: Event) => {
                           this.userEditReason = (e.target as HTMLTextAreaElement).value;
@@ -1185,7 +1140,7 @@ export class PineAdminView extends LitElement {
                       ></textarea>
                     </pine-form-field>
 
-                    <div class="drawer-section">
+                    <div class="modal-section">
                       ${!this.userResetMode
                         ? html`
                             <button
@@ -1201,7 +1156,10 @@ export class PineAdminView extends LitElement {
                             </button>
                           `
                         : html`
-                            <pine-form-field label="发送重置密码邮件原因" required flush>
+                            <pine-alert tone="info" compact style="margin-bottom:12px;">
+                              系统将向该账号邮箱发送一次性重置链接（30 分钟内有效），密码只能由本人通过链接重设。
+                            </pine-alert>
+                            <pine-form-field label="发送重置密码邮件原因（可选）" flush>
                               <textarea
                                 class="textarea"
                                 rows="2"
@@ -1239,11 +1197,13 @@ export class PineAdminView extends LitElement {
 
               ${this.userDeleteMode
                 ? html`
-                    <div class="drawer-section">
+                    <div class="modal-section">
                       <pine-alert tone="danger" compact style="margin-bottom:12px;">
-                        删除账号不可恢复，请填写审计原因后确认。
+                        ${orgless
+                          ? '该账号当前不属于任何组织。删除后将无法登录，所有会话立即失效，邮箱可被重新使用，且不可恢复。'
+                          : '删除后该管理员账号将无法登录，所有会话立即失效，并从所属组织成员中移除；若其仅剩无其他成员的个人工作区将一并隐藏，且不可恢复。'}
                       </pine-alert>
-                      <pine-form-field label="删除原因" required flush>
+                      <pine-form-field label="删除原因（可选）" flush>
                         <textarea
                           class="textarea"
                           rows="2"
@@ -1294,7 +1254,13 @@ export class PineAdminView extends LitElement {
                     </button>
                   `
                 : null}
-              <button slot="footer" type="button" class="btn btn-outline" @click=${() => (this.userEditId = '')}>
+              <button
+                slot="footer"
+                type="button"
+                class="btn btn-outline"
+                ?disabled=${busy}
+                @click=${() => (this.userEditId = '')}
+              >
                 关闭
               </button>
               ${!orgless
@@ -1302,17 +1268,17 @@ export class PineAdminView extends LitElement {
                     <button
                       slot="footer"
                       type="button"
-                      class="btn btn-primary"
-                      ?disabled=${this.busyId === u.id || this.saving}
+                      class="btn ${demoting ? 'btn-danger' : 'btn-primary'}"
+                      ?disabled=${busy}
                       @click=${() => this.saveUserEdit(u)}
                     >
-                      ${this.busyId === u.id ? '保存中...' : '保存变更'}
+                      ${this.busyId === u.id ? '保存中...' : demoting ? '确认回收并保存' : '保存变更'}
                     </button>
                   `
                 : null}
             `
           : null}
-      </pine-drawer>
+      </pine-modal>
     `;
   }
 
@@ -1457,11 +1423,11 @@ export class PineAdminView extends LitElement {
           ></pine-authz-tree-matrix>
 
           <div class="reason-bar">
-            <pine-form-field label="权限变更原因" required width="lg" flush>
+            <pine-form-field label="权限变更原因（可选）" width="lg" flush>
               <textarea
                 class="textarea"
                 rows="2"
-                placeholder="填写本次权限矩阵变更的审计原因"
+                placeholder="可选：填写本次权限矩阵变更的审计原因"
                 .value=${this.reason}
                 @input=${(e: Event) => {
                   this.reason = (e.target as HTMLTextAreaElement).value;
@@ -1483,7 +1449,7 @@ export class PineAdminView extends LitElement {
               <button
                 type="button"
                 class="btn btn-primary btn-sm"
-                ?disabled=${this.saving || !dirty || !this.reason.trim()}
+                ?disabled=${this.saving || !dirty}
                 @click=${() => this.saveAuthz()}
               >
                 ${this.saving ? '保存中...' : `保存并生效（v${m.version}）`}
@@ -1497,11 +1463,11 @@ export class PineAdminView extends LitElement {
             <h2>策略变更记录</h2>
             <span class="muted tnum" style="font-size:12px;">近 ${this.revisions.length} 条修订</span>
           </div>
-          <pine-form-field label="回滚原因（执行回滚前必填）" width="lg">
+          <pine-form-field label="回滚原因（可选）" width="lg">
             <textarea
               class="textarea"
               rows="2"
-              placeholder="填写策略回滚审计原因"
+              placeholder="可选：填写策略回滚审计原因"
               .value=${this.rollbackReason}
               @input=${(e: Event) => {
                 this.rollbackReason = (e.target as HTMLTextAreaElement).value;
@@ -1524,14 +1490,14 @@ export class PineAdminView extends LitElement {
                   (rev) => html`
                     <tr>
                       <td class="mono" style="font-weight:600;">v${rev.version}</td>
-                      <td>${rev.reason}</td>
+                      <td>${rev.reason || '—'}</td>
                       <td class="muted">${rev.actor_email}</td>
                       <td class="muted tnum">${formatRelativeTime(rev.created_at)}</td>
                       <td style="text-align:right;">
                         <button
                           type="button"
                           class="btn btn-outline btn-sm"
-                          ?disabled=${this.saving || !this.rollbackReason.trim()}
+                          ?disabled=${this.saving}
                           @click=${() => this.rollbackTo(rev)}
                         >
                           回滚到此版本
@@ -1630,9 +1596,9 @@ export class PineAdminView extends LitElement {
 
         <div slot="overlays">
           ${this.renderOrgCreateModal()}
-          ${this.renderOrgEditDrawer()}
+          ${this.renderOrgEditModal()}
           ${this.renderUserCreateModal()}
-          ${this.renderUserEditDrawer()}
+          ${this.renderUserEditModal()}
         </div>
       </pine-list-layout>
     `;

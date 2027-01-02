@@ -6,8 +6,10 @@ import {
   deriveMountPath,
   PROJECT_TYPE_OPTIONS,
   type ProjectDetail,
+  type ProjectEnvVar,
   type ProjectRepository,
   type ProjectType,
+  type SecretMeta,
 } from '../api/client';
 import { appState } from '../state/app-state';
 import {
@@ -135,9 +137,12 @@ export class PineResourcesView extends LitElement {
   @state() private resProvisionMode: 'platform' | 'external' = 'platform';
   @state() private resExternalUrl = '';
 
+  @state() private envSource: 'custom' | 'org_secret' = 'custom';
   @state() private envKey = '';
   @state() private envValue = '';
   @state() private envSecret = true;
+  @state() private envSecretId = '';
+  @state() private sharedOrgSecrets: SecretMeta[] = [];
   @state() private showBulkModal = false;
   @state() private bulkEnvText = '';
   private loadSeq = 0;
@@ -287,6 +292,9 @@ export class PineResourcesView extends LitElement {
       this.sshPort = envMap.get('DEPLOY_SSH_PORT')?.value || '22';
       this.sshUser = envMap.get('DEPLOY_SSH_USER')?.value || 'root';
       this.sshKeyConfigured = envMap.has('DEPLOY_SSH_KEY');
+      if (appState.can('project:manage')) {
+        this.sharedOrgSecrets = (await api.listSharedOrgSecrets().catch(() => [] as SecretMeta[])) ?? [];
+      }
       if (window.location.hash === '#export') {
         this.activeSection = 'export';
       }
@@ -600,18 +608,48 @@ export class PineResourcesView extends LitElement {
   private async saveEnvVar(e: Event): Promise<void> {
     e.preventDefault();
     if (!this.envKey.trim()) return;
+    if (this.envSource === 'org_secret' && !this.envSecretId) {
+      appState.showToast('请先选择要引用的组织共享密钥', 'warning');
+      return;
+    }
     try {
-      await api.upsertEnvVar(this.projectId, {
-        key: this.envKey.trim(),
-        value: this.envValue,
-        is_secret: this.envSecret,
-      });
+      if (this.envSource === 'org_secret') {
+        await api.upsertEnvVar(this.projectId, {
+          key: this.envKey.trim(),
+          secret_id: this.envSecretId,
+          is_secret: true,
+        });
+      } else {
+        await api.upsertEnvVar(this.projectId, {
+          key: this.envKey.trim(),
+          value: this.envValue,
+          is_secret: this.envSecret,
+        });
+      }
       this.envKey = '';
       this.envValue = '';
+      this.envSecretId = '';
       appState.showToast('环境变量已保存', 'success');
       await this.load();
     } catch (err) {
       appState.showToast(err instanceof ApiClientError ? err.message : '保存环境变量失败', 'danger');
+    }
+  }
+
+  private async removeEnvVar(ev: ProjectEnvVar): Promise<void> {
+    const ok = await appState.confirm({
+      title: `删除环境变量「${ev.key}」？`,
+      message: '删除后开发沙箱与后续部署将不再注入该变量。',
+      confirmText: '确认删除',
+      tone: 'danger',
+    });
+    if (!ok) return;
+    try {
+      await api.deleteEnvVar(this.projectId, ev.id);
+      appState.showToast('已删除环境变量', 'info');
+      await this.load();
+    } catch (err) {
+      appState.showToast(err instanceof ApiClientError ? err.message : '删除环境变量失败', 'danger');
     }
   }
 
@@ -1090,7 +1128,21 @@ export class PineResourcesView extends LitElement {
           ? html`
               <div class="card card-pad">
                 <div class="section-head">
-                  <h2>自定义环境变量与密钥</h2>
+                  <div class="row-gap">
+                    <h2>自定义环境变量与密钥</h2>
+                    <pine-segmented
+                      size="sm"
+                      ariaLabel="环境变量来源"
+                      .options=${[
+                        { value: 'custom', label: '自定义值' },
+                        { value: 'org_secret', label: '引用组织密钥' },
+                      ]}
+                      .value=${this.envSource}
+                      @change=${(e: CustomEvent<{ value: string }>) => {
+                        this.envSource = e.detail.value === 'org_secret' ? 'org_secret' : 'custom';
+                      }}
+                    ></pine-segmented>
+                  </div>
                   <button
                     type="button"
                     class="btn btn-outline btn-sm"
@@ -1102,35 +1154,87 @@ export class PineResourcesView extends LitElement {
                   </button>
                 </div>
 
-                <form @submit=${this.saveEnvVar} class="env-add-row">
-                  <input
-                    class="input mono"
-                    style="width:200px;"
-                    placeholder="KEY_NAME"
-                    .value=${this.envKey}
-                    @input=${(e: Event) => {
-                      this.envKey = (e.target as HTMLInputElement).value;
-                    }}
-                  />
-                  <input
-                    class="input mono"
-                    style="flex:1;min-width:200px;"
-                    type=${this.envSecret ? 'password' : 'text'}
-                    placeholder="变量值"
-                    .value=${this.envValue}
-                    @input=${(e: Event) => {
-                      this.envValue = (e.target as HTMLInputElement).value;
-                    }}
-                  />
-                  <pine-checkbox
-                    label="敏感密文"
-                    ?checked=${this.envSecret}
-                    @change=${(e: CustomEvent<{ checked: boolean }>) => {
-                      this.envSecret = e.detail.checked;
-                    }}
-                  ></pine-checkbox>
-                  <button class="btn btn-primary btn-sm" type="submit">${pineIcon('plus', 13)} 保存</button>
-                </form>
+                ${this.envSource === 'org_secret'
+                  ? this.sharedOrgSecrets.length === 0
+                    ? html`
+                        <pine-alert tone="info" compact style="margin-bottom:14px;">
+                          当前组织共享密钥池为空，请先前往
+                          <button
+                            type="button"
+                            class="btn btn-ghost btn-sm"
+                            style="padding:0 4px;height:auto;"
+                            @click=${() => appState.navigate('/settings')}
+                          >
+                            平台设置 → 密钥库
+                          </button>
+                          添加共享密钥。
+                        </pine-alert>
+                      `
+                    : html`
+                        <form @submit=${this.saveEnvVar} class="env-add-row">
+                          <select
+                            class="select mono"
+                            style="width:220px;"
+                            .value=${this.envSecretId}
+                            @change=${(e: Event) => {
+                              const sid = (e.target as HTMLSelectElement).value;
+                              this.envSecretId = sid;
+                              const picked = this.sharedOrgSecrets.find((s) => s.id === sid);
+                              if (picked && !this.envKey.trim()) {
+                                this.envKey = picked.name;
+                              }
+                            }}
+                          >
+                            <option value="">选择组织共享密钥...</option>
+                            ${this.sharedOrgSecrets.map(
+                              (s) => html`<option value=${s.id}>${s.name}</option>`
+                            )}
+                          </select>
+                          <input
+                            class="input mono"
+                            style="flex:1;min-width:180px;"
+                            placeholder="注入项目时的变量名（如 NPM_TOKEN）"
+                            .value=${this.envKey}
+                            @input=${(e: Event) => {
+                              this.envKey = (e.target as HTMLInputElement).value;
+                            }}
+                          />
+                          <button class="btn btn-primary btn-sm" type="submit" ?disabled=${!this.envSecretId || !this.envKey.trim()}>
+                            ${pineIcon('plus', 13)} 绑定密钥
+                          </button>
+                        </form>
+                      `
+                  : html`
+                      <form @submit=${this.saveEnvVar} class="env-add-row">
+                        <input
+                          class="input mono"
+                          style="width:200px;"
+                          placeholder="KEY_NAME"
+                          .value=${this.envKey}
+                          @input=${(e: Event) => {
+                            this.envKey = (e.target as HTMLInputElement).value;
+                          }}
+                        />
+                        <input
+                          class="input mono"
+                          style="flex:1;min-width:200px;"
+                          type=${this.envSecret ? 'password' : 'text'}
+                          placeholder="变量值"
+                          .value=${this.envValue}
+                          @input=${(e: Event) => {
+                            this.envValue = (e.target as HTMLInputElement).value;
+                          }}
+                        />
+                        <pine-checkbox
+                          label="敏感密文"
+                          ?checked=${this.envSecret}
+                          @change=${(e: CustomEvent<{ checked: boolean }>) => {
+                            this.envSecret = e.detail.checked;
+                          }}
+                        ></pine-checkbox>
+                        <button class="btn btn-primary btn-sm" type="submit">${pineIcon('plus', 13)} 保存</button>
+                      </form>
+                    `}
 
                 <pine-data-table
                   borderless
@@ -1142,8 +1246,9 @@ export class PineResourcesView extends LitElement {
                     <thead>
                       <tr>
                         <th>变量名</th>
-                        <th>值</th>
+                        <th>值 / 来源</th>
                         <th>类型</th>
+                        <th style="text-align:right;">操作</th>
                       </tr>
                     </thead>
                     <tbody>
@@ -1152,12 +1257,31 @@ export class PineResourcesView extends LitElement {
                           <tr>
                             <td class="mono" style="font-weight:600;">${ev.key}</td>
                             <td class="mono muted">
-                              ${ev.is_secret ? '已加密保存（不支持查看明文，可同名覆盖更新）' : ev.value}
+                              ${ev.secret_id
+                                ? ev.secret_name
+                                  ? html`组织密钥库：<strong style="color:var(--pine-text);">${ev.secret_name}</strong>`
+                                  : html`<span style="color:var(--pine-danger);">引用的组织密钥已删除</span>`
+                                : ev.is_secret
+                                  ? '已加密保存（同名覆盖可更新）'
+                                  : ev.value}
                             </td>
                             <td>
-                              <span class="badge ${ev.is_secret ? 'st-warn' : 'st-neutral'}">
-                                ${ev.is_secret ? '密文' : '明文'}
-                              </span>
+                              ${ev.secret_id
+                                ? html`<span class="badge st-ai">组织密钥</span>`
+                                : html`
+                                    <span class="badge ${ev.is_secret ? 'st-warn' : 'st-neutral'}">
+                                      ${ev.is_secret ? '项目密文' : '明文'}
+                                    </span>
+                                  `}
+                            </td>
+                            <td style="text-align:right;">
+                              <button
+                                type="button"
+                                class="btn btn-ghost btn-sm"
+                                @click=${() => this.removeEnvVar(ev)}
+                              >
+                                删除
+                              </button>
                             </td>
                           </tr>
                         `

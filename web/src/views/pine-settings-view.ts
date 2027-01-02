@@ -4,10 +4,9 @@ import {
   api,
   ApiClientError,
   type AIEnginesStatus,
-  type LLMProviderType,
-  type OrgLLMProvider,
   type OrgSettingsMap,
   type SecretMeta,
+  type SystemAIEngine,
 } from '../api/client';
 import { appState, formatRelativeTime } from '../state/app-state';
 import {
@@ -17,7 +16,7 @@ import {
   pineCardStyles,
   pineFormStyles,
 } from '../styles/primitives';
-import { pineIcon, type PineIconName } from '../components/pine-icons';
+import { pineIcon } from '../components/pine-icons';
 import '../components/ui';
 import type { PineOptionItem, PineSegmentedOption } from '../components/ui';
 import '../components/templates';
@@ -37,169 +36,39 @@ const THEME_OPTIONS: readonly PineOptionItem[] = [
   { value: 'dark', label: '深色模式', meta: '沉稳深海蓝，低眩光护眼', icon: 'moon', iconTone: 'primary' },
 ];
 
-type SettingsSection =
-  | 'engine'
-  | 'llm'
-  | 'runtime'
-  | 'secrets'
-  | 'notifications'
-  | 'mcp'
-  | 'audit'
-  | 'appearance';
+type SettingsSection = 'engine' | 'mcp' | 'runtime' | 'secrets' | 'notifications' | 'audit' | 'appearance';
 
-interface LLMPreset {
-  id: string;
-  label: string;
-  icon: PineIconName;
-  providerType: LLMProviderType;
-  baseUrl: string;
-  models: string[];
+function normalizeEngineKey(raw: unknown): SystemAIEngine {
+  if (raw === 'codex' || raw === 'antigravity' || raw === 'codebuddy' || raw === 'cursor') return raw;
+  return 'builtin';
 }
 
-const PROVIDER_TYPE_LABELS: Record<LLMProviderType, string> = {
-  openai_compat: 'Responses API',
-  openai_chat: 'Chat Completions',
-  anthropic: 'Anthropic',
-  gemini: 'Gemini',
-};
-
-const LLM_PRESETS: LLMPreset[] = [
-  {
-    id: 'openai',
-    label: 'OpenAI',
-    icon: 'brand-openai',
-    providerType: 'openai_compat',
-    baseUrl: 'https://api.openai.com/v1',
-    models: ['gpt-6.3-astra', 'gpt-6.2-sol', 'gpt-6.1-terra', 'gpt-6-luna'],
-  },
-  {
-    id: 'anthropic',
-    label: 'Claude',
-    icon: 'brand-anthropic',
-    providerType: 'anthropic',
-    baseUrl: 'https://api.anthropic.com',
-    models: ['claude-opus-5.6', 'claude-sonnet-5.6', 'claude-fable-5.2', 'claude-haiku-5.5'],
-  },
-  {
-    id: 'gemini',
-    label: 'Gemini',
-    icon: 'brand-gemini',
-    providerType: 'gemini',
-    baseUrl: 'https://generativelanguage.googleapis.com',
-    models: ['gemini-4-carbon', 'gemini-4-neon', 'gemini-4-hydrogen', 'gemini-3.8-flash'],
-  },
-  {
-    id: 'deepseek',
-    label: 'DeepSeek',
-    icon: 'brand-deepseek',
-    providerType: 'openai_compat',
-    baseUrl: 'https://api.deepseek.com/v1',
-    models: ['deepseek-flash', 'deepseek-v4-pro', 'deepseek-chat', 'deepseek-reasoner'],
-  },
-  {
-    id: 'qwen',
-    label: '通义千问',
-    icon: 'brand-qwen',
-    providerType: 'openai_chat',
-    baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
-    models: ['qwen3.8-max', 'qwen3.6-plus', 'qwen3.6-flash', 'qwen-deep-research'],
-  },
-  {
-    id: 'zhipu',
-    label: '智谱 GLM',
-    icon: 'brand-zhipu',
-    providerType: 'openai_chat',
-    baseUrl: 'https://open.bigmodel.cn/api/paas/v4',
-    models: ['glm-5.3', 'glm-5.3-flash', 'glm-5.3-flashx', 'glm-5v-turbo'],
-  },
-  {
-    id: 'moonshot',
-    label: 'Kimi',
-    icon: 'brand-moonshot',
-    providerType: 'openai_chat',
-    baseUrl: 'https://api.moonshot.cn/v1',
-    models: ['kimi-k3.1-pro', 'kimi-k3.1-pro-highspeed', 'kimi-k3.2-flash', 'kimi-k3'],
-  },
-  {
-    id: 'ollama',
-    label: 'Ollama / 本地',
-    icon: 'brand-ollama',
-    providerType: 'openai_chat',
-    baseUrl: 'http://localhost:11434/v1',
-    models: ['qwen3:32b', 'deepseek-r1:14b', 'llama4'],
-  },
-];
-
-interface WebSearchCapabilityHint {
-  supported: boolean;
-  defaultEnabled: boolean;
-  isLocal: boolean;
-}
-
-/** 判断 Base URL 是否指向本机回环或容器宿主机地址（Ollama 等本地模型）。 */
-function isLocalEndpointUrl(rawUrl: string): boolean {
-  const trimmed = rawUrl.trim();
-  if (!trimmed) return false;
-  try {
-    const host = new URL(trimmed).hostname.toLowerCase();
-    return host === 'localhost' || host === '127.0.0.1' || host === '::1' || host === 'host.docker.internal';
-  } catch {
-    return false;
+function secretKindLabel(kind: string): string {
+  switch (kind) {
+    case 'llm_byok':
+      return '内置模型渠道';
+    case 'engine_codex_creds':
+      return 'OpenAI Codex 引擎';
+    case 'engine_antigravity_creds':
+      return 'Google Antigravity 引擎';
+    case 'engine_codebuddy_creds':
+      return 'CodeBuddy Code 引擎';
+    case 'engine_cursor_creds':
+      return 'Grok Build 引擎';
+    case 'mcp_credential':
+      return 'MCP 外部工具';
+    case 'git_credential':
+      return 'Git 仓库凭据';
+    case 'env_secret':
+      return '组织共享密钥';
+    default:
+      return kind || '托管凭据';
   }
 }
 
 /**
- * 与后端 ResolveWebSearchCapability 保持一致的在售主流模型内置联网搜索默认判定：
- * 支持的官方主流模型默认开启，不支持的及本地模型默认关闭（均可手动覆盖）。
- */
-function resolveWebSearchHint(
-  providerType: LLMProviderType,
-  baseUrl: string,
-  model: string
-): WebSearchCapabilityHint {
-  if (isLocalEndpointUrl(baseUrl)) {
-    return { supported: false, defaultEnabled: false, isLocal: true };
-  }
-  const m = model.trim().toLowerCase();
-  let host = '';
-  if (baseUrl.trim()) {
-    try {
-      host = new URL(baseUrl.trim()).hostname.toLowerCase();
-    } catch {
-      host = baseUrl.trim().toLowerCase();
-    }
-  }
-
-  let supported = false;
-  if (host.includes('deepseek.com')) {
-    supported =
-      (providerType === 'openai_compat' || providerType === 'openai_chat') &&
-      /^(deepseek-flash|deepseek-v4-pro|deepseek-chat|deepseek-reasoner)/.test(m);
-  } else if (host.includes('dashscope') && host.includes('aliyuncs.com')) {
-    supported =
-      providerType === 'openai_chat' &&
-      !/omni|-vl|audio/.test(m) &&
-      /^(qwen4|qwen3\.[5-9]|qwen-deep-research|qwen-max|qwen-plus|qwen-flash|qwen-coder-plus)/.test(m);
-  } else if (host.includes('bigmodel.cn') || host === 'api.z.ai' || host.endsWith('.z.ai')) {
-    supported =
-      providerType === 'openai_chat' &&
-      !/^glm-[0-9]+v/.test(m) &&
-      /^(glm-5($|[.-])|glm-4\.[5-9]|glm-4-plus)/.test(m);
-  } else if (host.includes('moonshot.cn') || host.includes('moonshot.ai')) {
-    supported = providerType === 'openai_chat' && /^kimi-k[23]/.test(m);
-  } else if (providerType === 'anthropic' && (!host || host.includes('anthropic.com'))) {
-    supported = /^claude-/.test(m) && /(?:^|-)(4|5)(?:$|[.-])/.test(m);
-  } else if (providerType === 'gemini' && (!host || host.includes('generativelanguage.googleapis.com'))) {
-    supported = /^gemini-[34]/.test(m);
-  } else if (providerType === 'openai_compat' && (!host || host.includes('api.openai.com'))) {
-    supported = /^(gpt-6|gpt-5|gpt-4\.1|gpt-4o|o4-mini)/.test(m) || m === 'o3' || (m.startsWith('o3-') && !m.startsWith('o3-mini'));
-  }
-
-  return { supported, defaultEnabled: supported, isLocal: false };
-}
-
-/**
- * 平台设置视图（左侧纵向菜单：AI 引擎/模型渠道/运行环境/密钥库/外部通知渠道/MCP 外部工具/操作审计/外观）。
+ * 平台设置视图（左侧纵向菜单：AI 引擎 / MCP 外部工具 / 运行策略 / 密钥库 / 外部通知渠道 / 操作审计 / 外观）。
+ * 模型渠道归属「AI 引擎 → Pine 内置 Harness」内联管理；MCP 外部工具作为平台级能力供全部五引擎共享。
  */
 @customElement('pine-settings-view')
 export class PineSettingsView extends LitElement {
@@ -208,27 +77,15 @@ export class PineSettingsView extends LitElement {
   @state() private draftSettings: OrgSettingsMap = {};
   @state() private savingSettings = false;
 
-  @state() private providers: OrgLLMProvider[] = [];
   @state() private secrets: SecretMeta[] = [];
+  @state() private mcpCount = 0;
   @state() private enginesStatus: AIEnginesStatus | null = null;
-
-  @state() private llmPresetId = 'openai';
-  @state() private llmType: LLMProviderType = 'openai_compat';
-  @state() private llmName = 'OpenAI';
-  @state() private llmBaseUrl = 'https://api.openai.com/v1';
-  @state() private llmModel = 'gpt-6.3-astra';
-  @state() private llmKey = '';
-  @state() private llmDefault = true;
-  @state() private llmWebSearch = true;
-  @state() private llmWebSearchManual = false;
-  @state() private llmTesting = false;
-  @state() private llmTestResult: { ok: boolean; message: string; latencyMs: number } | null = null;
-  @state() private rowTestingId = '';
-  @state() private rowWebSearchUpdatingId = '';
-  @state() private rowTestResults: Record<string, { ok: boolean; message: string; latencyMs: number }> = {};
 
   @state() private secretName = '';
   @state() private secretVal = '';
+  @state() private rotatingSecret: SecretMeta | null = null;
+  @state() private rotateSecretVal = '';
+  @state() private rotatingBusy = false;
 
   static override styles = [
     pineBaseStyles,
@@ -257,67 +114,10 @@ export class PineSettingsView extends LitElement {
         align-items: center;
         gap: 12px;
       }
-      .preset-grid {
-        display: grid;
-        grid-template-columns: repeat(4, minmax(0, 1fr));
-        gap: 8px;
-        margin-bottom: 16px;
-      }
-      .preset-card {
-        display: flex;
-        align-items: center;
-        gap: 8px;
-        padding: 8px 10px;
-        border-radius: var(--pine-radius-md);
-        border: 1px solid var(--pine-border);
-        background: var(--pine-surface);
-        cursor: pointer;
-        text-align: left;
-        font-family: var(--pine-font-sans);
-        transition:
-          border-color var(--pine-dur-fast) var(--pine-ease),
-          background var(--pine-dur-fast) var(--pine-ease);
-      }
-      .preset-card:hover {
-        border-color: var(--pine-border-strong);
-        background: var(--pine-surface-subtle);
-      }
-      .preset-card.selected {
-        border-color: var(--pine-primary);
-        background: var(--pine-primary-soft);
-        box-shadow: inset 0 0 0 0.5px var(--pine-primary);
-      }
-      .model-chips {
-        display: flex;
-        flex-wrap: wrap;
-        gap: 6px;
-        margin-top: 6px;
-      }
-      .model-chip {
-        padding: 2px 8px;
-        border-radius: var(--pine-radius-full);
-        border: 1px solid var(--pine-border);
-        background: var(--pine-surface-subtle);
-        color: var(--pine-text-secondary);
-        font-family: var(--pine-font-mono);
-        font-size: 11px;
-        cursor: pointer;
-      }
-      .model-chip.active {
-        border-color: var(--pine-primary);
-        background: var(--pine-primary-soft);
-        color: var(--pine-primary);
-        font-weight: 600;
-      }
       input[type='range'] {
         accent-color: var(--pine-primary);
         width: 170px;
         cursor: pointer;
-      }
-      @media (max-width: 720px) {
-        .preset-grid {
-          grid-template-columns: repeat(2, minmax(0, 1fr));
-        }
       }
     `,
   ];
@@ -342,10 +142,10 @@ export class PineSettingsView extends LitElement {
     await appState.ready;
     try {
       const canSecret = appState.can('secret:manage');
-      const [settings, providers, secrets, enginesStatus] = await Promise.all([
+      const [settings, secrets, mcpServers, enginesStatus] = await Promise.all([
         api.getOrgSettings(),
-        api.listLLMProviders(),
         canSecret ? api.listSecrets().catch(() => [] as SecretMeta[]) : Promise.resolve([] as SecretMeta[]),
+        api.listMCPServers().catch(() => []),
         api.getAIEnginesStatus().catch(() => null),
       ]);
       const base: OrgSettingsMap = {
@@ -356,20 +156,30 @@ export class PineSettingsView extends LitElement {
         ai_engine: 'builtin',
         codex_auth_mode: 'oauth',
         codex_model: '',
+        codex_reasoning_effort: '',
         codex_base_url: '',
         codex_openai_org: '',
         codex_openai_project: '',
         codex_azure_api_version: '',
         antigravity_auth_mode: 'oauth_bundle',
         antigravity_model: '',
+        antigravity_reasoning_effort: '',
         antigravity_gcp_project: '',
         antigravity_gcp_location: 'global',
+        codebuddy_auth_mode: 'api_key',
+        codebuddy_model: '',
+        codebuddy_reasoning_effort: '',
+        codebuddy_internet_env: 'internal',
+        codebuddy_base_url: '',
+        cursor_auth_mode: 'api_key',
+        cursor_model: '',
+        cursor_reasoning_effort: '',
         ...settings,
       };
       this.savedSettings = { ...base };
       this.draftSettings = { ...base };
-      this.providers = providers ?? [];
       this.secrets = secrets ?? [];
+      this.mcpCount = mcpServers?.length ?? 0;
       this.enginesStatus = enginesStatus;
     } catch {
       appState.showToast('加载平台设置失败', 'danger');
@@ -410,165 +220,9 @@ export class PineSettingsView extends LitElement {
     }
   }
 
-  private syncDraftWebSearchDefault(force = false): void {
-    if (!force && this.llmWebSearchManual) return;
-    const hint = resolveWebSearchHint(this.llmType, this.llmBaseUrl, this.llmModel);
-    this.llmWebSearch = hint.defaultEnabled;
-  }
-
-  private selectPreset(preset: LLMPreset): void {
-    this.llmPresetId = preset.id;
-    this.llmType = preset.providerType;
-    this.llmName = preset.label;
-    this.llmBaseUrl = preset.baseUrl;
-    this.llmModel = preset.models[0] ?? '';
-    this.llmWebSearchManual = false;
-    this.syncDraftWebSearchDefault(true);
-    this.llmTestResult = null;
-  }
-
-  private inferBrandIcon(p: OrgLLMProvider): PineIconName {
-    const hay = `${p.display_name} ${p.base_url} ${p.default_model} ${p.provider_type}`.toLowerCase();
-    if (hay.includes('anthropic') || hay.includes('claude')) return 'brand-anthropic';
-    if (hay.includes('gemini') || hay.includes('googleapis')) return 'brand-gemini';
-    if (hay.includes('deepseek')) return 'brand-deepseek';
-    if (hay.includes('qwen') || hay.includes('dashscope') || hay.includes('千问')) return 'brand-qwen';
-    if (hay.includes('glm') || hay.includes('bigmodel') || hay.includes('智谱')) return 'brand-zhipu';
-    if (hay.includes('kimi') || hay.includes('moonshot')) return 'brand-moonshot';
-    if (hay.includes('ollama') || hay.includes('11434')) return 'brand-ollama';
-    return 'brand-openai';
-  }
-
-  private async testDraftLLM(): Promise<void> {
-    if (!appState.can('org:manage')) {
-      appState.showToast('当前角色无权测试或配置模型渠道', 'warning');
-      return;
-    }
-    if (!this.llmModel.trim()) {
-      appState.showToast('请先选择或填写默认模型', 'warning');
-      return;
-    }
-    this.llmTesting = true;
-    this.llmTestResult = null;
-    try {
-      const res = await api.testLLMProvider({
-        provider_type: this.llmType,
-        base_url: this.llmBaseUrl.trim(),
-        default_model: this.llmModel.trim(),
-        api_key: this.llmKey.trim(),
-        enable_web_search: this.llmWebSearch,
-      });
-      this.llmTestResult = { ok: res.ok, message: res.message, latencyMs: res.latency_ms };
-      appState.showToast(res.message, res.ok ? 'success' : 'danger');
-    } catch (err) {
-      const msg = err instanceof ApiClientError ? err.message : '测试连接失败';
-      this.llmTestResult = { ok: false, message: msg, latencyMs: 0 };
-      appState.showToast(msg, 'danger');
-    } finally {
-      this.llmTesting = false;
-    }
-  }
-
-  private async testSavedLLM(p: OrgLLMProvider): Promise<void> {
-    if (!appState.can('org:manage')) {
-      appState.showToast('当前角色无权测试或配置模型渠道', 'warning');
-      return;
-    }
-    this.rowTestingId = p.id;
-    try {
-      const res = await api.testLLMProvider({ provider_id: p.id });
-      this.rowTestResults = {
-        ...this.rowTestResults,
-        [p.id]: { ok: res.ok, message: res.message, latencyMs: res.latency_ms },
-      };
-      appState.showToast(res.message, res.ok ? 'success' : 'danger');
-    } catch (err) {
-      const msg = err instanceof ApiClientError ? err.message : '测试失败';
-      this.rowTestResults = {
-        ...this.rowTestResults,
-        [p.id]: { ok: false, message: msg, latencyMs: 0 },
-      };
-      appState.showToast(msg, 'danger');
-    } finally {
-      this.rowTestingId = '';
-    }
-  }
-
-  private async refreshProvidersAndEngines(): Promise<void> {
-    const [providers, enginesStatus] = await Promise.all([
-      api.listLLMProviders().catch(() => this.providers),
-      api.getAIEnginesStatus().catch(() => this.enginesStatus),
-    ]);
-    this.providers = providers ?? [];
-    this.enginesStatus = enginesStatus;
-    if (appState.can('secret:manage')) {
-      this.secrets = await api.listSecrets().catch(() => this.secrets);
-    }
-  }
-
-  private async toggleProviderWebSearch(p: OrgLLMProvider, checked: boolean): Promise<void> {
-    if (!appState.can('org:manage')) {
-      appState.showToast('当前角色无权修改模型渠道', 'warning');
-      return;
-    }
-    this.rowWebSearchUpdatingId = p.id;
-    try {
-      const updated = await api.updateLLMProvider(p.id, { enable_web_search: checked });
-      this.providers = this.providers.map((item) => (item.id === p.id ? updated : item));
-      appState.showToast(checked ? '已开启内置联网搜索' : '已关闭内置联网搜索', 'success');
-    } catch (err) {
-      appState.showToast(err instanceof ApiClientError ? err.message : '更新联网搜索开关失败', 'danger');
-    } finally {
-      this.rowWebSearchUpdatingId = '';
-    }
-  }
-
-  private async addLLMProvider(e: Event): Promise<void> {
-    e.preventDefault();
-    if (!appState.can('org:manage')) {
-      appState.showToast('当前角色无权添加模型渠道', 'warning');
-      return;
-    }
-    if (!this.llmName.trim() || !this.llmModel.trim()) return;
-    try {
-      await api.createLLMProvider({
-        provider_type: this.llmType,
-        display_name: this.llmName.trim(),
-        base_url: this.llmBaseUrl.trim(),
-        default_model: this.llmModel.trim(),
-        api_key: this.llmKey.trim(),
-        is_default: this.llmDefault,
-        enable_web_search: this.llmWebSearch,
-      });
-      this.llmName = '';
-      this.llmKey = '';
-      this.llmWebSearchManual = false;
-      await this.refreshProvidersAndEngines();
-      appState.showToast('模型渠道已保存', 'success');
-    } catch (err) {
-      appState.showToast(err instanceof ApiClientError ? err.message : '保存模型渠道失败', 'danger');
-    }
-  }
-
-  private async removeLLMProvider(id: string): Promise<void> {
-    if (!appState.can('org:manage')) {
-      appState.showToast('当前角色无权删除模型渠道', 'warning');
-      return;
-    }
-    const ok = await appState.confirm({
-      title: '删除该 AI 模型渠道？',
-      message: '删除后依赖此渠道的项目将回退到组织默认渠道，此操作不可恢复。',
-      confirmText: '确认删除',
-      tone: 'danger',
-    });
-    if (!ok) return;
-    try {
-      await api.deleteLLMProvider(id);
-      await this.refreshProvidersAndEngines();
-      appState.showToast('已删除模型渠道', 'info');
-    } catch {
-      appState.showToast('删除失败', 'danger');
-    }
+  private async refreshSecrets(): Promise<void> {
+    if (!appState.can('secret:manage')) return;
+    this.secrets = await api.listSecrets().catch(() => this.secrets);
   }
 
   private async addSecret(e: Event): Promise<void> {
@@ -579,13 +233,55 @@ export class PineSettingsView extends LitElement {
     }
     if (!this.secretName.trim() || !this.secretVal.trim()) return;
     try {
-      await api.upsertSecret({ scope: 'org', name: this.secretName.trim(), value: this.secretVal });
+      await api.upsertSecret({ scope: 'org', kind: 'env_secret', name: this.secretName.trim(), value: this.secretVal });
       this.secretName = '';
       this.secretVal = '';
-      this.secrets = await api.listSecrets();
-      appState.showToast('密钥已加密存储', 'success');
-    } catch {
-      appState.showToast('保存密钥失败', 'danger');
+      await this.refreshSecrets();
+      appState.showToast('组织共享密钥已加密保存', 'success');
+    } catch (err) {
+      appState.showToast(err instanceof ApiClientError ? err.message : '保存密钥失败', 'danger');
+    }
+  }
+
+  private async confirmRotateSecret(): Promise<void> {
+    if (!this.rotatingSecret || !this.rotateSecretVal.trim()) return;
+    this.rotatingBusy = true;
+    try {
+      await api.upsertSecret({
+        scope: 'org',
+        kind: 'env_secret',
+        name: this.rotatingSecret.name,
+        value: this.rotateSecretVal,
+      });
+      this.rotatingSecret = null;
+      this.rotateSecretVal = '';
+      await this.refreshSecrets();
+      appState.showToast('密钥已轮换更新，所有引用项目将在下次运行生效', 'success');
+    } catch (err) {
+      appState.showToast(err instanceof ApiClientError ? err.message : '轮换密钥失败', 'danger');
+    } finally {
+      this.rotatingBusy = false;
+    }
+  }
+
+  private async removeSharedSecret(s: SecretMeta): Promise<void> {
+    if (!appState.can('secret:manage')) {
+      appState.showToast('当前角色无权删除密钥', 'warning');
+      return;
+    }
+    const ok = await appState.confirm({
+      title: `删除组织共享密钥「${s.name}」？`,
+      message: '删除后引用该密钥的项目在开发沙箱与部署运行时将无法继续读取该值，此操作不可恢复。',
+      confirmText: '确认删除',
+      tone: 'danger',
+    });
+    if (!ok) return;
+    try {
+      await api.deleteSecret(s.id);
+      await this.refreshSecrets();
+      appState.showToast('已删除组织共享密钥', 'info');
+    } catch (err) {
+      appState.showToast(err instanceof ApiClientError ? err.message : '删除密钥失败', 'danger');
     }
   }
 
@@ -594,16 +290,16 @@ export class PineSettingsView extends LitElement {
     const autoPreview = Boolean(this.draftSettings['auto_preview']);
     const timeoutMin = Number(this.draftSettings['task_timeout_min'] ?? 20);
     const maxConc = Number(this.draftSettings['max_concurrency'] ?? 3);
+    const savedEngine = normalizeEngineKey(this.savedSettings['ai_engine'] ?? this.enginesStatus?.active_engine);
     const canOrgManage = appState.can('org:manage');
     const canSecretManage = appState.can('secret:manage');
 
     const navItems: PineSettingsNavItem[] = [
       { id: 'engine', label: 'AI 引擎', icon: 'cpu' },
-      { id: 'llm', label: '模型渠道', icon: 'sparkles', badge: this.providers.length ? String(this.providers.length) : undefined },
-      { id: 'runtime', label: '运行环境', icon: 'box' },
+      { id: 'mcp', label: 'MCP 外部工具', icon: 'globe', badge: this.mcpCount ? String(this.mcpCount) : undefined },
+      { id: 'runtime', label: '运行策略', icon: 'box' },
       { id: 'secrets', label: '密钥库', icon: 'key', badge: this.secrets.length ? String(this.secrets.length) : undefined },
       { id: 'notifications', label: '外部通知渠道', icon: 'bell' },
-      { id: 'mcp', label: 'MCP 外部工具', icon: 'globe' },
       { id: 'audit', label: '操作审计', icon: 'file-text' },
       { id: 'appearance', label: '外观', icon: 'sun' },
     ];
@@ -621,6 +317,7 @@ export class PineSettingsView extends LitElement {
           ? html`
               <pine-settings-engine-panel
                 .draftSettings=${this.draftSettings}
+                .savedEngine=${savedEngine}
                 ?canManage=${canOrgManage}
                 .enginesStatus=${this.enginesStatus}
                 @draft-patch=${(e: CustomEvent<OrgSettingsMap>) => this.patchDraft(e.detail)}
@@ -629,6 +326,8 @@ export class PineSettingsView extends LitElement {
                   this.enginesStatus = next;
                   const ag = next.antigravity;
                   const cx = next.codex;
+                  const cb = next.codebuddy;
+                  const cur = next.cursor;
                   const syncedPatch: OrgSettingsMap = {
                     codex_auth_mode: cx.auth_mode,
                     ...(cx.base_url !== undefined ? { codex_base_url: cx.base_url } : {}),
@@ -638,23 +337,81 @@ export class PineSettingsView extends LitElement {
                     antigravity_auth_mode: ag.auth_mode,
                     ...(ag.gcp_project !== undefined ? { antigravity_gcp_project: ag.gcp_project } : {}),
                     ...(ag.gcp_location ? { antigravity_gcp_location: ag.gcp_location } : {}),
+                    ...(cb
+                      ? {
+                          codebuddy_auth_mode: cb.auth_mode,
+                          codebuddy_internet_env: cb.internet_env,
+                          ...(cb.base_url !== undefined ? { codebuddy_base_url: cb.base_url } : {}),
+                        }
+                      : {}),
+                    ...(cur ? { cursor_auth_mode: cur.auth_mode } : {}),
                   };
                   this.savedSettings = { ...this.savedSettings, ...syncedPatch };
                   this.draftSettings = { ...this.draftSettings, ...syncedPatch };
-                  if (canSecretManage) {
-                    void api.listSecrets().then((s) => {
-                      this.secrets = s ?? [];
-                    });
-                  }
+                  void this.refreshSecrets();
                 }}
-                @open-llm-channels=${() => {
-                  this.section = 'llm';
+                @secrets-change=${() => {
+                  void this.refreshSecrets();
                 }}
               ></pine-settings-engine-panel>
+            `
+          : null}
+
+        ${this.section === 'mcp'
+          ? html`
+              <pine-settings-integrations-panel
+                mode="mcp"
+                @mcp-count-change=${(e: CustomEvent<number>) => {
+                  this.mcpCount = e.detail;
+                }}
+                @secrets-change=${() => {
+                  void this.refreshSecrets();
+                }}
+              ></pine-settings-integrations-panel>
+            `
+          : null}
+
+        ${this.section === 'runtime'
+          ? html`
+              <div class="card card-pad">
+                <div class="section-head">
+                  <h2>沙箱与并发</h2>
+                  <span class="badge st-ok">平台统一管控</span>
+                </div>
+                <div class="setting-row">
+                  <span style="font-weight:500;font-size:13.5px;">最大并发 Worker 数</span>
+                  <pine-segmented
+                    ariaLabel="最大并发 Worker 数"
+                    .options=${CONCURRENCY_OPTIONS}
+                    .value=${String(maxConc)}
+                    ?disabled=${!canOrgManage}
+                    @change=${(e: CustomEvent<{ value: string }>) =>
+                      this.patchDraft({ max_concurrency: Number(e.detail.value) })}
+                  ></pine-segmented>
+                </div>
+                <div class="setting-row">
+                  <span style="font-weight:500;font-size:13.5px;">单轮任务超时时间</span>
+                  <div class="range-wrap">
+                    <input
+                      type="range"
+                      min="5"
+                      max="60"
+                      step="5"
+                      ?disabled=${!canOrgManage}
+                      .value=${String(timeoutMin)}
+                      @input=${(e: Event) =>
+                        this.patchDraft({ task_timeout_min: Number((e.target as HTMLInputElement).value) })}
+                    />
+                    <span class="mono tnum" style="font-weight:600;min-width:54px;text-align:right;">
+                      ${timeoutMin} 分钟
+                    </span>
+                  </div>
+                </div>
+              </div>
 
               <div class="card card-pad">
                 <div class="section-head">
-                  <h2>开发与测试策略</h2>
+                  <h2>开发与验收策略</h2>
                 </div>
                 <div class="setting-row">
                   <span style="font-weight:500;font-size:13.5px;">测试失败自动修复</span>
@@ -676,372 +433,145 @@ export class PineSettingsView extends LitElement {
                       this.patchDraft({ auto_preview: e.detail.checked })}
                   ></pine-switch>
                 </div>
-                <div class="setting-row">
-                  <span style="font-weight:500;font-size:13.5px;">单轮任务超时时间</span>
-                  <div class="range-wrap">
-                    <input
-                      type="range"
-                      min="5"
-                      max="60"
-                      step="5"
-                      ?disabled=${!canOrgManage}
-                      .value=${String(timeoutMin)}
-                      @input=${(e: Event) =>
-                        this.patchDraft({ task_timeout_min: Number((e.target as HTMLInputElement).value) })}
-                    />
-                    <span class="mono tnum" style="font-weight:600;min-width:54px;text-align:right;">
-                      ${timeoutMin} 分钟
-                    </span>
-                  </div>
-                </div>
-              </div>
-            `
-          : null}
-
-        ${this.section === 'llm'
-          ? html`
-              <div class="card card-pad">
-                <div class="section-head">
-                  <h2>自有模型渠道</h2>
-                </div>
-                <div class="preset-grid">
-                  ${LLM_PRESETS.map(
-                    (preset) => html`
-                      <button
-                        type="button"
-                        class="preset-card ${this.llmPresetId === preset.id ? 'selected' : ''}"
-                        @click=${() => this.selectPreset(preset)}
-                      >
-                        <span class="brand-tile" style="width:28px;height:28px;border-radius:7px;">
-                          ${pineIcon(preset.icon, 15)}
-                        </span>
-                        <div style="min-width:0;flex:1;">
-                          <div style="font-size:12.5px;font-weight:600;color:var(--pine-text);">${preset.label}</div>
-                          <div class="mono muted truncate" style="font-size:10.5px;">${preset.models[0]}</div>
-                        </div>
-                      </button>
-                    `
-                  )}
-                </div>
-
-                <form @submit=${this.addLLMProvider}>
-                  <div class="grid-3" style="gap:12px;">
-                    <pine-form-field label="协议类型" flush>
-                      <select
-                        class="select"
-                        .value=${this.llmType}
-                        @change=${(e: Event) => {
-                          this.llmType = (e.target as HTMLSelectElement).value as LLMProviderType;
-                          this.syncDraftWebSearchDefault();
-                        }}
-                      >
-                        <option value="openai_compat">OpenAI Responses API / 兼容</option>
-                        <option value="openai_chat">OpenAI Chat Completions API / 兼容</option>
-                        <option value="anthropic">Anthropic Messages</option>
-                        <option value="gemini">Google Gemini</option>
-                      </select>
-                    </pine-form-field>
-                    <pine-form-field label="渠道名称" required flush>
-                      <input
-                        class="input"
-                        required
-                        placeholder="例如：OpenAI 主力渠道"
-                        .value=${this.llmName}
-                        @input=${(e: Event) => {
-                          this.llmName = (e.target as HTMLInputElement).value;
-                        }}
-                      />
-                    </pine-form-field>
-                    <pine-form-field label="默认模型" required flush>
-                      <input
-                        class="input mono"
-                        required
-                        .value=${this.llmModel}
-                        @input=${(e: Event) => {
-                          this.llmModel = (e.target as HTMLInputElement).value;
-                          this.syncDraftWebSearchDefault();
-                        }}
-                      />
-                    </pine-form-field>
-                  </div>
-
-                  <div class="model-chips" style="margin-bottom:14px;">
-                    ${(LLM_PRESETS.find((x) => x.id === this.llmPresetId)?.models ?? []).map(
-                      (m) => html`
-                        <button
-                          type="button"
-                          class="model-chip ${this.llmModel === m ? 'active' : ''}"
-                          @click=${() => {
-                            this.llmModel = m;
-                            this.syncDraftWebSearchDefault();
-                          }}
-                        >
-                          ${m}
-                        </button>
-                      `
-                    )}
-                  </div>
-
-                  <div class="grid-2" style="gap:12px;margin-bottom:14px;">
-                    <pine-form-field label="Base URL" flush>
-                      <input
-                        class="input mono"
-                        .value=${this.llmBaseUrl}
-                        @input=${(e: Event) => {
-                          this.llmBaseUrl = (e.target as HTMLInputElement).value;
-                          this.syncDraftWebSearchDefault();
-                        }}
-                      />
-                    </pine-form-field>
-                    <pine-form-field label="API Key" flush>
-                      <input
-                        class="input mono"
-                        type="password"
-                        placeholder="sk-..."
-                        .value=${this.llmKey}
-                        @input=${(e: Event) => {
-                          this.llmKey = (e.target as HTMLInputElement).value;
-                        }}
-                      />
-                    </pine-form-field>
-                  </div>
-
-                  ${(() => {
-                    const wsHint = resolveWebSearchHint(this.llmType, this.llmBaseUrl, this.llmModel);
-                    const badgeLabel = wsHint.supported
-                      ? '原生支持'
-                      : wsHint.isLocal
-                        ? '本地默认关闭'
-                        : '默认关闭';
-                    const badgeCls = wsHint.supported ? 'st-ok' : 'st-neutral';
-                    return html`
-                      <div class="setting-row" style="padding:10px 0 14px;margin-bottom:14px;">
-                        <div class="row-gap">
-                          <span style="font-weight:500;font-size:13.5px;">模型内置联网搜索</span>
-                          <span class="badge ${badgeCls}">${badgeLabel}</span>
-                        </div>
-                        <pine-switch
-                          ariaLabel="模型内置联网搜索"
-                          ?checked=${this.llmWebSearch}
-                          ?disabled=${!canOrgManage}
-                          @change=${(e: CustomEvent<{ checked: boolean }>) => {
-                            this.llmWebSearch = e.detail.checked;
-                            this.llmWebSearchManual = true;
-                          }}
-                        ></pine-switch>
-                      </div>
-                    `;
-                  })()}
-
-                  ${this.llmTestResult
-                    ? html`
-                        <pine-alert
-                          tone=${this.llmTestResult.ok ? 'success' : 'danger'}
-                          compact
-                          style="margin-bottom:14px;"
-                        >
-                          ${this.llmTestResult.message}
-                        </pine-alert>
-                      `
-                    : null}
-
-                  <div class="row-between">
-                    <pine-checkbox
-                      label="设为组织默认 AI 编码渠道"
-                      ?checked=${this.llmDefault}
-                      @change=${(e: CustomEvent<{ checked: boolean }>) => {
-                        this.llmDefault = e.detail.checked;
-                      }}
-                    ></pine-checkbox>
-                    <div class="row-gap">
-                      <button
-                        type="button"
-                        class="btn btn-outline"
-                        ?disabled=${this.llmTesting || !canOrgManage}
-                        @click=${this.testDraftLLM}
-                      >
-                        ${pineIcon('refresh', 14)} ${this.llmTesting ? '测试中...' : '测试连接'}
-                      </button>
-                      <button type="submit" class="btn btn-primary" ?disabled=${!canOrgManage}>
-                        ${pineIcon('check', 14)} 保存渠道
-                      </button>
-                    </div>
-                  </div>
-                </form>
-              </div>
-
-              <pine-data-table
-                ?empty=${this.providers.length === 0}
-                emptyIcon="sparkles"
-                emptyTitle="暂无自定义模型渠道"
-              >
-                <div slot="header" class="card-header">
-                  <span style="font-weight:600;">已配置模型渠道</span>
-                  <span class="badge st-neutral tnum">${this.providers.length} 个</span>
-                </div>
-                <table class="pine-table">
-                  <thead>
-                    <tr>
-                      <th>渠道名称</th>
-                      <th>协议</th>
-                      <th>默认模型</th>
-                      <th>联网搜索</th>
-                      <th>Endpoint</th>
-                      <th>连通状态</th>
-                      <th style="text-align:right;">操作</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    ${this.providers.map((p) => {
-                      const tr = this.rowTestResults[p.id];
-                      return html`
-                        <tr>
-                          <td>
-                            <div class="row-gap">
-                              <span class="brand-tile" style="width:28px;height:28px;border-radius:7px;">
-                                ${pineIcon(this.inferBrandIcon(p), 15)}
-                              </span>
-                              <span style="font-weight:600;">${p.display_name}</span>
-                              ${p.is_default ? html`<span class="badge st-info">默认</span>` : null}
-                            </div>
-                          </td>
-                          <td>
-                            <span class="badge st-neutral">${PROVIDER_TYPE_LABELS[p.provider_type] ?? p.provider_type}</span>
-                          </td>
-                          <td class="mono">${p.default_model}</td>
-                          <td>
-                            <pine-switch
-                              ariaLabel="内置联网搜索"
-                              ?checked=${p.enable_web_search}
-                              ?disabled=${!canOrgManage || this.rowWebSearchUpdatingId === p.id}
-                              @change=${(e: CustomEvent<{ checked: boolean }>) =>
-                                this.toggleProviderWebSearch(p, e.detail.checked)}
-                            ></pine-switch>
-                          </td>
-                          <td class="mono muted" style="font-size:12px;">${p.base_url || '默认官方端点'}</td>
-                          <td>
-                            ${tr
-                              ? html`
-                                  <span class="badge ${tr.ok ? 'st-ok' : 'st-err'} tnum" title=${tr.message}>
-                                    ${tr.ok ? `连通 · ${tr.latencyMs}ms` : '失败'}
-                                  </span>
-                                `
-                              : html`<span class="badge st-neutral">未测试</span>`}
-                          </td>
-                          <td style="text-align:right;">
-                            <div class="row-gap" style="justify-content:flex-end;">
-                              <button
-                                type="button"
-                                class="btn btn-outline btn-sm"
-                                ?disabled=${this.rowTestingId === p.id || !canOrgManage}
-                                @click=${() => this.testSavedLLM(p)}
-                              >
-                                ${this.rowTestingId === p.id ? '测试中...' : '测试'}
-                              </button>
-                              <button
-                                type="button"
-                                class="btn btn-danger btn-sm"
-                                ?disabled=${!canOrgManage}
-                                @click=${() => this.removeLLMProvider(p.id)}
-                              >
-                                删除
-                              </button>
-                            </div>
-                          </td>
-                        </tr>
-                      `;
-                    })}
-                  </tbody>
-                </table>
-              </pine-data-table>
-            `
-          : null}
-
-        ${this.section === 'runtime'
-          ? html`
-              <div class="card card-pad">
-                <div class="section-head">
-                  <h2>沙箱隔离策略</h2>
-                  <span class="badge st-ok">平台统一管控</span>
-                </div>
-                <div class="setting-row">
-                  <span style="font-weight:500;font-size:13.5px;">最大并发 Worker 数</span>
-                  <pine-segmented
-                    ariaLabel="最大并发 Worker 数"
-                    .options=${CONCURRENCY_OPTIONS}
-                    .value=${String(maxConc)}
-                    ?disabled=${!canOrgManage}
-                    @change=${(e: CustomEvent<{ value: string }>) =>
-                      this.patchDraft({ max_concurrency: Number(e.detail.value) })}
-                  ></pine-segmented>
-                </div>
               </div>
             `
           : null}
 
         ${this.section === 'secrets'
-          ? html`
-              <div class="card card-pad">
-                <div class="section-head">
-                  <h2>组织级加密密钥库</h2>
-                  <span class="badge st-ok mono">AES-256-GCM</span>
+          ? (() => {
+              const sharedSecrets = this.secrets.filter((s) => s.scope === 'org' && s.kind === 'env_secret');
+              const managedSecrets = this.secrets.filter((s) => !(s.scope === 'org' && s.kind === 'env_secret'));
+              return html`
+                <div class="card card-pad">
+                  <div class="section-head">
+                    <div class="row-gap">
+                      <h2>组织共享密钥池</h2>
+                      <span class="badge st-ai tnum">${sharedSecrets.length} 项</span>
+                    </div>
+                    <span class="badge st-ok mono">AES-256-GCM</span>
+                  </div>
+                  ${canSecretManage
+                    ? html`
+                        <form @submit=${this.addSecret} class="row-gap" style="margin-bottom:16px;">
+                          <input
+                            class="input mono"
+                            style="width:220px;"
+                            placeholder="密钥标识（如 NPM_TOKEN）"
+                            .value=${this.secretName}
+                            @input=${(e: Event) => {
+                              this.secretName = (e.target as HTMLInputElement).value;
+                            }}
+                          />
+                          <input
+                            class="input mono"
+                            type="password"
+                            style="flex:1;min-width:200px;"
+                            placeholder="密钥明文（同名提交自动轮换覆盖）"
+                            .value=${this.secretVal}
+                            @input=${(e: Event) => {
+                              this.secretVal = (e.target as HTMLInputElement).value;
+                            }}
+                          />
+                          <button type="submit" class="btn btn-primary btn-sm">${pineIcon('plus', 13)} 保存密钥</button>
+                        </form>
+                      `
+                    : html`
+                        <pine-alert tone="warning" compact style="margin-bottom:14px;">
+                          当前角色缺少 <code class="mono">secret:manage</code> 权限，无法查看或管理组织密钥。
+                        </pine-alert>
+                      `}
+                  <pine-data-table
+                    borderless
+                    ?empty=${sharedSecrets.length === 0}
+                    emptyIcon="key"
+                    emptyTitle="暂无组织共享密钥"
+                  >
+                    <table class="pine-table">
+                      <thead>
+                        <tr>
+                          <th>密钥标识</th>
+                          <th>最近引用</th>
+                          <th>创建时间</th>
+                          <th style="text-align:right;">操作</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        ${sharedSecrets.map(
+                          (s) => html`
+                            <tr>
+                              <td class="mono" style="font-weight:600;">${s.name}</td>
+                              <td class="muted tnum">${s.last_used_at ? formatRelativeTime(s.last_used_at) : '尚未使用'}</td>
+                              <td class="muted tnum">${formatRelativeTime(s.created_at)}</td>
+                              <td style="text-align:right;">
+                                <div class="row-gap" style="justify-content:flex-end;">
+                                  <button
+                                    type="button"
+                                    class="btn btn-outline btn-sm"
+                                    ?disabled=${!canSecretManage}
+                                    @click=${() => {
+                                      this.rotatingSecret = s;
+                                      this.rotateSecretVal = '';
+                                    }}
+                                  >
+                                    轮换
+                                  </button>
+                                  <button
+                                    type="button"
+                                    class="btn btn-ghost btn-sm"
+                                    ?disabled=${!canSecretManage}
+                                    @click=${() => this.removeSharedSecret(s)}
+                                  >
+                                    删除
+                                  </button>
+                                </div>
+                              </td>
+                            </tr>
+                          `
+                        )}
+                      </tbody>
+                    </table>
+                  </pine-data-table>
                 </div>
-                ${canSecretManage
-                  ? html`
-                      <form @submit=${this.addSecret} class="row-gap" style="margin-bottom:16px;">
-                        <input
-                          class="input mono"
-                          style="width:220px;"
-                          placeholder="密钥标识（如 GITHUB_TOKEN）"
-                          .value=${this.secretName}
-                          @input=${(e: Event) => {
-                            this.secretName = (e.target as HTMLInputElement).value;
-                          }}
-                        />
-                        <input
-                          class="input mono"
-                          type="password"
-                          style="flex:1;min-width:200px;"
-                          placeholder="密钥明文"
-                          .value=${this.secretVal}
-                          @input=${(e: Event) => {
-                            this.secretVal = (e.target as HTMLInputElement).value;
-                          }}
-                        />
-                        <button type="submit" class="btn btn-primary btn-sm">${pineIcon('plus', 13)} 保存密钥</button>
-                      </form>
-                    `
-                  : html`
-                      <pine-alert tone="warning" compact style="margin-bottom:14px;">
-                        当前角色缺少 <code class="mono">secret:manage</code> 权限，无法查看或创建组织密钥。
-                      </pine-alert>
-                    `}
-                <pine-data-table borderless ?empty=${this.secrets.length === 0} emptyIcon="key" emptyTitle="暂无已保存密钥">
-                  <table class="pine-table">
-                    <thead>
-                      <tr>
-                        <th>名称</th>
-                        <th>作用域</th>
-                        <th>类型</th>
-                        <th>创建时间</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      ${this.secrets.map(
-                        (s) => html`
-                          <tr>
-                            <td class="mono" style="font-weight:600;">${s.name}</td>
-                            <td><span class="badge st-neutral">${s.scope}</span></td>
-                            <td class="mono muted">${s.kind}</td>
-                            <td class="muted tnum">${formatRelativeTime(s.created_at)}</td>
-                          </tr>
-                        `
-                      )}
-                    </tbody>
-                  </table>
-                </pine-data-table>
-              </div>
-            `
+
+                <div class="card card-pad">
+                  <div class="section-head">
+                    <div class="row-gap">
+                      <h2>模块托管凭据总览</h2>
+                      <span class="badge st-neutral tnum">${managedSecrets.length} 项</span>
+                    </div>
+                  </div>
+                  <pine-data-table
+                    borderless
+                    ?empty=${managedSecrets.length === 0}
+                    emptyIcon="lock"
+                    emptyTitle="暂无模块托管凭据"
+                  >
+                    <table class="pine-table">
+                      <thead>
+                        <tr>
+                          <th>名称</th>
+                          <th>归属模块</th>
+                          <th>作用域</th>
+                          <th>创建时间</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        ${managedSecrets.map(
+                          (s) => html`
+                            <tr>
+                              <td class="mono" style="font-weight:600;">${s.name}</td>
+                              <td><span class="badge st-info">${secretKindLabel(s.kind)}</span></td>
+                              <td><span class="badge st-neutral">${s.scope}</span></td>
+                              <td class="muted tnum">${formatRelativeTime(s.created_at)}</td>
+                            </tr>
+                          `
+                        )}
+                      </tbody>
+                    </table>
+                  </pine-data-table>
+                </div>
+              `;
+            })()
           : null}
 
         ${this.section === 'notifications'
@@ -1050,10 +580,6 @@ export class PineSettingsView extends LitElement {
 
         ${this.section === 'audit'
           ? html`<pine-settings-integrations-panel mode="audit"></pine-settings-integrations-panel>`
-          : null}
-
-        ${this.section === 'mcp'
-          ? html`<pine-settings-integrations-panel mode="mcp"></pine-settings-integrations-panel>`
           : null}
 
         ${this.section === 'appearance'
@@ -1097,6 +623,50 @@ export class PineSettingsView extends LitElement {
               </div>
             `
           : null}
+        <div slot="overlays">
+          <pine-modal
+            ?open=${Boolean(this.rotatingSecret)}
+            heading="轮换组织共享密钥"
+            subheading=${this.rotatingSecret?.name ?? ''}
+            size="sm"
+            @close=${() => {
+              this.rotatingSecret = null;
+              this.rotateSecretVal = '';
+            }}
+          >
+            <pine-form-field label="新密钥明文" required flush>
+              <input
+                class="input mono"
+                type="password"
+                placeholder="输入新的密钥值..."
+                .value=${this.rotateSecretVal}
+                @input=${(e: Event) => {
+                  this.rotateSecretVal = (e.target as HTMLInputElement).value;
+                }}
+              />
+            </pine-form-field>
+            <button
+              slot="footer"
+              type="button"
+              class="btn btn-outline"
+              @click=${() => {
+                this.rotatingSecret = null;
+                this.rotateSecretVal = '';
+              }}
+            >
+              取消
+            </button>
+            <button
+              slot="footer"
+              type="button"
+              class="btn btn-primary"
+              ?disabled=${this.rotatingBusy || !this.rotateSecretVal.trim()}
+              @click=${this.confirmRotateSecret}
+            >
+              ${this.rotatingBusy ? '更新中...' : '确认轮换'}
+            </button>
+          </pine-modal>
+        </div>
       </pine-settings-layout>
     `;
   }

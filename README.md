@@ -76,7 +76,7 @@ go run ./cmd/pine admin bootstrap --email admin@example.com --password "YourStro
   - `owner`：`member:manage`、`mcp:stdio`（其中 `member:manage` 为 Owner 锁定核心权限，不可取消；`mcp:stdio` 默认仅授予所有者但可按需调整）
 - **高风险与保护规则**：`requirement:accept`、`project:deploy`、`secret:manage`、`mcp:stdio`、`member:manage`、`member:account` 标记为高风险，变更需二次确认（`confirm=true`）。组织始终至少保留一名 `owner`，平台始终至少保留一名 `system_admin`；管理员只能授予/管理 `member`，仅所有者可任免 `admin`/`owner`；`admin` 默认不具备 `member:manage`。
 - **版本与回滚**：每次权限矩阵保存都会递增 `authz_meta.version`（乐观锁，冲突返回 `409 AUTHZ_VERSION_CONFLICT`），写入 `authz_policy_revisions` 快照与 `platform_audit_logs`，支持按修订版本回滚并生成新版本。首次初始化写入默认授权，后续启动不再覆盖管理端修改。
-- **组织停用**：平台管理员可将组织置为 `suspended`（必须填写原因）；停用后该组织租户接口统一返回 `403 ORG_SUSPENDED`，仅 `/api/v1/auth/me` 放行用于前端识别停用状态并展示提示。
+- **组织停用**：平台管理员可将组织置为 `suspended`（停用原因可选）；停用后该组织租户接口统一返回 `403 ORG_SUSPENDED`，仅 `/api/v1/auth/me` 放行用于前端识别停用状态并展示提示。
 - **系统管理员引导与运维 CLI**：
 
 ```powershell
