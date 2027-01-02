@@ -63,17 +63,17 @@ type RequirementDetail struct {
 
 // ProjectDetail 聚合项目概览与资源配置所需的数据。
 type ProjectDetail struct {
-	Project       domain.Project               `json:"project"`
-	Environments  []domain.ProjectEnvironment  `json:"environments"`
-	Resources     []domain.ProjectResource     `json:"resources"`
-	DeployTargets []domain.ProjectDeployTarget `json:"deploy_targets"`
-	EnvVars       []domain.ProjectEnvVar       `json:"env_vars"`
-	Activities    []domain.ProjectActivity     `json:"activities"`
+	Project                    domain.Project               `json:"project"`
+	Environments               []domain.ProjectEnvironment  `json:"environments"`
+	Resources                  []domain.ProjectResource     `json:"resources"`
+	DeployTargets              []domain.ProjectDeployTarget `json:"deploy_targets"`
+	EnvVars                    []domain.ProjectEnvVar       `json:"env_vars"`
+	Activities                 []domain.ProjectActivity     `json:"activities"`
 	Requirements               []domain.Requirement         `json:"requirements"`
 	PendingReleaseRequirements []domain.Requirement         `json:"pending_release_requirements"`
 	Deployments                []domain.Deployment          `json:"deployments"`
-	Domains       []domain.ProjectDomain       `json:"domains"`
-	Style         *domain.ProjectStyle         `json:"style,omitempty"`
+	Domains                    []domain.ProjectDomain       `json:"domains"`
+	Style                      *domain.ProjectStyle         `json:"style,omitempty"`
 }
 
 // Repository 定义控制面全量持久化契约，同时满足 auth.Store 与 tokens.Store。

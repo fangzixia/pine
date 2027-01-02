@@ -25,11 +25,11 @@ import (
 // 沙箱隔离级别（sandbox_mode）等平台级安全配置只能由部署环境变量 PINE_SANDBOX_DRIVER 决定；
 // 系统 AI 引擎（ai_engine）支持 builtin / codex / antigravity / codebuddy / cursor 五者平级互换。
 var allowedOrgSettingKeys = map[string]struct{}{
-	"auto_fix_tests":           {},
-	"auto_preview":             {},
-	"task_timeout_min":         {},
-	"max_concurrency":          {},
-	"ai_engine":                {},
+	"auto_fix_tests":               {},
+	"auto_preview":                 {},
+	"task_timeout_min":             {},
+	"max_concurrency":              {},
+	"ai_engine":                    {},
 	"codex_auth_mode":              {},
 	"codex_model":                  {},
 	"codex_reasoning_effort":       {},

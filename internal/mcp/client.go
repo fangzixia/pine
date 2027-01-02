@@ -15,8 +15,8 @@ import (
 	"time"
 
 	sdkmcp "github.com/modelcontextprotocol/go-sdk/mcp"
-	"pine/internal/engine/builtin/harness"
 	"pine/internal/domain"
+	"pine/internal/engine/builtin/harness"
 	"pine/internal/llm"
 	"pine/internal/netguard"
 	"pine/internal/sysenv"

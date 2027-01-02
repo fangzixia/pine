@@ -354,8 +354,8 @@ func isReadOnlyShellCommand(args map[string]any) bool {
 		}
 	}
 	// 允许纯只读命令通过单管道组合（如 git log | head -n 20），逐段校验均必须为只读白名单。
-	segments := strings.Split(cmd, "|")
-	for _, seg := range segments {
+	segments := strings.SplitSeq(cmd, "|")
+	for seg := range segments {
 		if !isSingleReadOnlySegment(strings.TrimSpace(seg)) {
 			return false
 		}

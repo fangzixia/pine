@@ -237,14 +237,14 @@ func findCompactionWindow(msgs []llm.Message) (headEnd, tailStart int) {
 }
 
 type compactionResult struct {
-	messages            []llm.Message
-	summary             string
-	tokenInput          int64
-	cachedInputTokens   int64
-	tokenOutput         int64
-	didSemantic         bool
-	usedCacheFork       bool
-	failed              bool
+	messages          []llm.Message
+	summary           string
+	tokenInput        int64
+	cachedInputTokens int64
+	tokenOutput       int64
+	didSemantic       bool
+	usedCacheFork     bool
+	failed            bool
 }
 
 // compactMessages 执行生产级语义上下文压缩：

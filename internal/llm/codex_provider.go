@@ -160,8 +160,7 @@ func (g *Gateway) chatOpenAICodexStream(ctx context.Context, req ChatRequest, on
 		if err == nil {
 			return resp, nil
 		}
-		var qErr *codexQuotaError
-		if errors.As(err, &qErr) {
+		if _, ok := errors.AsType[*codexQuotaError](err); ok {
 			return nil, err
 		}
 		lastErr = err

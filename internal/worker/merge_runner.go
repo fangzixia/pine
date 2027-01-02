@@ -723,12 +723,12 @@ git merge --no-ff --no-edit %s`, shellQuote(mp), shellQuote("refs/remotes/origin
 // 预提取精确行号与前后文片段供 MergeConflictAgent 首轮直接定位修改，减少多轮 shell 侦查。
 func extractSandboxConflictExcerpts(ctx context.Context, sbx sandbox.Provider, sandboxID, mountPath string, conflictFiles []string) string {
 	const (
-		maxFiles          = 12
-		maxFileBytes      = 192 * 1024
-		maxTotalRunes     = 12_000
-		contextRadius     = 3
-		maxHunkLines      = 60
-		maxHunksPerFile   = 6
+		maxFiles        = 12
+		maxFileBytes    = 192 * 1024
+		maxTotalRunes   = 12_000
+		contextRadius   = 3
+		maxHunkLines    = 60
+		maxHunksPerFile = 6
 	)
 	var sb strings.Builder
 	usedRunes := 0

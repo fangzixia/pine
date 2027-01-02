@@ -36,8 +36,8 @@ type CodexTokenPayload struct {
 	IDToken      string    `json:"id_token,omitempty"`
 	AccountID    string    `json:"account_id,omitempty"`
 	Email        string    `json:"email,omitempty"`
-	ExpiresAt    time.Time `json:"expires_at,omitempty"`
-	UpdatedAt    time.Time `json:"updated_at,omitempty"`
+	ExpiresAt    time.Time `json:"expires_at"`
+	UpdatedAt    time.Time `json:"updated_at"`
 }
 
 // NeedsRefresh 判断当前访问令牌是否已过期或将在指定缓冲窗口内过期。

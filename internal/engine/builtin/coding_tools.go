@@ -536,13 +536,7 @@ func BuildCodingToolRegistry(sbx sandbox.Provider, sandboxID string, state *Codi
 			if timeoutSec > maxCmdTimeoutSec {
 				timeoutSec = maxCmdTimeoutSec
 			}
-			idleTimeoutSec := intArg(args, "idle_timeout_sec", defaultCmdIdleTimeoutSec)
-			if idleTimeoutSec < 0 {
-				idleTimeoutSec = 0
-			}
-			if idleTimeoutSec > timeoutSec {
-				idleTimeoutSec = timeoutSec
-			}
+			idleTimeoutSec := min(max(intArg(args, "idle_timeout_sec", defaultCmdIdleTimeoutSec), 0), timeoutSec)
 
 			// 首次安装依赖或长构建期间实时节流推送增量输出；无新输出时每 28 秒发心跳，持续静默超阈值则主动终止挂死命令。
 			var emitMu sync.Mutex

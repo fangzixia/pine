@@ -345,18 +345,18 @@ func (s *Server) buildAIEnginesStatus(ctx context.Context, orgID string, forceRe
 			"models_source":      agModelsSource,
 		},
 		"codebuddy": map[string]any{
-			"ready":                   codebuddySecret != nil,
-			"auth_mode":               cbAuthMode,
-			"internet_env":            cbInternetEnv,
-			"base_url":                strings.TrimSpace(cbBaseURL),
-			"model":                   strings.TrimSpace(cbModel),
-			"reasoning_effort":        cbEffort,
-			"updated_at":              cbUpdatedAt,
-			"installed":               cbVer.Installed,
-			"cli_version":             cbVer.Version,
-			"version_checked_at":      cbVer.CheckedAt,
-			"available_models":        engine.ModelsForEngine(domain.SystemEngineCodeBuddy, cbInternetEnv),
-			"models_source":           "catalog",
+			"ready":              codebuddySecret != nil,
+			"auth_mode":          cbAuthMode,
+			"internet_env":       cbInternetEnv,
+			"base_url":           strings.TrimSpace(cbBaseURL),
+			"model":              strings.TrimSpace(cbModel),
+			"reasoning_effort":   cbEffort,
+			"updated_at":         cbUpdatedAt,
+			"installed":          cbVer.Installed,
+			"cli_version":        cbVer.Version,
+			"version_checked_at": cbVer.CheckedAt,
+			"available_models":   engine.ModelsForEngine(domain.SystemEngineCodeBuddy, cbInternetEnv),
+			"models_source":      "catalog",
 			"available_models_by_env": map[string]any{
 				"internal": engine.ModelsForEngine(domain.SystemEngineCodeBuddy, "internal"),
 				"global":   engine.ModelsForEngine(domain.SystemEngineCodeBuddy, "global"),
@@ -754,7 +754,7 @@ func (s *Server) handleSaveAntigravityEngineCredentials(w http.ResponseWriter, r
 // handleSaveCodeBuddyEngineCredentials 校验并加密托管 CodeBuddy Code 系统引擎凭据（API Key / OAuth Bearer Token）。
 func (s *Server) handleSaveCodeBuddyEngineCredentials(w http.ResponseWriter, r *http.Request, org *auth.OrgContext, reqID string) error {
 	var body struct {
-		AuthMode    string `json:"auth_mode"`    // api_key | auth_token
+		AuthMode    string `json:"auth_mode"` // api_key | auth_token
 		Credentials string `json:"credentials"`
 		InternetEnv string `json:"internet_env"` // internal | global | cloudhosted | selfhosted | ioa
 		BaseURL     string `json:"base_url"`

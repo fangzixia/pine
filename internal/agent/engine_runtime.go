@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -148,8 +149,8 @@ func extractStructuredJSON(raw string, dst any) error {
 			}
 		}
 	}
-	for i := len(candidates) - 1; i >= 0; i-- {
-		if json.Unmarshal([]byte(candidates[i]), dst) == nil {
+	for _, candidate := range slices.Backward(candidates) {
+		if json.Unmarshal([]byte(candidate), dst) == nil {
 			return nil
 		}
 	}

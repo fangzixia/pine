@@ -317,11 +317,11 @@ func (v *VerifyAgent) runQuickReview(
 			ContextWindowTokens: llm.ResolveContextWindowTokens(quickLLM.Model),
 			LLMRequest:          quickLLM,
 			SystemPrompt:        sysPrompt,
-			Messages:        []llm.Message{{Role: "user", Content: userPrompt, Images: imgs}},
-			Tools:           tools,
-			Timeout:         timeout,
-			MaxTotalTokens:  200_000,
-			RequireToolStop: true,
+			Messages:            []llm.Message{{Role: "user", Content: userPrompt, Images: imgs}},
+			Tools:               tools,
+			Timeout:             timeout,
+			MaxTotalTokens:      200_000,
+			RequireToolStop:     true,
 			OnEvent: func(ev harness.Event) {
 				emit(Event{
 					Kind:          ev.Kind,

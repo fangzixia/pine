@@ -349,7 +349,7 @@ func ParseStreamLine(line string) engine.ParsedLine {
 		Type     string `json:"type"`
 		ThreadID string `json:"thread_id"`
 		Message  string `json:"message"`
-		Error   *struct {
+		Error    *struct {
 			Message string `json:"message"`
 		} `json:"error"`
 		Usage *struct {

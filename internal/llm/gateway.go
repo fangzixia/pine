@@ -163,7 +163,7 @@ func (g *Gateway) WithRetryPolicy(maxRetries int, baseDelay time.Duration) *Gate
 
 // StreamDelta 表示流式模型输出的一段增量事件（思考摘要、正文文本、工具调用启动/就绪、服务端联网搜索、重试提示或流重置）。
 type StreamDelta struct {
-	Kind     string    // reasoning | text | tool_call | tool_call_ready | web_search | retry | stream_reset
+	Kind     string // reasoning | text | tool_call | tool_call_ready | web_search | retry | stream_reset
 	Text     string
 	ToolName string
 	ToolCall *ToolCall // Kind == "tool_call_ready" 时携带已完整解析的单条工具调用，供流式预执行使用

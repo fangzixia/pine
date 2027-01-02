@@ -8,6 +8,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"fmt"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -268,9 +269,7 @@ func runDeployScriptSSH(ctx context.Context, req ScriptRunRequest, script string
 	}
 
 	allBase := make(map[string]string, len(baseVars)+3)
-	for k, v := range baseVars {
-		allBase[k] = v
-	}
+	maps.Copy(allBase, baseVars)
 	allBase["PINE_WORK_DIR"] = remoteSrc
 	allBase["PINE_BUILD_DIR"] = remoteBuild
 	allBase["PINE_OUTPUT_FILE"] = remoteOut
@@ -371,17 +370,16 @@ done
 }
 
 func splitMarkedOutput(raw string) (stdout string, outputEnv string) {
-	startIdx := strings.Index(raw, outputMarkerBegin)
-	if startIdx < 0 {
+	head, rest, ok := strings.Cut(raw, outputMarkerBegin)
+	if !ok {
 		return strings.TrimSpace(raw), ""
 	}
-	before := strings.TrimSpace(raw[:startIdx])
-	rest := raw[startIdx+len(outputMarkerBegin):]
-	endIdx := strings.Index(rest, outputMarkerEnd)
-	if endIdx < 0 {
-		return before, strings.TrimSpace(rest)
+	stdout = strings.TrimSpace(head)
+	envPart, _, found := strings.Cut(rest, outputMarkerEnd)
+	if !found {
+		return stdout, strings.TrimSpace(rest)
 	}
-	return before, strings.TrimSpace(rest[:endIdx])
+	return stdout, strings.TrimSpace(envPart)
 }
 
 func parseScriptOutputs(outputEnv, stdout string) (accessURL string, hostPort int) {

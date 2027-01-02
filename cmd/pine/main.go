@@ -78,7 +78,7 @@ func main() {
 	pgQueue := queue.NewPGQueue(pool, logger)
 	logger.Info("已连接 PostgreSQL 并完成迁移")
 
-	// 运维子命令：pine admin list|grant|revoke（不启动 HTTP 服务）。
+	// 运维子命令：pine admin bootstrap|list|grant|revoke（不启动 HTTP 服务）。
 	if len(os.Args) > 1 && os.Args[1] == "admin" {
 		if err := runAdminCommand(ctx, repo, os.Args[2:]); err != nil {
 			logger.Error("平台管理员命令执行失败", "error", err)
@@ -98,7 +98,7 @@ func main() {
 	if len(cfg.SystemAdminEmails) > 0 {
 		logger.Info("已同步系统管理员引导名单", "count", len(cfg.SystemAdminEmails))
 	}
-	// 不再在启动时自动创建硬编码默认管理员账号；首个账号请通过注册接口或运维脚本显式创建。
+	// 不在启动时自动创建硬编码默认管理员账号；首个系统管理员与初始组织请通过 pine admin bootstrap 显式引导创建。
 	tokenSvc := tokens.NewService(repo)
 	px := preview.NewProxy(cipher, cfg.PreviewBaseDomain)
 	// 预览路由注入持久化仓储：重启或多副本下仍可按路由键恢复实时端点、静态预览与已发布托管应用。

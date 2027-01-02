@@ -33,11 +33,11 @@ import (
 	"pine/internal/apperr"
 	"pine/internal/config"
 	"pine/internal/crypto"
-	"pine/internal/timeutil"
 	"pine/internal/domain"
 	"pine/internal/mail"
 	"pine/internal/netguard"
 	"pine/internal/storage"
+	"pine/internal/timeutil"
 )
 
 const (
@@ -73,19 +73,19 @@ type Store interface {
 
 // Service 封装 Pine 自身与受管容器资源监控、历史采样、受控清理与阈值告警调度。
 type Service struct {
-	cfg             config.Config
-	store           Store
-	cipher          *crypto.Cipher
-	mailer          mail.Sender
-	httpClient      *http.Client
-	logger          *slog.Logger
-	startedAt       time.Time
-	inContainer     bool
-	selfHostToken   string
-	selfProcMu      sync.Mutex
-	selfProc        *process.Process
-	lastSelfCPU     float64
-	lastSelfCPUAt   time.Time
+	cfg           config.Config
+	store         Store
+	cipher        *crypto.Cipher
+	mailer        mail.Sender
+	httpClient    *http.Client
+	logger        *slog.Logger
+	startedAt     time.Time
+	inContainer   bool
+	selfHostToken string
+	selfProcMu    sync.Mutex
+	selfProc      *process.Process
+	lastSelfCPU   float64
+	lastSelfCPUAt time.Time
 
 	dockerMu  sync.Mutex
 	dockerCli *client.Client

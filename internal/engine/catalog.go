@@ -223,15 +223,15 @@ func orgCLICacheVolumeName(orgID string) string {
 
 // LiveModelQuery 描述向外部引擎自动拉取真实可用模型列表所需的运行期上下文。
 type LiveModelQuery struct {
-	OrgID          string
-	EngineType     string
-	AuthMode       string
-	BaseURL        string
-	Credentials    string
-	GCPProject     string
-	GCPLocation    string
-	Installed      bool
-	ForceRefresh   bool
+	OrgID        string
+	EngineType   string
+	AuthMode     string
+	BaseURL      string
+	Credentials  string
+	GCPProject   string
+	GCPLocation  string
+	Installed    bool
+	ForceRefresh bool
 }
 
 type cachedModelsEntry struct {
@@ -465,11 +465,9 @@ GROK_BIN="$(command -v grok || command -v agent || command -v cursor-agent)"
 			Mounts: []mount.Mount{
 				{Type: mount.TypeVolume, Source: volName, Target: "/opt/pine-cli"},
 			},
-			Resources: container.Resources{
-				Memory:    1024 * 1024 * 1024,
-				NanoCPUs:  2_000_000_000,
-				PidsLimit: &pidsLimit,
-			},
+			Memory:      1024 * 1024 * 1024,
+			NanoCPUs:    2_000_000_000,
+			PidsLimit:   &pidsLimit,
 			SecurityOpt: []string{"no-new-privileges:true"},
 			ExtraHosts:  []string{"host.docker.internal:host-gateway"},
 		},
@@ -614,11 +612,9 @@ func (p *VersionProber) runReadonlyCLICommand(ctx context.Context, orgID, script
 		Mounts: []mount.Mount{
 			{Type: mount.TypeVolume, Source: volName, Target: "/opt/pine-cli", ReadOnly: true},
 		},
-		Resources: container.Resources{
-			Memory:    384 * 1024 * 1024,
-			NanoCPUs:  1_000_000_000,
-			PidsLimit: &pidsLimit,
-		},
+		Memory:      384 * 1024 * 1024,
+		NanoCPUs:    1_000_000_000,
+		PidsLimit:   &pidsLimit,
 		SecurityOpt: []string{"no-new-privileges:true"},
 		ExtraHosts:  []string{"host.docker.internal:host-gateway"},
 	}

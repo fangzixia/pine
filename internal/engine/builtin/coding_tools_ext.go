@@ -554,8 +554,8 @@ func registerApplyPatchTool(reg *harness.Registry, sbx sandbox.Provider, sandbox
 			written := make([]stagedFile, 0, len(staged))
 			for _, sf := range staged {
 				if err := sbx.WriteFile(ctx, sandboxID, sf.path, []byte(sf.after)); err != nil {
-					for i := len(written) - 1; i >= 0; i-- {
-						_ = sbx.WriteFile(ctx, sandboxID, written[i].path, []byte(written[i].before))
+					for _, w := range slices.Backward(written) {
+						_ = sbx.WriteFile(ctx, sandboxID, w.path, []byte(w.before))
 					}
 					emit(harness.Event{Kind: "err", ToolName: "apply_patch", Text: fmt.Sprintf("写入 %s 失败（已回滚 %d 个前序文件）: %v", sf.path, len(written), err)})
 					return harness.ToolResult{Output: fmt.Sprintf("error: 写入 %s 失败（已尽力回滚前序已写文件）: %v", sf.path, err), IsError: true}

@@ -217,11 +217,9 @@ func (m *OAuthManager) Start(ctx context.Context, orgID string) (OAuthStartResul
 			Mounts: []mount.Mount{
 				{Type: mount.TypeVolume, Source: "pine-cache-cli-" + cacheSuffix, Target: "/opt/pine-cli"},
 			},
-			Resources: container.Resources{
-				Memory:    512 * 1024 * 1024,
-				NanoCPUs:  1_000_000_000,
-				PidsLimit: &pidsLimit,
-			},
+			Memory:      512 * 1024 * 1024,
+			NanoCPUs:    1_000_000_000,
+			PidsLimit:   &pidsLimit,
 			CapDrop:     []string{"ALL"},
 			CapAdd:      []string{"CHOWN", "DAC_OVERRIDE", "FOWNER", "SETGID", "SETUID"},
 			SecurityOpt: []string{"no-new-privileges:true"},

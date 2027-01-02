@@ -35,21 +35,21 @@ type DataDirUsage struct {
 
 // ProcessRuntimeSnapshot 描述 Pine 控制面自身容器/进程与 Go 运行时指标。
 type ProcessRuntimeSnapshot struct {
-	Version          string  `json:"version"`
-	Mode             string  `json:"mode"`
-	InContainer      bool    `json:"in_container"`
-	ContainerID      string  `json:"container_id,omitempty"`
-	ContainerName    string  `json:"container_name,omitempty"`
-	GoVersion        string  `json:"go_version"`
-	Goroutines       int     `json:"goroutines"`
-	SelfCPUPercent   float64 `json:"self_cpu_percent"`
-	SelfMemoryBytes  uint64  `json:"self_memory_bytes"`
-	SelfMemoryLimit  uint64  `json:"self_memory_limit_bytes"`
-	HeapAllocBytes   uint64  `json:"heap_alloc_bytes"`
-	HeapSysBytes     uint64  `json:"heap_sys_bytes"`
-	NumGC            uint32  `json:"num_gc"`
-	ProcessUptimeS   int64   `json:"process_uptime_seconds"`
-	DataDir          string  `json:"data_dir"`
+	Version         string  `json:"version"`
+	Mode            string  `json:"mode"`
+	InContainer     bool    `json:"in_container"`
+	ContainerID     string  `json:"container_id,omitempty"`
+	ContainerName   string  `json:"container_name,omitempty"`
+	GoVersion       string  `json:"go_version"`
+	Goroutines      int     `json:"goroutines"`
+	SelfCPUPercent  float64 `json:"self_cpu_percent"`
+	SelfMemoryBytes uint64  `json:"self_memory_bytes"`
+	SelfMemoryLimit uint64  `json:"self_memory_limit_bytes"`
+	HeapAllocBytes  uint64  `json:"heap_alloc_bytes"`
+	HeapSysBytes    uint64  `json:"heap_sys_bytes"`
+	NumGC           uint32  `json:"num_gc"`
+	ProcessUptimeS  int64   `json:"process_uptime_seconds"`
+	DataDir         string  `json:"data_dir"`
 }
 
 // DatabaseRuntimeSnapshot 描述 Pine 平台 PostgreSQL 数据库运行态与体积指标。

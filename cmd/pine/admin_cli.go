@@ -27,7 +27,7 @@ func runAdminCommand(ctx context.Context, repo *store.PGStore, args []string) er
 		password := fs.String("password", "", "初始登录密码（至少 8 位，必填）")
 		displayName := fs.String("name", "", "显示名（默认取邮箱前缀）")
 		orgName := fs.String("org", "默认组织", "初始团队组织名称")
-		orgSlug := fs.String("slug", "default-org", "初始团队组织标识（2-40 位字母数字或连字符）")
+		orgSlug := fs.String("slug", "default-org", "初始团队组织标识（2-40 位字母数字或连字符，首尾必须为字母或数字）")
 		if err := fs.Parse(args[1:]); err != nil {
 			return err
 		}

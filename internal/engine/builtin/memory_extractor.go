@@ -12,9 +12,9 @@ import (
 )
 
 const (
-	defaultMemoryExtractMaxTurns   = 5
-	defaultMemoryExtractTimeout    = 45 * time.Second
-	defaultMemoryExtractMaxTokens  = 200_000
+	defaultMemoryExtractMaxTurns  = 5
+	defaultMemoryExtractTimeout   = 45 * time.Second
+	defaultMemoryExtractMaxTokens = 200_000
 )
 
 // MemoryExtractRequest 描述一次基于父会话热缓存快照的独立后台记忆提取请求（对标 Claude Code extractMemories.ts）。

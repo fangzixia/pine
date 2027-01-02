@@ -52,20 +52,20 @@ type Deps struct {
 
 // Worker 管理研发流水线异步任务的调度与执行。
 type Worker struct {
-	deps           Deps
-	wakeCh         chan struct{}
-	workerID       string
-	mu             sync.Mutex
-	activeSbx      map[string]string             // requirementID -> sandboxID
-	sbxLastUsed    map[string]time.Time          // sandboxID -> last active time（供空闲 GC 回收）
-	sbxDriver      map[string]string             // sandboxID -> 沙箱驱动名（供 GC 按正确驱动销毁）
-	sbxOrg         map[string]string             // sandboxID -> organizationID（租约不可用时仍可按归属清理预览路由）
-	sbxRequirement map[string]string             // sandboxID -> requirementID（回收时清理绑定该沙箱的需求预览路由）
-	retainedSbx    map[string]time.Time          // sandboxID -> 验收期保活截止时间（人工验收观察期内不回收）
-	processing     map[string]struct{}           // jobID 去重，避免同一进程内并发重复执行同一任务
-	runningCancels map[string]context.CancelFunc // jobID -> 运行中任务取消函数，支撑主动取消与组织停用实时中断
-	runningJobOrgs map[string]string             // jobID -> organizationID，支撑按组织批量中止在途任务
-	runningJobReqs  map[string]string // jobID -> requirementID，支撑按需求一键中止全部在途阶段任务
+	deps            Deps
+	wakeCh          chan struct{}
+	workerID        string
+	mu              sync.Mutex
+	activeSbx       map[string]string             // requirementID -> sandboxID
+	sbxLastUsed     map[string]time.Time          // sandboxID -> last active time（供空闲 GC 回收）
+	sbxDriver       map[string]string             // sandboxID -> 沙箱驱动名（供 GC 按正确驱动销毁）
+	sbxOrg          map[string]string             // sandboxID -> organizationID（租约不可用时仍可按归属清理预览路由）
+	sbxRequirement  map[string]string             // sandboxID -> requirementID（回收时清理绑定该沙箱的需求预览路由）
+	retainedSbx     map[string]time.Time          // sandboxID -> 验收期保活截止时间（人工验收观察期内不回收）
+	processing      map[string]struct{}           // jobID 去重，避免同一进程内并发重复执行同一任务
+	runningCancels  map[string]context.CancelFunc // jobID -> 运行中任务取消函数，支撑主动取消与组织停用实时中断
+	runningJobOrgs  map[string]string             // jobID -> organizationID，支撑按组织批量中止在途任务
+	runningJobReqs  map[string]string             // jobID -> requirementID，支撑按需求一键中止全部在途阶段任务
 	projectMemMu    sync.Mutex
 	projectMemLocks map[string]*sync.Mutex // projectID -> 记忆写入互斥锁，串行化同项目热提取与 Auto-Dream 巩固
 	wg              sync.WaitGroup         // 追踪全部后台协程以便进程退出时优雅等待收尾
@@ -110,17 +110,17 @@ func New(deps Deps) *Worker {
 		deps.Notifier = notify.NewService(deps.Repo, deps.Logger)
 	}
 	return &Worker{
-		deps:           deps,
-		wakeCh:         make(chan struct{}, 1),
-		workerID:       "worker-" + db.NewUUIDv7()[:8],
-		activeSbx:      make(map[string]string),
-		sbxLastUsed:    make(map[string]time.Time),
-		sbxDriver:      make(map[string]string),
-		sbxOrg:         make(map[string]string),
-		sbxRequirement: make(map[string]string),
-		retainedSbx:    make(map[string]time.Time),
-		processing:     make(map[string]struct{}),
-		runningCancels: make(map[string]context.CancelFunc),
+		deps:            deps,
+		wakeCh:          make(chan struct{}, 1),
+		workerID:        "worker-" + db.NewUUIDv7()[:8],
+		activeSbx:       make(map[string]string),
+		sbxLastUsed:     make(map[string]time.Time),
+		sbxDriver:       make(map[string]string),
+		sbxOrg:          make(map[string]string),
+		sbxRequirement:  make(map[string]string),
+		retainedSbx:     make(map[string]time.Time),
+		processing:      make(map[string]struct{}),
+		runningCancels:  make(map[string]context.CancelFunc),
 		runningJobOrgs:  make(map[string]string),
 		runningJobReqs:  make(map[string]string),
 		projectMemLocks: make(map[string]*sync.Mutex),
